@@ -645,6 +645,25 @@ pub fn validate_study(study: &DesignStudy, base_scene: &CaseScene) -> Vec<Design
             ));
             continue;
         }
+        // The VLM station lattice solves `assembly.first_wing()` only (the
+        // solver and `wing_derived_geometry` both read the first wing), so a
+        // variable on a later wing would validate and never change a
+        // coefficient. Refuse it by name rather than solving a batch whose
+        // parameter never reached the lattice.
+        if let Some(first) = aircraft.first_wing() {
+            if first.name != var.component {
+                issues.push(issue(
+                    "design_field_not_consumed",
+                    format!(
+                        "variable '{}' sets {} on component '{}' but the VLM solve reads \
+                         the first wing component ('{}') only; retarget the variable to \
+                         '{}' or drop it",
+                        var.name, def.name, var.component, first.name, first.name
+                    ),
+                ));
+                continue;
+            }
+        }
         if var.unit != def.unit {
             issues.push(issue(
                 "design_unit_mismatch",
@@ -986,6 +1005,29 @@ mod tests {
                 .any(|c| c.starts_with("design_bound") || c == "design_baseline_mismatch"),
             "clean thickness study refused: {codes:?}"
         );
+    }
+
+    #[test]
+    fn a_variable_on_a_later_wing_is_refused_because_the_vlm_reads_the_first_wing_only() {
+        let mut scene = trainer_scene();
+        // Add a second wing after the first; the lattice solves `first_wing()`
+        // only, so a variable on "second_wing" must not validate clean.
+        let assembly = scene.aircraft.as_mut().unwrap();
+        let mut second = assembly.components[0].clone();
+        second.name = "second_wing".to_string();
+        assembly.components.push(second);
+
+        let mut study = base_study();
+        study.variables[0].component = "second_wing".to_string();
+        let issues = validate_study(&study, &scene);
+        assert!(
+            issues.iter().any(|i| i.code == "design_field_not_consumed"),
+            "a variable on a non-first wing must be refused: {issues:?}"
+        );
+
+        // The first wing still validates clean.
+        study.variables[0].component = "main_wing".to_string();
+        assert!(validate_study(&study, &scene).is_empty());
     }
 
     #[test]

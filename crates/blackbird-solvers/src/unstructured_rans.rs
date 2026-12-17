@@ -852,7 +852,10 @@ fn airfoil_msh2_text(
             nx = -nx;
             ny = -ny;
         }
-        let m = (nx * nx + ny * ny).sqrt().max(1e-12); // floor: a degenerate face has radius 0; the importer refuses a zero-area face
+        // Guard only: the surface is generated from `n_surface >= 24` distinct
+        // cosine-clustered points, so this tangent is non-zero in practice;
+        // the floor stops a 0/0 normalisation and is never a measured length.
+        let m = (nx * nx + ny * ny).sqrt().max(1e-12);
         normals.push((nx / m, ny / m));
     }
     for _ in 0..3 {
