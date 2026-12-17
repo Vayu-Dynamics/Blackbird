@@ -78,10 +78,7 @@ pub enum CompressibleError {
     BadStepBudget,
 
     #[error("the HLLC wave-speed denominator is zero for states {left:?} / {right:?} (vacuum)")]
-    VacuumWaveSpeeds {
-        left: Primitive,
-        right: Primitive,
-    },
+    VacuumWaveSpeeds { left: Primitive, right: Primitive },
     #[error("the Roe-averaged enthalpy gives a negative sound speed squared ({0})")]
     NonPhysicalRoeAverage(f64),
     #[error("the exact Riemann solver did not converge on p* in {iterations} iterations")]
@@ -237,8 +234,7 @@ impl IdealGas {
 
     /// Validates and builds a gas model.
     pub fn new(gamma: f64, r_gas: f64) -> Result<Self, CompressibleError> {
-        if !gamma.is_finite() || gamma <= 1.0 || gamma > 2.0 || !r_gas.is_finite() || r_gas <= 0.0
-        {
+        if !gamma.is_finite() || gamma <= 1.0 || gamma > 2.0 || !r_gas.is_finite() || r_gas <= 0.0 {
             return Err(CompressibleError::BadGas { gamma, r_gas });
         }
         Ok(Self { gamma, r_gas })
@@ -319,16 +315,14 @@ pub fn hllc_flux(
             right: *right,
         });
     }
-    let s_m = (right.p_pa - left.p_pa
-        + left.rho_kg_m3 * left.u_m_s * (s_l - left.u_m_s)
+    let s_m = (right.p_pa - left.p_pa + left.rho_kg_m3 * left.u_m_s * (s_l - left.u_m_s)
         - right.rho_kg_m3 * right.u_m_s * (s_r - right.u_m_s))
         / denom;
 
     let star = |side: &Primitive, u_side: &Conserved, s_side: f64| -> [f64; 3] {
         let factor = side.rho_kg_m3 * (s_side - side.u_m_s) / (s_side - s_m);
         let e_star = u_side.e_j_m3 / side.rho_kg_m3
-            + (s_m - side.u_m_s)
-                * (s_m + side.p_pa / (side.rho_kg_m3 * (s_side - side.u_m_s)));
+            + (s_m - side.u_m_s) * (s_m + side.p_pa / (side.rho_kg_m3 * (s_side - side.u_m_s)));
         [factor, factor * s_m, factor * e_star]
     };
     if s_m >= 0.0 {
@@ -536,9 +530,7 @@ impl Euler1dSolver {
             });
         }
         if let Some(a) = &area {
-            if a.cell_area_m2.len() != config.cells
-                || a.face_area_m2.len() != config.cells + 1
-            {
+            if a.cell_area_m2.len() != config.cells || a.face_area_m2.len() != config.cells + 1 {
                 return Err(CompressibleError::BadArea {
                     x_m: config.length_m,
                     area_m2: a.cell_area_m2.len() as f64,
@@ -572,9 +564,7 @@ impl Euler1dSolver {
     }
 
     fn cell_area(&self, i: usize) -> f64 {
-        self.area
-            .as_ref()
-            .map_or(1.0, |a| a.cell_area_m2[i])
+        self.area.as_ref().map_or(1.0, |a| a.cell_area_m2[i])
     }
 
     fn face_area(&self, j: usize) -> f64 {
@@ -738,27 +728,19 @@ impl Euler1dSolver {
                     if w_edge.u_m_s + a_edge <= 0.0 {
                         return euler_flux(&self.gas, w_edge);
                     }
-
                 } else {
                     if w_edge.u_m_s - a_edge >= 0.0 {
                         return euler_flux(&self.gas, w_edge);
                     }
-
                 }
                 let entropy = w_edge.p_pa / w_edge.rho_kg_m3.powf(gamma);
                 let rho_reservoir = (back_pressure_pa / entropy).powf(1.0 / gamma);
                 let a_reservoir = (gamma * back_pressure_pa / rho_reservoir).sqrt();
                 let km1 = gamma - 1.0;
                 let (r_plus, r_minus) = if left_side {
-                    (
-                        2.0 * a_reservoir / km1,
-                        w_edge.u_m_s - 2.0 * a_edge / km1,
-                    )
+                    (2.0 * a_reservoir / km1, w_edge.u_m_s - 2.0 * a_edge / km1)
                 } else {
-                    (
-                        w_edge.u_m_s + 2.0 * a_edge / km1,
-                        -2.0 * a_reservoir / km1,
-                    )
+                    (w_edge.u_m_s + 2.0 * a_edge / km1, -2.0 * a_reservoir / km1)
                 };
                 let a_g = 0.25 * km1 * (r_plus - r_minus);
                 if a_g <= 0.0 || !a_g.is_finite() {
@@ -1061,7 +1043,8 @@ pub fn exact_riemann_star(
         } else {
             f64::NAN
         };
-        if candidate.is_finite() && candidate > 0.0 && candidate > lo.exp() && candidate < hi.exp() {
+        if candidate.is_finite() && candidate > 0.0 && candidate > lo.exp() && candidate < hi.exp()
+        {
             p = candidate;
         } else {
             // Bisection fallback on the current bracket.
@@ -1080,17 +1063,19 @@ pub fn exact_riemann_star(
     let right_is_shock = p > right.p_pa;
     let left_wave_speed = if left_is_shock {
         left.u_m_s
-            - a_l * ((gas.gamma + 1.0) / (2.0 * gas.gamma) * p / left.p_pa
-                + (gas.gamma - 1.0) / (2.0 * gas.gamma))
-                .sqrt()
+            - a_l
+                * ((gas.gamma + 1.0) / (2.0 * gas.gamma) * p / left.p_pa
+                    + (gas.gamma - 1.0) / (2.0 * gas.gamma))
+                    .sqrt()
     } else {
         left.u_m_s - a_l
     };
     let right_wave_speed = if right_is_shock {
         right.u_m_s
-            + a_r * ((gas.gamma + 1.0) / (2.0 * gas.gamma) * p / right.p_pa
-                + (gas.gamma - 1.0) / (2.0 * gas.gamma))
-                .sqrt()
+            + a_r
+                * ((gas.gamma + 1.0) / (2.0 * gas.gamma) * p / right.p_pa
+                    + (gas.gamma - 1.0) / (2.0 * gas.gamma))
+                    .sqrt()
     } else {
         right.u_m_s + a_r
     };
@@ -1152,7 +1137,8 @@ pub fn exact_riemann_sample(
                 })
             }
         } else {
-            let a_star_l = a_l * (star.p_star_pa / left.p_pa).powf((gas.gamma - 1.0) / (2.0 * gas.gamma));
+            let a_star_l =
+                a_l * (star.p_star_pa / left.p_pa).powf((gas.gamma - 1.0) / (2.0 * gas.gamma));
             let head = left.u_m_s - a_l;
             let tail = star.u_star_m_s - a_star_l;
             if s <= head {
@@ -1164,10 +1150,9 @@ pub fn exact_riemann_sample(
                     p_pa: star.p_star_pa,
                 })
             } else {
-                let u =
-                    2.0 / (gas.gamma + 1.0) * (a_l + 0.5 * (gas.gamma - 1.0) * left.u_m_s + s);
-                let a = 2.0 / (gas.gamma + 1.0)
-                    * (a_l + 0.5 * (gas.gamma - 1.0) * (left.u_m_s - s));
+                let u = 2.0 / (gas.gamma + 1.0) * (a_l + 0.5 * (gas.gamma - 1.0) * left.u_m_s + s);
+                let a =
+                    2.0 / (gas.gamma + 1.0) * (a_l + 0.5 * (gas.gamma - 1.0) * (left.u_m_s - s));
                 if a <= 0.0 {
                     return Err(CompressibleError::NonPositiveState {
                         x_m,
@@ -1194,7 +1179,8 @@ pub fn exact_riemann_sample(
             })
         }
     } else {
-        let a_star_r = a_r * (star.p_star_pa / right.p_pa).powf((gas.gamma - 1.0) / (2.0 * gas.gamma));
+        let a_star_r =
+            a_r * (star.p_star_pa / right.p_pa).powf((gas.gamma - 1.0) / (2.0 * gas.gamma));
         let head = right.u_m_s + a_r;
         let tail = star.u_star_m_s + a_star_r;
         if s >= head {
@@ -1206,10 +1192,8 @@ pub fn exact_riemann_sample(
                 p_pa: star.p_star_pa,
             })
         } else {
-            let u = 2.0 / (gas.gamma + 1.0)
-                * (-a_r + 0.5 * (gas.gamma - 1.0) * right.u_m_s + s);
-            let a = 2.0 / (gas.gamma + 1.0)
-                * (a_r - 0.5 * (gas.gamma - 1.0) * (right.u_m_s - s));
+            let u = 2.0 / (gas.gamma + 1.0) * (-a_r + 0.5 * (gas.gamma - 1.0) * right.u_m_s + s);
+            let a = 2.0 / (gas.gamma + 1.0) * (a_r - 0.5 * (gas.gamma - 1.0) * (right.u_m_s - s));
             if a <= 0.0 {
                 return Err(CompressibleError::NonPositiveState {
                     x_m,
@@ -1243,7 +1227,11 @@ mod tests {
         (0..cells)
             .map(|i| {
                 let x = (i as f64 + 0.5) * length_m / cells as f64;
-                if x < 0.5 * length_m { left } else { right }
+                if x < 0.5 * length_m {
+                    left
+                } else {
+                    right
+                }
             })
             .collect()
     }
@@ -1282,8 +1270,16 @@ mod tests {
         let star = exact_riemann_star(&gas, &left, &right).unwrap();
         assert!(!star.left_is_shock, "left wave of Sod is a rarefaction");
         assert!(star.right_is_shock, "right wave of Sod is a shock");
-        assert!((star.p_star_pa - 0.30313).abs() < 1e-4, "p*={}", star.p_star_pa);
-        assert!((star.u_star_m_s - 0.92745).abs() < 1e-4, "u*={}", star.u_star_m_s);
+        assert!(
+            (star.p_star_pa - 0.30313).abs() < 1e-4,
+            "p*={}",
+            star.p_star_pa
+        );
+        assert!(
+            (star.u_star_m_s - 0.92745).abs() < 1e-4,
+            "u*={}",
+            star.u_star_m_s
+        );
         let rho_l = star_density(&gas, &left, star.p_star_pa, star.left_is_shock);
         let rho_r = star_density(&gas, &right, star.p_star_pa, star.right_is_shock);
         assert!((rho_l - 0.42632).abs() < 1e-4, "rho*_L={rho_l}");
@@ -1410,7 +1406,11 @@ mod tests {
         let initial: Vec<Primitive> = (0..cells)
             .map(|i| {
                 let x = (i as f64 + 0.5) * length / cells as f64;
-                if x < 1.0 { left } else { right }
+                if x < 1.0 {
+                    left
+                } else {
+                    right
+                }
             })
             .collect();
         let config = Euler1dConfig {
@@ -1470,7 +1470,11 @@ mod tests {
             for _ in 0..120 {
                 let mid = 0.5 * (lo + hi);
                 let f = area_ratio(mid) - ratio;
-                if (f > 0.0) == subsonic { lo = mid } else { hi = mid }
+                if (f > 0.0) == subsonic {
+                    lo = mid
+                } else {
+                    hi = mid
+                }
             }
             0.5 * (lo + hi)
         };
@@ -1578,7 +1582,10 @@ mod tests {
         assert!((snap.mass - m0).abs() / m0 < 1e-12);
         assert!((snap.total_energy_j - e0).abs() / e0 < 1e-12);
         for (i, state) in snap.primitive.iter().enumerate() {
-            assert!((state.rho_kg_m3 - w.rho_kg_m3).abs() < 1e-11, "cell {i} rho");
+            assert!(
+                (state.rho_kg_m3 - w.rho_kg_m3).abs() < 1e-11,
+                "cell {i} rho"
+            );
             assert!((state.u_m_s - w.u_m_s).abs() < 1e-10, "cell {i} u");
             assert!((state.p_pa - w.p_pa).abs() < 1e-7, "cell {i} p");
         }
@@ -1643,10 +1650,15 @@ mod tests {
             after_wave / (p0 * eps)
         };
         let wall_ratio = run(Boundary1d::ReflectiveWall);
-        let outlet_ratio = run(Boundary1d::CharacteristicOutlet { back_pressure_pa: p0 });
+        let outlet_ratio = run(Boundary1d::CharacteristicOutlet {
+            back_pressure_pa: p0,
+        });
         println!("reflection ratio at x=0.5: wall {wall_ratio:.3}, outlet {outlet_ratio:.3}");
         assert!(wall_ratio > 0.5, "wall reflection ratio {wall_ratio}");
-        assert!(outlet_ratio < 0.25, "outlet reflection ratio {outlet_ratio}");
+        assert!(
+            outlet_ratio < 0.25,
+            "outlet reflection ratio {outlet_ratio}"
+        );
         assert!(
             outlet_ratio < 0.4 * wall_ratio,
             "outlet {outlet_ratio} vs wall {wall_ratio}"
@@ -1688,10 +1700,7 @@ mod tests {
             ),
             Err(CompressibleError::BadCfl(_))
         ));
-        let ok = Euler1dConfig {
-            cfl: 0.4,
-            ..bad
-        };
+        let ok = Euler1dConfig { cfl: 0.4, ..bad };
         assert!(matches!(
             Euler1dSolver::new(
                 gas,

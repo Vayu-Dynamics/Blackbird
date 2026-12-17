@@ -214,13 +214,15 @@ pub fn run_design_study_with_hook(
             scene.operating_point = op.clone();
         }
         let applied: Result<(), DesignIssue> = match scene.aircraft.as_mut() {
-            Some(assembly) => study
-                .variables
-                .iter()
-                .zip(values.iter())
-                .try_for_each(|(var, value)| {
-                    set_design_parameter(assembly, &var.component, &var.field, *value)
-                }),
+            Some(assembly) => {
+                study
+                    .variables
+                    .iter()
+                    .zip(values.iter())
+                    .try_for_each(|(var, value)| {
+                        set_design_parameter(assembly, &var.component, &var.field, *value)
+                    })
+            }
             None => Ok(()),
         };
         let parameters: BTreeMap<String, f64> = study
@@ -299,6 +301,12 @@ pub fn run_design_study_with_hook(
                     sample.outputs = Some(outputs);
                     sample.results_hash = Some(out.receipt.results_hash.clone());
                     sample.receipt = serde_json::to_value(&out.receipt).ok();
+                } else {
+                    // A solve whose requested output the solver did not
+                    // produce is a failed sample, not a refused one: the
+                    // geometry reached the solver and the solver answered
+                    // without the requested number.
+                    sample.status = "failed".to_string();
                 }
             }
             Err(e) => {
@@ -315,9 +323,8 @@ pub fn run_design_study_with_hook(
     let solved_count = samples.iter().filter(|s| s.status == "solved").count();
     let refused_count = samples.iter().filter(|s| s.status == "refused").count();
     let failed_count = samples.iter().filter(|s| s.status == "failed").count();
-    let samples_hash = sha256_hex(
-        &serde_json::to_vec(&samples).map_err(|e| StudyError::Json(e.to_string()))?,
-    );
+    let samples_hash =
+        sha256_hex(&serde_json::to_vec(&samples).map_err(|e| StudyError::Json(e.to_string()))?);
     Ok(StudyReport {
         schema_version: DESIGN_STUDY_SCHEMA_VERSION.to_string(),
         study_name: study.name.clone(),
@@ -369,8 +376,7 @@ pub fn load_design_study_file(
     let base_real = base_path.canonicalize().map_err(|e| {
         StudyError::Scene(format!(
             "base scene '{}' (from study '{}') cannot be resolved: {e}",
-            study.base_scene,
-            study.name
+            study.base_scene, study.name
         ))
     })?;
     if !base_real.starts_with(&root) {
@@ -382,7 +388,8 @@ pub fn load_design_study_file(
         )));
     }
     let raw_scene = std::fs::read_to_string(&base_real)?;
-    let scene = CaseScene::from_json_str(&raw_scene).map_err(|e| StudyError::Scene(e.to_string()))?;
+    let scene =
+        CaseScene::from_json_str(&raw_scene).map_err(|e| StudyError::Scene(e.to_string()))?;
     Ok((study, scene, root))
 }
 
@@ -447,6 +454,7 @@ mod tests {
                 "cl".to_string(),
                 "cdi".to_string(),
                 "aspect_ratio".to_string(),
+                "s_ref_m2".to_string(),
             ],
             solver: None,
             operating_point: None,
@@ -480,21 +488,38 @@ mod tests {
         assert_eq!(a.samples[3].parameters["span"], 12.0);
 
         // Derived geometry agrees with what the VLM itself reports for the
-        // same solved wing (one geometry authority, two readers).
+        // same solved wing (one geometry authority, two readers): the
+        // reference area the lattice integrated and the aspect ratio it
+        // published must both equal the derived planform's numbers.
         for s in &a.samples {
             let g = s.derived_geometry.as_ref().unwrap();
             let out = s.outputs.as_ref().unwrap();
-            let s_ref = out["aspect_ratio"].as_f64().unwrap();
             let ar_reported = out["aspect_ratio"].as_f64().unwrap();
-            assert!((s_ref - ar_reported).abs() < 1e-12);
-            assert!((g.aspect_ratio - ar_reported).abs() < 1e-12);
+            let s_ref_reported = out["s_ref_m2"].as_f64().unwrap();
+            assert!(
+                (g.reference_area_m2 - s_ref_reported).abs() <= 1e-12 * s_ref_reported,
+                "derived S {:.6} vs lattice S {s_ref_reported:.6}",
+                g.reference_area_m2
+            );
+            assert!((g.aspect_ratio - ar_reported).abs() <= 1e-12 * ar_reported);
+            // The closed form for the derived planform: b^2 / (0.5 (c_r + c_t) b).
+            let lambda = g.taper_ratio;
+            let expected_ar = 2.0 * g.span_m / (g.root_chord_m * (1.0 + lambda));
+            assert!((g.aspect_ratio - expected_ar).abs() <= 1e-12 * expected_ar);
             assert!(out["cl"].as_f64().unwrap().is_finite());
         }
         // A longer wing at the same chord and alpha has more lift.
-        let cl_long = a.samples[3].outputs.as_ref().unwrap()["cl"].as_f64().unwrap();
-        let cl_short = a.samples[1].outputs.as_ref().unwrap()["cl"].as_f64().unwrap();
+        let cl_long = a.samples[3].outputs.as_ref().unwrap()["cl"]
+            .as_f64()
+            .unwrap();
+        let cl_short = a.samples[1].outputs.as_ref().unwrap()["cl"]
+            .as_f64()
+            .unwrap();
         assert!(cl_long > cl_short, "cl {cl_long} should exceed {cl_short}");
-        assert!(a.samples.iter().all(|s| s.receipt.is_some() && s.results_hash.is_some()));
+        assert!(a
+            .samples
+            .iter()
+            .all(|s| s.receipt.is_some() && s.results_hash.is_some()));
     }
 
     #[test]
@@ -525,7 +550,15 @@ mod tests {
         // OAT sweep: root at 1.0 with tip baseline 1.0 is fine; tip at 1.4 with
         // root baseline 1.5 is fine too. Nothing refused: 1 + 2*2 = 5 solved.
         let rep = run_design_study(&study, &scene, &project_root()).unwrap();
-        assert_eq!(rep.solved_count, 5, "{:?}", rep.samples.iter().map(|s| (&s.label, &s.status)).collect::<Vec<_>>());
+        assert_eq!(
+            rep.solved_count,
+            5,
+            "{:?}",
+            rep.samples
+                .iter()
+                .map(|s| (&s.label, &s.status))
+                .collect::<Vec<_>>()
+        );
 
         // A Latin hypercube can hit root < tip; every such sample must be
         // refused with the named code and never solved.
@@ -536,7 +569,9 @@ mod tests {
         assert_eq!(rep.solved_count + rep.refused_count + rep.failed_count, 8);
         for s in rep.samples.iter().filter(|s| s.status == "refused") {
             assert!(
-                s.blockers.iter().any(|b| b.code == "design_degenerate_wing"),
+                s.blockers
+                    .iter()
+                    .any(|b| b.code == "design_degenerate_wing"),
                 "{:?}",
                 s.blockers
             );
@@ -556,7 +591,10 @@ mod tests {
         assert_eq!(a.samples_hash, b.samples_hash, "same seed must replay");
         study.seed = 43;
         let c = run_design_study(&study, &scene, &project_root()).unwrap();
-        assert_ne!(a.samples_hash, c.samples_hash, "a different seed must differ");
+        assert_ne!(
+            a.samples_hash, c.samples_hash,
+            "a different seed must differ"
+        );
         for s in &a.samples {
             let span = s.parameters["span"];
             assert!((8.0..=12.0).contains(&span), "span {span} outside bounds");
@@ -578,7 +616,10 @@ mod tests {
         study = span_sweep(3);
         study.solver = Some(blackbird_core::SolverChoice::Panel2d);
         let err = run_design_study(&study, &scene, &project_root()).unwrap_err();
-        assert!(err.to_string().contains("design_solver_not_consumed"), "{err}");
+        assert!(
+            err.to_string().contains("design_solver_not_consumed"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -666,7 +707,10 @@ mod tests {
         )
         .unwrap();
         let err = run_design_study_file(&dir.join("bad.json"), &root).unwrap_err();
-        assert!(err.to_string().contains("relative to the study file"), "{err}");
+        assert!(
+            err.to_string().contains("relative to the study file"),
+            "{err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

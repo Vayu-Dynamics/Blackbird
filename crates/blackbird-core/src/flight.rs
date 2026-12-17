@@ -55,9 +55,7 @@ use crate::atmosphere::{AtmosphereCondition, AtmosphereError, ISA_G0_M_S2};
 pub enum FlightError {
     #[error("mass must be finite and positive, got {0} kg")]
     BadMass(f64),
-    #[error(
-        "inertia tensor is not positive definite: ixx={ixx}, iyy={iyy}, izz={izz}, ixz={ixz}"
-    )]
+    #[error("inertia tensor is not positive definite: ixx={ixx}, iyy={iyy}, izz={izz}, ixz={ixz}")]
     BadInertia {
         ixx: f64,
         iyy: f64,
@@ -86,7 +84,9 @@ pub enum FlightError {
         value: String,
         bound: String,
     },
-    #[error("surface {name} limit/rate/lag must be finite and non-negative, and the limit positive")]
+    #[error(
+        "surface {name} limit/rate/lag must be finite and non-negative, and the limit positive"
+    )]
     BadControlSurface { name: &'static str },
     #[error("propulsion parameters are invalid: {0}")]
     BadPropulsion(String),
@@ -290,15 +290,7 @@ impl MassProperties {
     /// The inertia matrix at the reference mass.
     pub fn tensor(&self) -> Matrix3<f64> {
         Matrix3::new(
-            self.ixx,
-            0.0,
-            -self.ixz,
-            0.0,
-            self.iyy,
-            0.0,
-            -self.ixz,
-            0.0,
-            self.izz,
+            self.ixx, 0.0, -self.ixz, 0.0, self.iyy, 0.0, -self.ixz, 0.0, self.izz,
         )
     }
 
@@ -435,9 +427,7 @@ impl AeroDerivativeTable {
                 return Err(FlightError::BadAeroCoefficient { field, value });
             }
         }
-        if self.reference_area_m2 <= 0.0
-            || self.reference_span_m <= 0.0
-            || self.mean_chord_m <= 0.0
+        if self.reference_area_m2 <= 0.0 || self.reference_span_m <= 0.0 || self.mean_chord_m <= 0.0
         {
             return Err(FlightError::BadAeroCoefficient {
                 field: "reference geometry",
@@ -1013,7 +1003,10 @@ impl FlightModel {
         let omega_dot = inv_inertia * (moment_body - omega.cross(&(inertia * omega)));
 
         let ground_ned = rotation * v_body;
-        let q_dot = state.attitude.normalized()?.derivative(state.omega_body_rad_s);
+        let q_dot = state
+            .attitude
+            .normalized()?
+            .derivative(state.omega_body_rad_s);
 
         let mut d = [0.0_f64; 14];
         d[0..3].copy_from_slice(&[ground_ned.x, ground_ned.y, ground_ned.z]);
@@ -1216,7 +1209,11 @@ impl FlightModel {
             let weight = mass * self.gravity_m_s2;
             let fx = aero.force_body_n[0] + thrust;
             let fz = aero.force_body_n[2] + weight;
-            Ok([fx / weight, fz / weight, aero.moment_body_nm[1] / q_bar / self.aero.mean_chord_m])
+            Ok([
+                fx / weight,
+                fz / weight,
+                aero.moment_body_nm[1] / q_bar / self.aero.mean_chord_m,
+            ])
         };
 
         let norm = |r: &[f64; 3]| (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
@@ -1513,15 +1510,16 @@ mod tests {
         let mut model = test_model();
         let phi = 30.0_f64.to_radians();
         let speed = 60.0;
-        let mass = model.total_mass_kg(&FlightState {
-            position_ned_m: [0.0, 0.0, -2000.0],
-            velocity_body_m_s: [speed, 0.0, 0.0],
-            attitude: Attitude::identity(),
-            omega_body_rad_s: [0.0; 3],
-            fuel_kg: 0.0,
-            time_s: 0.0,
-        })
-        .unwrap();
+        let mass = model
+            .total_mass_kg(&FlightState {
+                position_ned_m: [0.0, 0.0, -2000.0],
+                velocity_body_m_s: [speed, 0.0, 0.0],
+                attitude: Attitude::identity(),
+                omega_body_rad_s: [0.0; 3],
+                fuel_kg: 0.0,
+                time_s: 0.0,
+            })
+            .unwrap();
         let g = model.gravity_m_s2;
         let (density, _) = model
             .ambient(&FlightState {
@@ -1562,13 +1560,19 @@ mod tests {
         let controls = ControlInputs::default();
         let d = model.derivatives(&initial, &controls, &env).unwrap();
         for (i, name) in ["x", "y", "z"].iter().enumerate() {
-            assert!(d[3 + i].abs() < 1e-8, "{name} accel {} should vanish", d[3 + i]);
+            assert!(
+                d[3 + i].abs() < 1e-8,
+                "{name} accel {} should vanish",
+                d[3 + i]
+            );
         }
         for (i, name) in ["p", "q", "r"].iter().enumerate() {
             assert!(d[10 + i].abs() < 1e-8, "{name} rate accel should vanish");
         }
         // Integrate for 2 s: altitude, speed and heading rate hold.
-        let states = model.simulate(&initial, &controls, &env, 0.002, 2.0).unwrap();
+        let states = model
+            .simulate(&initial, &controls, &env, 0.002, 2.0)
+            .unwrap();
         let end = states.last().unwrap();
         let (_, _, yaw_end) = end.attitude.to_euler().unwrap();
         let heading_rate = yaw_end / 2.0;
@@ -1576,9 +1580,15 @@ mod tests {
             (heading_rate - psi_dot).abs() < 1e-4,
             "heading rate {heading_rate} vs g tan(phi)/V {psi_dot}"
         );
-        assert!((end.position_ned_m[2] + 2000.0).abs() < 0.05, "altitude drifted");
+        assert!(
+            (end.position_ned_m[2] + 2000.0).abs() < 0.05,
+            "altitude drifted"
+        );
         let speed_end = Vector3::from_row_slice(&end.velocity_body_m_s).norm();
-        assert!((speed_end - speed).abs() < 1e-4, "speed drifted to {speed_end}");
+        assert!(
+            (speed_end - speed).abs() < 1e-4,
+            "speed drifted to {speed_end}"
+        );
     }
 
     #[test]
@@ -1644,11 +1654,25 @@ mod tests {
         // Roll damping and yaw damping oppose the rate; dihedral roll and
         // weathercock yaw respond to sideslip in the right direction.
         let base = evaluate_aero(&table, [200.0, 0.0, 0.0], [0.0; 3], &controls, rho, a).unwrap();
-        let rolled =
-            evaluate_aero(&table, [200.0, 0.0, 0.0], [0.02, 0.0, 0.0], &controls, rho, a).unwrap();
+        let rolled = evaluate_aero(
+            &table,
+            [200.0, 0.0, 0.0],
+            [0.02, 0.0, 0.0],
+            &controls,
+            rho,
+            a,
+        )
+        .unwrap();
         assert!(rolled.moment_body_nm[0] < base.moment_body_nm[0]);
-        let yawed =
-            evaluate_aero(&table, [200.0, 0.0, 0.0], [0.0, 0.0, 0.02], &controls, rho, a).unwrap();
+        let yawed = evaluate_aero(
+            &table,
+            [200.0, 0.0, 0.0],
+            [0.0, 0.0, 0.02],
+            &controls,
+            rho,
+            a,
+        )
+        .unwrap();
         assert!(yawed.moment_body_nm[2] < base.moment_body_nm[2]);
         let side = evaluate_aero(
             &table,
@@ -1660,8 +1684,14 @@ mod tests {
         )
         .unwrap();
         assert!(side.beta_rad > 0.0);
-        assert!(table.cl_beta * side.beta_rad < 0.0, "right sideslip rolls left");
-        assert!(table.cn_beta * side.beta_rad > 0.0, "right sideslip yaws right");
+        assert!(
+            table.cl_beta * side.beta_rad < 0.0,
+            "right sideslip rolls left"
+        );
+        assert!(
+            table.cn_beta * side.beta_rad > 0.0,
+            "right sideslip yaws right"
+        );
     }
 
     #[test]
@@ -1675,7 +1705,13 @@ mod tests {
         s.velocity_body_m_s[2] = 100.0 * 0.6; // alpha ~ 31 deg
         let err = model.derivatives(&s, &controls, &env).unwrap_err();
         assert!(
-            matches!(err, FlightError::OutOfEnvelope { field: "alpha_deg", .. }),
+            matches!(
+                err,
+                FlightError::OutOfEnvelope {
+                    field: "alpha_deg",
+                    ..
+                }
+            ),
             "{err:?}"
         );
         // Mach past the ceiling.
@@ -1691,13 +1727,22 @@ mod tests {
         side.velocity_body_m_s[1] = 100.0 * 0.5;
         let err = model.derivatives(&side, &controls, &env).unwrap_err();
         assert!(
-            matches!(err, FlightError::OutOfEnvelope { field: "beta_deg", .. }),
+            matches!(
+                err,
+                FlightError::OutOfEnvelope {
+                    field: "beta_deg",
+                    ..
+                }
+            ),
             "{err:?}"
         );
         // Non-positive-definite inertia.
         let mut bad = model.clone();
         bad.mass_properties.ixx = -1.0;
-        assert!(matches!(bad.validate(), Err(FlightError::BadInertia { .. })));
+        assert!(matches!(
+            bad.validate(),
+            Err(FlightError::BadInertia { .. })
+        ));
         // Bad time step.
         assert!(matches!(
             model.step(&s0, &controls, &env, 0.0),
@@ -1838,7 +1883,10 @@ mod tests {
         // The burn over one second is close to the flow at the trim altitude
         // (density drops slightly as the aircraft climbs or descends).
         let burned = trim.state.fuel_kg - end.fuel_kg;
-        assert!(burned > 0.9 * flow && burned < 1.1 * flow, "burned {burned} vs {flow}");
+        assert!(
+            burned > 0.9 * flow && burned < 1.1 * flow,
+            "burned {burned} vs {flow}"
+        );
     }
 
     #[test]

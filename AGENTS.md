@@ -674,8 +674,11 @@ pipeline audit; `--help` is the authority for flags):
   PATH] [--quiet]` (samples the study's wing-planform variables, solves
   each through the VLM, prints the deterministic report — same
   study/scene/seed ⇒ same `samples_hash`; `base_scene` resolves relative
-  to the study file's directory; exit 1 when any sample fails or the
-  study cannot run).
+  to the study file's directory; a `refused` sample is a named
+  exploration result inside the report (geometry/preflight said no),
+  and exit 1 happens only when a sample is `failed` (the solver reached
+  it and answered without the requested output) or the study cannot
+  run at all).
 - CAD/aircraft/mesh: `cad validate <stl|ply|obj|3mf> --units <flag>`
   (required; units are never guessed) `[--repair|--repair-all]`,
   `cad build <wing|fuselage|nacelle> <out.stl> [--params <json>]`

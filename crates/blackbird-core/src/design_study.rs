@@ -467,7 +467,11 @@ pub fn validate_sample_geometry(assembly: &AircraftAssembly) -> Vec<DesignIssue>
     else {
         issues.push(issue(
             "design_no_wing",
-            format!("component '{}' has kind wing but wing params", wing.name),
+            format!(
+                "component '{}' has kind wing but not wing params; the assembly is \
+                 malformed and preflight reports bad_aircraft_assembly",
+                wing.name
+            ),
         ));
         return issues;
     };
@@ -636,9 +640,7 @@ pub fn validate_study(study: &DesignStudy, base_scene: &CaseScene) -> Vec<Design
                 format!(
                     "variable '{}' sets {} on component '{}' which is not a wing; only the \
                      first wing's planform fields are consumed by the VLM solve",
-                    var.name,
-                    def.name,
-                    var.component
+                    var.name, def.name, var.component
                 ),
             ));
             continue;
@@ -815,10 +817,7 @@ pub fn validate_study(study: &DesignStudy, base_scene: &CaseScene) -> Vec<Design
 
 /// Whether the study's effective solver is one the geometry parameters reach.
 fn studio_solver_not_consumed(study: &DesignStudy, base_scene: &CaseScene) -> bool {
-    let effective = study
-        .solver
-        .as_ref()
-        .unwrap_or(&base_scene.solver);
+    let effective = study.solver.as_ref().unwrap_or(&base_scene.solver);
     !matches!(effective, SolverChoice::Vlm { .. })
 }
 
@@ -909,7 +908,10 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("9.9.9"), "{err}");
         let err = DesignStudy::from_json_str(r#"{"name":"x"}"#).unwrap_err();
-        assert!(matches!(err, DesignStudyError::MissingSchemaVersion), "{err}");
+        assert!(
+            matches!(err, DesignStudyError::MissingSchemaVersion),
+            "{err}"
+        );
     }
 
     #[test]
@@ -940,7 +942,10 @@ mod tests {
             "design_bad_sampling",
             "design_unknown_output",
         ] {
-            assert!(codes.contains(&want.to_string()), "missing {want}: {codes:?}");
+            assert!(
+                codes.contains(&want.to_string()),
+                "missing {want}: {codes:?}"
+            );
         }
     }
 
@@ -956,9 +961,18 @@ mod tests {
             .into_iter()
             .map(|i| i.code)
             .collect();
-        assert!(codes.contains(&"design_bound_outside_domain".to_string()), "{codes:?}");
-        assert!(codes.contains(&"design_baseline_outside_bounds".to_string()), "{codes:?}");
-        assert!(codes.contains(&"design_baseline_mismatch".to_string()), "{codes:?}");
+        assert!(
+            codes.contains(&"design_bound_outside_domain".to_string()),
+            "{codes:?}"
+        );
+        assert!(
+            codes.contains(&"design_baseline_outside_bounds".to_string()),
+            "{codes:?}"
+        );
+        assert!(
+            codes.contains(&"design_baseline_mismatch".to_string()),
+            "{codes:?}"
+        );
 
         study.variables[0].bounds = [0.02, 0.40];
         study.variables[0].baseline = 0.12;
@@ -967,7 +981,9 @@ mod tests {
             .map(|i| i.code)
             .collect();
         assert!(
-            !codes.iter().any(|c| c.starts_with("design_bound") || c == "design_baseline_mismatch"),
+            !codes
+                .iter()
+                .any(|c| c.starts_with("design_bound") || c == "design_baseline_mismatch"),
             "clean thickness study refused: {codes:?}"
         );
     }
@@ -982,8 +998,14 @@ mod tests {
             .into_iter()
             .map(|i| i.code)
             .collect();
-        assert!(codes.contains(&"design_unit_mismatch".to_string()), "{codes:?}");
-        assert!(codes.contains(&"design_solver_not_consumed".to_string()), "{codes:?}");
+        assert!(
+            codes.contains(&"design_unit_mismatch".to_string()),
+            "{codes:?}"
+        );
+        assert!(
+            codes.contains(&"design_solver_not_consumed".to_string()),
+            "{codes:?}"
+        );
     }
 
     #[test]
@@ -1034,7 +1056,12 @@ mod tests {
     #[test]
     fn derived_geometry_matches_the_closed_forms() {
         let scene = trainer_scene();
-        let g = scene.aircraft.as_ref().unwrap().wing_derived_geometry().unwrap();
+        let g = scene
+            .aircraft
+            .as_ref()
+            .unwrap()
+            .wing_derived_geometry()
+            .unwrap();
         assert!((g.reference_area_m2 - 12.5).abs() < 1e-12);
         assert!((g.aspect_ratio - 8.0).abs() < 1e-12);
         assert!((g.taper_ratio - (1.0 / 1.5)).abs() < 1e-12);
