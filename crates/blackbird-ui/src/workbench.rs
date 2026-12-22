@@ -2022,30 +2022,31 @@ mod tests {
         assert!(st.pending_snapshot.take().is_some());
 
         // Jobs 7 and 8 need a wgpu adapter; a headless runner without one gets
-        // the action's labelled refusal instead of the gate output.
-        let has_gpu = blackbird_gpu::probe_gpu().is_ok();
+        // the action's labelled no-adapter refusal (GpuError::NoAdapter's text)
+        // instead of the gate output. Any other failure still fails here.
+        const NO_ADAPTER: &str = "no suitable GPU adapter found via wgpu";
 
         st.run_lbm_job7();
-        if has_gpu {
-            assert!(st.lbm_job7_report.contains("flag mismatches: 0"));
+        if st.lbm_job7_report.contains("flag mismatches: 0") {
             assert!(st.pending_snapshot.take().is_some());
         } else {
             assert!(
-                st.lbm_job7_report.starts_with("GPU voxelizer failed:"),
-                "no adapter, expected a labelled refusal, got:\n{}",
+                st.lbm_job7_report
+                    .starts_with(&format!("GPU voxelizer failed: {NO_ADAPTER}")),
+                "expected the labeled no-adapter refusal, got:\n{}",
                 st.lbm_job7_report
             );
             assert!(st.pending_snapshot.take().is_none());
         }
 
         st.run_lbm_job8();
-        if has_gpu {
-            assert!(st.lbm_job8_report.contains("hash equal: true"));
+        if st.lbm_job8_report.contains("hash equal: true") {
             assert!(st.lbm_job8_report.contains("differing stored values: 0"));
         } else {
             assert!(
-                st.lbm_job8_report.starts_with("continuous run failed:"),
-                "no adapter, expected a labelled refusal, got:\n{}",
+                st.lbm_job8_report
+                    .starts_with(&format!("continuous run failed: {NO_ADAPTER}")),
+                "expected the labeled no-adapter refusal, got:\n{}",
                 st.lbm_job8_report
             );
         }

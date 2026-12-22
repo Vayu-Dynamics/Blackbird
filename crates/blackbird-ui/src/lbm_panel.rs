@@ -326,26 +326,26 @@ pub fn run_truth_panel() -> PanelAction {
 mod tests {
     use super::*;
 
-    /// True when wgpu can hand out an adapter; the GPU actions below need one.
-    /// A headless CI runner without Vulkan/lavapipe has none, and the actions
-    /// return a labelled refusal instead of running the gate.
-    fn gpu_adapter_available() -> bool {
-        blackbird_gpu::probe_gpu().is_ok()
-    }
+    /// The one refusal a headless runner without a wgpu adapter gets: the
+    /// action returns the labelled line carrying `GpuError::NoAdapter`'s text.
+    /// Any other failure must still fail the test.
+    const NO_ADAPTER: &str = "no suitable GPU adapter found via wgpu";
 
     #[test]
     fn job7_action_returns_report_and_mesh() {
         let (report, mesh) = run_voxel_and_surface();
-        if gpu_adapter_available() {
-            assert!(report.contains("flag mismatches: 0"), "report:\n{report}");
+        if report.contains("flag mismatches: 0") {
             assert!(report.contains("marching cubes:"), "report:\n{report}");
             let mesh = mesh.expect("surface mesh");
             assert!(!mesh.0.is_empty());
             assert_eq!(mesh.1.len(), mesh.0.len() / 3);
         } else {
+            // No adapter on this host: the action must say so by name and
+            // return no mesh, never fail some other way.
+            let expected = format!("GPU voxelizer failed: {NO_ADAPTER}");
             assert!(
-                report.starts_with("GPU voxelizer failed:"),
-                "no adapter, expected a labelled refusal, got:\n{report}"
+                report.starts_with(&expected),
+                "expected the labeled no-adapter refusal ({expected}), got:\n{report}"
             );
             assert!(
                 mesh.is_none(),
@@ -358,16 +358,16 @@ mod tests {
     fn job8_action_hash_gate_matches() {
         let (report, mesh) = run_checkpoint_gate();
         assert!(mesh.is_none());
-        if gpu_adapter_available() {
-            assert!(report.contains("hash equal: true"), "report:\n{report}");
+        if report.contains("hash equal: true") {
             assert!(
                 report.contains("differing stored values: 0"),
                 "report:\n{report}"
             );
         } else {
+            let expected = format!("continuous run failed: {NO_ADAPTER}");
             assert!(
-                report.starts_with("continuous run failed:"),
-                "no adapter, expected a labelled refusal, got:\n{report}"
+                report.starts_with(&expected),
+                "expected the labeled no-adapter refusal ({expected}), got:\n{report}"
             );
         }
     }
