@@ -2021,13 +2021,34 @@ mod tests {
         assert!(st.cluster_report.contains("no solve"));
         assert!(st.pending_snapshot.take().is_some());
 
+        // Jobs 7 and 8 need a wgpu adapter; a headless runner without one gets
+        // the action's labelled refusal instead of the gate output.
+        let has_gpu = blackbird_gpu::probe_gpu().is_ok();
+
         st.run_lbm_job7();
-        assert!(st.lbm_job7_report.contains("flag mismatches: 0"));
-        assert!(st.pending_snapshot.take().is_some());
+        if has_gpu {
+            assert!(st.lbm_job7_report.contains("flag mismatches: 0"));
+            assert!(st.pending_snapshot.take().is_some());
+        } else {
+            assert!(
+                st.lbm_job7_report.starts_with("GPU voxelizer failed:"),
+                "no adapter, expected a labelled refusal, got:\n{}",
+                st.lbm_job7_report
+            );
+            assert!(st.pending_snapshot.take().is_none());
+        }
 
         st.run_lbm_job8();
-        assert!(st.lbm_job8_report.contains("hash equal: true"));
-        assert!(st.lbm_job8_report.contains("differing stored values: 0"));
+        if has_gpu {
+            assert!(st.lbm_job8_report.contains("hash equal: true"));
+            assert!(st.lbm_job8_report.contains("differing stored values: 0"));
+        } else {
+            assert!(
+                st.lbm_job8_report.starts_with("continuous run failed:"),
+                "no adapter, expected a labelled refusal, got:\n{}",
+                st.lbm_job8_report
+            );
+        }
 
         st.run_lbm_job9();
         assert!(st.lbm_job9_report.contains("max diff vs serial:"));

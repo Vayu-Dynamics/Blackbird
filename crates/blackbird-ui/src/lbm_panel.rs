@@ -326,25 +326,50 @@ pub fn run_truth_panel() -> PanelAction {
 mod tests {
     use super::*;
 
+    /// True when wgpu can hand out an adapter; the GPU actions below need one.
+    /// A headless CI runner without Vulkan/lavapipe has none, and the actions
+    /// return a labelled refusal instead of running the gate.
+    fn gpu_adapter_available() -> bool {
+        blackbird_gpu::probe_gpu().is_ok()
+    }
+
     #[test]
     fn job7_action_returns_report_and_mesh() {
         let (report, mesh) = run_voxel_and_surface();
-        assert!(report.contains("flag mismatches: 0"), "report:\n{report}");
-        assert!(report.contains("marching cubes:"), "report:\n{report}");
-        let mesh = mesh.expect("surface mesh");
-        assert!(!mesh.0.is_empty());
-        assert_eq!(mesh.1.len(), mesh.0.len() / 3);
+        if gpu_adapter_available() {
+            assert!(report.contains("flag mismatches: 0"), "report:\n{report}");
+            assert!(report.contains("marching cubes:"), "report:\n{report}");
+            let mesh = mesh.expect("surface mesh");
+            assert!(!mesh.0.is_empty());
+            assert_eq!(mesh.1.len(), mesh.0.len() / 3);
+        } else {
+            assert!(
+                report.starts_with("GPU voxelizer failed:"),
+                "no adapter, expected a labelled refusal, got:\n{report}"
+            );
+            assert!(
+                mesh.is_none(),
+                "a refused voxelization must not return a mesh"
+            );
+        }
     }
 
     #[test]
     fn job8_action_hash_gate_matches() {
         let (report, mesh) = run_checkpoint_gate();
         assert!(mesh.is_none());
-        assert!(report.contains("hash equal: true"), "report:\n{report}");
-        assert!(
-            report.contains("differing stored values: 0"),
-            "report:\n{report}"
-        );
+        if gpu_adapter_available() {
+            assert!(report.contains("hash equal: true"), "report:\n{report}");
+            assert!(
+                report.contains("differing stored values: 0"),
+                "report:\n{report}"
+            );
+        } else {
+            assert!(
+                report.starts_with("continuous run failed:"),
+                "no adapter, expected a labelled refusal, got:\n{report}"
+            );
+        }
     }
 
     #[test]
