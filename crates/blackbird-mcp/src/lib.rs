@@ -5883,10 +5883,23 @@ mod tests {
         // The sequence persisted: a repeat run after the restart gets a
         // fresh id, not the recovered task's id.
         let sub2 = call(&srv, 6, "script.run", script);
-        assert_ne!(
-            sub2["task_id"].as_str().unwrap(),
-            task_id,
-            "id reissued across restart"
+        let task_id2 = sub2["task_id"].as_str().unwrap().to_string();
+        assert_ne!(task_id2, task_id, "id reissued across restart");
+        // Let this run finish before dropping the server: its collector
+        // thread persists the completed record, and a late persist would
+        // overwrite the hand-edited store written below (measured on a
+        // loaded Ubuntu runner, where that race made the next `run.status`
+        // answer unknown-task). `run.status` reads under the same map lock
+        // the persist holds, so seeing `completed` means the write is out.
+        for _ in 0..250 {
+            if call(&srv, 10, "run.status", json!({"task_id": task_id2}))["status"] == "completed" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            call(&srv, 11, "run.status", json!({"task_id": task_id2}))["status"],
+            "completed"
         );
         drop(srv);
 
