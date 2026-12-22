@@ -1,0 +1,213 @@
+# Blackbird module map — ANSYS / CATIA / SolidWorks breadth, honest status
+
+> **Date**: 2026-12-22. **Tree**: `main` at the commit that adds this file
+> (`docs/KERNEL_MODS.md` precedes it).
+> **Legend** (strict, `AGENTS.md` §2 labels):
+> - **DONE** — code is built and a named automated test/gate passes in this
+>   tree (verify group, crate suite, or CLI integration). "DONE" means the
+>   module exists and is gated; it does **not** mean "as accurate as ANSYS".
+>   Where the gate is a red accuracy band it is marked **RED** in the
+>   evidence column and the module is **PARTIAL**.
+> - **PARTIAL** — code exists but is scope-limited, library-only with no
+>   adapter, has a red gate, or lacks a named gate.
+> - **MISSING** — no code.
+>
+> **Accuracy tiers stay visible**: S2 (Ladson RANS drag) and S4 (GPU-LBM
+> cylinder drag) are **RED** and unchanged in this document. Nothing here
+> promotes them.
+
+## 1. Summary counts
+
+_Counts computed from the table below (rows = modules; see §4 for the command)._
+
+- **Modules total**: 78
+- **DONE**: 50  ·  **PARTIAL**: 19  ·  **MISSING**: 9
+- **Strict breadth (DONE / total)**: 64.1% (50 / 78)
+- **Weighted breadth (DONE=1, PARTIAL=0.5, MISSING=0)**: 76.3% (59.5 / 78)
+- **Verified accuracy gates currently red**: S2 Ladson RANS drag
+  (+45.6 counts vs 5 at 112,640 cells; ~17 h to close), S3 RANS grid study
+  (14.86% → 10.80% vs < 3%), S4 GPU-LBM cylinder drag (finest Cd 1.0954,
+  −8.7% vs 1.2; drift 7.3%). AVL wing-vs-AVL numbers: no citable dataset,
+  deferred.
+
+The weighted number is the one to use for planning ("how much of the
+breadth works today"); the strict number is the honest "done" count.
+
+## 2. The module list
+
+### A. CAD & geometry (CATIA / SolidWorks breadth)
+
+| # | Module | Status | Crate(s) | Evidence / gate |
+|---|---|---|---|---|
+| A1 | Parametric bodies: wing, fuselage, nacelle | DONE | `blackbird-cad` | C4 gate tests (watertight, revalidated STL); `cad build` |
+| A2 | Mesh import STL / PLY / OBJ / 3MF | DONE | `blackbird-cad` | unit-cube gate per format (PLY ascii+binary, OBJ quad/negative, 3MF stored+deflate); `cad validate --units` |
+| A3 | glTF 2.0 / GLB import | PARTIAL | `blackbird-cad` (`gltf.rs`) | P2 **draft**: 2 unit tests green; mixed-airfoil lofting, hinge deflection, canopy split, hierarchical GLB not built |
+| A4 | STEP import (external converter) | PARTIAL | `blackbird-cad` (`step_brep.rs`) | 10 unit tests; `cad import-step`; external `freecadcmd`/`gmsh` not on this host → not run-proven |
+| A5 | B-rep editing: fillet/chamfer/shell/boolean (external freecadcmd) | PARTIAL | `blackbird-cad` (`step_brep.rs`) | script generation + parameter validation tested; external tool run unproven |
+| A6 | Mesh repair (dedupe, degenerate, winding, hole fill) | DONE | `blackbird-cad` | C3 gate tests; each repair reported; `cad validate --repair[--all]` |
+| A7 | 2D sketch constraint solver | DONE | `blackbird-cad` (`sketch.rs`) | 8 tests; Levenberg–Marquardt |
+| A8 | Parametric feature tree | DONE | `blackbird-cad` (`feature_tree.rs`) | 10 tests |
+| A9 | Assembly mates + interference + sheet-metal bend allowance | DONE | `blackbird-cad` (`mates.rs`) | 9 tests; `Result` validation of every mate |
+| A10 | Airfoil geometry (NACA 4-digit, UIUC `.dat`, Kulfan CST) | DONE | `blackbird-core` (`airfoil`) | used by panel solver, `polar`; crate tests |
+| A11 | Vehicle builder (drone / airplane / blueprint stations): GLB + STL + mass report | DONE | `blackbird-cad` (`vehicles.rs`), `blackbird-cli` `vehicle` | 20 tests; P1 `glb_materials_emit_metallic_and_alpha_blend`; `vehicle` CLI |
+| A12 | 3-view orthographic drawing (SVG) | DONE | `blackbird-cad`, `vehicle --drawing` | cad crate tests |
+| A13 | Interactive CAD modelling UI (sketch/edit in GUI) | MISSING | — | GUI is viewport + panels; no interactive CAD editor |
+
+### B. Meshing & exchange formats
+
+| # | Module | Status | Crate(s) | Evidence / gate |
+|---|---|---|---|---|
+| B1 | Code-built structured meshes (RANS step/channel, LBM lattices) | DONE | `blackbird-solvers`, `blackbird-gpu` | scene gates (`rans` Re=1000 step, Re=50 channel); CPU/GPU Poiseuille |
+| B2 | External Gmsh meshing from scene mesh spec + `MeshReceipt` | DONE | `blackbird-structures::mesh`, `mesh` CLI | F11; box case 341 nodes / 1140 elements; Gmsh 4.12.1 pinned, version recorded |
+| B3 | Gmsh `.msh` v2 import into FVM RANS (S1 letter) | PARTIAL | `blackbird-solvers::unstructured_rans` | S1 met (BCs by physical-group name); verify fixture is solver-generated; external Gmsh file CLI-only |
+| B4 | CGNS / HDF5 import or conforming export | MISSING | — | deferred by rule (`hdf5` on do-not-take list); `export_cgns_adf*` is explicitly NOT CGNS/ADF-conforming |
+| B5 | VTK legacy / VTU result export | PARTIAL | `blackbird-solvers`, `blackbird-ui` | ASCII `vtk_legacy` (`--vtk-out`), `.vtu` writer/reader; no external-viewer verification |
+| B6 | Units contract (never guessed) | DONE | `blackbird-cad`, `blackbird-cli` | `cad validate --units` required; unit tests |
+| B7 | Named selections (F12) | DONE | `blackbird-core::named_selection` | preflight blockers + `selection` CLI + MCP `selection.list`; gate evidence in `VALIDATION_GATES.md` |
+
+### C. Aero & fluids (ANSYS Fluent / CFX breadth)
+
+| # | Module | Status | Crate(s) | Evidence / gate |
+|---|---|---|---|---|
+| C1 | 2D panel + integral boundary layer (Drela 1989) | DONE | `blackbird-solvers::panel_2d` | verify `airfoil` group: NACA 0012/2412 Cl within 3%, Cd within 10%, sweep < 5 s |
+| C2 | NeuralFoil-style second-opinion cross-check | DONE | `blackbird-solvers::neuralfoil` | surrogate (not MIT MLP weights), flags dCl > 0.12 / dCd > 35%; labelled |
+| C3 | 3D horseshoe VLM (ground effect, sweep, dihedral, sideslip, spanwise gust) | DONE | `blackbird-solvers::vlm` | verify `scene` group (`vlm` induced drag vs lifting line 5%); sweep convergence test; gust roll test |
+| C4 | AVL `.avl` geometry import | PARTIAL | `blackbird-solvers::avl` | first surface parsed/solved; control surfaces/sweep/dihedral warned; AVL-numbers comparison deferred |
+| C5 | Viscous/compressible VLM (Karman–Tsien, Mach limit 0.88) | PARTIAL | `blackbird-solvers::vlm` | `cfd vlm-viscous`; incompressible lattice + KT once; no stored reference gate |
+| C6 | Propeller BEMT (hover + axial) + actuator-disk propwash | DONE | `blackbird-solvers::propulsion` | verify `scene` group (slipstream vs actuator disk 5%); hover figure of merit measured |
+| C7 | Unsteady pitch + Leishman–Beddoes dynamic stall | DONE | `blackbird-solvers::unsteady` | verify `scene` group (peak Cl vs published 1.95 within 12%) |
+| C8 | Dryden / von Kármán gust + wind shear | DONE | `blackbird-core::wind` | `Result` APIs; VLM per-station gust; `unsteady` Dryden filter; crate tests |
+| C9 | Structured FVM RANS (SIMPLE; laminar, SA, k-ω SST) | PARTIAL | `blackbird-solvers::rans` | Re=1000 step + Re=50 channel gates pass; not a general external-flow solver; no CGNS; drag-only headline |
+| C10 | Unstructured Gmsh RANS | PARTIAL — **S2 RED, S3 RED** | `blackbird-solvers::unstructured_rans` | S1 letter met; S2: Ladson +45.6 counts vs 5 (~17 h to close, NOT run); S3: 14.86% → 10.80% vs < 3% |
+| C11 | GPU LBM external flow (voxelizer, Bouzidi, Smagorinsky LES, momentum-exchange) | PARTIAL — **S4 RED** | `blackbird-gpu::external_lbm` | S4: finest Cd 1.0954 (−8.7% vs 1.2), window drift 7.3%; ~8,333 cells/D would be needed to resolve tau |
+| C12 | GPU LBM proofs & benchmark (FP16/FP32 readback, TRT Poiseuille, checkpoints, tracers, marching cubes, halo, VTK round trip) | DONE | `blackbird-gpu`, `lbm-cases`, `lbm-job4…9` | GPU proof commands; verify `gpu_lbm_bench` smoke (skipped without adapter) |
+| C13 | Compressible 1D / quasi-1D Euler (HLLC, MUSCL, SSP-RK2) | PARTIAL | `blackbird-solvers::compressible` | library seam only (7 tests); no `SolverChoice` variant, CLI, or preflight |
+| C14 | 2D/3D compressible CFD (shock-capturing external flow) | MISSING | — | only the 1D library seam exists |
+| C15 | Conjugate heat transfer (CHT) | DONE | `blackbird-solvers::cht`, `multiphysics cht` | 3 crate tests |
+| C16 | Acoustics: FWH compact dipole + 1D Helmholtz duct modes | DONE | `blackbird-solvers::acoustics`, `multiphysics acoustics` | 7 crate tests |
+| C17 | 2-way coupled FSI / flutter sweep (Theodorsen + typical section) | DONE | `blackbird-live::fsi`, `multiphysics fsi` | crate tests + CLI integration; typical-section model, not mesh-coupled |
+| C18 | 6-DoF flight dynamics | PARTIAL | `blackbird-core::flight` | built (quaternion RK4, derivative envelope, trim); no linearisation/autopilot/gust transport/JSBSim/scene-CLI integration |
+| C19 | Mesh-coupled aeroelasticity / loads transfer | MISSING | — | FSI today is a typical-section model |
+| C20 | Scale-resolving RANS (LES / DES on RANS meshes) | MISSING | — | Smagorinsky exists in GPU LBM only |
+| C21 | Multiphase / free-surface (VOF / SPH) | MISSING | — | LBM tracers are not a free-surface model |
+
+### D. Structures, thermal & dynamics (ANSYS Mechanical breadth)
+
+| # | Module | Status | Crate(s) | Evidence / gate |
+|---|---|---|---|---|
+| D1 | Linear static FEA (Beam2, Tri3/shell/solid, assemble/recover) | DONE | `blackbird-structures` | cantilever gate vs beam theory (δ=4.0e-4 m, σ=12 MPa); 126 crate tests |
+| D2 | Modal analysis | DONE | `blackbird-structures` (`dynamics.rs`) | 12 tests; `struct modal` |
+| D3 | Thermal analysis (steady/transient conduction) | DONE | `blackbird-structures` (`thermal.rs`) | 9 tests; `struct thermal` |
+| D4 | Linear eigenvalue buckling | DONE | `blackbird-structures` (`buckling.rs`) | `struct buckling`; crate tests |
+| D5 | S-N + rainflow fatigue | DONE | `blackbird-structures` (`fatigue.rs`) | 5 tests; `struct fatigue`; live `MinerFatigueStepper` |
+| D6 | Fracture mechanics (K_I, J-integral, Paris growth) | DONE | `blackbird-structures` (`fracture.rs`) | 6 tests; `struct fracture`; live `ParisCrackStepper` |
+| D7 | Nonlinear static + explicit dynamics | PARTIAL | `blackbird-structures` (`nonlinear.rs`, `explicit.rs`) | 8 + 7 unit tests; library modules, no dedicated CLI subcommand |
+| D8 | Composite laminates | PARTIAL | `blackbird-structures` (`composites.rs`) | 6 unit tests; library only |
+| D9 | Topology optimisation (2D SIMP MBB) | DONE | `blackbird-structures` (`optimize.rs`) | 6 tests; `struct optimize`; `MAX_SIMP_DENSE_DOF = 2048` |
+| D10 | Rigid-body contact dynamics (GJK/EPA, BVH, XPBD joints, CCD, terrain/mesh colliders) | DONE | `blackbird-rigid` | 15 `rigid` verify gates |
+| D11 | Suspension / oleo gear (quarter car, half car) | DONE | `blackbird-core::suspension` | `Result` APIs; `scenario quarter-car-bump` |
+| D12 | Terrain + contact laws (Bekker / Janosi) | DONE | `blackbird-core::ground` | `Result` APIs; VLM terrain Poisson upwash gates; `wing_over_hills` |
+| D13 | Crash / impact analysis (material failure + contact) | MISSING | — | no crash-specific module |
+
+### E. Electromagnetics & circuits
+
+| # | Module | Status | Crate(s) | Evidence / gate |
+|---|---|---|---|---|
+| E1 | 2D magnetostatics FEM (Tri3) + Lorentz force | DONE | `blackbird-emag` | `emag_suite` 5 tests + 7 lib tests; `multiphysics emag` |
+| E2 | Eddy-current skin depth & loss | DONE | `blackbird-emag` | `emag_suite` scaling + refusal tests |
+| E3 | 3D magnetostatics (hex8 scalar potential) | DONE | `blackbird-emag` | two-layer slab test + convergence test |
+| E4 | Circuit MNA / SPICE (DC, transient, AC; diode, BJT, MOSFET, op-amp, logic gates) | DONE | `blackbird-circuit` | 42 lib tests; library only (no CLI subcommand) |
+| E5 | Full-wave / antenna EM | MISSING | — | — |
+
+### F. Optimisation & design exploration
+
+| # | Module | Status | Crate(s) | Evidence / gate |
+|---|---|---|---|---|
+| F1 | Design studies (sweep / Latin hypercube on wing planform) | DONE | `blackbird-core::design_study` | `study validate/run`; MCP `design.study`; `MAX_DESIGN_SAMPLES = 4096` |
+| F2 | NSGA-II + LHS + RBF surrogate | DONE | `blackbird-opt` | `opt doe-nsga2`; crate tests |
+| F3 | Adjoint / gradient-based shape optimisation | MISSING | — | — |
+| F4 | Parametric variation beyond wing planform | PARTIAL | `blackbird-core::design_study` | design variables write only VLM wing fields today |
+
+### G. Platform, workflow & UX
+
+| # | Module | Status | Crate(s) | Evidence / gate |
+|---|---|---|---|---|
+| G1 | CLI JSON interface (~40 subcommands) | DONE | `blackbird-cli` | `cli_integration` suite; JSON stdout, logs stderr |
+| G2 | Rune scripting sandbox (budgets, `script check/fmt`, 8 modules) | DONE | `blackbird-script` | `scripting_suite` 21 tests |
+| G3 | MCP server (stdio + HTTP JSON-RPC) | DONE | `blackbird-mcp` | 40 lib tests + `http` gates; bearer token for non-loopback |
+| G4 | Headless daemon + persistent job queue + cooperative cancellation | DONE | `blackbird-daemon` | 17 tests; `blackbird-d` |
+| G5 | GUI viewport / workbench / panels | PARTIAL | `blackbird-ui` | built (`eframe`/`egui-wgpu`); probes + screenshots; no pixel oracle; no interactive CAD editor |
+| G6 | Extensions / mods (5 backends, 56 first-party slots, hot reload, sealed targets) | DONE | `blackbird-ext-abi`, `blackbird-ext-host` | 38 `mods_gates`; `docs/KERNEL_MODS.md` |
+| G7 | Local versioning (content-addressed store, branches, diff, merge, fsck) | DONE | `blackbird-vcs` | 20 acceptance tests; `vcs` CLI |
+| G8 | Remote compute (worker, client, verified receipts, Colab notebook generator) | PARTIAL | `blackbird-remote` | built + 7 loopback tests on Windows; Colab notebook not executed on Colab; experimental limits stated |
+| G9 | Cluster scaling (RCB partition, thread ranks, SU2 export) | PARTIAL | `blackbird-cluster` | library level; no MPI / multi-node run |
+| G10 | Materials library | DONE | `materials/`, `blackbird-structures` | `materials list/show/curve`; material DB tests |
+| G11 | Reference-numbers library | DONE | `cases/reference/`, `blackbird-core::reference_data` | verify `reference_library` group |
+| G12 | Weather data import (Open-Meteo, METAR; frozen with SHA-256 provenance) | DONE | `blackbird-data` | `data_suite` 6 tests; `weather` CLI |
+| G13 | Hardware tier detection + VRAM governor (5,000 MB ceiling) | DONE | `blackbird-core::governor`, `blackbird-gpu` | verify `tier` group; `gpu-info`; `tier` CLI |
+| G14 | Live real-time steppers (Poiseuille, cylinder LBM, UVLM, Newmark, crack, fatigue, POD-ROM) | DONE | `blackbird-live` | verify `live` group (10 gates); `live cylinder` |
+| G15 | Alpha packaging + quickstart + crash log | PARTIAL | `docs/ALPHA_QUICKSTART.md`, `scripts/package-alpha.ps1` | Windows zip packaged + run here; Linux path via CI; not teammate-verified |
+
+## 3. What the 80%-by-June-2027 set is
+
+Today the weighted score is **76.3%** (50 DONE, 19 PARTIAL, 9 MISSING out of
+78). **≥ 80% weighted** needs 62.4 / 78, i.e. about **6 of the 19 PARTIAL
+rows reaching DONE** (each PARTIAL→DONE is +0.64%). With the weighted score
+as the planning measure, the shortest honest path to **≥ 80% weighted**
+(while keeping fixed-wing + drone/mechatronics learning as the priority)
+is the following named set — in this order:
+
+1. **Close the red accuracy decisions (must be Kalpajit's call)**: either
+   close or explicitly re-scope **S2** (Ladson drag: 5-count vs a named
+   coarse-grid tier), **S3** (RANS grid study), and **S4** (GPU-LBM cylinder
+   Cd: 5% vs a labelled resolution limit). A red gate stays red in every
+   document until it passes.
+2. **Fixed-wing chain completion**: stored-reference gate for viscous VLM
+   (C5), AVL wing-vs-AVL comparison (C4), and one end-to-end "aircraft
+   study → polar → report" flow on the trainer aircraft (a real user path
+   through existing crates).
+3. **Drone / mechatronics learning path**: circuit CLI surface for
+   `blackbird-circuit` (E4), motor/ESC scenario wired to the circuit solver,
+   and one guided `scenario motor-esc` output that a first-year student can
+   open.
+4. **Alpha that a teammate runs**: Windows zip + Linux CI artifact,
+   5-minute quickstart, crash-log path (G15), and one teammate actually
+   running it (the only thing that turns G15 from PARTIAL to DONE).
+5. **Tests/gates on every PARTIAL item that is code-only** (A3–A5, B3, B5,
+   C9–C11, C13, C18, D7–D8, G5, G8–G9, F4): each needs either a named gate
+   or an explicit "not needed for alpha" record.
+6. **Keep CI green and under 15 min** on both OS; the CI split is in
+   (`ec6454b`), evidence pending on the current run.
+
+Deliberately **not** in the 80% set before June 2027: 2D/3D compressible
+CFD (C14), mesh-coupled FSI (C19), scale-resolving RANS (C20), multiphase
+(C21), full-wave EM (E5), adjoint optimisation (F3), conforming CGNS (B4),
+interactive CAD UI (A13), crash simulation (D13).
+
+## 4. Reproduce the counts
+
+The table rows above are the source of truth. Count them with:
+
+```powershell
+$rows = Select-String -Path docs\MODULE_MAP.md -Pattern '^\| [A-G]\d+ \|'
+$done = @($rows | Where-Object { $_.Line -match '\| DONE' }).Count
+$partial = @($rows | Where-Object { $_.Line -match '\| PARTIAL' }).Count
+$missing = @($rows | Where-Object { $_.Line -match '\| MISSING' }).Count
+"total=$($rows.Count) done=$done partial=$partial missing=$missing weighted=$([math]::Round(100*($done+0.5*$partial)/$rows.Count,1))%"
+```
+
+## 5. Honest caveats
+
+- "DONE" is breadth, not accuracy parity with ANSYS/CATIA. The accuracy
+  tiers are the ones in `docs/VALIDATION_GATES.md`: Phase 0 gates green;
+  the airfoil/VLM/propwash/unsteady/RANS(1 Re)/LBM(1 Re) scene gates green;
+  S2, S3, S4 red as stated; Ladson/DPW drag counts not met.
+- The S2 ~17 h run was **not** started (per instruction). Its feasibility
+  (~3.9M cells, 3.9–7.8 GB host RAM) is recorded in `VALIDATION_GATES.md`.
+- No claim here has been verified by a teammate running the alpha yet.
+- Some "DONE" items rely on crate-level unit tests rather than a `verify`
+  group; the evidence column names which. `verify` groups: canonical,
+  airfoil, scene, structures, live, tier, gpu_lbm_bench, demo,
+  reference_library, rigid.
+- `docs/KERNEL_MODS.md` is the companion document for what is kernel vs
+  mod, and `scripts/measure-ram.ps1` for the measured RAM table.
