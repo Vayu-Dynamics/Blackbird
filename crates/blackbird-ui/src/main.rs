@@ -1224,6 +1224,13 @@ struct BlackbirdApp {
     remote: blackbird_ui::remote_panel::RemotePanel,
     /// Phase-3 acceptance probe (`--phase3-probe <file>`), if any.
     phase3_probe: Option<Phase3Probe>,
+    /// Active workspace tab (Slice 2 shell). Curates docked-panel
+    /// visibility; capabilities stay reachable via the action registry.
+    workspace: blackbird_ui::workspace::Workspace,
+    /// Command-palette state (Ctrl+K / F3). Data only; rendering in `ui()`.
+    palette: blackbird_ui::workspace::PaletteState,
+    /// The action registry (one table: menu, toolbar, palette, shortcuts).
+    actions: Vec<blackbird_ui::workspace::ActionDef>,
 }
 
 /// State of the Phase-3 acceptance harness (`--phase3-probe <file>`).
@@ -1321,6 +1328,12 @@ struct StartArgs {
     /// screenshot is taken at the stated size rather than whatever the
     /// window manager chose. `None` keeps the default 1000x650 window.
     screenshot_size: Option<(u32, u32)>,
+    /// Starting workspace from `--workspace <name>` (Slice 2 evidence path:
+    /// screenshot a non-default workspace). `None` = Model.
+    start_workspace: Option<blackbird_ui::workspace::Workspace>,
+    /// Open the command palette at start (--open-palette): puts the
+    /// fuzzy-search surface in the frame a screenshot captures.
+    open_palette: bool,
 }
 
 impl BlackbirdApp {
@@ -1355,6 +1368,8 @@ impl BlackbirdApp {
             camera_deg,
             rigid_live_flag,
             screenshot_size,
+            start_workspace,
+            open_palette,
         } = start;
         let extensions_probe = extensions_probe.map(|log| {
             // Start a clean log: appending to a previous run's lines would
@@ -1550,6 +1565,9 @@ impl BlackbirdApp {
             remote_dialog: false,
             remote: blackbird_ui::remote_panel::RemotePanel::new(),
             phase3_probe,
+            workspace: blackbird_ui::workspace::Workspace::Model,
+            palette: blackbird_ui::workspace::PaletteState::default(),
+            actions: blackbird_ui::workspace::default_actions(),
         };
         if let Some(warning) = prefs_warning {
             app.logs.push(warning);
@@ -1581,6 +1599,14 @@ impl BlackbirdApp {
             if let Some(name) = select_material {
                 app.materials_selected = Some(name);
             }
+        }
+        // Slice 2 evidence flags: start in a stated workspace and/or with
+        // the palette open, so `--screenshot-out` can prove both surfaces.
+        if let Some(w) = start_workspace {
+            app.workspace = w;
+        }
+        if open_palette {
+            app.palette.open();
         }
         app
     }
@@ -2534,6 +2560,168 @@ impl BlackbirdApp {
             .map_err(|e| e.to_string());
             let _ = tx.send(DemoUiMsg::Done(res));
         });
+    }
+
+    /// Dispatch one registry action (Slice 2). The single execution path:
+    /// menu items, toolbar buttons, the command palette and shortcuts all
+    /// land here, so no surface can do something another cannot explain.
+    fn dispatch_action(&mut self, id: blackbird_ui::workspace::ActionId) {
+        use blackbird_ui::workspace::ActionId as A;
+        match id {
+            A::OpenProject => self.project_dialog = Some(ProjectDialogMode::Open),
+            A::SaveProject => self.project_dialog = Some(ProjectDialogMode::Save),
+            A::Preferences => {
+                self.settings_draft = self.preferences.clone();
+                self.settings_dialog = true;
+            }
+            A::MaterialsLibrary => {
+                self.load_materials();
+                self.materials_dialog = true;
+            }
+            A::NamedSelections => self.selections_dialog = true,
+            A::TestSelection => self.tests_dialog = true,
+            A::WorkbenchStudio => self.workbench_dialog = true,
+            A::RigidBodies => {
+                if self.rigid_live.is_none() {
+                    self.start_rigid_live(0);
+                } else {
+                    self.rigid_dialog = true;
+                }
+            }
+            A::ExtensionsManager => {
+                // The host boots the first time the window opens, so a
+                // user who never opens it never loads a mod.
+                self.extensions.ensure_booted();
+                self.extensions_dialog = true;
+            }
+            A::Versioning => {
+                self.versioning.refresh();
+                self.versioning_dialog = true;
+            }
+            A::RemoteJobs => self.remote_dialog = true,
+            A::FrameModel => self.frame_model(),
+            A::ResetLayout => self.reset_layout(),
+            A::CommandPalette => self.palette.open(),
+            A::SwitchWorkspace(w) => self.workspace = w,
+            A::RunDemoSuite => self.start_demo_suite(),
+        }
+    }
+
+    /// Frame the model in the viewport (the `F` action). One path for the
+    /// button, the shortcut and the palette.
+    fn frame_model(&mut self) {
+        let (lo, hi) = self.snapshot.framing_bounds();
+        self.camera.frame_bounds(lo, hi);
+    }
+
+    /// Reset layout: back to the Model workspace with the palette closed.
+    /// Panel sizes are egui-owned (session-scoped); the workspace curates
+    /// which docked panels show, so this is the honest reset we can offer
+    /// headlessly. A fuller persisted-layout reset lands with Slice 3/4.
+    fn reset_layout(&mut self) {
+        self.workspace = blackbird_ui::workspace::Workspace::Model;
+        self.palette.close();
+        self.logs.push("Layout reset: Model workspace, palette closed.".to_string());
+    }
+
+    /// Command palette window (Slice 2): fuzzy search over the registry,
+    /// ↑/↓ + Enter, click to run, Esc/Ctrl+K closes. Dispatches through
+    /// the one [`Self::dispatch_action`] path.
+    fn show_command_palette(&mut self, ui: &mut egui::Ui) {
+        // Search first (cloning ids only; the registry is small).
+        let query = self.palette.query.clone();
+        let hits: Vec<blackbird_ui::workspace::ActionDef> =
+            blackbird_ui::workspace::palette_search(&self.actions, &query)
+                .into_iter()
+                .copied()
+                .collect();
+        let mut chosen: Option<blackbird_ui::workspace::ActionId> = None;
+        let mut close = false;
+        egui::Window::new("Command Palette")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, -120.0))
+            .show(ui, |ui| {
+                ui.set_min_width(360.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.palette.query)
+                        .hint_text("Type to search actions…")
+                        .desired_width(360.0),
+                );
+                resp.request_focus();
+                // Keyboard navigation while the field has focus.
+                let (down, up, enter, esc) = ui.input(|i| {
+                    (
+                        i.key_pressed(egui::Key::ArrowDown),
+                        i.key_pressed(egui::Key::ArrowUp),
+                        i.key_pressed(egui::Key::Enter),
+                        i.key_pressed(egui::Key::Escape),
+                    )
+                });
+                if down {
+                    self.palette.move_selection(1, hits.len());
+                }
+                if up {
+                    self.palette.move_selection(-1, hits.len());
+                }
+                if esc {
+                    close = true;
+                }
+                if enter {
+                    if let Some(def) = self.palette.highlighted(
+                        &hits.iter().collect::<Vec<_>>(),
+                    ) {
+                        chosen = Some(def.id);
+                        close = true;
+                    }
+                }
+                ui.separator();
+                if hits.is_empty() {
+                    ui.label("No actions match.");
+                }
+                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                    for (i, def) in hits.iter().enumerate() {
+                        let selected = i == self.palette.selected;
+                        let label = if def.shortcut.is_empty() {
+                            def.label.to_string()
+                        } else {
+                            format!("{}    {}", def.label, def.shortcut)
+                        };
+                        let btn = egui::Button::new(label).selected(selected);
+                        if ui.add(btn).clicked() {
+                            chosen = Some(def.id);
+                            close = true;
+                        }
+                    }
+                });
+                ui.small("Ctrl+K / F3 · Esc closes · ↑↓ Enter runs");
+            });
+        if close {
+            self.palette.close();
+        }
+        if let Some(id) = chosen {
+            self.dispatch_action(id);
+        }
+    }
+
+    /// Render one registry action as a toolbar/menu button: icon + label,
+    /// shortcut in the tooltip when bound. Returns true when clicked.
+    fn action_button(&self, ui: &mut egui::Ui, def: &blackbird_ui::workspace::ActionDef) -> bool {
+        let text = if def.icon.is_empty() {
+            def.label.to_string()
+        } else {
+            format!("{} {}", def.icon, def.label)
+        };
+        let btn = egui::Button::new(text);
+        let resp = ui.add(btn);
+        let clicked = resp.clicked();
+        let tip = if def.shortcut.is_empty() {
+            def.label.to_string()
+        } else {
+            format!("{} ({})", def.label, def.shortcut)
+        };
+        resp.on_hover_text(tip);
+        clicked
     }
 
     /// The harness (`--mode-probe`). It runs inside the real `ui`
@@ -3970,20 +4158,44 @@ impl eframe::App for BlackbirdApp {
         }
         let ctx = ui.ctx().clone();
 
+        // Slice 2 shortcuts: Ctrl+K / F3 open the command palette. `F`
+        // frames the model (handled with the viewport input below, where
+        // text fields can claim the key first). Palette open is checked
+        // before menus so Esc/Ctrl+K close it from anywhere.
+        {
+            let (open_palette, close_palette) = ui.input(|i| {
+                let open = (i.modifiers.command && i.key_pressed(egui::Key::K))
+                    || i.key_pressed(egui::Key::F3);
+                let close = i.key_pressed(egui::Key::Escape) && self.palette.open;
+                (open, close)
+            });
+            if open_palette {
+                self.palette.open();
+            }
+            if close_palette {
+                self.palette.close();
+            }
+        }
+
         // Top menu bar: Project open/save via a path text field
-        // (no file-picker dependency).
+        // (no file-picker dependency). Slice 2: the menu items dispatch
+        // the same registry the toolbar and palette use.
+        let mut menu_action: Option<blackbird_ui::workspace::ActionId> = None;
         egui::Panel::top("menu_bar").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button("Project", |ui| {
-                    if ui.button("Open Project...").clicked() {
-                        self.project_dialog = Some(ProjectDialogMode::Open);
+                let act = |ui: &mut egui::Ui, id: blackbird_ui::workspace::ActionId, label: &str| {
+                    if ui.button(label).clicked() {
                         ui.close();
+                        return Some(id);
                     }
-                    if ui.button("Save Project...").clicked() {
-                        self.project_dialog = Some(ProjectDialogMode::Save);
-                        ui.close();
-                    }
-                });
+                    None
+                };
+                if let Some(a) = act(ui, blackbird_ui::workspace::ActionId::OpenProject, "Open Project...") {
+                    menu_action = Some(a);
+                }
+                if let Some(a) = act(ui, blackbird_ui::workspace::ActionId::SaveProject, "Save Project...") {
+                    menu_action = Some(a);
+                }
                 ui.menu_button("Settings", |ui| {
                     if ui.button("Preferences...").clicked() {
                         self.settings_draft = self.preferences.clone();
@@ -4070,8 +4282,59 @@ impl eframe::App for BlackbirdApp {
                     ui.separator();
                     ui.label("Bearer token is read from an environment variable");
                 });
+                // Palette entry in the bar itself (same registry).
+                if ui.button(blackbird_ui::design::icons::PALETTE).on_hover_text("Command Palette (Ctrl+K)").clicked() {
+                    menu_action = Some(blackbird_ui::workspace::ActionId::CommandPalette);
+                }
             });
         });
+        if let Some(a) = menu_action {
+            self.dispatch_action(a);
+        }
+
+        // Slice 2 workspace tabs + toolbar (Blender-style), docked under
+        // the menu bar. Tabs switch the curated panel set; the toolbar
+        // carries the always-visible actions from the same registry.
+        let mut bar_action: Option<blackbird_ui::workspace::ActionId> = None;
+        egui::Panel::top("workspace_bar").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for w in blackbird_ui::workspace::Workspace::ALL {
+                    let selected = self.workspace == w;
+                    let btn = egui::Button::new(w.label()).selected(selected);
+                    if ui.add(btn).on_hover_text(w.hint()).clicked() {
+                        self.workspace = w;
+                    }
+                }
+                ui.separator();
+                for def in self.actions.iter().filter(|d| {
+                    matches!(
+                        d.id,
+                        blackbird_ui::workspace::ActionId::FrameModel
+                            | blackbird_ui::workspace::ActionId::CommandPalette
+                            | blackbird_ui::workspace::ActionId::ResetLayout
+                    )
+                }) {
+                    if self.action_button(ui, def) {
+                        bar_action = Some(def.id);
+                    }
+                }
+                ui.separator();
+                ui.small(format!("Workspace: {}", self.workspace.label()));
+            });
+        });
+        if let Some(a) = bar_action {
+            self.dispatch_action(a);
+        }
+        // Slice 2 command palette (Ctrl+K / F3): fuzzy search over the
+        // registry, arrow keys + Enter, Esc closes. Owns the keyboard
+        // while open (text field focused); the viewport `F` handler
+        // below stays inert because the palette consumed the frame.
+        if self.palette.open {
+            self.show_command_palette(ui);
+        }
+
+        // The toolbar (`workspace_bar`) click is dispatched just above,
+        // through the same `dispatch_action` path as menu and palette.
 
         // Project path dialog: a small window with a text field.
         let mut project_action: Option<(ProjectDialogMode, PathBuf)> = None;
@@ -4831,10 +5094,8 @@ impl eframe::App for BlackbirdApp {
             colour_bar(ui, &self.colormap, &self.scalar_range);
             ui.checkbox(&mut self.show_contour, "Pressure contour (saved Cp)");
             if ui.button("Frame Model (F)").clicked() {
-                {
-            let (lo, hi) = self.snapshot.framing_bounds();
-            self.camera.frame_bounds(lo, hi);
-        }
+                let (lo, hi) = self.snapshot.framing_bounds();
+                self.camera.frame_bounds(lo, hi);
             }
             ui.label(format!("Frame: {:.1} ms (scale {:.2}x)", self.last_frame_ms, self.render_scale));
             if let Some(hit) = &self.hover_hit {
@@ -4843,6 +5104,11 @@ impl eframe::App for BlackbirdApp {
             }
         });
 
+        // Slice 2: the bottom panel is workspace-curated. Solve is the
+        // console/residuals surface; hiding it in Model/Mesh/Setup/Results
+        // hands the viewport the height (Blender workspace behaviour).
+        // The panel content itself is unchanged and Slice 3 splits it.
+        if self.workspace.show_console() {
         egui::Panel::bottom("results_panel").default_size(260.0).show(ui, |ui| {
             ui.columns(2, |cols| {
                 cols[0].heading("Saved run: Cp");
@@ -4928,6 +5194,7 @@ impl eframe::App for BlackbirdApp {
                 });
             });
         });
+        }
 
         egui::CentralPanel::default().show(ui, |ui| {
             let avail = ui.available_size();
@@ -4974,11 +5241,14 @@ impl eframe::App for BlackbirdApp {
                     self.hover_hit = pick_mesh(&self.snapshot, ro, rd);
                 }
             }
-            if ui.input(|i| i.key_pressed(egui::Key::F)) {
-                {
-            let (lo, hi) = self.snapshot.framing_bounds();
-            self.camera.frame_bounds(lo, hi);
-        }
+            // `F` frames the model (Slice 2 registry shortcut). Inert while
+            // the palette owns the keyboard or a text field has focus.
+            if !self.palette.open
+                && !ui.ctx().egui_wants_keyboard_input()
+                && ui.input(|i| i.key_pressed(egui::Key::F))
+            {
+                let (lo, hi) = self.snapshot.framing_bounds();
+                self.camera.frame_bounds(lo, hi);
                 ctx.request_repaint();
             }
 
@@ -5400,6 +5670,23 @@ fn main() -> eframe::Result<()> {
     if let Some(pos) = args.iter().position(|a| a == "--select-material") {
         select_material = args.get(pos + 1).cloned();
     }
+    // Slice 2 evidence flags. A workspace that cannot be read as a number
+    // cannot be a tab either; refuse by name like the camera angles.
+    let mut start_workspace: Option<blackbird_ui::workspace::Workspace> = None;
+    if let Some(pos) = args.iter().position(|a| a == "--workspace") {
+        let Some(text) = args.get(pos + 1) else {
+            eprintln!("blackbird-ui: --workspace needs a name (Model|Mesh|Setup|Solve|Results|Agent)");
+            std::process::exit(2);
+        };
+        match blackbird_ui::workspace::Workspace::from_name(text) {
+            Some(w) => start_workspace = Some(w),
+            None => {
+                eprintln!("blackbird-ui: --workspace takes Model|Mesh|Setup|Solve|Results|Agent, not {text:?}");
+                std::process::exit(2);
+            }
+        }
+    }
+    let open_palette = args.iter().any(|a| a == "--open-palette");
 
     let inner = screenshot_size
         .map(|(w, h)| [w as f32, h as f32])
@@ -5426,6 +5713,8 @@ fn main() -> eframe::Result<()> {
                     camera_deg,
                     rigid_live_flag,
                     screenshot_size,
+                    start_workspace,
+                    open_palette,
                 },
             )))
         }),
@@ -5742,11 +6031,38 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         remote_dialog: false,
         remote: blackbird_ui::remote_panel::RemotePanel::new(),
         phase3_probe: None,
+        workspace: blackbird_ui::workspace::Workspace::Model,
+        palette: blackbird_ui::workspace::PaletteState::default(),
+        actions: blackbird_ui::workspace::default_actions(),
     };
     if let Some(path) = &run_path {
         app.open_run_file(path);
     }
     app
+}
+
+/// Slice 2 shell state, proved without a window: dispatching
+/// SwitchWorkspace through the one registry path changes the active
+/// workspace, CommandPalette opens the palette, and ResetLayout returns
+/// to Model with the palette closed and the reset logged.
+#[test]
+fn dispatch_switches_workspace_opens_palette_and_resets_layout() {
+    use blackbird_ui::workspace::{ActionId, Workspace};
+    let mut app = test_app(None, None);
+    assert_eq!(app.workspace, Workspace::Model);
+    app.dispatch_action(ActionId::SwitchWorkspace(Workspace::Solve));
+    assert_eq!(app.workspace, Workspace::Solve);
+    assert!(app.workspace.show_console());
+    app.dispatch_action(ActionId::CommandPalette);
+    assert!(app.palette.open);
+    app.dispatch_action(ActionId::SwitchWorkspace(Workspace::Agent));
+    assert_eq!(app.workspace, Workspace::Agent);
+    app.dispatch_action(ActionId::ResetLayout);
+    assert_eq!(app.workspace, Workspace::Model);
+    assert!(!app.palette.open);
+    assert!(app.logs.iter().any(|l| l.contains("Layout reset")));
+    // FrameModel runs through the same path without panicking headlessly.
+    app.dispatch_action(ActionId::FrameModel);
 }
 
 /// The exclusivity of saved-run mode and live mode, proved without
