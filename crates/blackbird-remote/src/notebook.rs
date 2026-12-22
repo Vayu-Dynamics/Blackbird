@@ -79,7 +79,7 @@ pub fn generate_colab_notebook(scene_label: &str) -> Result<Value, RemoteError> 
             "# 1. Build Blackbird headless from source.\n\
              #    (No release binary is published yet; this is the source path.)\n\
              import os, subprocess, sys\n\
-             REPO = os.environ.get('BLACKBIRD_REPO', 'https://github.com/Kalpajit0406/Blackbird.git')\n\
+             REPO = os.environ.get('BLACKBIRD_REPO', 'https://github.com/Vayu-Dynamics/Blackbird.git')\n\
              WORK = os.path.abspath('blackbird-src')\n\
              if not os.path.isdir(WORK):\n\
                  subprocess.check_call(['git', 'clone', '--depth', '1', REPO, WORK])\n\
