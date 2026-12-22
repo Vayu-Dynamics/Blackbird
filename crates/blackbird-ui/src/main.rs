@@ -665,6 +665,16 @@ fn display_parts(scene: &CaseScene) -> (Vec<DisplayPart>, Option<String>) {
                     Err(e) => failed.push(format!("{} ({e})", component.name)),
                 }
             }
+            // The additive component kinds are drawn by the assembly-body
+            // path (`assembly_bodies` in `mesh_field`), not the legacy
+            // `DisplayPart` path; they need no second copy here.
+            ComponentParams::Tailplane { .. }
+            | ComponentParams::Fin { .. }
+            | ComponentParams::Winglet { .. }
+            | ComponentParams::Canopy { .. }
+            | ComponentParams::ControlSurface { .. }
+            | ComponentParams::LandingGear { .. }
+            | ComponentParams::Rotor { .. } => {}
         }
     }
 
