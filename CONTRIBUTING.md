@@ -1,6 +1,6 @@
 # Contributing to Project Blackbird
 
-Thank you for your interest in **Project Blackbird** (`https://github.com/Kalpajit0406/Blackbird`), created by **Kalpajit Bepary**. Contributions from both human engineers and AI-assisted workflows are welcome, provided they uphold the project's licensing, engineering standards, and verification gates.
+Thank you for your interest in **Project Blackbird** (`https://github.com/Vayu-Dynamics/Blackbird`), created by **Kalpajit Bepary**. Contributions from both human engineers and AI-assisted workflows are welcome, provided they uphold the project's licensing, engineering standards, and verification gates.
 
 ## Code of Conduct
 
