@@ -225,6 +225,10 @@ pub const MAX_UNSTEADY_STEPS: usize = 1_000_000;
 /// solvers, so the value is repeated here): the CHT solve factors a dense
 /// `n x n` system, and the solver refuses above this cap.
 pub const MAX_CHT_CELLS: usize = 2048;
+/// Resource budget for a 1D compressible Euler scene (mirrors the solver's
+/// own grid/step acceptance): cells and steps a scene file may size directly.
+pub const MAX_COMPRESSIBLE_CELLS: usize = 100_000;
+pub const MAX_COMPRESSIBLE_STEPS: usize = 2_000_000;
 pub const MAX_TERRAIN_SAMPLES: usize = 1_000_000;
 /// Per-field cap on aircraft component tessellation counts (wing
 /// chord points, fuselage/nacelle stations and radial points,
@@ -574,6 +578,132 @@ fn default_cht_t_fluid_inf_k() -> f64 {
 
 fn default_cht_n_solid_cells() -> usize {
     20
+}
+
+/// Compressible 1D Euler shock-tube scene parameters.
+///
+/// Field-for-field the config of `blackbird_solvers::compressible`'s
+/// `run_shock_tube` helper: a calorically perfect gas (`gamma`, `r_gas`) in
+/// a 1D tube of `length_m` split at `diaphragm_fraction`, with the two
+/// uniform primitive states left and right of the diaphragm. The defaults
+/// are the standard Sod shock tube (left 1 kg/m^3, 0 m/s, 1 Pa; right
+/// 0.125 kg/m^3, 0 m/s, 0.1 Pa; 200 cells; t_end 0.2 s). Physical validity
+/// is refused by name in preflight and by the solver.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CompressibleParams {
+    #[serde(default = "default_compressible_gamma")]
+    pub gamma: f64,
+    #[serde(default = "default_compressible_r_gas")]
+    pub r_gas: f64,
+    #[serde(default = "default_compressible_length_m")]
+    pub length_m: f64,
+    #[serde(default = "default_compressible_cells")]
+    pub cells: usize,
+    #[serde(default = "default_compressible_cfl")]
+    pub cfl: f64,
+    #[serde(default = "default_compressible_t_end_s")]
+    pub t_end_s: f64,
+    #[serde(default = "default_compressible_max_steps")]
+    pub max_steps: usize,
+    #[serde(default = "default_compressible_limiter")]
+    pub limiter: bool,
+    #[serde(default = "default_compressible_diaphragm_fraction")]
+    pub diaphragm_fraction: f64,
+    #[serde(default = "default_compressible_rho_left")]
+    pub rho_left_kg_m3: f64,
+    #[serde(default = "default_compressible_u_left")]
+    pub u_left_m_s: f64,
+    #[serde(default = "default_compressible_p_left")]
+    pub p_left_pa: f64,
+    #[serde(default = "default_compressible_rho_right")]
+    pub rho_right_kg_m3: f64,
+    #[serde(default = "default_compressible_u_right")]
+    pub u_right_m_s: f64,
+    #[serde(default = "default_compressible_p_right")]
+    pub p_right_pa: f64,
+}
+
+impl Default for CompressibleParams {
+    fn default() -> Self {
+        Self {
+            gamma: default_compressible_gamma(),
+            r_gas: default_compressible_r_gas(),
+            length_m: default_compressible_length_m(),
+            cells: default_compressible_cells(),
+            cfl: default_compressible_cfl(),
+            t_end_s: default_compressible_t_end_s(),
+            max_steps: default_compressible_max_steps(),
+            limiter: default_compressible_limiter(),
+            diaphragm_fraction: default_compressible_diaphragm_fraction(),
+            rho_left_kg_m3: default_compressible_rho_left(),
+            u_left_m_s: default_compressible_u_left(),
+            p_left_pa: default_compressible_p_left(),
+            rho_right_kg_m3: default_compressible_rho_right(),
+            u_right_m_s: default_compressible_u_right(),
+            p_right_pa: default_compressible_p_right(),
+        }
+    }
+}
+
+fn default_compressible_gamma() -> f64 {
+    1.4
+}
+
+fn default_compressible_r_gas() -> f64 {
+    287.05
+}
+
+fn default_compressible_length_m() -> f64 {
+    1.0
+}
+
+fn default_compressible_cells() -> usize {
+    200
+}
+
+fn default_compressible_cfl() -> f64 {
+    0.4
+}
+
+fn default_compressible_t_end_s() -> f64 {
+    0.2
+}
+
+fn default_compressible_max_steps() -> usize {
+    500_000
+}
+
+fn default_compressible_limiter() -> bool {
+    true
+}
+
+fn default_compressible_diaphragm_fraction() -> f64 {
+    0.5
+}
+
+fn default_compressible_rho_left() -> f64 {
+    1.0
+}
+
+fn default_compressible_u_left() -> f64 {
+    0.0
+}
+
+fn default_compressible_p_left() -> f64 {
+    1.0
+}
+
+fn default_compressible_rho_right() -> f64 {
+    0.125
+}
+
+fn default_compressible_u_right() -> f64 {
+    0.0
+}
+
+fn default_compressible_p_right() -> f64 {
+    0.1
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -1017,6 +1147,13 @@ pub enum SolverChoice {
         #[serde(default)]
         cht: ChtParams,
     },
+    /// 1D conservative compressible Euler (HLLC, MUSCL, SSP-RK2) shock tube.
+    /// Produces no aero headline coefficients; the result block carries the
+    /// measured shock/mass/energy diagnostics.
+    Compressible {
+        #[serde(default)]
+        compressible: CompressibleParams,
+    },
     LbmPoiseuilleCpu {
         #[serde(default = "default_cpu_lbm")]
         lbm: LbmParams,
@@ -1104,6 +1241,7 @@ impl SolverChoice {
             SolverChoice::GpuLbmBench { .. }
                 | SolverChoice::Rigid { .. }
                 | SolverChoice::Cht { .. }
+                | SolverChoice::Compressible { .. }
                 | SolverChoice::Structures { .. }
                 | SolverChoice::Extension { .. }
         )
@@ -1138,6 +1276,9 @@ impl SolverChoice {
             SolverChoice::Cht {
                 cht: Default::default(),
             },
+            SolverChoice::Compressible {
+                compressible: Default::default(),
+            },
             SolverChoice::Structures {
                 scene: serde_json::Value::Null,
             },
@@ -1156,6 +1297,7 @@ impl SolverChoice {
             SolverChoice::Unsteady { .. } => "unsteady",
             SolverChoice::Rans { .. } => "rans",
             SolverChoice::Cht { .. } => "cht",
+            SolverChoice::Compressible { .. } => "compressible",
             SolverChoice::LbmPoiseuilleCpu { .. } => "lbm_poiseuille_cpu",
             SolverChoice::GpuLbmBench { .. } => "gpu_lbm_bench",
             SolverChoice::Rigid { .. } => "rigid",
@@ -2263,6 +2405,45 @@ mod tests {
         assert!(
             serde_json::from_str::<SolverChoice>(
                 r#"{"kind":"cht","cht":{"bogus":1.0}}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn solver_choice_compressible_round_trips_and_defaults() {
+        // Bare tag: every field defaults to the Sod shock tube.
+        let bare: SolverChoice = serde_json::from_str(r#"{"kind":"compressible"}"#).unwrap();
+        assert_eq!(
+            bare,
+            SolverChoice::Compressible {
+                compressible: CompressibleParams::default()
+            }
+        );
+        assert_eq!(bare.name(), "compressible");
+        assert_eq!(bare.label(), "compressible");
+        assert!(!bare.is_demo_eligible());
+
+        // Stated fields replace only themselves.
+        let raw = r#"{"kind":"compressible","compressible":{"cells":100,"gamma":1.667}}"#;
+        let stated: SolverChoice = serde_json::from_str(raw).unwrap();
+        let SolverChoice::Compressible { compressible } = &stated else {
+            panic!("expected the compressible solver");
+        };
+        assert_eq!(compressible.cells, 100);
+        assert_eq!(compressible.gamma, 1.667);
+        assert_eq!(compressible.length_m, CompressibleParams::default().length_m);
+        assert_eq!(compressible.rho_left_kg_m3, 1.0);
+        assert_eq!(compressible.rho_right_kg_m3, 0.125);
+
+        // Round trip and unknown-field refusal.
+        let out = serde_json::to_string(&stated).unwrap();
+        assert!(out.contains(r#""kind":"compressible""#), "{out}");
+        let back: SolverChoice = serde_json::from_str(&out).unwrap();
+        assert_eq!(stated, back);
+        assert!(
+            serde_json::from_str::<SolverChoice>(
+                r#"{"kind":"compressible","compressible":{"bogus":1.0}}"#
             )
             .is_err()
         );

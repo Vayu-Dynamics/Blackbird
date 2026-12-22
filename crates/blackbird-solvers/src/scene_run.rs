@@ -26,6 +26,7 @@ use crate::aircraft::{
     propeller_engine_names,
 };
 use crate::cht::{ChtConfig, solve_conjugate_heat_transfer};
+use crate::compressible::{IdealGas, Primitive, ShockTubeConfig, run_shock_tube};
 use crate::extension::{parse_solver_answer, SceneExtensionHost};
 use crate::hook_wire::{HookId, HostHooks, HookAddresses, resolve_hook_addresses};
 use crate::neuralfoil::NeuralFoilSurrogate;
@@ -148,6 +149,8 @@ pub enum SceneRunError {
     Structures(String),
     #[error("cht solve failed: {0}")]
     Cht(String),
+    #[error("compressible 1D Euler solve failed: {0}")]
+    Compressible(String),
     #[error("result serialization failed: {0}")]
     Serialize(String),
     #[error(
@@ -717,6 +720,17 @@ fn gate_note_for(scene: &CaseScene, results: &Value) -> blackbird_core::GateNote
                         .to_string(),
                 ),
             }
+        }
+        SolverChoice::Compressible { .. } => {
+            gates_run.push(
+                "1D compressible Euler shock-tube solve completed with exact-Riemann diagnostics"
+                    .to_string(),
+            );
+            reference = "exact Riemann solution (Toro 2009 ch. 4)".to_string();
+            gates_skipped.push(
+                "2D/3D compressible shock-capturing external flow (C14): not built; 1D/quasi-1D only"
+                    .to_string(),
+            );
         }
         SolverChoice::Structures { .. } => {
             gates_run.push(
@@ -1821,6 +1835,78 @@ where
             );
             (r, headline, 0.0)
         }
+        SolverChoice::Compressible { compressible } => {
+            // The built-in 1D conservative Euler solver (`crate::compressible`):
+            // HLLC flux, MUSCL/minmod, SSP-RK2, quasi-1D seam. Preflight has
+            // already refused every non-physical input; the solver refuses the
+            // same cases by name again, never clamping.
+            let gas = IdealGas::new(compressible.gamma, compressible.r_gas)
+                .map_err(|e| SceneRunError::Compressible(e.to_string()))?;
+            let left = Primitive::new(
+                compressible.rho_left_kg_m3,
+                compressible.u_left_m_s,
+                compressible.p_left_pa,
+            )
+            .map_err(|e| SceneRunError::Compressible(e.to_string()))?;
+            let right = Primitive::new(
+                compressible.rho_right_kg_m3,
+                compressible.u_right_m_s,
+                compressible.p_right_pa,
+            )
+            .map_err(|e| SceneRunError::Compressible(e.to_string()))?;
+            let cfg = ShockTubeConfig {
+                gas,
+                length_m: compressible.length_m,
+                cells: compressible.cells,
+                cfl: compressible.cfl,
+                t_end_s: compressible.t_end_s,
+                max_steps: compressible.max_steps,
+                limiter: compressible.limiter,
+                diaphragm_fraction: compressible.diaphragm_fraction,
+                left,
+                right,
+            };
+            let run = run_shock_tube(&cfg)
+                .map_err(|e| SceneRunError::Compressible(e.to_string()))?;
+            // A 1D shock tube produces no lift, drag or moment: the headline
+            // aero coefficients stay zero with attached_flow false (the
+            // rigid/CHT/LBM rule). Zero means "not produced".
+            let headline = HeadlineCoefficients {
+                cl: 0.0,
+                cd: 0.0,
+                cm: 0.0,
+                attached_flow: false,
+            };
+            let snap = &run.snapshot;
+            let mut r = base(&scene.solver);
+            r["compressible"] = json!({
+                "case": "shock_tube",
+                "gas": {"gamma": compressible.gamma, "r_gas": compressible.r_gas},
+                "config": {
+                    "length_m": compressible.length_m,
+                    "cells": compressible.cells,
+                    "cfl": compressible.cfl,
+                    "t_end_s": compressible.t_end_s,
+                    "max_steps": compressible.max_steps,
+                    "limiter": compressible.limiter,
+                    "diaphragm_fraction": compressible.diaphragm_fraction,
+                },
+                "snapshot": {
+                    "time_s": snap.time_s,
+                    "steps": snap.steps,
+                    "min_dt_s": snap.min_dt_s,
+                    "mass": snap.mass,
+                    "total_energy_j": snap.total_energy_j,
+                    "positivity_retries": snap.positivity_retries,
+                },
+                "diagnostics": serde_json::to_value(&run.diagnostics)
+                    .map_err(|e| SceneRunError::Serialize(e.to_string()))?,
+            });
+            r["compressible_headline_note"] = json!(
+                "1D compressible Euler shock tube: headline cl/cd/cm are 0.0 because this solver produces no aero coefficients, not because the flow is force-free. The measured result is compressible.diagnostics (exact Riemann star state, numeric shock position, max Mach, mass/energy drift) with compressible.snapshot steps/time and positivity retries."
+            );
+            (r, headline, 0.0)
+        }
         SolverChoice::LbmPoiseuilleCpu { lbm } => {
             if lbm.nx == 0 || lbm.ny == 0 || lbm.nz == 0 || lbm.ny < 3 {
                 return Err(SceneRunError::LbmInvalidGrid {
@@ -2844,6 +2930,60 @@ mod tests {
         let err = run_scene(&bad, &root()).unwrap_err();
         assert!(
             matches!(&err, SceneRunError::Preflight { code, .. } if code == "bad_cht_input"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn dispatch_compressible_shock_tube_matches_exact_riemann_diagnostics() {
+        let scene = CaseScene::from_json_str(
+            r#"{"schema_version":"0.1.0","case_name":"sod","operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":1000000.0},"solver":{"kind":"compressible","compressible":{}}}"#,
+        )
+        .unwrap();
+        let out = run_scene(&scene, &root()).unwrap();
+        assert_eq!(out.receipt.solver, "compressible");
+        let block = &out.results["compressible"];
+        assert_eq!(block["case"], "shock_tube");
+        let diag = &block["diagnostics"];
+        // Exact Sod star pressure ratio p*/p_right = 3.0313.
+        let exact_ratio = diag["exact_pressure_ratio_star_to_right"].as_f64().unwrap();
+        assert!(
+            (exact_ratio - 3.0313).abs() < 1e-3,
+            "exact pressure ratio {exact_ratio}"
+        );
+        // Numeric shock position is within 2.5 cells (dx = 1/200) of exact.
+        let shock_err = diag["shock_position_error_m"].as_f64().unwrap();
+        assert!(
+            shock_err < 2.5 / 200.0,
+            "shock position error {shock_err} m"
+        );
+        let post_p = diag["numeric_post_shock_pressure_pa"].as_f64().unwrap();
+        let exact_star_p = diag["exact_star"]["p_star_pa"].as_f64().unwrap();
+        assert!(
+            (post_p - exact_star_p).abs() / exact_star_p < 0.05,
+            "post-shock pressure {post_p} vs star {exact_star_p}"
+        );
+        assert!(diag["max_mach"].as_f64().unwrap() > 0.0);
+        assert!(diag["mass_relative_drift"].as_f64().unwrap() < 1e-12);
+        assert!(diag["energy_relative_drift"].as_f64().unwrap() < 1e-12);
+        assert_eq!(block["snapshot"]["positivity_retries"], 0);
+        // No aero coefficients are produced: zero headline + false flag.
+        assert_eq!(out.receipt.headline_coefficients.cl, 0.0);
+        assert_eq!(out.receipt.headline_coefficients.cd, 0.0);
+        assert!(!out.receipt.headline_coefficients.attached_flow);
+        assert!(out.results["compressible_headline_note"]
+            .as_str()
+            .unwrap()
+            .contains("no aero coefficients"));
+
+        // A bad gas is refused at preflight by name.
+        let bad = CaseScene::from_json_str(
+            r#"{"schema_version":"0.1.0","case_name":"sod_bad","operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":1000000.0},"solver":{"kind":"compressible","compressible":{"gamma":0.5}}}"#,
+        )
+        .unwrap();
+        let err = run_scene(&bad, &root()).unwrap_err();
+        assert!(
+            matches!(&err, SceneRunError::Preflight { code, .. } if code == "bad_compressible_input"),
             "{err}"
         );
     }

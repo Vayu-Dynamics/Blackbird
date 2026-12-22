@@ -1118,6 +1118,73 @@ fn selection_add_and_remove_write_the_scene_back() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn cfd_compressible_shock_tube_reports_diagnostics_and_csv() {
+    let dir = temp_dir("compressible");
+    let csv_path = dir.join("sod_profile.csv");
+    let csv_arg = csv_path.to_str().expect("utf-8 path");
+    let out = assert_ok(
+        &run(
+            &dir,
+            &[
+                "cfd",
+                "compressible-1d",
+                "--cells",
+                "200",
+                "--t-end",
+                "0.2",
+                "--csv-out",
+                csv_arg,
+            ],
+        ),
+        "cfd compressible-1d Sod shock tube",
+    );
+    let diag = &out["diagnostics"];
+    let exact_ratio = diag["exact_pressure_ratio_star_to_right"].as_f64().unwrap();
+    assert!(
+        (exact_ratio - 3.0313).abs() < 1e-3,
+        "exact Sod pressure ratio {exact_ratio}"
+    );
+    let shock_err = diag["shock_position_error_m"].as_f64().unwrap();
+    assert!(
+        shock_err < 2.5 / 200.0,
+        "shock position error {shock_err} m"
+    );
+    let post_p = diag["numeric_post_shock_pressure_pa"].as_f64().unwrap();
+    let exact_star_p = diag["exact_star"]["p_star_pa"].as_f64().unwrap();
+    assert!(
+        (post_p - exact_star_p).abs() / exact_star_p < 0.05,
+        "post-shock pressure {post_p} vs star {exact_star_p}"
+    );
+    assert!(diag["max_mach"].as_f64().unwrap() > 0.0);
+    assert!(diag["mass_relative_drift"].as_f64().unwrap() < 1e-12);
+    assert!(diag["energy_relative_drift"].as_f64().unwrap() < 1e-12);
+    assert_eq!(out["snapshot"]["positivity_retries"], 0);
+    assert_eq!(out["csv_out"].as_str().unwrap(), csv_arg);
+
+    // CSV profile exists with the header and one row per cell.
+    let csv = std::fs::read_to_string(&csv_path).expect("CSV profile was written");
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines.first().copied(), Some("x_m,rho_kg_m3,u_m_s,p_pa"));
+    assert_eq!(lines.len(), 1 + 200);
+
+    // Bad gas and bad grid refuse by name.
+    let err = assert_fails(
+        &run(&dir, &["cfd", "compressible-1d", "--gamma", "0.5"]),
+        "cfd compressible-1d bad gamma",
+    );
+    assert!(err.contains("gamma"), "stderr: {err}");
+    let err = assert_fails(
+        &run(&dir, &["cfd", "compressible-1d", "--cfl", "1.5"]),
+        "cfd compressible-1d bad cfl",
+    );
+    assert!(err.contains("CFL"), "stderr: {err}");
+    assert_fails(
+        &run(&dir, &["cfd", "compressible-1d", "--cells", "1"]),
+        "cfd compressible-1d bad cells",
+    );
+}
+
+#[test]
 fn cfd_solvers_label_demo_geometry_and_refuse_bad_numbers() {
     let dir = temp_dir("cfd");
 

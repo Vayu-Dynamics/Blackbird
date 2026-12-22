@@ -53,8 +53,9 @@ Every simulation input is a single versioned JSON document:
 
 - `CaseScene.solver` selects the solver; default `panel_2d`. Old scenes
   parse unchanged and keep their hash (default is not serialized).
-- Variants: `panel_2d`, `vlm`, `propwash`, `unsteady`, `rans`,
-  `lbm_poiseuille_cpu`, `gpu_lbm_bench`. Config structs are plain data
+- Variants: `panel_2d`, `vlm`, `propwash`, `unsteady`, `rans`, `cht`,
+  `compressible`, `lbm_poiseuille_cpu`, `gpu_lbm_bench`, `rigid`,
+  `structures`, `extension`. Config structs are plain data
   in `blackbird-core`; solvers map them to their own config types.
 - `airfoil` is optional. Panel scenes without one stop at preflight
   (`missing_airfoil`); VLM, RANS, and LBM scenes do not need it.

@@ -39,7 +39,8 @@ pub use avl::{
 pub use compressible::{
     Boundary1d, CompressibleError, Conserved, DEFAULT_CFL, Euler1dConfig, Euler1dSnapshot,
     Euler1dSolver, GAMMA_AIR, IdealGas, Primitive, Quasi1dArea, R_AIR_J_PER_KG_K, RiemannStar,
-    exact_riemann_sample, exact_riemann_star, hllc_flux, run_1d_euler,
+    ShockTubeConfig, ShockTubeDiagnostics, ShockTubeRun, exact_riemann_sample, exact_riemann_star,
+    hllc_flux, run_1d_euler, run_shock_tube, shock_tube_initial,
 };
 pub use demo::{
     DEMO_SOLVER_NAMES, DemoSolverOutcome, DemoSuiteResult, run_demo_suite,

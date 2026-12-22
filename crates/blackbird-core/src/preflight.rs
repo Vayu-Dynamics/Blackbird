@@ -6,7 +6,7 @@ use crate::aircraft::{ComponentKind, ComponentParams, EngineKind};
 use crate::named_selection::{selection_target_problem, SelectionTarget};
 use crate::scene::{
     AirfoilSource, CaseScene, SolverChoice, ATTACHED_FLOW_BAND_DEG, MAX_CHT_CELLS,
-    MAX_COMPONENT_TESSELLATION,
+    MAX_COMPRESSIBLE_CELLS, MAX_COMPRESSIBLE_STEPS, MAX_COMPONENT_TESSELLATION,
     MAX_LBM_CPU_CELLS, MAX_LBM_CPU_STEPS, MAX_RANS_CELLS, MAX_RANS_ITERATIONS, MAX_RIGID_BODIES,
     MAX_RIGID_BODY_MASS_KG, MAX_RIGID_DIMENSION_M, MAX_RIGID_DT_S, MAX_RIGID_GRAVITY_M_S2,
     MAX_RIGID_JOINTS, MAX_RIGID_JOINT_COMPLIANCE, MAX_RIGID_JOINT_LENGTH_M,
@@ -3146,6 +3146,151 @@ fn preflight_core(scene: &CaseScene) -> PreflightReport {
                 });
             }
         }
+        SolverChoice::Compressible { compressible } => {
+            // Mirrors the compressible 1D solver's own refusals
+            // (`IdealGas::new`, `Euler1dConfig::validate`, `Primitive::validate_at`,
+            // `shock_tube_initial`), so `scene validate` and `run` agree.
+            if !compressible.gamma.is_finite()
+                || compressible.gamma <= 1.0
+                || compressible.gamma > 2.0
+            {
+                blockers.push(PreflightIssue {
+                    code: "bad_compressible_input".to_string(),
+                    message: format!(
+                        "solver.compressible.gamma is {}: a calorically perfect gas needs \
+                         gamma in (1, 2] (air is 1.4)",
+                        compressible.gamma
+                    ),
+                });
+            }
+            if !compressible.r_gas.is_finite() || compressible.r_gas <= 0.0 {
+                blockers.push(PreflightIssue {
+                    code: "bad_compressible_input".to_string(),
+                    message: format!(
+                        "solver.compressible.r_gas is {}: set a positive finite specific \
+                         gas constant in J/(kg K) (air is 287.05)",
+                        compressible.r_gas
+                    ),
+                });
+            }
+            if compressible.cells < 2 || compressible.cells > MAX_COMPRESSIBLE_CELLS {
+                blockers.push(PreflightIssue {
+                    code: "compressible_grid_budget".to_string(),
+                    message: format!(
+                        "solver.compressible.cells is {}: set it between 2 and \
+                         {MAX_COMPRESSIBLE_CELLS} (the explicit 1D solver keeps cell arrays \
+                         in memory; the shipped Sod case uses 200)",
+                        compressible.cells
+                    ),
+                });
+            }
+            if !compressible.length_m.is_finite() || compressible.length_m <= 0.0 {
+                blockers.push(PreflightIssue {
+                    code: "bad_compressible_input".to_string(),
+                    message: format!(
+                        "solver.compressible.length_m is {}: set a positive finite tube \
+                         length in metres",
+                        compressible.length_m
+                    ),
+                });
+            }
+            if !compressible.cfl.is_finite()
+                || compressible.cfl <= 0.0
+                || compressible.cfl > 1.0
+            {
+                blockers.push(PreflightIssue {
+                    code: "bad_compressible_input".to_string(),
+                    message: format!(
+                        "solver.compressible.cfl is {}: set the Courant number in (0, 1] \
+                         (the explicit HLLC solver is unstable above 1; the shipped case \
+                         uses 0.4)",
+                        compressible.cfl
+                    ),
+                });
+            }
+            if !compressible.t_end_s.is_finite() || compressible.t_end_s <= 0.0 {
+                blockers.push(PreflightIssue {
+                    code: "bad_compressible_input".to_string(),
+                    message: format!(
+                        "solver.compressible.t_end_s is {}: set a positive finite end time \
+                         in seconds",
+                        compressible.t_end_s
+                    ),
+                });
+            }
+            if compressible.max_steps == 0 || compressible.max_steps > MAX_COMPRESSIBLE_STEPS {
+                blockers.push(PreflightIssue {
+                    code: "compressible_grid_budget".to_string(),
+                    message: format!(
+                        "solver.compressible.max_steps is {}: set the hard step budget \
+                         between 1 and {MAX_COMPRESSIBLE_STEPS} (the shipped Sod case uses \
+                         500000)",
+                        compressible.max_steps
+                    ),
+                });
+            }
+            if !compressible.diaphragm_fraction.is_finite()
+                || compressible.diaphragm_fraction <= 0.0
+                || compressible.diaphragm_fraction >= 1.0
+            {
+                blockers.push(PreflightIssue {
+                    code: "bad_compressible_input".to_string(),
+                    message: format!(
+                        "solver.compressible.diaphragm_fraction is {}: set the diaphragm \
+                         position as a fraction of the tube length in (0, 1)",
+                        compressible.diaphragm_fraction
+                    ),
+                });
+            }
+            for (side, rho, u, p) in [
+                (
+                    "left",
+                    compressible.rho_left_kg_m3,
+                    compressible.u_left_m_s,
+                    compressible.p_left_pa,
+                ),
+                (
+                    "right",
+                    compressible.rho_right_kg_m3,
+                    compressible.u_right_m_s,
+                    compressible.p_right_pa,
+                ),
+            ] {
+                for (field, value) in [
+                    (format!("rho_{side}_kg_m3"), rho),
+                    (format!("u_{side}_m_s"), u),
+                    (format!("p_{side}_pa"), p),
+                ] {
+                    if !value.is_finite() {
+                        blockers.push(PreflightIssue {
+                            code: "bad_compressible_input".to_string(),
+                            message: format!(
+                                "solver.compressible.{field} is {value}: set a finite \
+                                 initial {side} state"
+                            ),
+                        });
+                    } else if (field.starts_with("rho") || field.starts_with('p'))
+                        && value <= 0.0
+                    {
+                        blockers.push(PreflightIssue {
+                            code: "bad_compressible_input".to_string(),
+                            message: format!(
+                                "solver.compressible.{field} is {value}: a density and a \
+                                 pressure must be positive"
+                            ),
+                        });
+                    }
+                }
+            }
+            warnings.push(PreflightIssue {
+                code: "operating_point_not_consumed".to_string(),
+                message: "solver 'compressible' is a 1D shock-tube Euler solve: it does \
+                          not read operating_point (angle of attack, Reynolds number, \
+                          Mach, Ncrit) or an airfoil. The gas, tube, grid and initial \
+                          left/right states live in solver.compressible"
+                    .to_string(),
+            });
+        }
         SolverChoice::Structures { scene: struct_scene } => {
             // Core cannot parse a `StructScene` (that type lives in
             // `blackbird-structures`, which depends on core), so the one
@@ -3801,6 +3946,7 @@ fn preflight_core(scene: &CaseScene) -> PreflightReport {
                 | SolverChoice::Unsteady { .. }
                 | SolverChoice::Rans { .. }
                 | SolverChoice::Cht { .. }
+                | SolverChoice::Compressible { .. }
                 | SolverChoice::LbmPoiseuilleCpu { .. }
                 | SolverChoice::GpuLbmBench { .. }
                 | SolverChoice::Rigid { .. }
@@ -5599,5 +5745,53 @@ mod tests {
             "resting on terrain must not warn: {:?}",
             report.warnings
         );
+    }
+
+    #[test]
+    fn compressible_scene_preflight_accepts_defaults_and_refuses_bad_inputs() {
+        let scene = |compressible_json: &str| {
+            CaseScene::from_json_str(&format!(
+                r#"{{"schema_version":"0.1.0","case_name":"compressible","operating_point":{{"angle_of_attack_deg":0.0,"reynolds_number":1000000.0}},"solver":{{"kind":"compressible","compressible":{compressible_json}}}}}"#
+            ))
+            .unwrap()
+        };
+
+        // Defaults are the Sod shock tube and validate clean.
+        let report = preflight(&scene("{}"));
+        assert!(report.ok, "defaults must validate: {:?}", report.blockers);
+        assert!(report.blockers.is_empty());
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.code == "operating_point_not_consumed"),
+            "expected operating_point_not_consumed warning: {:?}",
+            report.warnings
+        );
+
+        for (json, code) in [
+            (r#"{"gamma":1.0}"#, "bad_compressible_input"),
+            (r#"{"gamma":2.5}"#, "bad_compressible_input"),
+            (r#"{"r_gas":0.0}"#, "bad_compressible_input"),
+            (r#"{"length_m":0.0}"#, "bad_compressible_input"),
+            (r#"{"cfl":0.0}"#, "bad_compressible_input"),
+            (r#"{"cfl":1.2}"#, "bad_compressible_input"),
+            (r#"{"t_end_s":-0.1}"#, "bad_compressible_input"),
+            (r#"{"diaphragm_fraction":1.0}"#, "bad_compressible_input"),
+            (r#"{"p_left_pa":0.0}"#, "bad_compressible_input"),
+            (r#"{"rho_right_kg_m3":-1.0}"#, "bad_compressible_input"),
+            (r#"{"cells":1}"#, "compressible_grid_budget"),
+            (r#"{"cells":100001}"#, "compressible_grid_budget"),
+            (r#"{"max_steps":0}"#, "compressible_grid_budget"),
+            (r#"{"max_steps":2000001}"#, "compressible_grid_budget"),
+        ] {
+            let report = preflight(&scene(json));
+            assert!(!report.ok, "{json} must be refused");
+            assert!(
+                report.blockers.iter().any(|b| b.code == code),
+                "{json} expected blocker {code}, got {:?}",
+                report.blockers
+            );
+        }
     }
 }

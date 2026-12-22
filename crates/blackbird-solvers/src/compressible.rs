@@ -76,6 +76,8 @@ pub enum CompressibleError {
     BadTimeBudget(f64),
     #[error("step budget must be >= 1")]
     BadStepBudget,
+    #[error("shock-tube diaphragm fraction must be in (0, 1), got {0}")]
+    BadDiaphragmFraction(f64),
 
     #[error("the HLLC wave-speed denominator is zero for states {left:?} / {right:?} (vacuum)")]
     VacuumWaveSpeeds { left: Primitive, right: Primitive },
@@ -1209,6 +1211,210 @@ pub fn exact_riemann_sample(
             })
         }
     }
+}
+
+/// Configuration for the built-in 1D shock-tube case (CLI and scene path).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShockTubeConfig {
+    /// Calorically perfect gas.
+    pub gas: IdealGas,
+    /// Domain length [m].
+    pub length_m: f64,
+    /// Cell count.
+    pub cells: usize,
+    /// Courant number in `(0, 1]`.
+    pub cfl: f64,
+    /// Simulation end time [s].
+    pub t_end_s: f64,
+    /// Hard step budget.
+    pub max_steps: usize,
+    /// MUSCL reconstruction on; off is first-order.
+    pub limiter: bool,
+    /// Fraction of the length where the diaphragm sits, in `(0, 1)`.
+    pub diaphragm_fraction: f64,
+    /// Uniform state left of the diaphragm.
+    pub left: Primitive,
+    /// Uniform state right of the diaphragm.
+    pub right: Primitive,
+}
+
+/// Diagnostics measured from a shock-tube run beside the exact Riemann
+/// solution. A quantity the run cannot measure stays `None`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ShockTubeDiagnostics {
+    /// Exact star state and wave character from the Riemann oracle.
+    pub exact_star: RiemannStar,
+    /// Exact right shock speed [m/s] when the right wave is a shock.
+    pub exact_right_shock_speed_m_s: Option<f64>,
+    /// Exact right shock position [m] at the reached time.
+    pub exact_right_shock_position_m: Option<f64>,
+    /// Numeric right shock position [m] from the largest pressure jump.
+    pub numeric_right_shock_position_m: Option<f64>,
+    /// Absolute distance between the two shock positions [m].
+    pub shock_position_error_m: Option<f64>,
+    /// Exact star-to-right pressure ratio.
+    pub exact_pressure_ratio_star_to_right: f64,
+    /// Numeric pressure four cells behind the exact shock [Pa].
+    pub numeric_post_shock_pressure_pa: Option<f64>,
+    /// Numeric density four cells behind the exact shock [kg/m^3].
+    pub numeric_post_shock_density_kg_m3: Option<f64>,
+    /// Largest cell Mach number in the final state.
+    pub max_mach: f64,
+    /// Relative mass drift from the initial state.
+    pub mass_relative_drift: f64,
+    /// Relative total-energy drift from the initial state.
+    pub energy_relative_drift: f64,
+}
+
+/// A finished shock-tube run and its diagnostics.
+#[derive(Debug, Clone, Serialize)]
+pub struct ShockTubeRun {
+    /// Full final snapshot (including cell profiles).
+    pub snapshot: Euler1dSnapshot,
+    /// Measured shock/mass/energy diagnostics.
+    pub diagnostics: ShockTubeDiagnostics,
+}
+
+/// Builds the cell states for a shock tube split at `diaphragm_fraction`.
+pub fn shock_tube_initial(
+    cells: usize,
+    length_m: f64,
+    diaphragm_fraction: f64,
+    left: Primitive,
+    right: Primitive,
+) -> Result<Vec<Primitive>, CompressibleError> {
+    if !diaphragm_fraction.is_finite() || diaphragm_fraction <= 0.0 || diaphragm_fraction >= 1.0 {
+        return Err(CompressibleError::BadDiaphragmFraction(diaphragm_fraction));
+    }
+    if cells < 2 || !length_m.is_finite() || length_m <= 0.0 {
+        return Err(CompressibleError::BadGrid { cells, length_m });
+    }
+    left.validate_at(0.0)?;
+    right.validate_at(0.0)?;
+    let dx = length_m / cells as f64;
+    let diaphragm_x = diaphragm_fraction * length_m;
+    Ok((0..cells)
+        .map(|i| {
+            let x = (i as f64 + 0.5) * dx;
+            if x < diaphragm_x {
+                left
+            } else {
+                right
+            }
+        })
+        .collect())
+}
+
+/// Runs the built-in 1D shock-tube case with transmissive ends and reports
+/// honest diagnostics against the exact Riemann solution.
+pub fn run_shock_tube(cfg: &ShockTubeConfig) -> Result<ShockTubeRun, CompressibleError> {
+    let gas = IdealGas::new(cfg.gas.gamma, cfg.gas.r_gas)?;
+    cfg.left.validate_at(0.0)?;
+    cfg.right.validate_at(0.0)?;
+    let initial = shock_tube_initial(
+        cfg.cells,
+        cfg.length_m,
+        cfg.diaphragm_fraction,
+        cfg.left,
+        cfg.right,
+    )?;
+    let config = Euler1dConfig {
+        length_m: cfg.length_m,
+        cells: cfg.cells,
+        cfl: cfg.cfl,
+        t_end_s: cfg.t_end_s,
+        max_steps: cfg.max_steps,
+        limiter: cfg.limiter,
+    };
+    config.validate()?;
+    let dx = cfg.length_m / cfg.cells as f64;
+    let mut initial_mass = 0.0;
+    let mut initial_energy = 0.0;
+    for w in &initial {
+        let u = Conserved::from_primitive(&gas, w)?;
+        initial_mass += u.rho_kg_m3 * dx;
+        initial_energy += u.e_j_m3 * dx;
+    }
+    let snapshot = run_1d_euler(
+        gas,
+        config,
+        &initial,
+        Boundary1d::Transmissive,
+        Boundary1d::Transmissive,
+        None,
+    )?;
+    let diaphragm_x = cfg.diaphragm_fraction * cfg.length_m;
+    let exact_star = exact_riemann_star(&gas, &cfg.left, &cfg.right)?;
+    let (exact_right_shock_speed_m_s, exact_right_shock_position_m) = if exact_star.right_is_shock {
+        let speed = exact_star.right_wave_speed_m_s;
+        (Some(speed), Some(diaphragm_x + speed * snapshot.time_s))
+    } else {
+        (None, None)
+    };
+    let mut numeric_right_shock_position_m = None;
+    let mut best_jump = -1.0_f64;
+    for i in 1..snapshot.primitive.len() {
+        let face_x = i as f64 * dx;
+        if face_x <= diaphragm_x {
+            continue;
+        }
+        let jump = (snapshot.primitive[i].p_pa - snapshot.primitive[i - 1].p_pa).abs();
+        if jump > best_jump {
+            best_jump = jump;
+            numeric_right_shock_position_m = Some(face_x);
+        }
+    }
+    let shock_position_error_m = match (numeric_right_shock_position_m, exact_right_shock_position_m) {
+        (Some(n), Some(e)) => Some((n - e).abs()),
+        _ => None,
+    };
+    let (numeric_post_shock_pressure_pa, numeric_post_shock_density_kg_m3) =
+        if let Some(exact_pos) = exact_right_shock_position_m {
+            if exact_pos > 0.0 && exact_pos < cfg.length_m {
+                let probe = ((exact_pos - 4.0 * dx) / dx).floor();
+                if probe >= 0.0 && (probe as usize) < snapshot.primitive.len() {
+                    let w = snapshot.primitive[probe as usize];
+                    (Some(w.p_pa), Some(w.rho_kg_m3))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+    let mut max_mach = 0.0_f64;
+    for w in &snapshot.primitive {
+        max_mach = max_mach.max(w.mach(&gas)?);
+    }
+    let mass_relative_drift = if initial_mass > 0.0 {
+        (snapshot.mass - initial_mass).abs() / initial_mass
+    } else {
+        0.0
+    };
+    let energy_relative_drift = if initial_energy.abs() > 0.0 {
+        (snapshot.total_energy_j - initial_energy).abs() / initial_energy.abs()
+    } else {
+        0.0
+    };
+    let diagnostics = ShockTubeDiagnostics {
+        exact_star,
+        exact_right_shock_speed_m_s,
+        exact_right_shock_position_m,
+        numeric_right_shock_position_m,
+        shock_position_error_m,
+        exact_pressure_ratio_star_to_right: exact_star.p_star_pa / cfg.right.p_pa,
+        numeric_post_shock_pressure_pa,
+        numeric_post_shock_density_kg_m3,
+        max_mach,
+        mass_relative_drift,
+        energy_relative_drift,
+    };
+    Ok(ShockTubeRun {
+        snapshot,
+        diagnostics,
+    })
 }
 
 #[cfg(test)]

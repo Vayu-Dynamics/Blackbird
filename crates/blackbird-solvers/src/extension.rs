@@ -80,6 +80,7 @@ pub fn builtin_solver_address(solver: &SolverChoice) -> Option<&'static str> {
         SolverChoice::Unsteady { .. } => "solver:builtin.unsteady",
         SolverChoice::Rans { .. } => "solver:builtin.rans",
         SolverChoice::Cht { .. } => "solver:builtin.cht",
+        SolverChoice::Compressible { .. } => "solver:builtin.compressible",
         SolverChoice::LbmPoiseuilleCpu { .. } => "solver:builtin.lbm_cpu",
         SolverChoice::GpuLbmBench { .. } => "solver:builtin.gpu_lbm_bench",
         SolverChoice::Rigid { .. } => "solver:builtin.rigid",

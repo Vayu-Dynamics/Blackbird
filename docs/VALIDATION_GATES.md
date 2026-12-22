@@ -4475,8 +4475,12 @@ integration yet, so no existing scene hash or receipt changes.
   - **Not met / not built**: 2D inviscid external flow and forces, laminar
     viscous terms and heat flux, flat-plate skin-friction/heat-transfer
     gate, transonic airfoil comparison, 3-mesh grid convergence,
-    turbulence closure, implicit/steady acceleration, GPU kernels. No
-    scene `SolverChoice` variant or preflight blocker exists yet.
+    turbulence closure, implicit/steady acceleration, GPU kernels. The
+    uniform shock tube is now wired through `SolverChoice::Compressible`,
+    `run_scene`, preflight (`bad_compressible_input` /
+    `compressible_grid_budget`) and CLI `cfd compressible-1d` (with
+    optional `--csv-out`); quasi-1D nozzle area source remains
+    library-only, and 2D/3D compressible flow (C14) is still missing.
 - **Workstream C — 6-DoF flight dynamics (`blackbird-core::flight`).**
   Status: **built, unit-gated** for state/integration/trim; linearisation
   and mode analysis **design-only**. Design note:

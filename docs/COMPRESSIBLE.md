@@ -8,7 +8,7 @@ passes on the measured host through a test or `blackbird verify`.
 
 | Item | State |
 |---|---|
-| 1D / quasi-1D calorically perfect-gas Euler, finite volume | **built + unit-gated** (`blackbird-solvers::compressible`) |
+| 1D / quasi-1D calorically perfect-gas Euler, finite volume | **built + unit-gated + wired** (`blackbird-solvers::compressible`; scene `SolverChoice::Compressible` shock tube, CLI `cfd compressible-1d`) |
 | 2D inviscid external flow + force integration (A2 step 4) | design-only |
 | Laminar viscous terms, heat flux, flat-plate skin-friction/heat-transfer gate (A2 step 5) | design-only |
 | Turbulence closure (SA / SST), only after laminar compressible gates (A2 step 6) | design-only |
@@ -19,9 +19,12 @@ passes on the measured host through a test or `blackbird verify`.
 The solver is a **separate capability** from the incompressible
 `panel_2d` / VLM / RANS solvers. It does not attach a "high Mach" label
 to an incompressible answer. It is CPU-only, transient, explicit, and
-1D/q-1D. The scene schema (`CaseScene.solver`) has **no** compressible
-variant yet; per `v2.md` A1, the scene/config schema is added only after
-a schema-compatibility review. The module is a library seam today.
+1D/q-1D. The scene schema (`CaseScene.solver`) now has a `compressible`
+variant (`CompressibleParams`, default Sod shock tube; preflight blockers
+`bad_compressible_input` / `compressible_grid_budget`) and the CLI has
+`cfd compressible-1d` (optional `--csv-out` profile). That wired slice is
+the uniform shock tube; the quasi-1D area source stays library-only (no
+scene/CLI field yet).
 
 ## 2. Governing equations and variables
 
@@ -153,10 +156,11 @@ guesswork:
 - At a shock, MUSCL/minmod smears the jump over a few cells; the test
   records the captured post-shock values against Rankine–Hugoniot,
   not a claim of exact discontinuity resolution.
-- No `scene`/`preflight`/receipt integration yet: the module is exposed
-  through the library (`blackbird_solvers::compressible`) only. Adding a
-  `SolverChoice` variant and preflight blockers is a later, reviewed
-  slice.
+- Scene, preflight and receipt integration exist for the uniform shock
+  tube (`SolverChoice::Compressible`, `run_scene` results under
+  `compressible` with exact-Riemann diagnostics and zero aero headline
+  coefficients). The quasi-1D nozzle area source, 2D/3D flow (C14), viscous
+  terms, turbulence, implicit and GPU stages are still not exposed there.
 
 ## 7. Measured gates in this slice (`cargo test -p blackbird-solvers --lib compressible`)
 

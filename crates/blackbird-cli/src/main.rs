@@ -839,6 +839,45 @@ enum CfdCommands {
         #[arg(long, allow_negative_numbers = true, default_value_t = 0.12)]
         tc: f64,
     },
+    /// Run a 1D calorically perfect-gas Euler shock tube (HLLC, MUSCL,
+    /// SSP-RK2) with transmissive ends and exact-Riemann diagnostics.
+    #[command(name = "compressible-1d")]
+    Compressible1d {
+        #[arg(long, allow_negative_numbers = true, default_value_t = 1.0)]
+        length: f64,
+        #[arg(long, default_value_t = 200)]
+        cells: usize,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.4)]
+        cfl: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.2)]
+        t_end: f64,
+        #[arg(long, default_value_t = 500_000)]
+        max_steps: usize,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 1.4)]
+        gamma: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 287.05)]
+        r_gas: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.5)]
+        diaphragm_fraction: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 1.0)]
+        rho_left: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.0)]
+        u_left: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 1.0)]
+        p_left: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.125)]
+        rho_right: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.0)]
+        u_right: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.1)]
+        p_right: f64,
+        /// First-order reconstruction only (disables MUSCL/minmod)
+        #[arg(long)]
+        first_order: bool,
+        /// Optional CSV profile output (x_m,rho_kg_m3,u_m_s,p_pa)
+        #[arg(long)]
+        csv_out: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2930,6 +2969,87 @@ fn cmd_cfd(action: CfdCommands) -> Result<()> {
                 tc,
             )?;
             println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        CfdCommands::Compressible1d {
+            length,
+            cells,
+            cfl,
+            t_end,
+            max_steps,
+            gamma,
+            r_gas,
+            diaphragm_fraction,
+            rho_left,
+            u_left,
+            p_left,
+            rho_right,
+            u_right,
+            p_right,
+            first_order,
+            csv_out,
+        } => {
+            use blackbird_solvers::compressible::{
+                IdealGas, Primitive, ShockTubeConfig, run_shock_tube,
+            };
+            use std::fmt::Write as _;
+            let gas = IdealGas::new(gamma, r_gas).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let left = Primitive::new(rho_left, u_left, p_left)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let right = Primitive::new(rho_right, u_right, p_right)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let cfg = ShockTubeConfig {
+                gas,
+                length_m: length,
+                cells,
+                cfl,
+                t_end_s: t_end,
+                max_steps,
+                limiter: !first_order,
+                diaphragm_fraction,
+                left,
+                right,
+            };
+            let run = run_shock_tube(&cfg).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if let Some(path) = &csv_out {
+                let mut text = String::from("x_m,rho_kg_m3,u_m_s,p_pa\n");
+                for (i, x) in run.snapshot.x_m.iter().enumerate() {
+                    let w = run.snapshot.primitive[i];
+                    writeln!(
+                        text,
+                        "{x},{},{},{}",
+                        w.rho_kg_m3, w.u_m_s, w.p_pa
+                    )
+                    .expect("writing to a String cannot fail");
+                }
+                std::fs::write(path, text)
+                    .with_context(|| format!("writing CSV profile {}", path.display()))?;
+            }
+            let snap = &run.snapshot;
+            let out = serde_json::json!({
+                "case": "1D calorically perfect-gas shock tube (HLLC + MUSCL/minmod + SSP-RK2; transmissive ends)",
+                "gas": {"gamma": gamma, "r_gas": r_gas},
+                "config": {
+                    "length_m": length,
+                    "cells": cells,
+                    "cfl": cfl,
+                    "t_end_s": t_end,
+                    "max_steps": max_steps,
+                    "limiter": !first_order,
+                    "diaphragm_fraction": diaphragm_fraction,
+                },
+                "snapshot": {
+                    "time_s": snap.time_s,
+                    "steps": snap.steps,
+                    "min_dt_s": snap.min_dt_s,
+                    "mass": snap.mass,
+                    "total_energy_j": snap.total_energy_j,
+                    "positivity_retries": snap.positivity_retries,
+                },
+                "diagnostics": serde_json::to_value(&run.diagnostics)?,
+                "csv_out": csv_out.as_ref().map(|p| p.display().to_string()),
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
     }

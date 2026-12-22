@@ -21,9 +21,9 @@
 _Counts computed from the table below (rows = modules; see §4 for the command)._
 
 - **Modules total**: 78
-- **DONE**: 50  ·  **PARTIAL**: 19  ·  **MISSING**: 9
-- **Strict breadth (DONE / total)**: 64.1% (50 / 78)
-- **Weighted breadth (DONE=1, PARTIAL=0.5, MISSING=0)**: 76.3% (59.5 / 78)
+- **DONE**: 51  ·  **PARTIAL**: 18  ·  **MISSING**: 9
+- **Strict breadth (DONE / total)**: 65.4% (51 / 78)
+- **Weighted breadth (DONE=1, PARTIAL=0.5, MISSING=0)**: 76.9% (60 / 78)
 - **Verified accuracy gates currently red**: S2 Ladson RANS drag
   (+45.6 counts vs 5 at 112,640 cells; ~17 h to close), S3 RANS grid study
   (14.86% → 10.80% vs < 3%), S4 GPU-LBM cylinder drag (finest Cd 1.0954,
@@ -81,7 +81,7 @@ breadth works today"); the strict number is the honest "done" count.
 | C10 | Unstructured Gmsh RANS | PARTIAL — **S2 RED, S3 RED** | `blackbird-solvers::unstructured_rans` | S1 letter met; S2: Ladson +45.6 counts vs 5 (~17 h to close, NOT run); S3: 14.86% → 10.80% vs < 3% |
 | C11 | GPU LBM external flow (voxelizer, Bouzidi, Smagorinsky LES, momentum-exchange) | PARTIAL — **S4 RED** | `blackbird-gpu::external_lbm` | S4: finest Cd 1.0954 (−8.7% vs 1.2), window drift 7.3%; ~8,333 cells/D would be needed to resolve tau |
 | C12 | GPU LBM proofs & benchmark (FP16/FP32 readback, TRT Poiseuille, checkpoints, tracers, marching cubes, halo, VTK round trip) | DONE | `blackbird-gpu`, `lbm-cases`, `lbm-job4…9` | GPU proof commands; verify `gpu_lbm_bench` smoke (skipped without adapter) |
-| C13 | Compressible 1D / quasi-1D Euler (HLLC, MUSCL, SSP-RK2) | PARTIAL | `blackbird-solvers::compressible` | library seam only (7 tests); no `SolverChoice` variant, CLI, or preflight |
+| C13 | Compressible 1D / quasi-1D Euler (HLLC, MUSCL, SSP-RK2) | DONE | `blackbird-solvers::compressible`, CLI `cfd compressible-1d` | wired: `SolverChoice::Compressible` shock tube through `run_scene` (exact-Riemann diagnostics, zero aero headline), preflight `bad_compressible_input` / `compressible_grid_budget`, CLI `cfd compressible-1d` with optional `--csv-out`; 7 library tests + scene/preflight/CLI tests (Sod shock within 2.5 cells, mass/energy drift < 1e-12). Quasi-1D nozzle area source remains library-only (no scene/CLI field); 2D/3D C14 still MISSING |
 | C14 | 2D/3D compressible CFD (shock-capturing external flow) | MISSING | — | only the 1D library seam exists |
 | C15 | Conjugate heat transfer (CHT) | DONE | `blackbird-solvers::cht`, `multiphysics cht` | 3 crate tests |
 | C16 | Acoustics: FWH compact dipole + 1D Helmholtz duct modes | DONE | `blackbird-solvers::acoustics`, `multiphysics acoustics` | 7 crate tests |
@@ -150,8 +150,8 @@ breadth works today"); the strict number is the honest "done" count.
 
 ## 3. What the 80%-by-June-2027 set is
 
-Today the weighted score is **76.3%** (50 DONE, 19 PARTIAL, 9 MISSING out of
-78). **≥ 80% weighted** needs 62.4 / 78, i.e. about **6 of the 19 PARTIAL
+Today the weighted score is **76.9%** (51 DONE, 18 PARTIAL, 9 MISSING out of
+78). **≥ 80% weighted** needs 62.4 / 78, i.e. about **5 of the 18 PARTIAL
 rows reaching DONE** (each PARTIAL→DONE is +0.64%). With the weighted score
 as the planning measure, the shortest honest path to **≥ 80% weighted**
 (while keeping fixed-wing + drone/mechatronics learning as the priority)
@@ -174,7 +174,7 @@ is the following named set — in this order:
    5-minute quickstart, crash-log path (G15), and one teammate actually
    running it (the only thing that turns G15 from PARTIAL to DONE).
 5. **Tests/gates on every PARTIAL item that is code-only** (A3–A5, B3, B5,
-   C9–C11, C13, C18, D7–D8, G5, G8–G9, F4): each needs either a named gate
+   C9–C11, C18, D7–D8, G5, G8–G9, F4): each needs either a named gate
    or an explicit "not needed for alpha" record.
 6. **Keep CI green and under 15 min** on both OS; the CI split is in
    (`ec6454b`), evidence pending on the current run.
