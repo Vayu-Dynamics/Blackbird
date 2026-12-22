@@ -1408,6 +1408,109 @@ const DISK_COLOUR: [f32; 4] = [0.10, 0.10, 0.11, 1.0];
 /// Lit material path (unlit data flag 0): these bodies carry no field.
 const BODY_PBR: [f32; 4] = [0.25, 0.50, 0.0, 0.0];
 
+/// Transform aircraft-frame positions into display coordinates through the
+/// one frame mapping (`aircraft_to_view_point`), applying an optional Euler
+/// XYZ rotation about the local origin and then the declared translation.
+fn place_aircraft_mesh(
+    positions: &[[f64; 3]],
+    triangles: &[[usize; 3]],
+    root_chord_m: f32,
+    position: [f64; 3],
+    rotation_deg: Option<[f64; 3]>,
+) -> BodyMesh {
+    let rot = rotation_deg.unwrap_or([0.0; 3]).map(f64::to_radians);
+    let (sx, cx) = rot[0].sin_cos();
+    let (sy, cy) = rot[1].sin_cos();
+    let (sz, cz) = rot[2].sin_cos();
+    let out = positions
+        .iter()
+        .map(|v| {
+            let (x, y, z) = (v[0], v[1], v[2]);
+            let y1 = y * cx - z * sx;
+            let z1 = y * sx + z * cx;
+            let x2 = x * cy + z1 * sy;
+            let z2 = -x * sy + z1 * cy;
+            let r = [x2 * cz - y1 * sz, x2 * sz + y1 * cz, z2];
+            let p = [
+                r[0] + position[0],
+                r[1] + position[1],
+                r[2] + position[2],
+            ];
+            let d = blackbird_core::aircraft::aircraft_to_view_point(root_chord_m as f64, p);
+            Vec3::new(d[0] as f32, d[1] as f32, d[2] as f32)
+        })
+        .collect();
+    BodyMesh {
+        positions: out,
+        triangles: triangles.to_vec(),
+    }
+}
+
+/// A deflected control-surface slab (unit parent chord/span), hinged along
+/// the leading edge about the span axis.
+fn control_surface_mesh(
+    chord_fraction: f64,
+    span_fraction: f64,
+    deflection_deg: f64,
+) -> (Vec<[f64; 3]>, Vec<[usize; 3]>) {
+    let c = chord_fraction;
+    let s = span_fraction;
+    let t = 0.04;
+    let (sa, ca) = deflection_deg.to_radians().sin_cos();
+    let rot = |x: f64, z: f64| [x * ca + z * sa, -x * sa + z * ca];
+    let mut p = Vec::new();
+    for &y in &[-0.5 * s, 0.5 * s] {
+        for &(x, z) in &[(0.0, -0.5 * t), (c, -0.5 * t), (c, 0.5 * t), (0.0, 0.5 * t)] {
+            let r = rot(x, z);
+            p.push([r[0], y, r[1]]);
+        }
+    }
+    let tris = vec![
+        [0, 1, 2], [0, 2, 3], [4, 6, 5], [4, 7, 6],
+        [0, 4, 5], [0, 5, 1], [1, 5, 6], [1, 6, 2],
+        [2, 6, 7], [2, 7, 3], [3, 7, 4], [3, 4, 0],
+    ];
+    (p, tris)
+}
+
+/// A landing-gear leg: square strut running down -Z from the origin plus a
+/// wheel (short cylinder along the span axis) at its foot.
+fn landing_gear_mesh(
+    strut_length_m: f64,
+    wheel_radius_m: f64,
+    wheel_width_m: f64,
+) -> (Vec<[f64; 3]>, Vec<[usize; 3]>) {
+    let hw = 0.03;
+    let mut p = Vec::new();
+    for &z in &[0.0, -strut_length_m] {
+        for &(x, y) in &[(-hw, -hw), (hw, -hw), (hw, hw), (-hw, hw)] {
+            p.push([x, y, z]);
+        }
+    }
+    let mut tri = vec![
+        [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+        [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5],
+        [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7],
+    ];
+    let cz = -strut_length_m - wheel_radius_m;
+    let n = 16usize;
+    let base = p.len();
+    for &dy in &[-0.5 * wheel_width_m, 0.5 * wheel_width_m] {
+        for i in 0..n {
+            let a = 2.0 * std::f64::consts::PI * i as f64 / n as f64;
+            p.push([wheel_radius_m * a.cos(), dy, cz + wheel_radius_m * a.sin()]);
+        }
+    }
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let (a0, a1) = (base + i, base + j);
+        let (b0, b1) = (base + n + i, base + n + j);
+        tri.push([a0, b0, b1]);
+        tri.push([a0, b1, a1]);
+    }
+    (p, tri)
+}
+
 /// Build the non-wing bodies of an assembly, placed in display
 /// coordinates, plus the note fragments and skipped-component lines.
 ///
@@ -1435,6 +1538,15 @@ fn assembly_bodies(
     root_chord_m: f32,
 ) -> (Vec<PendingBody>, Vec<String>, Vec<String>) {
     let quarter_chord_x = 0.25 * root_chord_m;
+    // Fuselage length for derived aft placements, when the assembly has one.
+    let fuselage_length: f64 = assembly
+        .components
+        .iter()
+        .find_map(|c| match &c.params {
+            ComponentParams::Fuselage { length_m, .. } => Some(*length_m),
+            _ => None,
+        })
+        .unwrap_or(6.0);
     // Declared engine centres in display coordinates, by component name.
     let engine_centre = |position: [f64; 3]| {
         Vec3::new(
@@ -1654,6 +1766,320 @@ fn assembly_bodies(
                         )),
                     },
                     EngineKind::Jet => has_jet = true,
+                }
+            }
+            ComponentParams::Tailplane {
+                span_m,
+                root_chord_m: t_root,
+                tip_chord_m,
+                thickness_ratio,
+                span_stations,
+                chord_points,
+                sweep_deg,
+                dihedral_deg,
+                ..
+            } => {
+                let params = blackbird_cad::WingParams {
+                    span_m: *span_m,
+                    root_chord_m: *t_root,
+                    tip_chord_m: *tip_chord_m,
+                    thickness_ratio: *thickness_ratio,
+                    span_stations: *span_stations,
+                    chord_points: *chord_points,
+                    sweep_deg: *sweep_deg,
+                    dihedral_deg: *dihedral_deg,
+                };
+                match blackbird_cad::build_wing(&params) {
+                    Ok(mesh) => {
+                        let declared = component.params.declared_position();
+                        let (position, placement, placement_note) = match declared {
+                            Some(p) => (p, PlacementSource::Declared, None),
+                            None => (
+                                [-0.55 * fuselage_length, 0.0, 0.08],
+                                PlacementSource::DerivedDefault,
+                                Some(format!(
+                                    "{} is a derived default on the aft fuselage (no declared position)",
+                                    component.name
+                                )),
+                            ),
+                        };
+                        pending.push(PendingBody {
+                            name: component.name.clone(),
+                            kind: component.kind,
+                            material: component.material.clone(),
+                            placement,
+                            placement_note,
+                            mesh: place_aircraft_mesh(
+                                &mesh.vertices_m,
+                                &mesh.triangles,
+                                root_chord_m,
+                                position,
+                                component.params.rotation_euler_deg(),
+                            ),
+                            color: NEUTRAL_BODY_COLOUR,
+                            pbr: BODY_PBR,
+                        });
+                    }
+                    Err(e) => skipped.push(format!("{} skipped ({e})", component.name)),
+                }
+            }
+            ComponentParams::Fin {
+                height_m,
+                root_chord_m: f_root,
+                tip_chord_m,
+                thickness_ratio,
+                span_stations,
+                chord_points,
+                sweep_deg,
+                ..
+            }
+            | ComponentParams::Winglet {
+                height_m,
+                root_chord_m: f_root,
+                tip_chord_m,
+                thickness_ratio,
+                span_stations,
+                chord_points,
+                sweep_deg,
+                ..
+            } => {
+                let params = blackbird_cad::WingParams {
+                    span_m: *height_m,
+                    root_chord_m: *f_root,
+                    tip_chord_m: *tip_chord_m,
+                    thickness_ratio: *thickness_ratio,
+                    span_stations: *span_stations,
+                    chord_points: *chord_points,
+                    sweep_deg: *sweep_deg,
+                    dihedral_deg: 0.0,
+                };
+                match blackbird_cad::build_wing(&params) {
+                    Ok(mesh) => {
+                        // Reorient the span from +Y to +Z so the surface stands up.
+                        let upright: Vec<[f64; 3]> = mesh
+                            .vertices_m
+                            .iter()
+                            .map(|v| [v[0], v[2], v[1]])
+                            .collect();
+                        let declared = component.params.declared_position();
+                        let (position, placement, placement_note) = match declared {
+                            Some(p) => (p, PlacementSource::Declared, None),
+                            None => (
+                                [-0.55 * fuselage_length, 0.0, 0.10],
+                                PlacementSource::DerivedDefault,
+                                Some(format!(
+                                    "{} is a derived default on the aft fuselage (no declared position)",
+                                    component.name
+                                )),
+                            ),
+                        };
+                        pending.push(PendingBody {
+                            name: component.name.clone(),
+                            kind: component.kind,
+                            material: component.material.clone(),
+                            placement,
+                            placement_note,
+                            mesh: place_aircraft_mesh(
+                                &upright,
+                                &mesh.triangles,
+                                root_chord_m,
+                                position,
+                                component.params.rotation_euler_deg(),
+                            ),
+                            color: NEUTRAL_BODY_COLOUR,
+                            pbr: BODY_PBR,
+                        });
+                    }
+                    Err(e) => skipped.push(format!("{} skipped ({e})", component.name)),
+                }
+            }
+            ComponentParams::Canopy {
+                length_m,
+                max_radius_m,
+                axial_stations,
+                radial_points,
+                ..
+            } => {
+                let params = blackbird_cad::FuselageParams {
+                    length_m: *length_m,
+                    max_radius_m: *max_radius_m,
+                    axial_stations: *axial_stations,
+                    radial_points: *radial_points,
+                };
+                match blackbird_cad::build_fuselage(&params) {
+                    Ok(mesh) => {
+                        // Canopy position is the centre: shift local +x range about it.
+                        let centred: Vec<[f64; 3]> = mesh
+                            .vertices_m
+                            .iter()
+                            .map(|v| [v[0] - 0.5 * *length_m, v[1], v[2]])
+                            .collect();
+                        let declared = component.params.declared_position();
+                        let (position, placement, placement_note) = match declared {
+                            Some(p) => (p, PlacementSource::Declared, None),
+                            None => (
+                                [0.15 * fuselage_length, 0.0, *max_radius_m],
+                                PlacementSource::DerivedDefault,
+                                Some(format!(
+                                    "{} is a derived default on the forward fuselage top",
+                                    component.name
+                                )),
+                            ),
+                        };
+                        pending.push(PendingBody {
+                            name: component.name.clone(),
+                            kind: component.kind,
+                            material: component.material.clone(),
+                            placement,
+                            placement_note,
+                            mesh: place_aircraft_mesh(
+                                &centred,
+                                &mesh.triangles,
+                                root_chord_m,
+                                position,
+                                component.params.rotation_euler_deg(),
+                            ),
+                            color: NEUTRAL_BODY_COLOUR,
+                            pbr: BODY_PBR,
+                        });
+                    }
+                    Err(e) => skipped.push(format!("{} skipped ({e})", component.name)),
+                }
+            }
+            ComponentParams::ControlSurface {
+                chord_fraction,
+                span_fraction,
+                deflection_deg,
+                ..
+            } => {
+                let (positions, triangles) =
+                    control_surface_mesh(*chord_fraction, *span_fraction, *deflection_deg);
+                let declared = component.params.declared_position();
+                let (position, placement, placement_note) = match declared {
+                    Some(p) => (p, PlacementSource::Declared, None),
+                    None => (
+                        [-0.05 * fuselage_length, 0.0, 0.0],
+                        PlacementSource::DerivedDefault,
+                        Some(format!(
+                            "{} is a derived default near the aft fuselage (no declared position)",
+                            component.name
+                        )),
+                    ),
+                };
+                pending.push(PendingBody {
+                    name: component.name.clone(),
+                    kind: component.kind,
+                    material: component.material.clone(),
+                    placement,
+                    placement_note,
+                    mesh: place_aircraft_mesh(
+                        &positions,
+                        &triangles,
+                        root_chord_m,
+                        position,
+                        component.params.rotation_euler_deg(),
+                    ),
+                    color: NEUTRAL_BODY_COLOUR,
+                    pbr: BODY_PBR,
+                });
+            }
+            ComponentParams::LandingGear {
+                strut_length_m,
+                wheel_radius_m,
+                wheel_width_m,
+                ..
+            } => {
+                let (positions, triangles) = landing_gear_mesh(
+                    *strut_length_m,
+                    *wheel_radius_m,
+                    *wheel_width_m,
+                );
+                let declared = component.params.declared_position();
+                let (position, placement, placement_note) = match declared {
+                    Some(p) => (p, PlacementSource::Declared, None),
+                    None => (
+                        [-0.05 * fuselage_length, 0.0, -0.4],
+                        PlacementSource::DerivedDefault,
+                        Some(format!(
+                            "{} is a derived default under the fuselage (no declared position)",
+                            component.name
+                        )),
+                    ),
+                };
+                pending.push(PendingBody {
+                    name: component.name.clone(),
+                    kind: component.kind,
+                    material: component.material.clone(),
+                    placement,
+                    placement_note,
+                    mesh: place_aircraft_mesh(
+                        &positions,
+                        &triangles,
+                        root_chord_m,
+                        position,
+                        component.params.rotation_euler_deg(),
+                    ),
+                    color: NEUTRAL_BODY_COLOUR,
+                    pbr: BODY_PBR,
+                });
+            }
+            ComponentParams::Rotor {
+                radius_m,
+                hub_radius_m,
+                num_blades,
+                pitch_deg_at_75pct,
+                chord_m,
+                ..
+            } => {
+                let params = blackbird_cad::vehicles::RotorParams {
+                    radius_m: *radius_m,
+                    blades: *num_blades,
+                    chord_m: *chord_m,
+                    pitch_deg: *pitch_deg_at_75pct,
+                    hub_radius_m: *hub_radius_m,
+                    radial_points: 12,
+                    chord_points: 14,
+                };
+                match blackbird_cad::vehicles::build_rotor_blades(&params) {
+                    Ok(mesh) => {
+                        // Rotor plane is +X span / +Y chord / +Z axis; stand the
+                        // axis along aircraft +X so the disc faces forward.
+                        let upright: Vec<[f64; 3]> = mesh
+                            .vertices_m
+                            .iter()
+                            .map(|v| [v[2], v[0], v[1]])
+                            .collect();
+                        let declared = component.params.declared_position();
+                        let (position, placement, placement_note) = match declared {
+                            Some(p) => (p, PlacementSource::Declared, None),
+                            None => (
+                                [0.5, 0.0, 0.0],
+                                PlacementSource::DerivedDefault,
+                                Some(format!(
+                                    "{} is a derived default at the wing quarter-chord \
+                                     (no declared position)",
+                                    component.name
+                                )),
+                            ),
+                        };
+                        pending.push(PendingBody {
+                            name: component.name.clone(),
+                            kind: component.kind,
+                            material: component.material.clone(),
+                            placement,
+                            placement_note,
+                            mesh: place_aircraft_mesh(
+                                &upright,
+                                &mesh.triangles,
+                                root_chord_m,
+                                position,
+                                component.params.rotation_euler_deg(),
+                            ),
+                            color: DISK_COLOUR,
+                            pbr: BODY_PBR,
+                        });
+                    }
+                    Err(e) => skipped.push(format!("{} skipped ({e})", component.name)),
                 }
             }
         }
