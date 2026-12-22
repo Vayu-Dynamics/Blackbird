@@ -27,6 +27,10 @@ pub struct AircraftComponent {
 }
 
 /// Kind of an aircraft component.
+///
+/// The first four kinds are the original assembly contract. The remaining
+/// kinds are additive (their parameters are optional and omitted from JSON
+/// when unset, so an older scene keeps its canonical hash byte for byte).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ComponentKind {
@@ -38,6 +42,33 @@ pub enum ComponentKind {
     Nacelle,
     /// An engine component.
     Engine,
+    /// A horizontal tailplane (a smaller lifting surface at the aft fuselage).
+    Tailplane,
+    /// A vertical fin (a small vertical lifting surface at the aft fuselage).
+    Fin,
+    /// A winglet at a wing tip.
+    Winglet,
+    /// A transparent canopy over the cockpit.
+    Canopy,
+    /// A hinged control surface (aileron/elevator/rudder) with a deflection angle.
+    ControlSurface,
+    /// A landing-gear leg (strut + wheel).
+    LandingGear,
+    /// A free-standing rotor/propeller disk with blades, separate from an engine.
+    Rotor,
+}
+
+/// Maps an aircraft-frame point into the viewport's display frame.
+///
+/// Aircraft frame: `[x_fwd, y_span, z_up]` in metres, origin at the wing root
+/// quarter-chord on the centreline, `x` forward, `y` along the span, `z` up.
+/// View frame: `(x aft from the root leading edge, y up, z span)`.
+///
+/// Every consumer (viewport, CAD build report, solver station list) maps a
+/// declared position through this one function so the same numbers cannot be
+/// interpreted two ways.
+pub fn aircraft_to_view_point(root_chord_m: f64, p: [f64; 3]) -> [f64; 3] {
+    [0.25 * root_chord_m - p[0], p[2], p[1]]
 }
 
 /// Kind of an engine.
@@ -215,6 +246,210 @@ pub enum ComponentParams {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         jet: Option<JetNumbers>,
     },
+    /// Horizontal tailplane parameters: a smaller lifting surface.
+    Tailplane {
+        /// Tailplane span in metres.
+        span_m: f64,
+        /// Root chord in metres.
+        root_chord_m: f64,
+        /// Tip chord in metres.
+        tip_chord_m: f64,
+        /// Thickness-to-chord ratio.
+        thickness_ratio: f64,
+        /// Number of span stations.
+        span_stations: usize,
+        /// Number of chord points.
+        chord_points: usize,
+        /// Leading-edge sweep, degrees.
+        #[serde(default)]
+        sweep_deg: f64,
+        /// Dihedral, degrees.
+        #[serde(default)]
+        dihedral_deg: f64,
+        /// Aircraft-frame centre/tail-root position, metres.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position: Option<[f64; 3]>,
+        /// Euler rotation (degrees, XYZ) about the declared position.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotation_euler_deg: Option<[f64; 3]>,
+    },
+    /// Vertical fin parameters: a small vertical lifting surface.
+    Fin {
+        /// Fin height from root to tip in metres.
+        height_m: f64,
+        /// Root chord in metres.
+        root_chord_m: f64,
+        /// Tip chord in metres.
+        tip_chord_m: f64,
+        /// Thickness-to-chord ratio.
+        thickness_ratio: f64,
+        /// Number of span (height) stations.
+        span_stations: usize,
+        /// Number of chord points.
+        chord_points: usize,
+        /// Leading-edge sweep, degrees.
+        #[serde(default)]
+        sweep_deg: f64,
+        /// Aircraft-frame root position, metres.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position: Option<[f64; 3]>,
+        /// Euler rotation (degrees, XYZ) about the declared position.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotation_euler_deg: Option<[f64; 3]>,
+    },
+    /// Winglet parameters: a small near-vertical wing-tip surface.
+    Winglet {
+        /// Winglet height in metres.
+        height_m: f64,
+        /// Root chord in metres.
+        root_chord_m: f64,
+        /// Tip chord in metres.
+        tip_chord_m: f64,
+        /// Thickness-to-chord ratio.
+        thickness_ratio: f64,
+        /// Number of span (height) stations.
+        span_stations: usize,
+        /// Number of chord points.
+        chord_points: usize,
+        /// Leading-edge sweep, degrees.
+        #[serde(default)]
+        sweep_deg: f64,
+        /// Aircraft-frame root position, metres.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position: Option<[f64; 3]>,
+        /// Euler rotation (degrees, XYZ) about the declared position.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotation_euler_deg: Option<[f64; 3]>,
+    },
+    /// Canopy parameters: an elongated glazed bubble over the cockpit.
+    Canopy {
+        /// Canopy length in metres.
+        length_m: f64,
+        /// Maximum canopy radius in metres.
+        max_radius_m: f64,
+        /// Number of axial stations.
+        axial_stations: usize,
+        /// Number of radial points.
+        radial_points: usize,
+        /// Aircraft-frame centre position, metres.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position: Option<[f64; 3]>,
+        /// Euler rotation (degrees, XYZ) about the declared position.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotation_euler_deg: Option<[f64; 3]>,
+    },
+    /// A hinged control surface with a deflection angle.
+    ControlSurface {
+        /// Chordwise fraction of the parent surface consumed by the control
+        /// surface, in `(0, 1)`.
+        chord_fraction: f64,
+        /// Spanwise fraction of the parent surface, in `(0, 1]`; default 1.0.
+        #[serde(default = "default_span_fraction")]
+        span_fraction: f64,
+        /// Deflection angle in degrees, in `[-90, 90]`; default 0.
+        #[serde(default)]
+        deflection_deg: f64,
+        /// Aircraft-frame hinge-line root position, metres.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position: Option<[f64; 3]>,
+        /// Euler rotation (degrees, XYZ) about the declared position.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotation_euler_deg: Option<[f64; 3]>,
+    },
+    /// Landing-gear leg: a strut and a wheel.
+    LandingGear {
+        /// Strut length in metres.
+        strut_length_m: f64,
+        /// Wheel radius in metres.
+        wheel_radius_m: f64,
+        /// Wheel width in metres.
+        wheel_width_m: f64,
+        /// Aircraft-frame top-of-strut position, metres.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position: Option<[f64; 3]>,
+        /// Euler rotation (degrees, XYZ) about the declared position.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotation_euler_deg: Option<[f64; 3]>,
+    },
+    /// A free-standing rotor (blades + hub), separate from an engine.
+    Rotor {
+        /// Rotor radius in metres.
+        radius_m: f64,
+        /// Hub radius in metres.
+        #[serde(default = "default_hub_radius_m")]
+        hub_radius_m: f64,
+        /// Number of blades.
+        num_blades: usize,
+        /// Rotational speed in rpm.
+        rpm: f64,
+        /// Blade pitch at 75% radius, degrees.
+        #[serde(default = "default_pitch_deg_at_75pct")]
+        pitch_deg_at_75pct: f64,
+        /// Blade chord in metres.
+        #[serde(default = "default_prop_chord_m")]
+        chord_m: f64,
+        /// Aircraft-frame hub centre position, metres.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position: Option<[f64; 3]>,
+        /// Euler rotation (degrees, XYZ) about the declared position.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotation_euler_deg: Option<[f64; 3]>,
+    },
+}
+
+fn default_span_fraction() -> f64 {
+    1.0
+}
+
+impl ComponentParams {
+    /// The aircraft-frame position this component declares, if any.
+    ///
+    /// Engine and nacelle carry their position as a field; the additive
+    /// component kinds carry an optional one. A component with no declared
+    /// position returns `None` — the caller derives and labels a default, never
+    /// guesses silently.
+    pub fn declared_position(&self) -> Option<[f64; 3]> {
+        match self {
+            ComponentParams::Engine { position, .. } => Some(*position),
+            ComponentParams::Nacelle { position, .. } => *position,
+            ComponentParams::Tailplane { position, .. }
+            | ComponentParams::Fin { position, .. }
+            | ComponentParams::Winglet { position, .. }
+            | ComponentParams::Canopy { position, .. }
+            | ComponentParams::ControlSurface { position, .. }
+            | ComponentParams::LandingGear { position, .. }
+            | ComponentParams::Rotor { position, .. } => *position,
+            ComponentParams::Wing { .. } | ComponentParams::Fuselage { .. } => None,
+        }
+    }
+
+    /// The optional Euler rotation (degrees, XYZ) this component declares.
+    pub fn rotation_euler_deg(&self) -> Option<[f64; 3]> {
+        match self {
+            ComponentParams::Tailplane {
+                rotation_euler_deg, ..
+            }
+            | ComponentParams::Fin {
+                rotation_euler_deg, ..
+            }
+            | ComponentParams::Winglet {
+                rotation_euler_deg, ..
+            }
+            | ComponentParams::Canopy {
+                rotation_euler_deg, ..
+            }
+            | ComponentParams::ControlSurface {
+                rotation_euler_deg, ..
+            }
+            | ComponentParams::LandingGear {
+                rotation_euler_deg, ..
+            }
+            | ComponentParams::Rotor {
+                rotation_euler_deg, ..
+            } => *rotation_euler_deg,
+            _ => None,
+        }
+    }
 }
 
 /// Structural validation errors for an aircraft assembly.
@@ -251,6 +486,17 @@ pub enum AircraftError {
     /// was placed. Refused by name, never floored to the datum.
     #[error("component '{0}' states a placement that is not a finite point: {1:?}")]
     BadPlacement(String, [f64; 3]),
+    /// A component states an Euler rotation that is not a finite triple.
+    #[error("component '{0}' states a rotation that is not a finite Euler triple: {1:?}")]
+    BadRotation(String, [f64; 3]),
+    /// A component's numeric parameter is out of its physical domain.
+    #[error("component '{component}' field '{field}' has invalid value {value}: {reason}")]
+    BadComponentNumber {
+        component: String,
+        field: &'static str,
+        value: f64,
+        reason: &'static str,
+    },
 }
 
 fn params_variant_name(params: &ComponentParams) -> &'static str {
@@ -259,6 +505,13 @@ fn params_variant_name(params: &ComponentParams) -> &'static str {
         ComponentParams::Fuselage { .. } => "fuselage",
         ComponentParams::Nacelle { .. } => "nacelle",
         ComponentParams::Engine { .. } => "engine",
+        ComponentParams::Tailplane { .. } => "tailplane",
+        ComponentParams::Fin { .. } => "fin",
+        ComponentParams::Winglet { .. } => "winglet",
+        ComponentParams::Canopy { .. } => "canopy",
+        ComponentParams::ControlSurface { .. } => "control_surface",
+        ComponentParams::LandingGear { .. } => "landing_gear",
+        ComponentParams::Rotor { .. } => "rotor",
     }
 }
 
@@ -296,6 +549,13 @@ impl AircraftAssembly {
                     | (ComponentParams::Fuselage { .. }, ComponentKind::Fuselage)
                     | (ComponentParams::Nacelle { .. }, ComponentKind::Nacelle)
                     | (ComponentParams::Engine { .. }, ComponentKind::Engine)
+                    | (ComponentParams::Tailplane { .. }, ComponentKind::Tailplane)
+                    | (ComponentParams::Fin { .. }, ComponentKind::Fin)
+                    | (ComponentParams::Winglet { .. }, ComponentKind::Winglet)
+                    | (ComponentParams::Canopy { .. }, ComponentKind::Canopy)
+                    | (ComponentParams::ControlSurface { .. }, ComponentKind::ControlSurface)
+                    | (ComponentParams::LandingGear { .. }, ComponentKind::LandingGear)
+                    | (ComponentParams::Rotor { .. }, ComponentKind::Rotor)
             );
             if !kind_matches {
                 return Err(AircraftError::KindParamsMismatch(
@@ -307,15 +567,229 @@ impl AircraftAssembly {
         }
         // A stated placement is a point in metres, and a non-finite one is not.
         for component in &self.components {
-            let placement = match &component.params {
-                ComponentParams::Engine { position, .. } => Some(*position),
-                ComponentParams::Nacelle { position, .. } => *position,
-                _ => None,
-            };
-            if let Some(at) = placement {
+            if let Some(at) = component.params.declared_position() {
                 if !at.iter().all(|c| c.is_finite()) {
                     return Err(AircraftError::BadPlacement(component.name.clone(), at));
                 }
+            }
+            if let Some(rot) = component.params.rotation_euler_deg() {
+                if !rot.iter().all(|c| c.is_finite()) {
+                    return Err(AircraftError::BadRotation(component.name.clone(), rot));
+                }
+            }
+        }
+        // Additive kinds carry their own physical domains; refuse an impossible
+        // value by name rather than letting the CAD builder clamp or fail later.
+        let bad = |name: &str, field: &'static str, value: f64, reason: &'static str| {
+            AircraftError::BadComponentNumber {
+                component: name.to_string(),
+                field,
+                value,
+                reason,
+            }
+        };
+        let positive = |name: &str, field: &'static str, value: f64| -> Result<(), AircraftError> {
+            if !(value.is_finite() && value > 0.0) {
+                return Err(bad(name, field, value, "must be finite and positive"));
+            }
+            Ok(())
+        };
+        let non_negative = |name: &str, field: &'static str, value: f64| -> Result<(), AircraftError> {
+            if !(value.is_finite() && value >= 0.0) {
+                return Err(bad(name, field, value, "must be finite and non-negative"));
+            }
+            Ok(())
+        };
+        for component in &self.components {
+            let name = component.name.as_str();
+            match &component.params {
+                ComponentParams::Tailplane {
+                    span_m,
+                    root_chord_m,
+                    tip_chord_m,
+                    thickness_ratio,
+                    span_stations,
+                    chord_points,
+                    sweep_deg,
+                    dihedral_deg,
+                    ..
+                } => {
+                    positive(name, "span_m", *span_m)?;
+                    positive(name, "root_chord_m", *root_chord_m)?;
+                    non_negative(name, "tip_chord_m", *tip_chord_m)?;
+                    positive(name, "thickness_ratio", *thickness_ratio)?;
+                    if *span_stations < 2 {
+                        return Err(bad(
+                            name,
+                            "span_stations",
+                            *span_stations as f64,
+                            "needs at least 2 stations",
+                        ));
+                    }
+                    if *chord_points < 4 {
+                        return Err(bad(
+                            name,
+                            "chord_points",
+                            *chord_points as f64,
+                            "needs at least 4 chord points",
+                        ));
+                    }
+                    if !(sweep_deg.is_finite() && dihedral_deg.is_finite()) {
+                        return Err(bad(name, "sweep_deg", *sweep_deg, "must be finite"));
+                    }
+                }
+                ComponentParams::Fin {
+                    height_m,
+                    root_chord_m,
+                    tip_chord_m,
+                    thickness_ratio,
+                    span_stations,
+                    chord_points,
+                    ..
+                }
+                | ComponentParams::Winglet {
+                    height_m,
+                    root_chord_m,
+                    tip_chord_m,
+                    thickness_ratio,
+                    span_stations,
+                    chord_points,
+                    ..
+                } => {
+                    positive(name, "height_m", *height_m)?;
+                    positive(name, "root_chord_m", *root_chord_m)?;
+                    non_negative(name, "tip_chord_m", *tip_chord_m)?;
+                    positive(name, "thickness_ratio", *thickness_ratio)?;
+                    if *span_stations < 2 {
+                        return Err(bad(
+                            name,
+                            "span_stations",
+                            *span_stations as f64,
+                            "needs at least 2 stations",
+                        ));
+                    }
+                    if *chord_points < 4 {
+                        return Err(bad(
+                            name,
+                            "chord_points",
+                            *chord_points as f64,
+                            "needs at least 4 chord points",
+                        ));
+                    }
+                }
+                ComponentParams::Canopy {
+                    length_m,
+                    max_radius_m,
+                    axial_stations,
+                    radial_points,
+                    ..
+                } => {
+                    positive(name, "length_m", *length_m)?;
+                    positive(name, "max_radius_m", *max_radius_m)?;
+                    if *axial_stations < 2 {
+                        return Err(bad(
+                            name,
+                            "axial_stations",
+                            *axial_stations as f64,
+                            "needs at least 2 stations",
+                        ));
+                    }
+                    if *radial_points < 6 {
+                        return Err(bad(
+                            name,
+                            "radial_points",
+                            *radial_points as f64,
+                            "needs at least 6 radial points",
+                        ));
+                    }
+                }
+                ComponentParams::ControlSurface {
+                    chord_fraction,
+                    span_fraction,
+                    deflection_deg,
+                    ..
+                } => {
+                    if !(chord_fraction.is_finite() && *chord_fraction > 0.0 && *chord_fraction < 1.0)
+                    {
+                        return Err(bad(
+                            name,
+                            "chord_fraction",
+                            *chord_fraction,
+                            "must be in (0, 1)",
+                        ));
+                    }
+                    if !(span_fraction.is_finite()
+                        && *span_fraction > 0.0
+                        && *span_fraction <= 1.0)
+                    {
+                        return Err(bad(
+                            name,
+                            "span_fraction",
+                            *span_fraction,
+                            "must be in (0, 1]",
+                        ));
+                    }
+                    if !(deflection_deg.is_finite() && (-90.0..=90.0).contains(deflection_deg)) {
+                        return Err(bad(
+                            name,
+                            "deflection_deg",
+                            *deflection_deg,
+                            "must be finite and in [-90, 90] deg",
+                        ));
+                    }
+                }
+                ComponentParams::LandingGear {
+                    strut_length_m,
+                    wheel_radius_m,
+                    wheel_width_m,
+                    ..
+                } => {
+                    positive(name, "strut_length_m", *strut_length_m)?;
+                    positive(name, "wheel_radius_m", *wheel_radius_m)?;
+                    positive(name, "wheel_width_m", *wheel_width_m)?;
+                }
+                ComponentParams::Rotor {
+                    radius_m,
+                    hub_radius_m,
+                    num_blades,
+                    rpm,
+                    pitch_deg_at_75pct,
+                    chord_m,
+                    ..
+                } => {
+                    positive(name, "radius_m", *radius_m)?;
+                    non_negative(name, "hub_radius_m", *hub_radius_m)?;
+                    if !(*hub_radius_m < *radius_m) {
+                        return Err(bad(
+                            name,
+                            "hub_radius_m",
+                            *hub_radius_m,
+                            "must be smaller than radius_m",
+                        ));
+                    }
+                    if *num_blades == 0 {
+                        return Err(bad(
+                            name,
+                            "num_blades",
+                            *num_blades as f64,
+                            "needs at least 1 blade",
+                        ));
+                    }
+                    positive(name, "rpm", *rpm)?;
+                    if !(pitch_deg_at_75pct.is_finite()
+                        && *pitch_deg_at_75pct > 0.0
+                        && *pitch_deg_at_75pct < 90.0)
+                    {
+                        return Err(bad(
+                            name,
+                            "pitch_deg_at_75pct",
+                            *pitch_deg_at_75pct,
+                            "must be in (0, 90) deg",
+                        ));
+                    }
+                    positive(name, "chord_m", *chord_m)?;
+                }
+                _ => {}
             }
         }
         for component in &self.components {
@@ -799,6 +1273,166 @@ mod tests {
             components: vec![bare],
         };
         assert!(assembly.validate().is_ok());
+    }
+
+    #[test]
+    fn aircraft_to_view_point_is_the_one_frame_mapping() {
+        // Aircraft frame: x forward, y span, z up; origin at the wing root
+        // quarter-chord. View frame: x aft from the leading edge, y up, z span.
+        let mapped = aircraft_to_view_point(1.6, [0.5, 2.5, -0.25]);
+        assert_eq!(mapped, [0.4 - 0.5, -0.25, 2.5]);
+        // A point at the aircraft origin lands at the quarter-chord, on the
+        // wing plane and centreline.
+        assert_eq!(aircraft_to_view_point(1.6, [0.0, 0.0, 0.0]), [0.4, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn new_component_kinds_validate_and_round_trip() {
+        let assembly = AircraftAssembly {
+            name: "expanded".to_string(),
+            components: vec![
+                AircraftComponent {
+                    name: "tail".to_string(),
+                    kind: ComponentKind::Tailplane,
+                    material: None,
+                    params: ComponentParams::Tailplane {
+                        span_m: 3.0,
+                        root_chord_m: 0.8,
+                        tip_chord_m: 0.5,
+                        thickness_ratio: 0.1,
+                        span_stations: 7,
+                        chord_points: 16,
+                        sweep_deg: 5.0,
+                        dihedral_deg: 0.0,
+                        position: Some([-2.5, 0.0, 0.1]),
+                        rotation_euler_deg: Some([0.0, 0.0, 0.0]),
+                    },
+                },
+                AircraftComponent {
+                    name: "aileron_right".to_string(),
+                    kind: ComponentKind::ControlSurface,
+                    material: None,
+                    params: ComponentParams::ControlSurface {
+                        chord_fraction: 0.25,
+                        span_fraction: 0.5,
+                        deflection_deg: -15.0,
+                        position: None,
+                        rotation_euler_deg: None,
+                    },
+                },
+                AircraftComponent {
+                    name: "gear_nose".to_string(),
+                    kind: ComponentKind::LandingGear,
+                    material: None,
+                    params: ComponentParams::LandingGear {
+                        strut_length_m: 0.6,
+                        wheel_radius_m: 0.18,
+                        wheel_width_m: 0.1,
+                        position: Some([0.8, 0.0, -0.6]),
+                        rotation_euler_deg: None,
+                    },
+                },
+                AircraftComponent {
+                    name: "rotor".to_string(),
+                    kind: ComponentKind::Rotor,
+                    material: None,
+                    params: ComponentParams::Rotor {
+                        radius_m: 1.2,
+                        hub_radius_m: 0.1,
+                        num_blades: 3,
+                        rpm: 2000.0,
+                        pitch_deg_at_75pct: 18.0,
+                        chord_m: 0.08,
+                        position: Some([0.0, 0.0, 2.0]),
+                        rotation_euler_deg: None,
+                    },
+                },
+                AircraftComponent {
+                    name: "canopy".to_string(),
+                    kind: ComponentKind::Canopy,
+                    material: None,
+                    params: ComponentParams::Canopy {
+                        length_m: 1.2,
+                        max_radius_m: 0.3,
+                        axial_stations: 8,
+                        radial_points: 12,
+                        position: Some([0.5, 0.0, 0.5]),
+                        rotation_euler_deg: None,
+                    },
+                },
+                AircraftComponent {
+                    name: "fin".to_string(),
+                    kind: ComponentKind::Fin,
+                    material: None,
+                    params: ComponentParams::Fin {
+                        height_m: 1.0,
+                        root_chord_m: 0.7,
+                        tip_chord_m: 0.4,
+                        thickness_ratio: 0.1,
+                        span_stations: 6,
+                        chord_points: 14,
+                        sweep_deg: 20.0,
+                        position: Some([-2.4, 0.0, 0.1]),
+                        rotation_euler_deg: None,
+                    },
+                },
+                AircraftComponent {
+                    name: "winglet_right".to_string(),
+                    kind: ComponentKind::Winglet,
+                    material: None,
+                    params: ComponentParams::Winglet {
+                        height_m: 0.6,
+                        root_chord_m: 0.4,
+                        tip_chord_m: 0.2,
+                        thickness_ratio: 0.1,
+                        span_stations: 5,
+                        chord_points: 12,
+                        sweep_deg: 15.0,
+                        position: Some([0.0, 5.0, 0.0]),
+                        rotation_euler_deg: None,
+                    },
+                },
+            ],
+        };
+        assembly.validate().expect("expanded assembly validates");
+        let json = serde_json::to_string(&assembly).unwrap();
+        let parsed: AircraftAssembly = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, assembly);
+    }
+
+    #[test]
+    fn new_kind_bad_numbers_are_refused_by_name() {
+        // Out-of-range deflection.
+        let mut component = AircraftComponent {
+            name: "elevator".to_string(),
+            kind: ComponentKind::ControlSurface,
+            material: None,
+            params: ComponentParams::ControlSurface {
+                chord_fraction: 0.3,
+                span_fraction: 1.0,
+                deflection_deg: 120.0,
+                position: None,
+                rotation_euler_deg: None,
+            },
+        };
+        let assembly = AircraftAssembly {
+            name: "bad".to_string(),
+            components: vec![component.clone()],
+        };
+        assert!(matches!(
+            assembly.validate(),
+            Err(AircraftError::BadComponentNumber { field: "deflection_deg", .. })
+        ));
+        // Kind/params mismatch.
+        component.kind = ComponentKind::Tailplane;
+        let assembly = AircraftAssembly {
+            name: "bad".to_string(),
+            components: vec![component],
+        };
+        assert!(matches!(
+            assembly.validate(),
+            Err(AircraftError::KindParamsMismatch(_, ComponentKind::Tailplane, "control_surface"))
+        ));
     }
 
     #[test]
