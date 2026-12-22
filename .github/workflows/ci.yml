@@ -5,23 +5,146 @@ on:
     branches: [main, linux-ui, rune-scripting]
   pull_request:
     branches: [main, linux-ui, rune-scripting]
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * 1"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Tests never read debug info; dropping it cuts compile/link time and
+  # target size on the runners without changing assertions.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
-  test-and-verify:
+  tests:
+    name: tests (${{ matrix.os }}, ${{ matrix.group }})
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        group: [core, solvers, runtime, extensions, cli, ui]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: tests-${{ matrix.group }}
+          cache-targets: false
+      - name: Test ${{ matrix.group }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.group }}" in
+            core) pkgs="-p blackbird-core -p blackbird-cad -p blackbird-structures -p blackbird-rigid -p blackbird-circuit -p blackbird-emag -p blackbird-opt" ;;
+            solvers) pkgs="-p blackbird-solvers -p blackbird-gpu -p blackbird-live -p blackbird-cluster -p blackbird-data" ;;
+            runtime) pkgs="-p blackbird-daemon -p blackbird-mcp -p blackbird-script -p blackbird-vcs -p blackbird-remote" ;;
+            extensions) pkgs="-p blackbird-ext-abi -p blackbird-ext-host" ;;
+            cli) pkgs="-p blackbird-cli" ;;
+            ui) pkgs="-p blackbird-ui" ;;
+          esac
+          set +e
+          cargo test --locked --no-fail-fast $pkgs > test.log 2>&1
+          code=$?
+          set -e
+          grep -E "^(test result:|error(\[|:)|failures:|---- )| FAILED$|panicked at" test.log | tail -n 120 || true
+          if [ "$code" -ne 0 ]; then
+            while IFS= read -r line; do
+              echo "::error title=test failure (${{ matrix.os }} ${{ matrix.group }})::${line}"
+            done < <(grep -E "^test .* FAILED$|^---- .* stdout ----|^error(\[|:)|panicked at" test.log | head -n 40 || true)
+            echo "----- last 120 lines of test.log -----"
+            tail -n 120 test.log
+          fi
+          exit $code
+      - name: Upload test log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-log-${{ matrix.os }}-${{ matrix.group }}
+          path: test.log
+          if-no-files-found: ignore
+
+  clippy:
+    name: clippy (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
         with:
           components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: clippy
+          cache-targets: false
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  verify:
+    name: verify (${{ matrix.os }}, ${{ matrix.group }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        group: [gates, systems]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: verify-${{ matrix.group }}
+          cache-targets: true
+      - name: Run verification gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.group }}" = "gates" ]; then
+            cargo run --release --locked --bin blackbird -- verify --group canonical,airfoil,scene,tier,gpu_lbm_bench
+            cargo run --release --locked --bin blackbird -- script check scripts/examples/polar_sweep.rn
+            cargo run --release --locked --bin blackbird -- run scripts/examples/polar_sweep.rn
+          else
+            cargo run --release --locked --bin blackbird -- verify --group structures,live,demo,reference_library,rigid
+          fi
+
+  mod-lifecycle:
+    # The archived Windows DLL fixture and the user-built native/wasm
+    # round-trips need cargo and the wasm32-wasip1 target and are the
+    # expensive legs (~10+ min each). They run on schedule, on manual
+    # dispatch, on a PR labelled `mods`, or on a push whose commit message
+    # carries `[mods]` -- not on every default push/PR leg.
+    name: mod lifecycle + wasmtime (${{ matrix.os }})
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'schedule' ||
+      contains(github.event.pull_request.labels.*.name, 'mods') ||
+      contains(github.event.head_commit.message, '[mods]')
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+        with:
           targets: wasm32-wasip1
-      - name: Build headless workspace (no UI/display deps)
-        run: cargo build --workspace --exclude blackbird-ui
-      - name: Run workspace tests
-        run: cargo test --workspace --locked
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mods
+          cache-targets: false
       - name: Run cargo-backed mod lifecycle gates (user-built .dll and .wasm)
         env:
           BLACKBIRD_RUN_CARGO_MOD_GATES: "1"
@@ -30,11 +153,3 @@ jobs:
           cargo test -p blackbird-ext-host --test mods_gates --locked a_user_built_wasm_mod_loads_answers_reloads_and_unloads
       - name: Run extension-host tests with the wasmtime JIT feature
         run: cargo test -p blackbird-ext-host --lib --features wasmtime-jit --locked
-      - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run Phase 0 verification gates
-        run: cargo run --release --bin blackbird -- verify
-      - name: Check and run Rune polar sweep example
-        run: |
-          cargo run --release --bin blackbird -- script check scripts/examples/polar_sweep.rn
-          cargo run --release --bin blackbird -- run scripts/examples/polar_sweep.rn

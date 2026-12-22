@@ -78,11 +78,23 @@ the MSVC environment and clears `CC`, `CXX`,
 ### CI
 
 `.github/workflows/ci.yml` runs on Ubuntu and Windows for branches
-`main`, `linux-ui`, `rune-scripting` only (note: not `phase1-realism`):
-build without UI → `cargo test --workspace --locked` →
-clippy with `-D warnings` → `blackbird verify` →
-`script check` + `run` on `scripts/examples/polar_sweep.rn`.
-Keep the workspace clippy-clean; warnings are errors in CI.
+`main`, `linux-ui`, `rune-scripting` only (note: not `phase1-realism`),
+plus `workflow_dispatch` and a weekly schedule. Jobs run in parallel so
+each default leg stays short: `tests` is a per-OS × crate-group matrix
+(`core`, `solvers`, `runtime`, `extensions`, `cli`, `ui`, covering the
+whole workspace including UI; failed tests are surfaced as check-run
+annotations and a `test-log-*` artifact), `clippy` runs
+`cargo clippy --workspace --all-targets --locked -- -D warnings` per OS,
+and `verify` splits `blackbird verify` into two group halves per OS
+(`canonical,airfoil,scene,tier,gpu_lbm_bench` + the Rune polar-sweep
+`script check`/`run` example, and
+`structures,live,demo,reference_library,rigid`). Cargo registry caches (and, for the verify jobs, target caches) use
+`Swatinem/rust-cache@v2`. The
+expensive cargo-backed mod-lifecycle gates (user-built native `.dll` and
+`.wasm`) and the `wasmtime-jit` ext-host leg live in the gated
+`mod-lifecycle` job, which only runs on schedule, manual dispatch, a PR
+labelled `mods`, or a push whose message contains `[mods]`. Keep the
+workspace clippy-clean; warnings are errors in CI.
 
 ### Smallest useful checks
 

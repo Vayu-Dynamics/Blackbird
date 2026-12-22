@@ -4,3 +4,8 @@
 .DS_Store
 Thumbs.db
 *.bundle
+# Runtime output directories (job queues, script tasks, caches, packaging).
+/jobs/
+/.blackbird/
+/dist/
+/artifacts/
