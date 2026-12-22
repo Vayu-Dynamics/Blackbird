@@ -2285,6 +2285,203 @@ fn check_aircraft_component_numbers(
                     }
                 }
             }
+            ComponentParams::Tailplane {
+                span_m,
+                root_chord_m,
+                tip_chord_m,
+                thickness_ratio,
+                span_stations,
+                chord_points,
+                sweep_deg,
+                dihedral_deg,
+                ..
+            } => {
+                positive(blockers, &component.name, "span_m", *span_m);
+                positive(blockers, &component.name, "root_chord_m", *root_chord_m);
+                if *tip_chord_m < 0.0 {
+                    bad(
+                        blockers,
+                        &component.name,
+                        format!("tip_chord_m {tip_chord_m} must be non-negative"),
+                    );
+                }
+                positive(blockers, &component.name, "thickness_ratio", *thickness_ratio);
+                if *span_stations < 2 {
+                    bad(
+                        blockers,
+                        &component.name,
+                        format!("span_stations is {span_stations}, needs at least 2"),
+                    );
+                }
+                if *chord_points < 4 {
+                    bad(
+                        blockers,
+                        &component.name,
+                        format!("chord_points is {chord_points}, needs at least 4"),
+                    );
+                }
+                if !sweep_deg.is_finite() || !dihedral_deg.is_finite() {
+                    bad(
+                        blockers,
+                        &component.name,
+                        "sweep_deg/dihedral_deg must be finite".to_string(),
+                    );
+                }
+                bounded(blockers, &component.name, "span_stations", *span_stations);
+                bounded(blockers, &component.name, "chord_points", *chord_points);
+            }
+            ComponentParams::Fin {
+                height_m,
+                root_chord_m,
+                tip_chord_m,
+                thickness_ratio,
+                span_stations,
+                chord_points,
+                ..
+            }
+            | ComponentParams::Winglet {
+                height_m,
+                root_chord_m,
+                tip_chord_m,
+                thickness_ratio,
+                span_stations,
+                chord_points,
+                ..
+            } => {
+                positive(blockers, &component.name, "height_m", *height_m);
+                positive(blockers, &component.name, "root_chord_m", *root_chord_m);
+                if *tip_chord_m < 0.0 {
+                    bad(
+                        blockers,
+                        &component.name,
+                        format!("tip_chord_m {tip_chord_m} must be non-negative"),
+                    );
+                }
+                positive(blockers, &component.name, "thickness_ratio", *thickness_ratio);
+                if *span_stations < 2 {
+                    bad(
+                        blockers,
+                        &component.name,
+                        format!("span_stations is {span_stations}, needs at least 2"),
+                    );
+                }
+                if *chord_points < 4 {
+                    bad(
+                        blockers,
+                        &component.name,
+                        format!("chord_points is {chord_points}, needs at least 4"),
+                    );
+                }
+                bounded(blockers, &component.name, "span_stations", *span_stations);
+                bounded(blockers, &component.name, "chord_points", *chord_points);
+            }
+            ComponentParams::Canopy {
+                length_m,
+                max_radius_m,
+                axial_stations,
+                radial_points,
+                ..
+            } => {
+                positive(blockers, &component.name, "length_m", *length_m);
+                positive(blockers, &component.name, "max_radius_m", *max_radius_m);
+                if *axial_stations < 2 {
+                    bad(
+                        blockers,
+                        &component.name,
+                        format!("axial_stations is {axial_stations}, needs at least 2"),
+                    );
+                }
+                if *radial_points < 6 {
+                    bad(
+                        blockers,
+                        &component.name,
+                        format!("radial_points is {radial_points}, needs at least 6"),
+                    );
+                }
+                bounded(blockers, &component.name, "axial_stations", *axial_stations);
+                bounded(blockers, &component.name, "radial_points", *radial_points);
+            }
+            ComponentParams::ControlSurface {
+                chord_fraction,
+                span_fraction,
+                deflection_deg,
+                ..
+            } => {
+                if !(chord_fraction.is_finite() && *chord_fraction > 0.0 && *chord_fraction < 1.0) {
+                    bad(
+                        blockers,
+                        &component.name,
+                        format!("chord_fraction {chord_fraction} must be in (0, 1)"),
+                    );
+                }
+                if !(span_fraction.is_finite() && *span_fraction > 0.0 && *span_fraction <= 1.0) {
+                    bad(
+                        blockers,
+                        &component.name,
+                        format!("span_fraction {span_fraction} must be in (0, 1]"),
+                    );
+                }
+                if !(deflection_deg.is_finite() && (-90.0..=90.0).contains(deflection_deg)) {
+                    bad(
+                        blockers,
+                        &component.name,
+                        format!("deflection_deg {deflection_deg} must be in [-90, 90]"),
+                    );
+                }
+            }
+            ComponentParams::LandingGear {
+                strut_length_m,
+                wheel_radius_m,
+                wheel_width_m,
+                ..
+            } => {
+                positive(blockers, &component.name, "strut_length_m", *strut_length_m);
+                positive(blockers, &component.name, "wheel_radius_m", *wheel_radius_m);
+                positive(blockers, &component.name, "wheel_width_m", *wheel_width_m);
+            }
+            ComponentParams::Rotor {
+                radius_m,
+                hub_radius_m,
+                num_blades,
+                rpm,
+                pitch_deg_at_75pct,
+                chord_m,
+                ..
+            } => {
+                positive(blockers, &component.name, "radius_m", *radius_m);
+                if !hub_radius_m.is_finite()
+                    || *hub_radius_m < 0.0
+                    || *hub_radius_m >= *radius_m
+                {
+                    bad(
+                        blockers,
+                        &component.name,
+                        format!(
+                            "hub_radius_m {hub_radius_m} must be finite, >= 0 and smaller than \
+                             radius_m {radius_m}"
+                        ),
+                    );
+                }
+                if *num_blades == 0 {
+                    bad(
+                        blockers,
+                        &component.name,
+                        "num_blades is 0".to_string(),
+                    );
+                }
+                bounded(blockers, &component.name, "num_blades", *num_blades);
+                positive(blockers, &component.name, "rpm", *rpm);
+                if !pitch_deg_at_75pct.is_finite()
+                    || !(0.0..90.0).contains(pitch_deg_at_75pct)
+                {
+                    bad(
+                        blockers,
+                        &component.name,
+                        format!("pitch_deg_at_75pct {pitch_deg_at_75pct} must be in (0, 90)"),
+                    );
+                }
+                positive(blockers, &component.name, "chord_m", *chord_m);
+            }
         }
     }
     // Only the first wing is solved; extra wings were silently dropped.
@@ -2727,6 +2924,13 @@ fn preflight_core(scene: &CaseScene) -> PreflightReport {
             ComponentKind::Fuselage => "fuselage",
             ComponentKind::Nacelle => "nacelle",
             ComponentKind::Engine => "engine",
+            ComponentKind::Tailplane => "tailplane",
+            ComponentKind::Fin => "fin",
+            ComponentKind::Winglet => "winglet",
+            ComponentKind::Canopy => "canopy",
+            ComponentKind::ControlSurface => "control_surface",
+            ComponentKind::LandingGear => "landing_gear",
+            ComponentKind::Rotor => "rotor",
         };
         match &scene.solver {
             SolverChoice::Vlm { .. } | SolverChoice::Propwash { .. } => {
