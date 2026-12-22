@@ -1216,6 +1216,11 @@ pub struct ControlRange {
     pub start_fraction: f64,
     pub end_fraction: f64,
     pub chord_fraction: f64,
+    /// Trailing-edge deflection in degrees about the 3D hinge line
+    /// (validated to -90..=90; 0 is neutral). Deflection rotation is not
+    /// yet applied by the loft builder (draft); the field is validated.
+    #[serde(default)]
+    pub deflection_deg: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3573,9 +3578,9 @@ mod tests {
             incidence_deg: 2.0,
             hinge_gap_m: 0.01,
             control_airfoil: "2412".into(),
-            aileron: Some(ControlRange{start_fraction:0.55, end_fraction:1.0, chord_fraction:0.28}),
-            elevator: Some(ControlRange{start_fraction:0.0, end_fraction:1.0, chord_fraction:0.28}),
-            rudder: Some(ControlRange{start_fraction:0.0, end_fraction:1.0, chord_fraction:0.28}),
+            aileron: Some(ControlRange{start_fraction:0.55, end_fraction:1.0, chord_fraction:0.28, deflection_deg:0.0}),
+            elevator: Some(ControlRange{start_fraction:0.0, end_fraction:1.0, chord_fraction:0.28, deflection_deg:0.0}),
+            rudder: Some(ControlRange{start_fraction:0.0, end_fraction:1.0, chord_fraction:0.28, deflection_deg:0.0}),
             canopy: Some(BlueprintCanopy{x_m:1.3, length_m:1.6, width_m:0.75, height_m:0.35}),
             engine: Some(EngineParams{propeller_radius_m:0.95, blades:2, pitch_deg:14.0, chord_m:0.12, spinner_radius_m:0.15, standoff_m:0.08}),
         }

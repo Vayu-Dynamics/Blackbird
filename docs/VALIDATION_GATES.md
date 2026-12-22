@@ -4569,3 +4569,11 @@ receipts, and the one-scene-one-run contract are unchanged.
 - `blackbird-cad` `vehicles::tests::glb_materials_emit_metallic_and_alpha_blend`: GLB materials emit real `metallicFactor`/`roughnessFactor`, alpha in `baseColorFactor[3]`, `alphaMode: "BLEND"` only when translucent, neutral fallback when absent.
 - Golden gate: `cargo test -p blackbird-cli --test scene_hashes` (2 passed) — existing scene hashes byte-identical.
 - Clippy: workspace `--all-targets -- -D warnings` clean.
+
+## 3D models integration gates — P2 partial (draft, 2026-12-22 evening)
+
+- lackbird-cad gltf::tests::glb_round_trip_reads_geometry_and_material: a hand-built binary GLB (tetrahedron, 4 triangles) parses through parse_gltf_with_materials; GltfMaterial carries ase_color[3] = 0.5, metallic = 0.1, oughness = 0.3, lpha_mode = "BLEND".
+- lackbird-cad gltf::tests::gltf_without_mesh_geometry_is_refused: a GLB with no mesh geometry fails with 
+o mesh geometry.
+- lackbird-cad --lib: 101 passed; cargo clippy -p blackbird-cad --all-targets --locked -- -D warnings clean; lackbird-cli --test scene_hashes 2 passed.
+- Status: P2 is **draft** and partial. Present: glTF 2.0 / GLB reader (gltf.rs, dispatched for glb/gltf by load_and_repair_mesh), ControlRange.deflection_deg field + -90..=90 validation (not yet applied to geometry). Missing: mixed NACA/UIUC station lofting, true hinge-line control-surface deflection, canopy glass/frame split, hierarchical GLB output, P2 acceptance gate.

@@ -240,7 +240,8 @@ pub fn load_and_repair_mesh(
         "stl" => parse_stl,
         "ply" => parse_ply,
         "obj" => parse_obj,
-        "3mf" => parse_3mf,`n        "glb" | "gltf" => gltf::parse_gltf(path),
+        "3mf" => parse_3mf,
+        "glb" | "gltf" => gltf::parse_gltf_raw,
         "step" | "stp" => step::parse_step,
         other => return Err(CadError::UnsupportedFormat(other.to_string())),
     };

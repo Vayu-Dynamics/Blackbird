@@ -166,7 +166,12 @@ fn read_accessor(
                 5125 | 5126 => 4,
                 _ => 4,
             };
-            if o + 4 > buf.len() && !(comp_type == 5121 && o + 1 <= buf.len()) && !(comp_type == 5123 && o + 2 <= buf.len()) {
+            let width = match comp_type {
+                5120 | 5121 => 1,
+                5122 | 5123 => 2,
+                _ => 4,
+            };
+            if o + width > buf.len() {
                 return Err(parse_err(path, format!("accessor {idx} reads past end of buffer")));
             }
             let v = match comp_type {
@@ -252,6 +257,7 @@ fn transform_point(m: &Mat4, p: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_meshes(
     gltf: &Value,
     buffers: &[Vec<u8>],
@@ -344,9 +350,9 @@ fn collect_meshes(
 
 /// Parse a `.glb` or `.gltf` file and return a validated mesh plus the
 /// material records found in the file. glTF coordinates are metres.
-pub fn parse_gltf_with_materials(
-    path: &Path,
-) -> Result<(crate::ValidatedMesh, Vec<GltfMaterial>), CadError> {
+type GltfRaw = (Vec<[f64; 3]>, Vec<[usize; 3]>, Vec<GltfMaterial>);
+
+fn read_gltf_mesh(path: &Path) -> Result<GltfRaw, CadError> {
     let bytes = std::fs::read(path).map_err(|e| CadError::Io {
         path: path.display().to_string(),
         source: e,
@@ -404,12 +410,22 @@ pub fn parse_gltf_with_materials(
     if verts.is_empty() || tris.is_empty() {
         return Err(parse_err(path, "glTF contains no mesh geometry"));
     }
+    Ok((verts, tris, materials))
+}
+
+/// Parse a `.glb` or `.gltf` file and return a validated mesh plus the
+/// material records found in the file. Coordinates are metres.
+pub fn parse_gltf_with_materials(
+    path: &Path,
+) -> Result<(crate::ValidatedMesh, Vec<GltfMaterial>), CadError> {
+    let (verts, tris, materials) = read_gltf_mesh(path)?;
     let raw = crate::RawMesh {
         vertices: verts,
         triangles: tris,
+        notes: Vec::new(),
     };
     let mesh = crate::validate_generated(
-        &path.file_stem().and_then(|s| s.to_str()).unwrap_or("gltf").to_string(),
+        path.file_stem().and_then(|s| s.to_str()).unwrap_or("gltf"),
         &serde_json::json!({ "format": "gltf", "source": path.display().to_string(), "materials": materials.len() }),
         raw,
     )?;
@@ -419,6 +435,104 @@ pub fn parse_gltf_with_materials(
 /// Parse a `.glb` or `.gltf` file into a validated mesh. Units are the
 /// glTF-specified metres; material factors are available through
 /// [`parse_gltf_with_materials`].
+pub(crate) fn parse_gltf_raw(path: &Path, _raw_bytes: &[u8]) -> Result<crate::RawMesh, CadError> {
+    let (verts, tris, _materials) = read_gltf_mesh(path)?;
+    Ok(crate::RawMesh {
+        vertices: verts,
+        triangles: tris,
+        notes: Vec::new(),
+    })
+}
+
 pub fn parse_gltf(path: &Path) -> Result<crate::ValidatedMesh, CadError> {
     parse_gltf_with_materials(path).map(|(m, _)| m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_glb(json: &str, bin: &[u8]) -> Vec<u8> {
+        let json_bytes = json.as_bytes();
+        let json_pad = (4 - json_bytes.len() % 4) % 4;
+        let bin_pad = (4 - bin.len() % 4) % 4;
+        let total = 12 + 8 + json_bytes.len() + json_pad + 8 + bin.len() + bin_pad;
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&((json_bytes.len() + json_pad) as u32).to_le_bytes());
+        out.extend_from_slice(b"JSON");
+        out.extend_from_slice(json_bytes);
+        out.extend(std::iter::repeat_n(b' ', json_pad));
+        out.extend_from_slice(&((bin.len() + bin_pad) as u32).to_le_bytes());
+        out.extend_from_slice(b"BIN\0");
+        out.extend_from_slice(bin);
+        out.extend(std::iter::repeat_n(0u8, bin_pad));
+        out
+    }
+
+    fn tetra_bin() -> Vec<u8> {
+        let mut bin = Vec::new();
+        for p in [
+            [0.0f32, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ] {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        for i in [0u32, 2, 1, 0, 1, 3, 1, 2, 3, 0, 3, 2] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        bin
+    }
+
+    fn tri_json(with_material: bool) -> String {
+        let mat = if with_material {
+            r#","materials":[{"name":"glass","pbrMetallicRoughness":{"baseColorFactor":[0.2,0.4,0.6,0.5],"metallicFactor":0.1,"roughnessFactor":0.3},"alphaMode":"BLEND"}]"#
+        } else {
+            ""
+        };
+        let prim_mat = if with_material { r#","material":0"# } else { "" };
+        format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":96}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":48}},{{"buffer":0,"byteOffset":48,"byteLength":48}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3"}},{{"bufferView":1,"componentType":5125,"count":12,"type":"SCALAR"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1{prim_mat}}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0{mat}}}"#
+        )
+    }
+
+    #[test]
+    fn glb_round_trip_reads_geometry_and_material() {
+        let path = std::env::temp_dir().join(format!(
+            "bb_gltf_test_{}.glb",
+            std::process::id()
+        ));
+        let bytes = build_glb(&tri_json(true), &tetra_bin());
+        std::fs::write(&path, &bytes).unwrap();
+        let (mesh, mats) = parse_gltf_with_materials(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(mesh.triangles.len(), 4);
+        assert_eq!(mesh.vertices_m.len(), 4);
+        assert_eq!(mats.len(), 1);
+        assert_eq!(mats[0].name, "glass");
+        assert_eq!(mats[0].alpha_mode, "BLEND");
+        assert!((mats[0].base_color[3] - 0.5).abs() < 1e-12);
+        assert!((mats[0].metallic - 0.1).abs() < 1e-12);
+        assert!((mats[0].roughness - 0.3).abs() < 1e-12);
+    }
+
+    #[test]
+    fn gltf_without_mesh_geometry_is_refused() {
+        let path = std::env::temp_dir().join(format!(
+            "bb_gltf_empty_{}.glb",
+            std::process::id()
+        ));
+        let json = r#"{"asset":{"version":"2.0"},"nodes":[]}"#;
+        let bytes = build_glb(json, &[]);
+        std::fs::write(&path, &bytes).unwrap();
+        let err = parse_gltf(&path).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(err.to_string().contains("no mesh geometry"), "{err}");
+    }
 }
