@@ -33,6 +33,7 @@ use tracing::info;
 
 pub mod assembly;
 pub mod feature_tree;
+pub mod gltf;
 pub mod mates;
 pub mod sketch;
 pub mod step;
@@ -64,7 +65,7 @@ pub enum CadError {
     MissingUnits,
     #[error("unknown mesh units '{0}'; use m, mm, cm, in, or ft (units are never guessed)")]
     UnknownUnits(String),
-    #[error("unsupported mesh format '{0}'; supported extensions: stl, ply, obj, 3mf, step, stp")]
+    #[error("unsupported mesh format '{0}'; supported extensions: stl, ply, obj, 3mf, glb, gltf, step, stp")]
     UnsupportedFormat(String),
     #[error("could not parse mesh file '{path}': {message}")]
     Parse { path: String, message: String },
@@ -239,7 +240,7 @@ pub fn load_and_repair_mesh(
         "stl" => parse_stl,
         "ply" => parse_ply,
         "obj" => parse_obj,
-        "3mf" => parse_3mf,
+        "3mf" => parse_3mf,`n        "glb" | "gltf" => gltf::parse_gltf(path),
         "step" | "stp" => step::parse_step,
         other => return Err(CadError::UnsupportedFormat(other.to_string())),
     };
@@ -251,7 +252,7 @@ pub fn load_and_repair_mesh(
     // so STEP files are always validated as metres; the caller's
     // `units` argument is not re-applied to them. Callers should
     // pass `CadUnits::Meters` for STEP files.
-    let effective_units = if matches!(ext.as_str(), "step" | "stp") {
+    let effective_units = if matches!(ext.as_str(), "step" | "stp" | "glb" | "gltf") {
         CadUnits::Meters
     } else {
         units
