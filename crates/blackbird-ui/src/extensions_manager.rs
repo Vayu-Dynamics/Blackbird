@@ -40,6 +40,7 @@ use blackbird_ext_host::{
 };
 use eframe::egui;
 
+use crate::design::Tokens;
 use crate::mesh_field::DisplaySnapshot;
 
 /// One loaded `ui_panel` capability, as the window renders it.
@@ -654,7 +655,7 @@ impl ExtensionsManager {
                         format!("3D Overlay ({})", self.overlays.len()),
                     );
                     if self.modded() {
-                        ui.colored_label(egui::Color32::from_rgb(255, 176, 32), "MODDED");
+                        ui.colored_label(Tokens::DARK.modded, "MODDED");
                     }
                 });
                 ui.separator();
@@ -932,7 +933,7 @@ impl ExtensionsManager {
         if !refusals.is_empty() {
             ui.separator();
             ui.colored_label(
-                egui::Color32::from_rgb(255, 176, 32),
+                Tokens::DARK.warning,
                 format!("Refused / sealed-invariant ({})", refusals.len()),
             );
             egui::ScrollArea::vertical()

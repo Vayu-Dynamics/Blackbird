@@ -1337,6 +1337,12 @@ impl BlackbirdApp {
     }
 
     fn new(cc: &eframe::CreationContext<'_>, start: StartArgs) -> Self {
+        // Design system (Slice 1): bundled fonts + dark tokens + type scale
+        // + compact density. One application point — panels read tokens from
+        // `blackbird_ui::design` instead of inline literals.
+        cc.egui_ctx.set_fonts(blackbird_ui::design::font_definitions());
+        let design = blackbird_ui::design::DesignTheme::default();
+        design.apply(&cc.egui_ctx);
         let StartArgs {
             screenshot_out,
             run_path,
@@ -4421,7 +4427,7 @@ impl eframe::App for BlackbirdApp {
             // `gate_note` is built from, so HUD and receipt cannot disagree.
             if self.extensions.modded() {
                 ui.colored_label(
-                    egui::Color32::from_rgb(255, 176, 32),
+                    blackbird_ui::design::Tokens::DARK.modded,
                     blackbird_ext_abi::MODDED_MARKER,
                 );
                 ui.small(format!(
@@ -4730,7 +4736,7 @@ impl eframe::App for BlackbirdApp {
                 ui.label(
                     egui::RichText::new(note)
                         .small()
-                        .color(egui::Color32::from_rgb(217, 184, 77)),
+                        .color(blackbird_ui::design::Tokens::DARK.warning),
                 );
             }
             ui.checkbox(&mut self.show_wireframe, "Wireframe");
@@ -4742,7 +4748,7 @@ impl eframe::App for BlackbirdApp {
                 ui.label(
                     egui::RichText::new(note)
                         .small()
-                        .color(egui::Color32::from_rgb(217, 184, 77)),
+                        .color(blackbird_ui::design::Tokens::DARK.warning),
                 );
             }
             if self.show_wireframe {
@@ -4752,7 +4758,7 @@ impl eframe::App for BlackbirdApp {
                     ui.label(
                         egui::RichText::new(note)
                             .small()
-                            .color(egui::Color32::from_rgb(217, 184, 77)),
+                            .color(blackbird_ui::design::Tokens::DARK.warning),
                     );
                 }
             }
