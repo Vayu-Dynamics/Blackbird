@@ -1774,6 +1774,9 @@ fn heter_control(name: &str, range: &ControlRange, tip_span: f64) -> Result<(), 
     if !(0.05..=0.9).contains(&range.chord_fraction) {
         return bad(format!("chord_fraction ({}) must be in 0.05..=0.9", range.chord_fraction));
     }
+    if !range.deflection_deg.is_finite() || range.deflection_deg.abs() > 90.0 {
+        return bad(format!("deflection_deg ({}) must be finite and within -90..=90", range.deflection_deg));
+    }
     let _ = tip_span;
     Ok(())
 }
