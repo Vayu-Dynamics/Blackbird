@@ -119,6 +119,72 @@ jobs:
             cargo run --release --locked --bin blackbird -- verify --group structures,live,demo,reference_library,rigid
           fi
 
+  package:
+    # Builds the release CLI and packages the alpha bundle on both OSes
+    # (scripts/package-alpha.ps1 / scripts/package-alpha.sh), smoke-runs the
+    # staged binary on the example scenes, and uploads the artifact.
+    name: alpha package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: package
+          cache-targets: true
+      - name: Build release CLI
+        run: cargo build --release --locked -p blackbird-cli --bin blackbird
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/package-alpha.sh target/release/blackbird dist | tee package.json
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./scripts/package-alpha.ps1 -Exe target/release/blackbird.exe -OutDir dist -SkipBuild | Tee-Object -FilePath package.json
+      - name: Smoke-run the staged binary (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage=dist/blackbird-alpha-linux-x64
+          out="$("$stage/blackbird" run "$stage/examples/first_flight_naca0012.json")"
+          echo "$out" | python3 -c 'import json,sys; j=json.load(sys.stdin); assert j["receipt"]["status"]=="completed" and j["receipt"]["solver"]=="panel_2d", j["receipt"]; print("first_flight ok cl=", j["receipt"]["headline_coefficients"]["cl"])'
+          out2="$("$stage/blackbird" run "$stage/examples/wing_vlm_re1e6.json")"
+          echo "$out2" | python3 -c 'import json,sys; j=json.load(sys.stdin); assert j["receipt"]["status"]=="completed" and j["receipt"]["solver"]=="vlm", j["receipt"]; print("vlm ok cl=", j["receipt"]["headline_coefficients"]["cl"])'
+      - name: Smoke-run the staged binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = "dist/blackbird-alpha-win-x64"
+          $out = & "$stage/blackbird.exe" run "$stage/examples/first_flight_naca0012.json" | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "first_flight exited $LASTEXITCODE" }
+          $j = $out | ConvertFrom-Json
+          if ($j.receipt.status -ne "completed" -or $j.receipt.solver -ne "panel_2d") { throw "first_flight receipt mismatch" }
+          "first_flight ok cl=$($j.receipt.headline_coefficients.cl)"
+          $out2 = & "$stage/blackbird.exe" run "$stage/examples/wing_vlm_re1e6.json" | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "wing_vlm exited $LASTEXITCODE" }
+          $j2 = $out2 | ConvertFrom-Json
+          if ($j2.receipt.status -ne "completed" -or $j2.receipt.solver -ne "vlm") { throw "wing_vlm receipt mismatch" }
+          "vlm ok cl=$($j2.receipt.headline_coefficients.cl)"
+      - name: Upload alpha artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: blackbird-alpha-${{ runner.os }}-x64
+          path: |
+            dist/blackbird-alpha-*.zip
+            dist/blackbird-alpha-*.tar.gz
+            package.json
+          if-no-files-found: error
+
   mod-lifecycle:
     # The archived Windows DLL fixture and the user-built native/wasm
     # round-trips need cargo and the wasm32-wasip1 target and are the

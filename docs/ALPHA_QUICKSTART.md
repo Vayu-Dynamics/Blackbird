@@ -1,0 +1,121 @@
+# Blackbird alpha — 5-minute quickstart
+
+Blackbird is a headless physics simulator: every command prints one JSON
+object (pretty-printed) to **stdout**, and its log lines go to **stderr**.
+Nothing needs installing — the alpha bundle is a single executable plus
+example scenes.
+
+## 1. Get the bundle
+
+**Windows (x64, MSVC)**
+
+- Download `blackbird-alpha-0.1.0-win-x64.zip` (built with
+  `scripts\package-alpha.ps1`; the same zip is attached to a CI run as the
+  `blackbird-alpha-Windows-x64` artifact).
+- Right-click → Extract All, then open PowerShell inside the extracted
+  `blackbird-alpha-win-x64` folder.
+
+**Linux (x64)**
+
+- Download the `blackbird-alpha-Linux-x64` artifact from the latest
+  GitHub Actions CI run (opens as a zip that contains
+  `blackbird-alpha-0.1.0-linux-x64.tar.gz`), extract it, and
+  `tar xzf blackbird-alpha-0.1.0-linux-x64.tar.gz`.
+- Or build it yourself: `./scripts/build-linux.sh headless` puts the
+  binary at `target/release/blackbird`; `scripts/package-alpha.sh` makes
+  the same tarball.
+
+The bundle contains: `blackbird(.exe)`, `QUICKSTART.md` (this file),
+`README.md`, `VERSION.json`, `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`,
+and two example scenes in `examples/`.
+
+## 2. Run one simulation (about 2 minutes)
+
+PowerShell (Windows):
+
+```powershell
+.\blackbird.exe --version
+.\blackbird.exe run examples\first_flight_naca0012.json
+```
+
+Linux:
+
+```bash
+./blackbird --version
+./blackbird run examples/first_flight_naca0012.json
+```
+
+You should see `blackbird 0.1.0`, then a JSON object with `receipt` and
+`results`. Look for these numbers in `receipt.headline_coefficients`:
+
+- `cl` ≈ **0.4355**, `cd` ≈ **0.00678** (NACA 0012, 2D panel + boundary
+  layer, Re = 1e6, attached flow).
+
+Run the 3D wing example and an airfoil polar next:
+
+```powershell
+.\blackbird.exe run examples\wing_vlm_re1e6.json
+.\blackbird.exe polar --airfoil 0012 --alpha-start 0 --alpha-end 8 --alpha-step 2
+```
+
+- `wing_vlm_re1e6` (VLM, 3D wing): `cl` ≈ **0.3769**, `cd` ≈ **0.00735**,
+  `attached_flow: true`.
+- `polar` prints `points[]` with `alpha_deg`, `cl`, `cd` per angle.
+
+Watch the `receipt` block: `solver`, `status: "completed"`, `scene_hash`
+and `results_hash`. The same scene with the same seed always produces the
+same hashes — that is the determinism contract.
+
+Optional health check (takes a few minutes):
+
+```powershell
+.\blackbird.exe verify --list-groups
+.\blackbird.exe verify --group canonical,airfoil,scene
+```
+
+## 3. What the numbers mean (honest status)
+
+| Area | State |
+|---|---|
+| 2D panel + integral boundary layer (airfoil polars) | Built; matches XFoil references within the airfoil gates; attached flow only (around −5°..10°) |
+| 3D VLM wing (sweep, dihedral, ground effect, sideslip, gusts), BEMT propwash, unsteady stall | Built; scene gates green |
+| Structured / Gmsh-unstructured RANS | Built on demo and imported meshes; **drag-only** headline; accuracy gates S2 (Ladson drag) and S3 (grid study) are **RED** and documented |
+| GPU LBM external flow | Built; accuracy gate S4 (cylinder drag) is **RED** (resolution limit: 8,700 cells/D needed) |
+| CPU LBM Poiseuille, GPU benchmark | Verification / benchmark only, not a body-flow solver |
+| Structures FEA, modal, thermal, buckling, fatigue, fracture, rigid bodies, terrain/contact | Built; crate and `verify` gates |
+| Electromagnetics, circuits, optimisation, design studies | Built as library / `struct` / `opt` / `multiphysics` / `study` commands |
+| GUI | Optional, built from source (`blackbird-ui`); not in the CLI bundle |
+
+The full honest breadth map (78 modules, DONE/PARTIAL/MISSING counts,
+and which gates are red) is `docs/MODULE_MAP.md` in the repository. Never
+treat a red gate as passed.
+
+## 4. If it crashes (crashes are data)
+
+Logs and backtraces go to **stderr**; results go to stdout. The job queue
+/ journal runtime state lives in `.blackbird/` and `jobs/` under the
+folder you run the command from.
+
+If a command fails or crashes, capture stderr to a file and send it back:
+
+```powershell
+$env:RUST_BACKTRACE=1
+.\blackbird.exe run examples\wing_vlm_re1e6.json 2> blackbird-crash.log
+```
+
+```bash
+RUST_BACKTRACE=1 ./blackbird run examples/wing_vlm_re1e6.json 2> blackbird-crash.log
+```
+
+Send back: `blackbird-crash.log`, the scene `.json` you ran,
+`blackbird --version` output, and your OS (Windows or Linux). Open an
+issue on the repository (or hand the files to Kalpajit). Do not include
+secrets or credentials.
+
+## 5. Where to go next
+
+- Scene format, solvers and receipts: `README.md` and `AGENTS.md`.
+- Module breadth: `docs/MODULE_MAP.md`.
+- Extensions (mods) and kernel RAM: `docs/KERNEL_MODS.md`, `Mods.md`.
+- Scripting: `docs/SCRIPTING.md`, `scripts/examples/polar_sweep.rn`.
+- Validation gates: `docs/VALIDATION_GATES.md`.

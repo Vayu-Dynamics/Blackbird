@@ -88,7 +88,11 @@ annotations and a `test-log-*` artifact), `clippy` runs
 and `verify` splits `blackbird verify` into two group halves per OS
 (`canonical,airfoil,scene,tier,gpu_lbm_bench` + the Rune polar-sweep
 `script check`/`run` example, and
-`structures,live,demo,reference_library,rigid`). Cargo registry caches (and, for the verify jobs, target caches) use
+`structures,live,demo,reference_library,rigid`); `package` builds the
+release CLI, packages the alpha bundle (`scripts/package-alpha.ps1` on
+Windows / `scripts/package-alpha.sh` on Linux, see `docs/ALPHA_QUICKSTART.md`),
+smoke-runs the staged binary on both example scenes, and uploads
+`blackbird-alpha-<OS>-x64`. Cargo registry caches (and, for the verify jobs, target caches) use
 `Swatinem/rust-cache@v2`. The
 expensive cargo-backed mod-lifecycle gates (user-built native `.dll` and
 `.wasm`) and the `wasmtime-jit` ext-host leg live in the gated
