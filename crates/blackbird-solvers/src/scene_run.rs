@@ -857,6 +857,13 @@ fn add_unconsumed_input_notes(scene: &CaseScene, results: &mut Value) {
             ComponentKind::Fuselage => "fuselage",
             ComponentKind::Nacelle => "nacelle",
             ComponentKind::Engine => "engine",
+            ComponentKind::Tailplane => "tailplane",
+            ComponentKind::Fin => "fin",
+            ComponentKind::Winglet => "winglet",
+            ComponentKind::Canopy => "canopy",
+            ComponentKind::ControlSurface => "control_surface",
+            ComponentKind::LandingGear => "landing_gear",
+            ComponentKind::Rotor => "rotor",
         };
         match &scene.solver {
             SolverChoice::Vlm { .. } | SolverChoice::Propwash { .. } => {
