@@ -759,7 +759,7 @@ impl AircraftAssembly {
                 } => {
                     positive(name, "radius_m", *radius_m)?;
                     non_negative(name, "hub_radius_m", *hub_radius_m)?;
-                    if !(*hub_radius_m < *radius_m) {
+                    if *hub_radius_m >= *radius_m {
                         return Err(bad(
                             name,
                             "hub_radius_m",

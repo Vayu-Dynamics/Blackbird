@@ -2581,12 +2581,17 @@ fn run_cli() -> Result<()> {
             let density = |name: &str| -> Option<f64> {
                 materials.iter().find(|m| m.name == name).map(|m| m.rho_kg_m3)
             };
-            let appearance = |name: &str| -> Option<([f32; 3], f64)> {
+            let appearance = |name: &str| -> Option<blackbird_cad::vehicles::VehicleAppearance> {
                 materials
                     .iter()
                     .find(|m| m.name == name)
                     .and_then(|m| m.appearance)
-                    .map(|a| (a.base_color_rgb, a.roughness))
+                    .map(|a| blackbird_cad::vehicles::VehicleAppearance {
+                        base_color_rgb: a.base_color_rgb,
+                        roughness: a.roughness,
+                        metallic: a.metallic.unwrap_or(0.0),
+                        alpha: a.alpha.unwrap_or(1.0),
+                    })
             };
             let report = blackbird_cad::write_vehicle_output(
                 &kind,
@@ -5387,7 +5392,7 @@ fn write_scenario_outputs(out_dir: &Path, outcome: &ScenarioOutcome) -> Result<s
 }
 
 type ScenarioDensityLookup = Box<dyn Fn(&str) -> Option<f64>>;
-type ScenarioAppearanceLookup = Box<dyn Fn(&str) -> Option<([f32; 3], f64)>>;
+type ScenarioAppearanceLookup = Box<dyn Fn(&str) -> Option<blackbird_cad::vehicles::VehicleAppearance>>;
 
 fn scenario_density_appearance(
     materials_dir: &Path,
@@ -5405,7 +5410,15 @@ fn scenario_density_appearance(
     let appearance: ScenarioAppearanceLookup = {
         let ms = materials.clone();
         Box::new(move |name: &str| {
-            ms.iter().find(|m| m.name == name).and_then(|m| m.appearance).map(|a| (a.base_color_rgb, a.roughness))
+            ms.iter()
+                .find(|m| m.name == name)
+                .and_then(|m| m.appearance)
+                .map(|a| blackbird_cad::vehicles::VehicleAppearance {
+                    base_color_rgb: a.base_color_rgb,
+                    roughness: a.roughness,
+                    metallic: a.metallic.unwrap_or(0.0),
+                    alpha: a.alpha.unwrap_or(1.0),
+                })
         })
     };
     Ok((materials, density, appearance))

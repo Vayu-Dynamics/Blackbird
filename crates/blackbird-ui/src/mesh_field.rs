@@ -1325,6 +1325,12 @@ struct PendingBody {
     mesh: BodyMesh,
     color: [f32; 4],
     pbr: [f32; 4],
+    /// Per-vertex colour override (a field body such as the CAD wing);
+    /// `None` fills every vertex with `color`.
+    colors: Option<Vec<[f32; 4]>>,
+    /// Per-vertex picked scalar override; `None` writes `0.0` (a body
+    /// with no scalar field reports its component, not a Cp).
+    cp: Option<Vec<f32>>,
 }
 
 /// Transform a CAD body mesh into display coordinates.
@@ -1407,6 +1413,103 @@ const NACELLE_COLOUR: [f32; 4] = [0.44, 0.48, 0.53, 1.0];
 const DISK_COLOUR: [f32; 4] = [0.10, 0.10, 0.11, 1.0];
 /// Lit material path (unlit data flag 0): these bodies carry no field.
 const BODY_PBR: [f32; 4] = [0.25, 0.50, 0.0, 0.0];
+
+/// Directory the viewport's material appearance lookup reads.
+///
+/// Working-directory `materials` first (a project's own DB), then the
+/// workspace `materials/` beside the crate, so a binary started from
+/// another directory still finds the six shipped materials. `None` lets
+/// `load_material` name its own missing-directory error.
+fn material_db_dir() -> Option<std::path::PathBuf> {
+    let cwd = std::path::PathBuf::from("materials");
+    if cwd.is_dir() {
+        return Some(cwd);
+    }
+    let shipped = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../materials");
+    shipped.is_dir().then_some(shipped)
+}
+
+/// Resolve a component's material label to display colour + PBR.
+///
+/// `color` is `[r, g, b, 1.0]` sRGB from `Appearance::base_color_rgb`; `pbr`
+/// is `[metallic, roughness, dirt, unlit_flag]` — the same convention as the
+/// shader. A missing label, a material absent from the DB, or a record with
+/// no `appearance` block all fall back to `fallback_color` + [`BODY_PBR`] and
+/// leave a note naming the material. A lookup result is reported, never
+/// silently replaced with a hue that reads as data.
+fn component_style(
+    material: Option<&str>,
+    fallback_color: [f32; 4],
+    notes: &mut Vec<String>,
+) -> ([f32; 4], [f32; 4]) {
+    let Some(label) = material else {
+        return (fallback_color, BODY_PBR);
+    };
+    let dir = material_db_dir();
+    match blackbird_structures::load_material(label, dir.as_deref()) {
+        Ok(record) => match record.appearance {
+            Some(app) => {
+                let color = [
+                    app.base_color_rgb[0],
+                    app.base_color_rgb[1],
+                    app.base_color_rgb[2],
+                    1.0,
+                ];
+                let metallic = app.metallic.unwrap_or(0.0) as f32;
+                let pbr = [metallic, app.roughness as f32, 0.0, 0.0];
+                (color, pbr)
+            }
+            None => {
+                notes.push(format!(
+                    "material {label:?} carries no appearance block; neutral body colour used"
+                ));
+                (fallback_color, BODY_PBR)
+            }
+        },
+        Err(e) => {
+            notes.push(format!(
+                "material {label:?} not found in the material database ({e}); neutral body colour used"
+            ));
+            (fallback_color, BODY_PBR)
+        }
+    }
+}
+
+/// Saved-Cp projection for the real CAD wing surface.
+///
+/// The saved `(x, cp)` pairs are Selig-ordered (upper TE -> LE -> lower TE).
+/// A CAD wing vertex sits at chord fraction `x_frac` on the upper or lower
+/// branch; the value shown is the nearest saved point on that same branch,
+/// the same nearest-on-branch rule `cp_values_at_points` uses for the sheet.
+fn projected_cp(
+    cp: &[(f64, f64)],
+    x_frac: f64,
+    upper: bool,
+) -> Option<f32> {
+    if cp.is_empty() {
+        return None;
+    }
+    let le = (0..cp.len())
+        .min_by(|&a, &b| cp[a].0.total_cmp(&cp[b].0))
+        .unwrap_or(0);
+    let range = if upper {
+        0..le + 1
+    } else {
+        le..cp.len()
+    };
+    let mut best: Option<(f64, f64)> = None;
+    for i in range {
+        let (x, c) = cp[i];
+        if !c.is_finite() {
+            continue;
+        }
+        let d = (x - x_frac).abs();
+        if best.is_none_or(|(best_d, _)| d < best_d) {
+            best = Some((d, c));
+        }
+    }
+    best.map(|(_, c)| c as f32)
+}
 
 /// Transform aircraft-frame positions into display coordinates through the
 /// one frame mapping (`aircraft_to_view_point`), applying an optional Euler
@@ -1536,6 +1639,8 @@ fn landing_gear_mesh(
 fn assembly_bodies(
     assembly: &AircraftAssembly,
     root_chord_m: f32,
+    wing_ctx: Option<&WingBodyContext<'_>>,
+    show_actuator_disks: bool,
 ) -> (Vec<PendingBody>, Vec<String>, Vec<String>) {
     let quarter_chord_x = 0.25 * root_chord_m;
     // Fuselage length for derived aft placements, when the assembly has one.
@@ -1576,8 +1681,83 @@ fn assembly_bodies(
 
     for component in &assembly.components {
         match &component.params {
-            ComponentParams::Wing { .. } => {
-                // Drawn by the wing path; identity is recorded there.
+            ComponentParams::Wing {
+                span_m,
+                root_chord_m: w_root,
+                tip_chord_m,
+                thickness_ratio,
+                span_stations,
+                chord_points,
+                sweep_deg,
+                dihedral_deg,
+                ..
+            } => {
+                if let Some(ctx) = wing_ctx {
+                    let params = blackbird_cad::WingParams {
+                        span_m: *span_m,
+                        root_chord_m: *w_root,
+                        tip_chord_m: *tip_chord_m,
+                        thickness_ratio: *thickness_ratio,
+                        span_stations: (*span_stations).max(2),
+                        chord_points: (*chord_points).max(4),
+                        sweep_deg: *sweep_deg,
+                        dihedral_deg: *dihedral_deg,
+                    };
+                    match blackbird_cad::build_wing(&params) {
+                        Ok(mesh) => {
+                            let b = *span_m;
+                            let sweep_t = sweep_deg.to_radians().tan();
+                            let dihedral_t = dihedral_deg.to_radians().tan();
+                            let mut colors = Vec::with_capacity(mesh.vertices_m.len());
+                            let mut cps = Vec::with_capacity(mesh.vertices_m.len());
+                            for v in &mesh.vertices_m {
+                                let span_y = v[1];
+                                let taper = (2.0 * span_y.abs() / b).clamp(0.0, 1.0);
+                                let chord = w_root + (tip_chord_m - w_root) * taper;
+                                let x_frac = if chord > 0.0 {
+                                    (v[0] - span_y.abs() * sweep_t) / chord
+                                } else {
+                                    0.0
+                                };
+                                let upper = v[2] >= span_y.abs() * dihedral_t;
+                                let cp_val = projected_cp(ctx.cp, x_frac, upper).unwrap_or(0.0);
+                                cps.push(cp_val);
+                                colors.push(if ctx.has_cp {
+                                    (ctx.shade)(cp_val)
+                                } else {
+                                    NEUTRAL_BODY_COLOUR
+                                });
+                            }
+                            let positions: Vec<Vec3> = mesh
+                                .vertices_m
+                                .iter()
+                                .map(|v| {
+                                    let p = blackbird_core::aircraft::aircraft_to_view_point(
+                                        root_chord_m as f64,
+                                        [0.25 * root_chord_m as f64 - v[0], v[1], v[2]],
+                                    );
+                                    Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)
+                                })
+                                .collect();
+                            pending.push(PendingBody {
+                                name: component.name.clone(),
+                                kind: ComponentKind::Wing,
+                                material: component.material.clone(),
+                                placement: PlacementSource::Reference,
+                                placement_note: None,
+                                mesh: BodyMesh {
+                                    positions,
+                                    triangles: mesh.triangles.clone(),
+                                },
+                                color: NEUTRAL_BODY_COLOUR,
+                                pbr: if ctx.has_cp { [0.0, 0.6, 0.0, 1.0] } else { BODY_PBR },
+                                colors: Some(colors),
+                                cp: Some(cps),
+                            });
+                        }
+                        Err(e) => skipped.push(format!("{} skipped ({e})", component.name)),
+                    }
+                }
             }
             ComponentParams::Fuselage {
                 length_m,
@@ -1613,6 +1793,8 @@ fn assembly_bodies(
                             mesh: cad_body_to_display(&mesh, centre, *length_m),
                             color: FUSELAGE_COLOUR,
                             pbr: BODY_PBR,
+                            colors: None,
+                            cp: None,
                         });
                     }
                     Err(e) => skipped.push(format!("{} skipped ({e})", component.name)),
@@ -1688,6 +1870,8 @@ fn assembly_bodies(
                         mesh: cad_body_to_display(&mesh, centre, *length_m),
                         color: NACELLE_COLOUR,
                         pbr: BODY_PBR,
+                        colors: None,
+                        cp: None,
                     }),
                     Err(e) => skipped.push(format!("{} skipped ({e})", component.name)),
                 }
@@ -1724,6 +1908,8 @@ fn assembly_bodies(
                         mesh: cad_body_to_display(&mesh, centre, housing.length_m),
                         color: NACELLE_COLOUR,
                         pbr: BODY_PBR,
+                        colors: None,
+                        cp: None,
                     }),
                     Err(e) => {
                         skipped.push(format!("{} skipped ({e})", component.name));
@@ -1737,38 +1923,82 @@ fn assembly_bodies(
                                 && prop.radius_m > 0.0
                                 && prop.radius_m <= housing.outer_radius_m =>
                         {
-                            let front = Vec3::new(
-                                centre.x - 0.5 * housing.length_m as f32,
-                                centre.y,
-                                centre.z,
-                            );
-                            pending.push(PendingBody {
-                                name: format!("{} (actuator disk)", component.name),
-                                kind: component.kind,
-                                material: component.material.clone(),
-                                placement: PlacementSource::Declared,
-                                placement_note: None,
-                                mesh: actuator_disk_mesh(prop.radius_m as f32, front),
-                                color: DISK_COLOUR,
-                                pbr: BODY_PBR,
-                            });
-                            has_propeller_disk = true;
+                            let front_pos = [
+                                position[0] + 0.5 * housing.length_m,
+                                position[1],
+                                position[2],
+                            ];
+                            let rotor = blackbird_cad::vehicles::RotorParams {
+                                radius_m: prop.radius_m,
+                                blades: prop.num_blades.max(2),
+                                chord_m: prop.chord_m,
+                                pitch_deg: prop.pitch_deg_at_75pct,
+                                hub_radius_m: prop.hub_radius_m,
+                                radial_points: 12,
+                                chord_points: 14,
+                            };
+                            match blackbird_cad::vehicles::build_rotor_blades(&rotor) {
+                                Ok(mesh) => {
+                                    let upright: Vec<[f64; 3]> = mesh
+                                        .vertices_m
+                                        .iter()
+                                        .map(|v| [v[2], v[0], v[1]])
+                                        .collect();
+                                    pending.push(PendingBody {
+                                        name: format!("{} propeller", component.name),
+                                        kind: component.kind,
+                                        material: component.material.clone(),
+                                        placement: PlacementSource::Declared,
+                                        placement_note: None,
+                                        mesh: place_aircraft_mesh(
+                                            &upright,
+                                            &mesh.triangles,
+                                            root_chord_m,
+                                            front_pos,
+                                            None,
+                                        ),
+                                        color: DISK_COLOUR,
+                                        pbr: BODY_PBR,
+                                        colors: None,
+                                        cp: None,
+                                    });
+                                    has_propeller_disk = true;
+                                }
+                                Err(e) => skipped.push(format!(
+                                    "{} propeller skipped ({e})",
+                                    component.name
+                                )),
+                            }
+                            if show_actuator_disks {
+                                let front = engine_centre(front_pos);
+                                pending.push(PendingBody {
+                                    name: format!("{} (actuator disk)", component.name),
+                                    kind: component.kind,
+                                    material: component.material.clone(),
+                                    placement: PlacementSource::Declared,
+                                    placement_note: None,
+                                    mesh: actuator_disk_mesh(prop.radius_m as f32, front),
+                                    color: DISK_COLOUR,
+                                    pbr: BODY_PBR,
+                                    colors: None,
+                                    cp: None,
+                                });
+                            }
                         }
                         Some(prop) => skipped.push(format!(
-                            "{} propeller disk skipped (radius {} m against housing outer \
+                            "{} propeller skipped (radius {} m against housing outer \
                              radius {} m)",
                             component.name, prop.radius_m, housing.outer_radius_m
                         )),
                         None => skipped.push(format!(
-                            "{} propeller disk skipped (propeller engine carries no \
+                            "{} propeller skipped (propeller engine carries no \
                              propeller numbers)",
                             component.name
                         )),
                     },
                     EngineKind::Jet => has_jet = true,
                 }
-            }
-            ComponentParams::Tailplane {
+            }            ComponentParams::Tailplane {
                 span_m,
                 root_chord_m: t_root,
                 tip_chord_m,
@@ -1818,6 +2048,8 @@ fn assembly_bodies(
                             ),
                             color: NEUTRAL_BODY_COLOUR,
                             pbr: BODY_PBR,
+                            colors: None,
+                            cp: None,
                         });
                     }
                     Err(e) => skipped.push(format!("{} skipped ({e})", component.name)),
@@ -1888,6 +2120,8 @@ fn assembly_bodies(
                             ),
                             color: NEUTRAL_BODY_COLOUR,
                             pbr: BODY_PBR,
+                            colors: None,
+                            cp: None,
                         });
                     }
                     Err(e) => skipped.push(format!("{} skipped ({e})", component.name)),
@@ -1941,6 +2175,8 @@ fn assembly_bodies(
                             ),
                             color: NEUTRAL_BODY_COLOUR,
                             pbr: BODY_PBR,
+                            colors: None,
+                            cp: None,
                         });
                     }
                     Err(e) => skipped.push(format!("{} skipped ({e})", component.name)),
@@ -1981,6 +2217,8 @@ fn assembly_bodies(
                     ),
                     color: NEUTRAL_BODY_COLOUR,
                     pbr: BODY_PBR,
+                    colors: None,
+                    cp: None,
                 });
             }
             ComponentParams::LandingGear {
@@ -2021,6 +2259,8 @@ fn assembly_bodies(
                     ),
                     color: NEUTRAL_BODY_COLOUR,
                     pbr: BODY_PBR,
+                    colors: None,
+                    cp: None,
                 });
             }
             ComponentParams::Rotor {
@@ -2077,6 +2317,8 @@ fn assembly_bodies(
                             ),
                             color: DISK_COLOUR,
                             pbr: BODY_PBR,
+                            colors: None,
+                            cp: None,
                         });
                     }
                     Err(e) => skipped.push(format!("{} skipped ({e})", component.name)),
@@ -2084,10 +2326,19 @@ fn assembly_bodies(
             }
         }
     }
+    for body in &mut pending {
+        if body.colors.is_some() {
+            continue;
+        }
+        let fallback = body.color;
+        let (color, pbr) = component_style(body.material.as_deref(), fallback, &mut notes);
+        body.color = color;
+        body.pbr = pbr;
+    }
     if has_propeller_disk {
         notes.push(
-            "propellers are static actuator disks at the housing front plane (no blades, \
-             no spin)"
+            "propeller blades are drawn for each propeller engine (static, no spin); \
+             actuator-disk overlays are off by default"
                 .to_string(),
         );
     }
@@ -2099,7 +2350,7 @@ fn assembly_bodies(
     for nacelle in pending.iter().filter(|b| b.kind == ComponentKind::Nacelle) {
         for engine in pending
             .iter()
-            .filter(|b| b.kind == ComponentKind::Engine && !b.name.contains("(actuator disk)"))
+            .filter(|b| b.kind == ComponentKind::Engine && !b.name.contains("(actuator disk)") && !b.name.ends_with(" propeller"))
         {
             let same = nacelle.mesh.positions.len() == engine.mesh.positions.len()
                 && nacelle
@@ -2163,20 +2414,31 @@ fn append_body(body: PendingBody, buf: &mut BodyBuffers<'_>) -> bool {
         normals[b] += n;
         normals[c] += n;
     }
-    for (pos, normal) in body.mesh.positions.iter().zip(&normals) {
+    for (vi, (pos, normal)) in body.mesh.positions.iter().zip(&normals).enumerate() {
         let n = normal.normalize_or(Vec3::Y);
+        let color = body
+            .colors
+            .as_ref()
+            .and_then(|c| c.get(vi).copied())
+            .unwrap_or(body.color);
+        let cp = body
+            .cp
+            .as_ref()
+            .and_then(|c| c.get(vi).copied())
+            .unwrap_or(0.0);
         mesh_vertices.push(MeshVertex {
             pos: pos.to_array(),
             normal: n.to_array(),
-            color: body.color,
+            color,
             surface: [0.0, 0.0],
             pbr: body.pbr,
         });
         pick_positions.push(pos.to_array());
         pick_body.push(Some(body_index));
-        // No Cp on a non-lifting body; the pick readout reports the
-        // component instead of this placeholder.
-        pick_cp.push(0.0);
+        // A body with no scalar field writes 0.0; the pick readout reports
+        // the component instead of this placeholder. The CAD wing carries
+        // its projected Cp here.
+        pick_cp.push(cp);
     }
     for tri in &body.mesh.triangles {
         let [a, b, c] = *tri;
@@ -2224,10 +2486,9 @@ pub struct SceneDisplay<'a> {
     /// only read when `terrain` is present; a no-terrain scene is
     /// drawn exactly as before whatever this holds.
     pub flight_height_m: Option<f64>,
-    /// Validated CAD parts (origin display_parts path). Parts already drawn
-    /// as assembly bodies are not drawn twice; the wing part is drawn only
-    /// when the sheet is suppressed.
-    pub parts: &'a [DisplayPart],
+    /// Optional translucent actuator-disk plane overlay at each propeller's
+    /// hub front plane (a display aid; the propeller blades are always drawn).
+    pub show_actuator_disks: bool,
 }
 
 /// Builds an extruded 3D finite-wing display mesh + streamlines + mid-span slice.
@@ -2243,46 +2504,23 @@ pub struct SceneDisplay<'a> {
 /// 10 m wing has a 39 mm segment, which no monitor resolves.
 pub const MAX_DISPLAY_SPAN_PANELS: usize = 256;
 
-/// A non-lifting body drawn with the wing: a fuselage, a nacelle or an engine
-/// housing.
-///
-/// `positions`/`triangles` are exactly what `blackbird_cad::build_fuselage` and
-/// `build_nacelle` produced and validated - the same bodies `aircraft build`
-/// writes to STL - so the view shows real geometry rather than a stand-in. They
-/// are display-only: a `DisplayPart` never enters picking (a pick would have to
-/// report a pressure coefficient it does not have) and never enters a solve.
-#[derive(Debug, Clone)]
-pub struct DisplayPart {
-    /// Component name from the assembly, for the note.
-    pub name: String,
-    /// Vertices in the view frame: x streamwise, y up, z spanwise.
-    pub positions: Vec<[f64; 3]>,
-    pub triangles: Vec<[usize; 3]>,
-    /// Linear RGB. `None` uses [`NEUTRAL_BODY_COLOUR`].
-    pub tint: Option<[f32; 3]>,
-    /// Whether the part's own frame put it where the picture draws it, or a
-    /// stated position did. Reported, because the contract's part frames differ.
-    pub placement: PartPlacement,
-}
-
-/// Where a [`DisplayPart`]'s coordinates came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PartPlacement {
-    /// `ComponentParams::Engine.position` ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the one placement the assembly
-    /// contract states, in the assembly frame.
-    Declared,
-    /// The component's own local frame, translated to the model's datum. The
-    /// contract declares no position for a wing/fuselage/nacelle (only engines
-    /// carry `position`), so this is where the builder left it.
-    LocalFrame,
-}
-
 /// Colour of a body drawn with no scalar field, linear RGB.
 ///
 /// Matches the triangle-mesh builder's neutral so a wing with no run and a CAD
 /// part with no field look like the same material. Deliberately *not* a colormap
 /// sample: a colormap position is a value, and there is no value.
 pub const NEUTRAL_BODY_COLOUR: [f32; 4] = [0.62, 0.64, 0.67, 1.0];
+
+/// Everything needed to draw the real CAD wing body in place of the flat
+/// sheet when [`WingDisplay::without_sheet`] suppresses the sheet.
+struct WingBodyContext<'a> {
+    /// Saved Cp pairs (Selig order), the same list the sheet uses.
+    cp: &'a [(f64, f64)],
+    /// Colour mapping for a Cp value (or neutral body colour with no data).
+    shade: &'a dyn Fn(f32) -> [f32; 4],
+    /// Whether a saved Cp field exists (a data surface is unlit).
+    has_cp: bool,
+}
 
 /// Where the axes triad stands, as a fraction of the grid's half-width along
 /// `+X` and `-Z`.
@@ -2349,31 +2587,14 @@ pub fn build_display_snapshot_with_terrain(
     wing: WingDisplay,
     terrain: Option<&blackbird_core::ground::Terrain>,
 ) -> (DisplaySnapshot, ScalarRange) {
-    build_wing_snapshot(version, airfoil, cp, alpha_deg, cl, wing, terrain, &[], None, None)
-}
-
-/// Same as [`build_display_snapshot_with_terrain`], plus an assembly's other
-/// bodies as validated CAD parts; see [`DisplayPart`].
-#[allow(clippy::too_many_arguments)]
-pub fn build_display_snapshot_with_parts(
-    version: u64,
-    airfoil: &Airfoil,
-    cp: &[(f64, f64)],
-    alpha_deg: f64,
-    cl: f64,
-    wing: WingDisplay,
-    terrain: Option<&blackbird_core::ground::Terrain>,
-    parts: &[DisplayPart],
-) -> (DisplaySnapshot, ScalarRange) {
-    build_wing_snapshot(version, airfoil, cp, alpha_deg, cl, wing, terrain, parts, None, None)
+    build_wing_snapshot(version, airfoil, cp, alpha_deg, cl, wing, terrain, None, None, false)
 }
 
 /// Same as [`build_display_snapshot_with_terrain`], plus the scene's
 /// aircraft assembly drawn as named bodies around the wing (see
-/// [`SceneDisplay`]). Bodies are appended before wireframe/bounds/ground;
-/// validated CAD parts in `scene.parts` that are not already drawn as
-/// assembly bodies are appended too (the wing part only when the sheet
-/// is suppressed, so one wing is never drawn as two surfaces).
+/// [`SceneDisplay`]). Every body (the wing sheet when it is drawn, the CAD
+/// wing when the sheet is suppressed, and every other component) goes
+/// through one append path with `DisplayBody` identity and pick mapping.
 pub fn build_display_snapshot_with_assembly(
     version: u64,
     airfoil: &Airfoil,
@@ -2384,8 +2605,8 @@ pub fn build_display_snapshot_with_assembly(
     scene: SceneDisplay<'_>,
 ) -> (DisplaySnapshot, ScalarRange) {
     build_wing_snapshot(
-        version, airfoil, cp, alpha_deg, cl, wing, scene.terrain, scene.parts,
-        scene.assembly, scene.flight_height_m,
+        version, airfoil, cp, alpha_deg, cl, wing, scene.terrain,
+        scene.assembly, scene.flight_height_m, scene.show_actuator_disks,
     )
 }
 
@@ -2398,9 +2619,9 @@ fn build_wing_snapshot(
     cl: f64,
     wing: WingDisplay,
     terrain: Option<&blackbird_core::ground::Terrain>,
-    parts: &[DisplayPart],
     assembly: Option<&AircraftAssembly>,
     flight_height_m: Option<f64>,
+    show_actuator_disks: bool,
 ) -> (DisplaySnapshot, ScalarRange) {
     // `WingDisplay` owns its ramp now (a mod LUT is a 256-row table), so the
     // usability checks run before the destructuring move.
@@ -2764,22 +2985,34 @@ fn build_wing_snapshot(
     let mut assembly_note: Option<String> = None;
     let mut body_tris_refused = 0usize;
     if let Some(ac) = assembly {
-        if let Some(wing_component) = ac.first_wing() {
-            let (wing_bbox_min, wing_bbox_max) = bbox_of(&mesh_vertices);
-            bodies.push(DisplayBody {
-                name: wing_component.name.clone(),
-                kind: ComponentKind::Wing,
-                material: wing_component.material.clone(),
-                placement: PlacementSource::Reference,
-                bbox_min: wing_bbox_min,
-                bbox_max: wing_bbox_max,
-                vertex_range: 0..mesh_vertices.len(),
-                index_range: 0..mesh_indices.len(),
-                pick_tri_range: 0..wing_pick_tri_count,
-            });
-            pick_body.fill(Some(0));
+        if emit_sheet {
+            if let Some(wing_component) = ac.first_wing() {
+                let (wing_bbox_min, wing_bbox_max) = bbox_of(&mesh_vertices);
+                bodies.push(DisplayBody {
+                    name: wing_component.name.clone(),
+                    kind: ComponentKind::Wing,
+                    material: wing_component.material.clone(),
+                    placement: PlacementSource::Reference,
+                    bbox_min: wing_bbox_min,
+                    bbox_max: wing_bbox_max,
+                    vertex_range: 0..mesh_vertices.len(),
+                    index_range: 0..mesh_indices.len(),
+                    pick_tri_range: 0..wing_pick_tri_count,
+                });
+                pick_body.fill(Some(0));
+            }
         }
-        let (pending, mut notes, mut skipped) = assembly_bodies(ac, root_chord_m);
+        let wing_ctx = if suppress_sheet {
+            Some(WingBodyContext {
+                cp,
+                shade: &shade,
+                has_cp: !cp.is_empty(),
+            })
+        } else {
+            None
+        };
+        let (pending, mut notes, mut skipped) =
+            assembly_bodies(ac, root_chord_m, wing_ctx.as_ref(), show_actuator_disks);
         let mut placement_notes: Vec<String> = Vec::new();
         for mut body in pending {
             // Assembly bodies are built at the datum; the wing sheet is
@@ -2852,109 +3085,6 @@ fn build_wing_snapshot(
     // budget, and a wireframe that never reaches the fuselage would
     // make the bodies look unmeshed. The count and truncation note
     // still cover every triangle.
-    // The assembly's non-lifting bodies, after the wing so their vertices never
-    // shift a wing index. They are appended to `mesh_vertices`/`mesh_indices`
-    // only: `pick_positions` and `pick_cp` stay the wing's, because a fuselage
-    // has no pressure coefficient and a pick on it must not invent one.
-    let mut parts_note: Option<String> = None;
-    if !parts.is_empty() {
-        let mut drawn = 0usize;
-        let mut local_frame: Vec<&str> = Vec::new();
-        for part in parts {
-            // Union rule: a part already drawn as a named assembly body is
-            // not drawn twice. The wing part is drawn only when the sheet
-            // is suppressed (otherwise sheet + CAD wing = two surfaces).
-            let wing_name = assembly.and_then(|ac| ac.first_wing()).map(|w| w.name.as_str());
-            if Some(part.name.as_str()) == wing_name {
-                if !suppress_sheet { continue; }
-            } else if bodies.iter().any(|b| b.name == part.name) {
-                continue;
-            }
-            if part.positions.is_empty() || part.triangles.is_empty() {
-                continue;
-            }
-            if part.placement == PartPlacement::LocalFrame {
-                local_frame.push(part.name.as_str());
-            }
-            let base = mesh_vertices.len() as u32;
-            let tint = part.tint.unwrap_or([
-                NEUTRAL_BODY_COLOUR[0],
-                NEUTRAL_BODY_COLOUR[1],
-                NEUTRAL_BODY_COLOUR[2],
-            ]);
-            for p in &part.positions {
-                let v = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
-                mesh_vertices.push(MeshVertex {
-                    pos: v.to_array(),
-                    // Filled in from the triangles below: a part with no normals
-                    // would shade as one flat patch whatever its curvature.
-                    normal: [0.0, 1.0, 0.0],
-                    color: [tint[0], tint[1], tint[2], 1.0],
-                    surface: [0.0, 0.0],
-                    pbr: [0.15, 0.42, 0.0, 0.0],
-                });
-            }
-            let first_vertex = base as usize;
-            for tri in &part.triangles {
-                if tri[0] >= part.positions.len()
-                    || tri[1] >= part.positions.len()
-                    || tri[2] >= part.positions.len()
-                {
-                    continue;
-                }
-                let (i0, i1, i2) = (
-                    first_vertex + tri[0],
-                    first_vertex + tri[1],
-                    first_vertex + tri[2],
-                );
-                // Area-weighted vertex normals from the part's own triangles, so a
-                // fuselage shades as a body. `normalize_or` keeps a degenerate
-                // triangle from writing NaN into every vertex that shares it.
-                let a = Vec3::from_array(mesh_vertices[i0].pos);
-                let b = Vec3::from_array(mesh_vertices[i1].pos);
-                let c = Vec3::from_array(mesh_vertices[i2].pos);
-                let n = (b - a).cross(c - a);
-                for idx in [i0, i1, i2] {
-                    let acc = Vec3::from_array(mesh_vertices[idx].normal);
-                    mesh_vertices[idx].normal = (acc + n).to_array();
-                }
-                mesh_indices.extend_from_slice(&[i0 as u32, i1 as u32, i2 as u32]);
-                drawn += 1;
-            }
-            // Normalise now that every triangle has contributed.
-            for v in mesh_vertices.iter_mut().skip(first_vertex) {
-                let n = Vec3::from_array(v.normal);
-                if n.length_squared() > 1.0e-20 {
-                    v.normal = n.normalize().to_array();
-                } else {
-                    v.normal = [0.0, 1.0, 0.0];
-                }
-            }
-        }
-        if drawn == 0 {
-            parts_note = Some(
-                "The assembly's non-lifting bodies are not drawn: every part had no \
-vertices or no triangles.".to_string(),
-            );
-        } else if !local_frame.is_empty() {
-            // The contract declares a placement for an engine only, so the rest
-            // are drawn where their builder left them. Saying so is the whole
-            // difference between a view aid and a claim about the aircraft.
-            parts_note = Some(format!(
-                "Non-lifting bodies are drawn from the assembly's validated CAD parts \
-({drawn} triangles). {} have no declared position in the assembly contract (only an engine \
-carries `position`), so they are drawn in their own local frame - this is a view \
-aid, not a laid-out airframe.",
-                local_frame.join(", ")
-            ));
-        } else {
-            parts_note = Some(format!(
-                "Non-lifting bodies are drawn from the assembly's validated CAD parts \
-({drawn} triangles)."
-            ));
-        }
-    }
-
     // Wireframe edges as camera-facing quad ribbons (never LineList)
     let mut wire_vertices = Vec::new();
     let wire_drawn = pick_tris.len().min(MAX_WIRE_TRIS);
@@ -3242,7 +3372,7 @@ aid, not a laid-out airframe.",
     let ground_extent_m = ground_span_of(&mesh_vertices, ground_from);
     let ground_bounds = ground_bounds_of(&mesh_vertices, ground_from);
 
-    let mut snap = DisplaySnapshot {
+    let snap = DisplaySnapshot {
         version,
         mesh_vertices,
         mesh_indices,
@@ -3271,9 +3401,6 @@ aid, not a laid-out airframe.",
         ground_y_below_model_m,
     };
     // The bodies that could not be drawn ride on the view's one note channel.
-    if let Some(note) = parts_note {
-        snap.push_view_note(note);
-    }
     (
         snap,
         ScalarRange {
@@ -5937,7 +6064,7 @@ mod tests {
 
     /// The trainer assembly from `cases/aircraft_trainer/scene.json`:
     /// 10 m wing, 6 m fuselage r 0.8, two 2 m nacelles r 0.6, two
-    /// propeller engines r 0.45 at `[0.5, ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â±2.5, 0]`.
+    /// propeller engines r 0.45 at [0.5, +-2.5, 0].
     fn trainer_assembly() -> AircraftAssembly {
         serde_json::from_str(
             r#"{"name":"trainer","components":[
@@ -5994,7 +6121,7 @@ mod tests {
                 terrain,
                 assembly: Some(assembly),
                 flight_height_m,
-                parts: &[],
+                show_actuator_disks: false,
             },
         )
         .0
@@ -6029,9 +6156,9 @@ mod tests {
                 "nacelle_left",
                 "nacelle_right",
                 "engine_left",
-                "engine_left (actuator disk)",
+                "engine_left propeller",
                 "engine_right",
-                "engine_right (actuator disk)",
+                "engine_right propeller",
             ]
         );
         // Fuselage: nominal 6 m tube, r 0.8, quarter-chord (x = 0.375)
@@ -6062,23 +6189,50 @@ mod tests {
         assert_eq!(eng.placement, PlacementSource::Declared);
         assert!((eng.bbox_min.z - 1.9).abs() < 0.01);
         assert!((eng.bbox_max.z - 3.1).abs() < 0.01);
-        // Propeller: static disk r 0.45 at the housing front plane.
-        let disk = body(&snap, "engine_right (actuator disk)");
-        assert!((disk.bbox_min.x + 1.135).abs() < 0.01, "disk x {}", disk.bbox_min.x);
-        assert!((disk.bbox_max.y - 0.45).abs() < 0.01);
-        assert!((disk.bbox_max.z - 2.95).abs() < 0.01);
+        // Propeller: rotor blades of r 0.45 centred on the housing front plane.
+        let disk = body(&snap, "engine_right propeller");
+        assert!(
+            ((disk.bbox_min.x + disk.bbox_max.x) * 0.5 + 1.125).abs() < 0.01,
+            "propeller x centre {}",
+            0.5 * (disk.bbox_min.x + disk.bbox_max.x)
+        );
+        assert!((disk.bbox_max.z - 2.95).abs() < 0.01, "blade tip z {}", disk.bbox_max.z);
+        assert!((disk.bbox_min.z - 2.05).abs() < 0.01, "blade root z {}", disk.bbox_min.z);
         // Identity ranges are real, ordered and inside the buffers;
         // pick vertices stay parallel to mesh vertices.
         assert_eq!(snap.pick_positions.len(), snap.pick_body.len());
         assert_eq!(snap.pick_positions.len(), snap.pick_cp.len());
-        for b in &snap.bodies {
+        for (bi, b) in snap.bodies.iter().enumerate() {
             assert!(!b.vertex_range.is_empty(), "{} has no vertices", b.name);
             assert!(!b.index_range.is_empty(), "{} has no indices", b.name);
             assert!(!b.pick_tri_range.is_empty(), "{} is not pickable", b.name);
             assert!(b.vertex_range.end <= snap.mesh_vertices.len());
             assert!(b.index_range.end <= snap.mesh_indices.len());
             assert!(b.pick_tri_range.end <= snap.pick_tris.len());
+            // Every drawn vertex has a finite bbox, material colour and PBR.
+            for v in &snap.mesh_vertices[b.vertex_range.clone()] {
+                assert!(v.pos.iter().all(|c| c.is_finite()), "{} non-finite pos", b.name);
+                assert!(v.color.iter().all(|c| c.is_finite()), "{} non-finite colour", b.name);
+                assert!(v.pbr.iter().all(|c| c.is_finite()), "{} non-finite pbr", b.name);
+                assert!(v.color[3] > 0.0, "{} invisible colour", b.name);
+            }
+            // pick_body maps every vertex of this body back to its index.
+            assert!(
+                snap.pick_body[b.vertex_range.clone()]
+                    .iter()
+                    .all(|&p| p == Some(bi as u32)),
+                "{} pick_body mapping broken",
+                b.name
+            );
         }
+        // Materials resolve from the database: Ti engine housings take the
+        // Ti-6Al-4V appearance, while material-less nacelles keep neutral.
+        let eng_v = &snap.mesh_vertices[body(&snap, "engine_left").vertex_range.start];
+        assert_eq!(eng_v.color, [0.62, 0.64, 0.68, 1.0]);
+        assert!((eng_v.pbr[1] - 0.3).abs() < 1e-6, "engine roughness {}", eng_v.pbr[1]);
+        let nac_v = &snap.mesh_vertices[body(&snap, "nacelle_left").vertex_range.start];
+        assert_eq!(nac_v.color, [0.44, 0.48, 0.53, 1.0]);
+        assert_eq!(nac_v.pbr, BODY_PBR);
         // The note names the components, the defaults, the disk and
         // the coincident nacelle/housing pair.
         let note = snap.assembly_note().expect("assembly note");
@@ -6088,7 +6242,7 @@ mod tests {
             "nacelle_left",
             "engine_right",
             "Derived placement defaults",
-            "static actuator disks",
+            "propeller blades",
             "coincides with engine_left's housing",
             "declared positions",
         ] {
@@ -6097,7 +6251,7 @@ mod tests {
         // Non-lifting bodies are neutral material, not Cp ramp: the
         // fuselage colour is the body colour and the unlit flag is off.
         let fus_vertex = &snap.mesh_vertices[fus.vertex_range.start];
-        assert_eq!(fus_vertex.color, FUSELAGE_COLOUR);
+        assert_eq!(fus_vertex.color, [0.75, 0.76, 0.74, 1.0]);
         assert_eq!(fus_vertex.pbr[3], 0.0, "body must take the lit path");
     }
 
@@ -6127,7 +6281,7 @@ mod tests {
             eng.bbox_min.x
         );
         // Disk centre on the front plane, radius the propeller's.
-        let disk = body(&snap, "engine_right (actuator disk)");
+        let disk = body(&snap, "engine_right propeller");
         assert!(((disk.bbox_min.x + disk.bbox_max.x) * 0.5 + 1.125).abs() < 0.01);
         assert!(((disk.bbox_min.z + disk.bbox_max.z) * 0.5 - 2.5).abs() < 0.01);
         // Left engine mirrors in span, same axial centre.
@@ -6205,7 +6359,7 @@ mod tests {
         assert!(snap.bodies.is_empty());
         assert!(snap.assembly_note().is_none());
         assert!(snap.pick_body.iter().all(|b| b.is_none()));
-        // Wing bounds only: LE at x = 0, span z = ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â±5.
+        // Wing bounds only: LE at x = 0, span z = +-5.
         assert!(snap.bbox_min.x.abs() < 0.01, "bbox x {}", snap.bbox_min.x);
         assert!((snap.bbox_max.z - 5.0).abs() < 0.01);
         // And the assembly view's wing body is that same wing, vertex
@@ -6222,6 +6376,160 @@ mod tests {
         }
     }
 
+    /// WS1 gate: when the sheet is suppressed the real CAD wing body is
+    /// drawn through the same append path: a DisplayBody with bbox and
+    /// material, a pick hit reporting the projected Cp on the upper
+    /// surface, and per-vertex Cp colours (unlit data surface).
+    #[test]
+    fn a_suppressed_sheet_draws_the_cad_wing_as_a_pickable_cp_body() {
+        let foil = Airfoil::naca4("0012", 65).unwrap();
+        let cp: Vec<(f64, f64)> = vec![
+            (1.0, -0.1),
+            (0.75, -0.8),
+            (0.5, -0.8),
+            (0.25, -0.8),
+            (0.0, -0.7),
+            (0.25, 0.2),
+            (0.5, 0.2),
+            (0.75, 0.1),
+            (1.0, 0.0),
+        ];
+        let wing = WingDisplay::tapered(10.0, 125, 1.5, 1.0, ColorMap::Viridis).without_sheet();
+        let assembly = trainer_assembly();
+        let (snap, _) = build_display_snapshot_with_assembly(
+            1,
+            &foil,
+            &cp,
+            5.0,
+            0.6,
+            wing,
+            SceneDisplay {
+                assembly: Some(&assembly),
+                ..Default::default()
+            },
+        );
+        let wb = body(&snap, "main_wing");
+        assert_eq!(wb.kind, ComponentKind::Wing);
+        assert_eq!(wb.placement, PlacementSource::Reference);
+        assert_eq!(wb.material.as_deref(), Some("Al 7075-T6"));
+        assert!(wb.bbox_min.x.abs() < 0.01, "LE x {}", wb.bbox_min.x);
+        assert!((wb.bbox_max.x - 1.5).abs() < 0.01, "TE x {}", wb.bbox_max.x);
+        assert!((wb.bbox_min.z + 5.0).abs() < 0.05 && (wb.bbox_max.z - 5.0).abs() < 0.05);
+        assert!((wb.bbox_max.y - 0.09).abs() < 0.05, "thick wing {}", wb.bbox_max.y);
+        // The sheet was suppressed: only one wing body, and it is pickable.
+        assert_eq!(snap.bodies.iter().filter(|b| b.name == "main_wing").count(), 1);
+        assert!(snap.pick_body.iter().all(|p| p.is_some()));
+        // Upper surface Cp colours (not the neutral body colour) and unlit.
+        let wv = &snap.mesh_vertices[wb.vertex_range.clone()];
+        assert!(wv.iter().any(|v| v.color != NEUTRAL_BODY_COLOUR));
+        assert_eq!(wv[0].pbr[3], 1.0, "a Cp surface is unlit");
+        // Pick the upper outer wing: reports the wing name and projected Cp.
+        let hit = pick_mesh(&snap, Vec3::new(0.75, 2.0, 4.0), Vec3::new(0.0, -1.0, 0.0))
+            .expect("ray down onto the CAD wing hits it");
+        assert_eq!(hit.component.as_deref(), Some("main_wing"));
+        assert_eq!(hit.quantity, PickQuantity::PressureCoefficient);
+        assert!(hit.speed_ratio.is_some());
+        assert!(
+            (hit.value + 0.8).abs() < 0.2,
+            "projected upper Cp {} expected near -0.8",
+            hit.value
+        );
+        // Probe agrees on component and class.
+        let probe = probe_mesh(&snap, Vec3::new(0.75, 2.0, 4.0), Vec3::new(0.0, -1.0, 0.0))
+            .expect("probe hits the CAD wing");
+        assert_eq!(probe.class, Some(ComponentKind::Wing));
+        assert_eq!(probe.component.as_deref(), Some("main_wing"));
+        assert_eq!(probe.quantity, PickQuantity::PressureCoefficient);
+    }
+
+    /// WS1 gate: rotor blades are real bodies with material colour and a
+    /// pick hit; the actuator-disk plane is an opt-in overlay, off by default.
+    #[test]
+    fn propeller_blades_are_bodies_and_the_actuator_disk_overlay_is_opt_in() {
+        let assembly = trainer_assembly();
+        let snap = trainer_snapshot(&assembly);
+        assert!(snap.bodies.iter().all(|b| !b.name.contains("actuator disk")));
+        for name in ["engine_left propeller", "engine_right propeller"] {
+            let b = body(&snap, name);
+            assert_eq!(b.kind, ComponentKind::Engine);
+            let v = &snap.mesh_vertices[b.vertex_range.start];
+            assert_eq!(v.color, [0.62, 0.64, 0.68, 1.0]);
+            assert_eq!(v.pbr[3], 0.0, "a solid blade is lit, not a data surface");
+            assert!((v.pbr[1] - 0.3).abs() < 1e-6);
+        }
+        // Find a ray through the right propeller: scan the disk plane in
+        // front of the housing (x = -1.125) and require a blade pick.
+        let mut hits = 0;
+        for iy in 0..24 {
+            let y = -0.42 + 0.84 * iy as f32 / 23.0;
+            for iz in 0..24 {
+                let z = 2.08 + 0.84 * iz as f32 / 23.0;
+                if let Some(hit) = pick_mesh(
+                    &snap,
+                    Vec3::new(-3.0, y, z),
+                    Vec3::new(1.0, 0.0, 0.0),
+                ) {
+                    if hit.component.as_deref() == Some("engine_right propeller") {
+                        assert_eq!(hit.quantity, PickQuantity::Scalar);
+                        assert!(hit.speed_ratio.is_none());
+                        hits += 1;
+                    }
+                }
+            }
+        }
+        assert!(hits > 0, "no ray through the disk picks the propeller blades");
+
+        // Opt-in overlay: the translucent actuator disk is added by name.
+        let foil = Airfoil::naca4("0012", 65).unwrap();
+        let wing = WingDisplay::tapered(10.0, 125, 1.5, 1.0, ColorMap::Viridis);
+        let (over, _) = build_display_snapshot_with_assembly(
+            1,
+            &foil,
+            &[],
+            5.0,
+            0.0,
+            wing,
+            SceneDisplay {
+                assembly: Some(&assembly),
+                show_actuator_disks: true,
+                ..Default::default()
+            },
+        );
+        for name in ["engine_left (actuator disk)", "engine_right (actuator disk)"] {
+            let b = body(&over, name);
+            assert_eq!(b.kind, ComponentKind::Engine);
+            assert!(!b.pick_tri_range.is_empty());
+        }
+        assert!((body(&over, "engine_right (actuator disk)").bbox_max.z - 2.95).abs() < 0.01);
+        // The blades are still drawn alongside the overlay.
+        assert!(over.bodies.iter().any(|b| b.name == "engine_right propeller"));
+    }
+
+    /// WS1 gate: material colours/PBR come from `materials/*.json`
+    /// Appearance; a missing material or appearance falls back to neutral
+    /// and leaves a note naming the material.
+    #[test]
+    fn component_styles_come_from_the_material_database_with_a_labelled_fallback() {
+        let mut notes = Vec::new();
+        let (color, pbr) = component_style(Some("Al 6061-T6"), NEUTRAL_BODY_COLOUR, &mut notes);
+        assert_eq!(color, [0.75, 0.76, 0.74, 1.0]);
+        assert!((pbr[1] - 0.45).abs() < 1e-6, "roughness {}", pbr[1]);
+        assert_eq!(pbr[2], 0.0);
+        assert_eq!(pbr[3], 0.0);
+        assert!(notes.is_empty(), "unexpected notes: {notes:?}");
+
+        let (color, pbr) = component_style(Some("No Such Material"), NEUTRAL_BODY_COLOUR, &mut notes);
+        assert_eq!(color, NEUTRAL_BODY_COLOUR);
+        assert_eq!(pbr, BODY_PBR);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("No Such Material"), "note {}", notes[0]);
+
+        let custom = [0.1, 0.2, 0.3, 1.0];
+        let (color, pbr) = component_style(None, custom, &mut notes);
+        assert_eq!(color, custom);
+        assert_eq!(pbr, BODY_PBR);
+        assert_eq!(notes.len(), 1, "a material-less component needs no note");
+    }
     /// Terrain + stated flight height: the whole model (every buffer)
     /// is lifted to that height over the true terrain, instead of
     /// being drawn at ground level inside the hills.
@@ -6395,183 +6703,6 @@ mod tests {
             assert_eq!(a.pos, b.pos);
         }
     }
-    /// A cube as a [`DisplayPart`]: eight corners, twelve triangles, outward
-    /// winding, so the normal test has something with a known answer.
-    fn cube_part(name: &str, offset: [f64; 3], placement: PartPlacement) -> DisplayPart {
-        let mut positions = Vec::new();
-        for &(x, y, z) in &[
-            (0.0, 0.0, 0.0),
-            (1.0, 0.0, 0.0),
-            (1.0, 1.0, 0.0),
-            (0.0, 1.0, 0.0),
-            (0.0, 0.0, 1.0),
-            (1.0, 0.0, 1.0),
-            (1.0, 1.0, 1.0),
-            (0.0, 1.0, 1.0),
-        ] {
-            positions.push([x + offset[0], y + offset[1], z + offset[2]]);
-        }
-        DisplayPart {
-            name: name.to_string(),
-            positions,
-            triangles: vec![
-                [0, 2, 1],
-                [0, 3, 2],
-                [4, 5, 6],
-                [4, 6, 7],
-                [0, 1, 5],
-                [0, 5, 4],
-                [1, 2, 6],
-                [1, 6, 5],
-                [2, 3, 7],
-                [2, 7, 6],
-                [3, 0, 4],
-                [3, 4, 7],
-            ],
-            tint: None,
-            placement,
-        }
-    }
-
-    /// An assembly's other bodies are drawn, and drawing them disturbs nothing.
-    ///
-    /// A trainer scene carries a fuselage and two engine housings beside the
-    /// wing, and the view drew only the wing - the screenshot in
-    /// `docs/VALIDATION_GATES.md` ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§11 is a flying plank. These bodies are now
-    /// appended to the surface buffers, and the invariants are:
-    ///
-    /// - an empty part list is the old builder, buffer for buffer;
-    /// - a part never enters `pick_positions`/`pick_cp`/`pick_tris`, so a pick
-    ///   on a fuselage cannot report a pressure coefficient it does not have;
-    /// - a part's indices address its own vertices, never the wing's;
-    /// - every part normal is unit length and points away from its centre, so a
-    ///   body shades as a solid rather than as a flat patch;
-    /// - the part is inside the framing box, or the camera would frame a wing
-    ///   and leave the fuselage off screen;
-    /// - the view note says where the bodies came from.
-    #[test]
-    fn assembly_parts_are_drawn_and_touch_nothing_else() {
-        let foil = Airfoil::naca4("0012", 65).expect("NACA 0012");
-        let wing = || WingDisplay::new(6.0, 8, ColorMap::Turbo);
-        let (old, _) = build_display_snapshot_with_terrain(1, &foil, &[], 4.0, 0.0, wing(), None);
-        let (empty, _) =
-            build_display_snapshot_with_parts(1, &foil, &[], 4.0, 0.0, wing(), None, &[]);
-        assert_eq!(
-            old.mesh_vertices.len(),
-            empty.mesh_vertices.len(),
-            "an empty part list must be the old builder"
-        );
-        assert_eq!(old.mesh_indices, empty.mesh_indices);
-        assert_eq!(old.pick_positions, empty.pick_positions);
-        assert_eq!(old.planform_note, empty.planform_note);
-
-        // Offset clear of the wing and the ground quad, so a position test
-        // cannot be answered by a vertex that was already there.
-        let parts = vec![cube_part("fuselage", [20.0, 5.0, 0.0], PartPlacement::LocalFrame)];
-        let (snap, _) =
-            build_display_snapshot_with_parts(2, &foil, &[], 4.0, 0.0, wing(), None, &parts);
-
-        // The cube's 8 vertices and 12 triangles are added, nothing removed.
-        assert_eq!(
-            snap.mesh_vertices.len(),
-            old.mesh_vertices.len() + 8,
-            "each part vertex must be appended once"
-        );
-        assert_eq!(
-            snap.mesh_indices.len(),
-            old.mesh_indices.len() + 36,
-            "each part triangle must be appended once"
-        );
-        // Picking still sees exactly the wing: a fuselage has no Cp.
-        assert_eq!(snap.pick_positions, old.pick_positions);
-        assert_eq!(snap.pick_cp, old.pick_cp);
-        assert_eq!(snap.pick_tris, old.pick_tris);
-
-        // The part's own vertices, found by position, and the indices that
-        // address them: 8 corners, 12 triangles, and not one index escapes the
-        // part's own vertex range.
-        // The receiver lattice spans twice the model's footprint, so it now
-        // reaches the fuselage's own x as well; a part vertex is one that is
-        // also not ground.
-        let in_part = |v: &MeshVertex| {
-            v.surface[0] < 0.5 && v.pos[0] >= 19.999 && v.pos[0] <= 21.001
-        };
-        let slots: Vec<usize> = snap
-            .mesh_vertices
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| in_part(v))
-            .map(|(i, _)| i)
-            .collect();
-        assert_eq!(slots.len(), 8, "the part must contribute its 8 corners");
-        let lo_slot = *slots.iter().min().unwrap();
-        let hi_slot = *slots.iter().max().unwrap();
-        assert_eq!(
-            hi_slot - lo_slot,
-            7,
-            "the part's vertices must be contiguous, or its own indices are wrong"
-        );
-        let part_slots: std::collections::HashSet<usize> = slots.iter().copied().collect();
-        let mut used = 0usize;
-        for &i in &snap.mesh_indices {
-            if part_slots.contains(&(i as usize)) {
-                used += 1;
-            }
-        }
-        assert_eq!(used, 36, "the part's 12 triangles must address its own vertices");
-
-        let centre = Vec3::new(20.5, 5.5, 0.5);
-        for v in snap.mesh_vertices.iter().filter(|v| in_part(v)) {
-            let n = Vec3::from_array(v.normal);
-            assert!(
-                (n.length() - 1.0).abs() < 1.0e-4,
-                "a part normal is not unit: {n:?}"
-            );
-            let outward = Vec3::from_array(v.pos) - centre;
-            assert!(
-                n.dot(outward) > 0.0,
-                "a part normal points into the body: n={n:?} p={:?}",
-                v.pos
-            );
-        }
-
-        // The framing box contains the part, so a camera that frames the view
-        // has the fuselage in shot.
-        let (_, hi) = snap.framing_bounds();
-        assert!(hi.x >= 21.0 && hi.y >= 6.0, "part outside framing: {hi:?}");
-
-        let note = snap
-            .planform_warning()
-            .expect("the view says where these bodies came from");
-        assert!(note.contains("validated CAD parts"), "{note}");
-        assert!(note.contains("local frame"), "the position caveat is stated: {note}");
-    }
-
-    /// A part whose placement was not declared must not claim one.
-    #[test]
-    fn a_declared_engine_position_says_so_in_the_note() {
-        let foil = Airfoil::naca4("0012", 65).expect("NACA 0012");
-        let parts = vec![cube_part("engine", [3.0, 0.0, 2.5], PartPlacement::Declared)];
-        let (snap, _) = build_display_snapshot_with_parts(
-            1,
-            &foil,
-            &[],
-            0.0,
-            0.0,
-            WingDisplay::new(6.0, 8, ColorMap::Turbo),
-            None,
-            &parts,
-        );
-        // The engine is at x 3..4, z 2.5..3.5, so the framing box must reach it.
-        let (_, hi) = snap.framing_bounds();
-        assert!(hi.x >= 4.0 && hi.z >= 3.5, "declared position not framed");
-        let note = snap.planform_warning().expect("a note exists");
-        assert!(
-            !note.contains("local frame"),
-            "a declared position must not be reported as a local frame: {note}"
-        );
-    }
-
     /// P2-3: a mod LUT colours a saved scalar through `scalar_colour`, and the
     /// built-in ramps keep their exact values.
     ///

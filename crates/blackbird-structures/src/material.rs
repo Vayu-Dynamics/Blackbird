@@ -151,6 +151,15 @@ pub struct Appearance {
     pub base_color_rgb: [f32; 3],
     /// Surface roughness in 0.0..=1.0 (0 = mirror, 1 = matte).
     pub roughness: f64,
+    /// Metallic factor in 0.0..=1.0 (0 = dielectric, 1 = metal). Optional:
+    /// old material records carry no metallic field, so it is absent by
+    /// default and the renderer treats absent as 0.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metallic: Option<f64>,
+    /// Alpha in 0.0..=1.0 (1 = opaque, below 1 = translucent such as canopy
+    /// glass). Optional: absent means opaque.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -223,6 +232,26 @@ impl MaterialRecord {
                     property: "appearance",
                     reason: format!("roughness {roughness} must be finite and in 0.0..=1.0"),
                 });
+            }
+            if let Some(metallic) = appearance.metallic {
+                if !metallic.is_finite() || !(0.0..=1.0).contains(&metallic) {
+                    return Err(MaterialError::InvalidProperty {
+                        name: rec.name,
+                        property: "appearance",
+                        reason: format!(
+                            "metallic {metallic} must be finite and in 0.0..=1.0"
+                        ),
+                    });
+                }
+            }
+            if let Some(alpha) = appearance.alpha {
+                if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
+                    return Err(MaterialError::InvalidProperty {
+                        name: rec.name,
+                        property: "appearance",
+                        reason: format!("alpha {alpha} must be finite and in 0.0..=1.0"),
+                    });
+                }
             }
         }
         Ok(rec)
@@ -731,6 +760,22 @@ mod tests {
             }
             other => panic!("expected InvalidProperty for appearance, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn appearance_alpha_out_of_range_rejected() {
+        let raw = r#"{"schema_version":"0.1.0","name":"X","category":"metal","source":"test","rho_kg_m3":1000.0,"appearance":{"base_color_rgb":[0.5,0.5,0.5],"roughness":0.5,"alpha":1.2}}"#;
+        let err = MaterialRecord::from_json_str(raw, "inline").unwrap_err();
+        match err {
+            MaterialError::InvalidProperty { property, reason, .. } => {
+                assert_eq!(property, "appearance");
+                assert!(reason.contains("alpha"), "reason: {reason}");
+            }
+            other => panic!("expected InvalidProperty for appearance alpha, got {other:?}"),
+        }
+        let ok = r#"{"schema_version":"0.1.0","name":"Glass","category":"glass","source":"test","rho_kg_m3":2500.0,"appearance":{"base_color_rgb":[0.7,0.85,0.95],"roughness":0.05,"metallic":0.0,"alpha":0.4}}"#;
+        let rec = MaterialRecord::from_json_str(ok, "inline").expect("alpha 0.4 valid");
+        assert_eq!(rec.appearance.unwrap().alpha, Some(0.4));
     }
 
     fn inline(extra: &str) -> MaterialRecord {

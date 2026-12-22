@@ -19,8 +19,32 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Material appearance lookup: label -> (base colour sRGB 0..1, roughness 0..1).
-pub type AppearanceLookup<'a> = dyn Fn(&str) -> Option<([f32; 3], f64)> + 'a;
+/// Material appearance for GLB export: base colour sRGB 0..1, roughness 0..1,
+/// metallic 0..1 and alpha 0..1. An alpha below 1.0 emits
+/// `alphaMode: "BLEND"` (canopy glass and other translucent surfaces).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleAppearance {
+    pub base_color_rgb: [f32; 3],
+    pub roughness: f64,
+    pub metallic: f64,
+    pub alpha: f64,
+}
+
+impl VehicleAppearance {
+    /// Opaque dielectric appearance with the given base colour and roughness.
+    pub fn opaque(base_color_rgb: [f32; 3], roughness: f64) -> Self {
+        Self {
+            base_color_rgb,
+            roughness,
+            metallic: 0.0,
+            alpha: 1.0,
+        }
+    }
+}
+
+/// Material appearance lookup: label -> appearance records from the material
+/// database. Absent labels get the writer's neutral grey fallback.
+pub type AppearanceLookup<'a> = dyn Fn(&str) -> Option<VehicleAppearance> + 'a;
 use std::path::Path;
 
 use crate::{CadError, EndCap, RawMesh, ValidatedMesh, loft, validate_generated};
@@ -2406,8 +2430,10 @@ fn compute_normals(
 }
 
 /// Write all parts to a binary GLB file. `appearance` maps a material
-/// label to (base colour sRGB 0..1, roughness 0..1). Materials with
-/// no entry get a neutral grey.
+/// label to colour, roughness, metallic and alpha (all clamped to 0..1
+/// on write). Materials with no entry get a neutral grey dielectric.
+/// A translucent appearance (`alpha < 1.0`) also sets `alphaMode` to
+/// `"BLEND"` so external viewers blend it rather than drawing it opaque.
 pub fn write_vehicle_glb(
     path: &Path,
     parts: &[VehiclePart],
@@ -2488,18 +2514,43 @@ pub fn write_vehicle_glb(
         let mat = match mat_index.get(&part.material) {
             Some(&i) => i,
             None => {
-                let (col, rough) = appearance(&part.material)
-                    .unwrap_or(([0.7, 0.7, 0.7], 0.6));
-                let rough_c = rough.clamp(0.0, 1.0);
-                let col_c: Vec<f64> = col.iter().map(|c| (*c as f64).clamp(0.0, 1.0)).collect();
-                materials.push(serde_json::json!({
+                let appearance = appearance(&part.material).unwrap_or(VehicleAppearance {
+                    base_color_rgb: [0.7, 0.7, 0.7],
+                    roughness: 0.6,
+                    metallic: 0.0,
+                    alpha: 1.0,
+                });
+                let rough_c = appearance.roughness.clamp(0.0, 1.0);
+                let metallic_c = if appearance.metallic.is_finite() {
+                    appearance.metallic.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let alpha_c = if appearance.alpha.is_finite() {
+                    appearance.alpha.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let col_c: Vec<f64> = appearance
+                    .base_color_rgb
+                    .iter()
+                    .map(|c| (*c as f64).clamp(0.0, 1.0))
+                    .collect();
+                let mut material = serde_json::json!({
                     "name": part.material,
                     "pbrMetallicRoughness": {
-                        "baseColorFactor": [col_c[0], col_c[1], col_c[2], 1.0],
+                        "baseColorFactor": [col_c[0], col_c[1], col_c[2], alpha_c],
                         "roughnessFactor": rough_c,
-                        "metallicFactor": 0.0
+                        "metallicFactor": metallic_c
                     }
-                }));
+                });
+                if alpha_c < 1.0 {
+                    material
+                        .as_object_mut()
+                        .expect("material object")
+                        .insert("alphaMode".to_string(), serde_json::json!("BLEND"));
+                }
+                materials.push(material);
                 let i = materials.len() - 1;
                 mat_index.insert(part.material.clone(), i);
                 i
@@ -3385,7 +3436,7 @@ mod tests {
                 "Al 6061-T6" => Some(2700.0),
                 _ => None,
             },
-            &|_name| Some(([0.8, 0.8, 0.8], 0.5)),
+            &|_name| Some(VehicleAppearance::opaque([0.8, 0.8, 0.8], 0.5)),
         )
         .unwrap();
         assert!(dir.join("model.glb").exists());
@@ -3400,6 +3451,74 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// P1 gate: the GLB writer emits the appearance lookup's real
+    /// metallic/roughness factors, the base-colour alpha, and
+    /// `alphaMode: "BLEND"` only on a translucent material.
+    #[test]
+    fn glb_materials_emit_metallic_and_alpha_blend() {
+        let params = DroneParams::default();
+        let mut parts = build_drone(&params).unwrap();
+        assert!(parts.len() >= 3, "drone needs at least three parts for the fallback check");
+        parts[0].material = "Test Metal".to_string();
+        parts[1].material = "Canopy Glass".to_string();
+        let dir = std::env::temp_dir().join("blackbird_vehicle_glb_pbr_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lookup = |name: &str| match name {
+            "Test Metal" => Some(VehicleAppearance {
+                base_color_rgb: [0.2, 0.4, 0.6],
+                roughness: 0.25,
+                metallic: 0.9,
+                alpha: 1.0,
+            }),
+            "Canopy Glass" => Some(VehicleAppearance {
+                base_color_rgb: [0.7, 0.85, 0.95],
+                roughness: 0.05,
+                metallic: 0.0,
+                alpha: 0.35,
+            }),
+            _ => None,
+        };
+        write_vehicle_glb(&dir.join("model.glb"), &parts, &lookup).unwrap();
+        let bytes = std::fs::read(dir.join("model.glb")).unwrap();
+        assert_eq!(&bytes[0..4], b"glTF");
+        let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        assert_eq!(&bytes[16..20], b"JSON");
+        let gltf: serde_json::Value =
+            serde_json::from_slice(&bytes[20..20 + json_len]).expect("GLB JSON chunk");
+        let materials = gltf["materials"].as_array().expect("materials array");
+        let metal = materials
+            .iter()
+            .find(|m| m["name"] == "Test Metal")
+            .expect("metal material");
+        assert_eq!(metal["pbrMetallicRoughness"]["metallicFactor"], 0.9);
+        assert_eq!(metal["pbrMetallicRoughness"]["roughnessFactor"], 0.25);
+        let base = metal["pbrMetallicRoughness"]["baseColorFactor"].as_array().unwrap();
+        assert_eq!(base.len(), 4);
+        assert!((base[0].as_f64().unwrap() - 0.2).abs() < 1e-5);
+        assert!((base[3].as_f64().unwrap() - 1.0).abs() < 1e-6);
+        assert!(metal.get("alphaMode").is_none(), "opaque material must not set alphaMode");
+        let glass = materials
+            .iter()
+            .find(|m| m["name"] == "Canopy Glass")
+            .expect("glass material");
+        assert_eq!(glass["alphaMode"], "BLEND");
+        assert_eq!(glass["pbrMetallicRoughness"]["metallicFactor"], 0.0);
+        assert_eq!(glass["pbrMetallicRoughness"]["roughnessFactor"], 0.05);
+        let gbase = glass["pbrMetallicRoughness"]["baseColorFactor"].as_array().unwrap();
+        assert!((gbase[3].as_f64().unwrap() - 0.35).abs() < 1e-6);
+        // A label with no lookup entry gets the neutral opaque dielectric.
+        let fallback = materials
+            .iter()
+            .find(|m| m["name"] == parts[2].material)
+            .expect("fallback material");
+        assert_eq!(fallback["pbrMetallicRoughness"]["metallicFactor"], 0.0);
+        assert_eq!(fallback["pbrMetallicRoughness"]["roughnessFactor"], 0.6);
+        let fbase = fallback["pbrMetallicRoughness"]["baseColorFactor"].as_array().unwrap();
+        assert!((fbase[3].as_f64().unwrap() - 1.0).abs() < 1e-6);
+        assert!(fallback.get("alphaMode").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn rotor_builder_refuses_bad_numbers_by_name() {
         // The checks in `build_rotor_blades_dir` name every field they

@@ -4559,3 +4559,13 @@ receipts, and the one-scene-one-run contract are unchanged.
   deflection, fuselage, engine position), non-VLM solvers inside a
   study, optimisation loops (studies sample and record; they do not
   search), and surrogate/DoE uncertainty calibration.
+
+## 3D models integration gates (WS1 + P1, 2026-12-22)
+
+- `blackbird-ui --lib` `mesh_field::tests::the_trainer_assembly_draws_every_component_as_a_named_body`: every trainer component is a `DisplayBody` with finite bbox/colour/PBR, non-empty pick ranges, `pick_body` maps each vertex to its body; engine Ti-6Al-4V appearance and neutral nacelle fallback resolve from `materials/`.
+- `mesh_field::tests::a_suppressed_sheet_draws_the_cad_wing_as_a_pickable_cp_body`: `without_sheet` draws the CAD wing as one pickable `Wing` body, upper-surface pick returns projected Cp (`PressureCoefficient`), probe agrees.
+- `mesh_field::tests::propeller_blades_are_bodies_and_the_actuator_disk_overlay_is_opt_in`: blades are lit bodies with a pick hit; `show_actuator_disks` adds `(actuator disk)` overlays.
+- `mesh_field::tests::component_styles_come_from_the_material_database_with_a_labelled_fallback`.
+- `blackbird-cad` `vehicles::tests::glb_materials_emit_metallic_and_alpha_blend`: GLB materials emit real `metallicFactor`/`roughnessFactor`, alpha in `baseColorFactor[3]`, `alphaMode: "BLEND"` only when translucent, neutral fallback when absent.
+- Golden gate: `cargo test -p blackbird-cli --test scene_hashes` (2 passed) — existing scene hashes byte-identical.
+- Clippy: workspace `--all-targets -- -D warnings` clean.
