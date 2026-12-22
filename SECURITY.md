@@ -23,7 +23,7 @@ In addition to general memory and parser safety, security-sensitive surfaces in 
 
 Report vulnerabilities privately using GitHub Security Advisories:
 
-- `https://github.com/Kalpajit0406/Blackbird/security/advisories/new`
+- `https://github.com/Vayu-Dynamics/Blackbird/security/advisories/new`
 
 When reporting, please include:
 
