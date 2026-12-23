@@ -5614,13 +5614,21 @@ impl eframe::App for BlackbirdApp {
                                     }
                                     if let Some(f) = &self.live_latest_frame {
                                         let dt_ms = self.live_dt_s * 1000.0;
-                                        let rt_ratio = dt_ms / f.wall_time_ms.max(1e-4);
-                                        let rt_tag = if rt_ratio >= 1.0 { "real-time" } else { "slow-mo" };
+                                        // A zero/negative wall time means the frame
+                                        // timer never measured a step; say so
+                                        // instead of flooring the divisor.
+                                        let rt_label = if f.wall_time_ms > 0.0 {
+                                            let rt_ratio = dt_ms / f.wall_time_ms;
+                                            let rt_tag = if rt_ratio >= 1.0 { "real-time" } else { "slow-mo" };
+                                            format!("{rt_ratio:.2}x {rt_tag}")
+                                        } else {
+                                            "unmeasured".to_string()
+                                        };
                                         ui.add_space(3.0);
                                         ui.label(egui::RichText::new(&f.fidelity_label).small().color(t.success));
                                         ui.monospace(format!(
-                                            "step {} | t={:.3}s | {:.1}ms ({:.2}x {rt_tag})",
-                                            f.step_index, f.sim_time_s, f.wall_time_ms, rt_ratio
+                                            "step {} | t={:.3}s | {:.1}ms ({rt_label})",
+                                            f.step_index, f.sim_time_s, f.wall_time_ms
                                         ));
                                     }
                                 }
