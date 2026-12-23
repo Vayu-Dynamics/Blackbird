@@ -11,6 +11,8 @@ use thiserror::Error;
 pub enum AirfoilError {
     #[error("invalid NACA 4-digit code '{0}' (expected 4 ASCII digits, e.g. '0012' or '2412')")]
     InvalidNacaCode(String),
+    #[error("invalid NACA 4-digit parameters: {0}")]
+    InvalidNacaParams(String),
     #[error("failed to parse UIUC .dat airfoil: {0}")]
     InvalidDatFormat(String),
     #[error("CST fitting failed: {0}")]
@@ -215,6 +217,51 @@ impl Airfoil {
         let m = digits[0] as f64 / 100.0;
         let p = digits[1] as f64 / 10.0;
         let t = (digits[2] * 10 + digits[3]) as f64 / 100.0;
+        let mut foil = Self::naca4_params(m, p, t, points_per_side)?;
+        foil.name = format!("NACA {trimmed}");
+        Ok(foil)
+    }
+
+    /// Generates a NACA 4-digit section from numeric parameters: maximum
+    /// camber fraction `m` (0..=0.09), camber position `p` (0 < p < 1 when
+    /// camber is nonzero) and thickness ratio `t` (positive, e.g. 0.12).
+    ///
+    /// This is the one NACA 4-digit generator: `naca4` parses the code and
+    /// delegates here, and CAD callers with a numeric thickness (which may
+    /// not be an exact two-digit percentage) reuse the same formulas without
+    /// a second copy.
+    pub fn naca4_params(
+        m: f64,
+        p: f64,
+        t: f64,
+        points_per_side: usize,
+    ) -> Result<Self, AirfoilError> {
+        if !(m.is_finite() && p.is_finite() && t.is_finite()) {
+            return Err(AirfoilError::InvalidNacaParams(format!(
+                "camber ({m}), camber position ({p}) and thickness ({t}) must be finite"
+            )));
+        }
+        if m < 0.0 || m > 0.09 {
+            return Err(AirfoilError::InvalidNacaParams(format!(
+                "camber {m} must be in 0..=0.09 (fraction of chord)"
+            )));
+        }
+        if m > 0.0 && !(p > 0.0 && p < 1.0) {
+            return Err(AirfoilError::InvalidNacaParams(format!(
+                "camber position {p} must be in (0, 1) when camber is {m}"
+            )));
+        }
+        if t <= 0.0 || t > 0.40 {
+            return Err(AirfoilError::InvalidNacaParams(format!(
+                "thickness ratio {t} must be in (0, 0.40]"
+            )));
+        }
+        if points_per_side < MIN_POINTS_PER_SIDE {
+            return Err(AirfoilError::TooFewPoints {
+                requested: points_per_side,
+                minimum: MIN_POINTS_PER_SIDE,
+            });
+        }
         let n = points_per_side;
 
         let thickness = |x: f64| -> f64 {
@@ -259,7 +306,7 @@ impl Airfoil {
 
         let cst = CstAirfoil::fit_from_points(&points, 6).ok();
         Ok(Self {
-            name: format!("NACA {trimmed}"),
+            name: format!("NACA {m:.2}{p:.1}{t:.2}"),
             points,
             cst,
         })

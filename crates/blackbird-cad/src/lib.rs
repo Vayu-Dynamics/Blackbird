@@ -19,12 +19,15 @@
 //! runs last on the final mesh.
 //!
 //! The crate also builds simple closed bodies from numbers
-//! (C4): a wing, a fuselage tube, and a nacelle. Each builder
+//! (C4): a wing, a fuselage tube, a nacelle, and a rocket body with
+//! Barrowman CP/static-margin helpers. Each builder
 //! returns a mesh in metres and runs the same validation as a
 //! loaded file, so a generated body is never trusted unchecked.
 
 use std::collections::HashMap;
 use std::path::Path;
+
+use blackbird_core::airfoil::{Airfoil, CstAirfoil};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1491,9 +1494,29 @@ fn undirected_edge_counts(triangles: &[[usize; 3]]) -> HashMap<(usize, usize), u
 // can be written or used. Builders fail with `CadError::InvalidBody`
 // on impossible numbers; they never guess a missing value.
 
-/// Numbers for a wing: a straight tapered wing with a symmetric
-/// NACA 00XX section. Span runs along Y, chord along X from the
-/// leading edge (x = 0) to the trailing edge (x = chord), and
+/// Airfoil section for a parametric wing. The coordinates and CST math come
+/// from `blackbird_core::airfoil`, so the CAD loft and the 2D solver use one
+/// section definition.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WingAirfoilSpec {
+    /// NACA 4-digit code (camber, camber position, thickness), e.g. "2412".
+    Naca4 { code: String },
+    /// UIUC `.dat` file (Selig or Lednicer), read through the core parser.
+    UiucDat { path: String },
+    /// Kulfan CST section sampled through the core sampler at `chord_points`.
+    Cst {
+        upper_weights: Vec<f64>,
+        lower_weights: Vec<f64>,
+        #[serde(default, skip_serializing_if = "is_zero_planform_angle")]
+        dz_te: f64,
+    },
+}
+
+/// Numbers for a wing: a tapered wing whose default section is symmetric
+/// NACA 00XX (`thickness_ratio`), with an optional NACA 4-digit / UIUC `.dat`
+/// / CST section and linear root-to-tip twist. Span runs along Y, chord along
+/// X from the leading edge (x = 0) to the trailing edge (x = chord), and
 /// thickness along Z.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1506,7 +1529,9 @@ pub struct WingParams {
     /// than the root chord.
     pub tip_chord_m: f64,
     /// Thickness ratio, for example 0.12 for NACA 0012. Must be
-    /// between 0.02 and 0.40.
+    /// between 0.02 and 0.40. Used by the default symmetric NACA 00XX
+    /// section when `airfoil` is absent; an explicit `airfoil` section
+    /// carries its own thickness.
     pub thickness_ratio: f64,
     /// Spanwise stations. Must be at least 2.
     pub span_stations: usize,
@@ -1531,6 +1556,19 @@ pub struct WingParams {
     /// written when zero (see [`Self::sweep_deg`]).
     #[serde(default, skip_serializing_if = "is_zero_planform_angle")]
     pub dihedral_deg: f64,
+    /// Section definition. Absent keeps the symmetric NACA 00XX section
+    /// built from `thickness_ratio`, so old parameter JSON keeps its hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub airfoil: Option<WingAirfoilSpec>,
+    /// Root incidence in degrees (positive raises the leading edge). Rotated
+    /// about the local quarter-chord at `z_le`. Zero is not written.
+    #[serde(default, skip_serializing_if = "is_zero_planform_angle")]
+    pub root_incidence_deg: f64,
+    /// Tip incidence in degrees. Incidence varies linearly from the root
+    /// (at mid-span) to both tips; `tip < root` is washout. Rotated about
+    /// the local quarter-chord at `z_le`. Zero is not written.
+    #[serde(default, skip_serializing_if = "is_zero_planform_angle")]
+    pub tip_incidence_deg: f64,
 }
 
 /// Serde skip for a planform angle that is exactly zero: an unswept, flat wing
@@ -1550,6 +1588,10 @@ fn is_zero_planform_angle(v: &f64) -> bool {
 pub const WING_DIHEDRAL_LOFT_BAND_DEG: (f64, f64) = (-89.0, 89.0);
 /// See [`WING_DIHEDRAL_LOFT_BAND_DEG`].
 pub const WING_SWEEP_LOFT_BAND_DEG: (f64, f64) = (-89.0, 89.0);
+/// Incidence band `build_wing` will loft a twisted section through: the same
+/// tangent limit as sweep and dihedral (past it the section chord projection
+/// degenerates).
+pub const WING_INCIDENCE_LOFT_BAND_DEG: (f64, f64) = (-89.0, 89.0);
 
 /// Numbers for a fuselage tube. Length runs along X from the nose
 /// (x = 0) to the tail (x = length). Each ring is a circle in the
@@ -1598,6 +1640,9 @@ impl Default for WingParams {
             chord_points: 24,
             sweep_deg: 0.0,
             dihedral_deg: 0.0,
+            airfoil: None,
+            root_incidence_deg: 0.0,
+            tip_incidence_deg: 0.0,
         }
     }
 }
@@ -1623,6 +1668,316 @@ impl Default for NacelleParams {
             radial_points: 24,
         }
     }
+}
+
+/// Nose profile of a parametric rocket body.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NoseShape {
+    /// Straight cone: radius grows linearly from the tip to the body radius.
+    Conical,
+    /// Tangent ogive: circular arc tangent to the body tube at the base.
+    /// Needs `nose_length_m >= body_radius_m` so the arc reaches the axis.
+    Ogive,
+}
+
+/// Numbers for a parametric rocket body. The axis runs along X from the
+/// nose tip at `x = 0` to the aft end at `x = length_m`. The body is one
+/// closed outer skin (nose cone + body tube); each fin is a closed
+/// trapezoidal plate with its trailing edge at `x = length_m`; the motor
+/// mount is a closed annular tube inside the aft body tube with its aft
+/// face at `x = length_m`. All shells wind outward at the source and
+/// validate watertight.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RocketParams {
+    /// Total length from nose tip to aft end, in metres. Must be positive.
+    pub length_m: f64,
+    /// Outer body-tube diameter, in metres. Must be positive.
+    pub body_diameter_m: f64,
+    /// Nose profile: `conical` or `ogive`.
+    pub nose_shape: NoseShape,
+    /// Nose length along X, in metres. Must be positive and smaller than
+    /// `length_m`; an ogive also needs at least the body radius.
+    pub nose_length_m: f64,
+    /// Rings along the nose, excluding the tip apex. Must be at least 2.
+    pub nose_stations: usize,
+    /// Rings along the body tube after the nose base, including the tail
+    /// ring. Must be at least 1.
+    pub body_axial_stations: usize,
+    /// Points around each ring. Must be at least 6.
+    pub radial_points: usize,
+    /// Number of fins. Must be 3 or 4.
+    pub fin_count: usize,
+    /// Fin root chord at the body, in metres. Must be positive and no
+    /// longer than the body tube (the trailing edge sits at `length_m`).
+    pub fin_root_chord_m: f64,
+    /// Fin tip chord, in metres. Must be positive and no more than the root
+    /// chord. The trailing edge is straight across at `x = length_m`, so the
+    /// leading edge sweeps aft by `root - tip`.
+    pub fin_tip_chord_m: f64,
+    /// Exposed fin span from the body surface to the tip, in metres.
+    pub fin_span_m: f64,
+    /// Fin plate thickness, in metres. Must be positive and smaller than
+    /// the body radius (the root is embedded by one thickness so it meets
+    /// the curved tube).
+    pub fin_thickness_m: f64,
+    /// Motor-mount tube length, in metres. Must be positive and no longer
+    /// than the body tube.
+    pub motor_mount_length_m: f64,
+    /// Motor-mount tube outer diameter, in metres. Must be positive and
+    /// smaller than the body diameter so the tube fits inside the body.
+    pub motor_mount_outer_diameter_m: f64,
+    /// Motor-mount tube inner diameter, in metres. Must be positive and
+    /// smaller than the outer diameter.
+    pub motor_mount_inner_diameter_m: f64,
+}
+
+impl Default for RocketParams {
+    fn default() -> Self {
+        Self {
+            length_m: 1.0,
+            body_diameter_m: 0.1,
+            nose_shape: NoseShape::Conical,
+            nose_length_m: 0.2,
+            nose_stations: 10,
+            body_axial_stations: 8,
+            radial_points: 24,
+            fin_count: 4,
+            fin_root_chord_m: 0.15,
+            fin_tip_chord_m: 0.075,
+            fin_span_m: 0.08,
+            fin_thickness_m: 0.004,
+            motor_mount_length_m: 0.25,
+            motor_mount_outer_diameter_m: 0.06,
+            motor_mount_inner_diameter_m: 0.05,
+        }
+    }
+}
+
+impl RocketParams {
+    fn validate(&self) -> Result<(), CadError> {
+        need_finite_positive("length_m", self.length_m)?;
+        need_finite_positive("body_diameter_m", self.body_diameter_m)?;
+        need_finite_positive("nose_length_m", self.nose_length_m)?;
+        let body_radius = 0.5 * self.body_diameter_m;
+        if self.nose_length_m >= self.length_m {
+            return Err(CadError::InvalidBody(format!(
+                "nose_length_m ({}) must be smaller than length_m ({}) so a body tube remains",
+                self.nose_length_m, self.length_m
+            )));
+        }
+        if self.nose_shape == NoseShape::Ogive && self.nose_length_m < body_radius {
+            return Err(CadError::InvalidBody(format!(
+                "nose_length_m ({}) must be at least the body radius ({}) for a tangent ogive",
+                self.nose_length_m, body_radius
+            )));
+        }
+        if self.nose_stations < 2 {
+            return Err(CadError::InvalidBody(format!(
+                "nose_stations must be at least 2 (got {})",
+                self.nose_stations
+            )));
+        }
+        if self.body_axial_stations < 1 {
+            return Err(CadError::InvalidBody(format!(
+                "body_axial_stations must be at least 1 (got {})",
+                self.body_axial_stations
+            )));
+        }
+        if self.radial_points < 6 {
+            return Err(CadError::InvalidBody(format!(
+                "radial_points must be at least 6 (got {})",
+                self.radial_points
+            )));
+        }
+        if self.fin_count != 3 && self.fin_count != 4 {
+            return Err(CadError::InvalidBody(format!(
+                "fin_count must be 3 or 4 (got {})",
+                self.fin_count
+            )));
+        }
+        need_finite_positive("fin_root_chord_m", self.fin_root_chord_m)?;
+        need_finite_positive("fin_tip_chord_m", self.fin_tip_chord_m)?;
+        need_finite_positive("fin_span_m", self.fin_span_m)?;
+        need_finite_positive("fin_thickness_m", self.fin_thickness_m)?;
+        if self.fin_tip_chord_m > self.fin_root_chord_m {
+            return Err(CadError::InvalidBody(format!(
+                "fin_tip_chord_m ({}) must not exceed fin_root_chord_m ({})",
+                self.fin_tip_chord_m, self.fin_root_chord_m
+            )));
+        }
+        let body_tube_length = self.length_m - self.nose_length_m;
+        if self.fin_root_chord_m > body_tube_length {
+            return Err(CadError::InvalidBody(format!(
+                "fin_root_chord_m ({}) must not exceed the body tube length ({body_tube_length})",
+                self.fin_root_chord_m
+            )));
+        }
+        if self.fin_thickness_m >= body_radius {
+            return Err(CadError::InvalidBody(format!(
+                "fin_thickness_m ({}) must be smaller than the body radius ({body_radius})",
+                self.fin_thickness_m
+            )));
+        }
+        need_finite_positive("motor_mount_length_m", self.motor_mount_length_m)?;
+        need_finite_positive("motor_mount_outer_diameter_m", self.motor_mount_outer_diameter_m)?;
+        need_finite_positive("motor_mount_inner_diameter_m", self.motor_mount_inner_diameter_m)?;
+        if self.motor_mount_length_m > body_tube_length {
+            return Err(CadError::InvalidBody(format!(
+                "motor_mount_length_m ({}) must not exceed the body tube length ({body_tube_length})",
+                self.motor_mount_length_m
+            )));
+        }
+        if self.motor_mount_outer_diameter_m >= self.body_diameter_m {
+            return Err(CadError::InvalidBody(format!(
+                "motor_mount_outer_diameter_m ({}) must be smaller than body_diameter_m ({})",
+                self.motor_mount_outer_diameter_m, self.body_diameter_m
+            )));
+        }
+        if self.motor_mount_inner_diameter_m >= self.motor_mount_outer_diameter_m {
+            return Err(CadError::InvalidBody(format!(
+                "motor_mount_inner_diameter_m ({}) must be smaller than motor_mount_outer_diameter_m ({})",
+                self.motor_mount_inner_diameter_m, self.motor_mount_outer_diameter_m
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Barrowman nose normal-force slope per radian (classic Barrowman report:
+/// 2.0 for conical and tangent-ogive noses with a sharp tip).
+pub const BARROWMAN_NOSE_CN_ALPHA: f64 = 2.0;
+/// Classic Barrowman nose CP fraction of nose length from the tip: conical
+/// `2/3`, tangent ogive `0.466` (the standard approximation, stated as such).
+pub const BARROWMAN_NOSE_CP_FRACTION_CONICAL: f64 = 2.0 / 3.0;
+pub const BARROWMAN_NOSE_CP_FRACTION_OGIVE: f64 = 0.466;
+/// Honest label carried by every Barrowman result: an engineering estimate,
+/// not a validated aero result, and unrelated to the S2/S3/S4 gates.
+pub const BARROWMAN_LABEL: &str =
+    "Barrowman estimate (not validated aero; S2/S3/S4 unchanged)";
+
+/// Barrowman centre of pressure for a rocket body (nose + fin set).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BarrowmanCp {
+    pub nose_cn_alpha: f64,
+    pub nose_cp_x_m: f64,
+    pub fin_cn_alpha: f64,
+    pub fin_cp_x_m: f64,
+    pub total_cn_alpha: f64,
+    /// Centre of pressure measured from the nose tip along +X, in metres.
+    pub cp_x_m: f64,
+    /// Stated assumptions for this estimate.
+    pub assumptions: Vec<String>,
+    pub label: String,
+}
+
+/// Barrowman static margin for a stated CG position and mass.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RocketStability {
+    pub cp_x_m: f64,
+    pub cg_x_m: f64,
+    pub mass_kg: f64,
+    pub body_diameter_m: f64,
+    /// `cp_x_m - cg_x_m` in metres. Positive means CP is behind CG.
+    pub static_margin_m: f64,
+    /// `static_margin_m / body_diameter_m` in calibers.
+    pub static_margin_calibers: f64,
+    pub statically_stable: bool,
+    pub barrowman: BarrowmanCp,
+    pub label: String,
+}
+
+/// Computes the Barrowman centre of pressure for the rocket body.
+///
+/// This is the classic Barrowman estimate: nose `CN_alpha = 2` at
+/// `2/3 L_nose` (conical) or `0.466 L_nose` (tangent ogive), plus the
+/// fin-set normal-force slope and CP. The cylindrical body tube carries no
+/// normal force and no boattail exists, so neither adds a term. The result
+/// is an estimate, not validated aero; callers must show [`BARROWMAN_LABEL`].
+pub fn barrowman_cp(params: &RocketParams) -> Result<BarrowmanCp, CadError> {
+    params.validate()?;
+    let body_radius = 0.5 * params.body_diameter_m;
+    let nose_fraction = match params.nose_shape {
+        NoseShape::Conical => BARROWMAN_NOSE_CP_FRACTION_CONICAL,
+        NoseShape::Ogive => BARROWMAN_NOSE_CP_FRACTION_OGIVE,
+    };
+    let nose_cp_x_m = nose_fraction * params.nose_length_m;
+    let nose_cn_alpha = BARROWMAN_NOSE_CN_ALPHA;
+
+    let cr = params.fin_root_chord_m;
+    let ct = params.fin_tip_chord_m;
+    let s = params.fin_span_m;
+    let d = params.body_diameter_m;
+    let n = params.fin_count as f64;
+    // Trailing edges are aligned at the tail, so the leading edge sweeps aft
+    // by `cr - ct` from the root to the tip; the mid-chord line length is
+    // `sqrt(s^2 + ((cr - ct) / 2)^2)`.
+    let sweep_le = cr - ct;
+    let mid_chord_axial = sweep_le + 0.5 * (ct - cr);
+    let l_mid = (s * s + mid_chord_axial * mid_chord_axial).sqrt();
+    let interference = 1.0 + body_radius / (body_radius + s);
+    let fin_denom = 1.0 + (1.0 + (2.0 * l_mid / (cr + ct)).powi(2)).sqrt();
+    let fin_cn_alpha = interference * 4.0 * n * (s / d).powi(2) / fin_denom;
+
+    let root_le_x = params.length_m - cr;
+    let fin_cp_x_m = root_le_x
+        + sweep_le * (cr + 2.0 * ct) / (3.0 * (cr + ct))
+        + (cr + ct - cr * ct / (cr + ct)) / 6.0;
+
+    let total_cn_alpha = nose_cn_alpha + fin_cn_alpha;
+    let cp_x_m = (nose_cn_alpha * nose_cp_x_m + fin_cn_alpha * fin_cp_x_m) / total_cn_alpha;
+
+    Ok(BarrowmanCp {
+        nose_cn_alpha,
+        nose_cp_x_m,
+        fin_cn_alpha,
+        fin_cp_x_m,
+        total_cn_alpha,
+        cp_x_m,
+        assumptions: vec![
+            "subsonic, small alpha, attached flow, sharp-tip nose".to_string(),
+            "body tube contributes no normal force; no boattail or shoulder transition".to_string(),
+            "fin trailing edges aligned at the tail; 3 or 4 trapezoidal fins".to_string(),
+            "conical nose CP = 2/3 L_nose; tangent ogive CP = 0.466 L_nose".to_string(),
+        ],
+        label: BARROWMAN_LABEL.to_string(),
+    })
+}
+
+/// Computes the Barrowman CP and static margin for a stated CG position
+/// (from the nose tip) and mass. Both inputs are required and validated;
+/// a non-positive mass or a CG outside the body is refused by name.
+///
+/// The mass is recorded, not used by the Barrowman normal-force equations
+/// (they give no mass-dependent CP). This is an estimate, not validated
+/// aero; S2/S3/S4 are unchanged.
+pub fn rocket_static_margin(
+    params: &RocketParams,
+    cg_x_m: f64,
+    mass_kg: f64,
+) -> Result<RocketStability, CadError> {
+    let barrowman = barrowman_cp(params)?;
+    if !cg_x_m.is_finite() || cg_x_m < 0.0 || cg_x_m > params.length_m {
+        return Err(CadError::InvalidBody(format!(
+            "cg_x_m must be finite and inside 0..=length_m ({}) (got {cg_x_m})",
+            params.length_m
+        )));
+    }
+    need_finite_positive("mass_kg", mass_kg)?;
+    let static_margin_m = barrowman.cp_x_m - cg_x_m;
+    let static_margin_calibers = static_margin_m / params.body_diameter_m;
+    Ok(RocketStability {
+        cp_x_m: barrowman.cp_x_m,
+        cg_x_m,
+        mass_kg,
+        body_diameter_m: params.body_diameter_m,
+        static_margin_m,
+        static_margin_calibers,
+        statically_stable: static_margin_m > 0.0,
+        barrowman,
+        label: BARROWMAN_LABEL.to_string(),
+    })
 }
 
 fn need_finite_positive(name: &str, value: f64) -> Result<(), CadError> {
@@ -1692,6 +2047,65 @@ impl WingParams {
                 self.dihedral_deg
             )));
         }
+        for (field, angle) in [
+            ("root_incidence_deg", self.root_incidence_deg),
+            ("tip_incidence_deg", self.tip_incidence_deg),
+        ] {
+            if !angle.is_finite() {
+                return Err(CadError::InvalidBody(format!(
+                    "{field} must be finite (got {angle})"
+                )));
+            }
+            let (lo, hi) = WING_INCIDENCE_LOFT_BAND_DEG;
+            if !(lo..=hi).contains(&angle) {
+                return Err(CadError::InvalidBody(format!(
+                    "{field} {angle} is outside the loft band ({lo}, {hi}) deg"
+                )));
+            }
+        }
+        if let Some(spec) = &self.airfoil {
+            match spec {
+                WingAirfoilSpec::Naca4 { code } => {
+                    Airfoil::naca4(code, self.chord_points.max(4)).map_err(|e| {
+                        CadError::InvalidBody(format!("airfoil: {e}"))
+                    })?;
+                }
+                WingAirfoilSpec::UiucDat { path } => {
+                    if path.trim().is_empty() {
+                        return Err(CadError::InvalidBody(
+                            "airfoil: uiuc_dat path must not be empty".to_string(),
+                        ));
+                    }
+                }
+                WingAirfoilSpec::Cst {
+                    upper_weights,
+                    lower_weights,
+                    dz_te,
+                } => {
+                    if upper_weights.is_empty() || lower_weights.is_empty() {
+                        return Err(CadError::InvalidBody(
+                            "airfoil: cst upper_weights and lower_weights must not be empty"
+                                .to_string(),
+                        ));
+                    }
+                    if upper_weights.len() != lower_weights.len() {
+                        return Err(CadError::InvalidBody(format!(
+                            "airfoil: cst upper_weights has {} entries but lower_weights has {}",
+                            upper_weights.len(),
+                            lower_weights.len()
+                        )));
+                    }
+                    if !dz_te.is_finite()
+                        || upper_weights.iter().any(|w| !w.is_finite())
+                        || lower_weights.iter().any(|w| !w.is_finite())
+                    {
+                        return Err(CadError::InvalidBody(
+                            "airfoil: cst weights and dz_te must be finite".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -1743,13 +2157,6 @@ impl NacelleParams {
     }
 }
 
-/// NACA 00XX half-thickness at chord fraction `x` (0 at the leading
-/// edge, 1 at the trailing edge), returned as a fraction of chord.
-fn naca00_half_thickness(x: f64, thickness_ratio: f64) -> f64 {
-    5.0 * thickness_ratio
-        * (0.2969 * x.sqrt() - 0.1260 * x - 0.3516 * x * x + 0.2843 * x.powi(3)
-            - 0.1036 * x.powi(4))
-}
 
 /// End treatments for a lofted ring body.
 #[derive(Clone, Copy)]
@@ -1848,9 +2255,97 @@ fn loft(rings: &[Vec<[f64; 3]>], start: EndCap, end: EndCap) -> RawMesh {
 /// as a loaded file. The report path is `parametric://wing` and the
 /// hash covers the parameter values, so two runs with the same
 /// numbers give the same report.
+/// Resolves the wing section through the core airfoil code. `None` is the
+/// backward-compatible symmetric NACA 00XX section from `thickness_ratio`.
+fn wing_airfoil(params: &WingParams) -> Result<Airfoil, CadError> {
+    let map_err = |e: blackbird_core::airfoil::AirfoilError| {
+        CadError::InvalidBody(format!("airfoil: {e}"))
+    };
+    match &params.airfoil {
+        None => Airfoil::naca4_params(
+            0.0,
+            0.0,
+            params.thickness_ratio,
+            params.chord_points,
+        )
+        .map_err(map_err),
+        Some(WingAirfoilSpec::Naca4 { code }) => {
+            Airfoil::naca4(code, params.chord_points).map_err(map_err)
+        }
+        Some(WingAirfoilSpec::UiucDat { path }) => {
+            let content = std::fs::read_to_string(path).map_err(|e| {
+                CadError::InvalidBody(format!(
+                    "airfoil: could not read UIUC .dat file '{path}': {e}"
+                ))
+            })?;
+            Airfoil::from_uiuc_dat(&content).map_err(|e| {
+                CadError::InvalidBody(format!("airfoil: '{path}': {e}"))
+            })
+        }
+        Some(WingAirfoilSpec::Cst {
+            upper_weights,
+            lower_weights,
+            dz_te,
+        }) => {
+            let cst = CstAirfoil {
+                upper_weights: upper_weights.clone(),
+                lower_weights: lower_weights.clone(),
+                dz_te: *dz_te,
+            };
+            let points = cst
+                .to_coordinates(params.chord_points)
+                .map_err(map_err)?;
+            Ok(Airfoil {
+                name: "CST".to_string(),
+                points,
+                cst: None,
+            })
+        }
+    }
+}
+
+/// Ring coordinates in Selig order (upper TE -> LE -> lower TE), with a
+/// closed trailing edge represented by one shared point so the loft emits no
+/// degenerate edge between duplicate TE points. The core generators produce
+/// this order; a UIUC file is expected to as well (Lednicer is converted by
+/// the core parser).
+fn airfoil_ring_points(foil: &Airfoil) -> Result<Vec<[f64; 2]>, CadError> {
+    let pts = &foil.points;
+    if pts.len() < 4 {
+        return Err(CadError::InvalidBody(format!(
+            "airfoil '{}' has {} points; a loft needs at least 4",
+            foil.name,
+            pts.len()
+        )));
+    }
+    if pts.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+        return Err(CadError::InvalidBody(format!(
+            "airfoil '{}' has non-finite coordinates",
+            foil.name
+        )));
+    }
+    let mut ring: Vec<[f64; 2]> = pts.clone();
+    let first = ring[0];
+    let last = *ring.last().unwrap_or(&first);
+    let closed_te = (first[0] - last[0]).abs() <= 1e-9 && (first[1] - last[1]).abs() <= 1e-9;
+    if closed_te {
+        ring.pop();
+    }
+    if ring.len() < 4 {
+        return Err(CadError::InvalidBody(format!(
+            "airfoil '{}' has too few unique points ({}) for a loft",
+            foil.name,
+            ring.len()
+        )));
+    }
+    Ok(ring)
+}
+
 pub fn build_wing(params: &WingParams) -> Result<ValidatedMesh, CadError> {
     params.validate()?;
-    let m = params.chord_points;
+    let foil = wing_airfoil(params)?;
+    let section = airfoil_ring_points(&foil)?;
+    let ring_len = section.len();
     let mut rings: Vec<Vec<[f64; 3]>> = Vec::with_capacity(params.span_stations);
     for i in 0..params.span_stations {
         let s = if params.span_stations == 1 {
@@ -1868,30 +2363,42 @@ pub fn build_wing(params: &WingParams) -> Result<ValidatedMesh, CadError> {
         // existed.
         let x_le = y.abs() * params.sweep_deg.to_radians().tan();
         let z_le = y.abs() * params.dihedral_deg.to_radians().tan();
-        let mut ring: Vec<[f64; 3]> = Vec::with_capacity(2 * m - 2);
-        // Upper surface, leading edge to trailing edge.
-        for k in 0..m {
-            let x = 0.5 * (1.0 + (std::f64::consts::PI * k as f64 / (m - 1) as f64).cos());
-            ring.push([
-                x_le + x * chord,
-                y,
-                z_le + naca00_half_thickness(x, params.thickness_ratio) * chord,
-            ]);
-        }
-        // Lower surface, just behind the leading edge back to the
-        // trailing edge. The leading-edge point is shared, so the
-        // ring closes with no duplicate point.
-        for k in (1..m - 1).rev() {
-            let x = 0.5 * (1.0 + (std::f64::consts::PI * k as f64 / (m - 1) as f64).cos());
-            ring.push([
-                x_le + x * chord,
-                y,
-                z_le - naca00_half_thickness(x, params.thickness_ratio) * chord,
-            ]);
+        // Linear washout: root incidence at mid-span, tip incidence at both
+        // tips. Positive incidence raises the leading edge (+z). The section
+        // rotates about its local quarter-chord, which stays on z_le.
+        let incidence_deg = params.root_incidence_deg
+            + (params.tip_incidence_deg - params.root_incidence_deg) * taper;
+        let theta = incidence_deg.to_radians();
+        let (sin_t, cos_t) = (theta.sin(), theta.cos());
+        let x_qc = x_le + 0.25 * chord;
+        let mut ring: Vec<[f64; 3]> = Vec::with_capacity(ring_len);
+        for &[x_frac, z_frac] in &section {
+            let x = x_le + x_frac * chord;
+            let z = z_le + z_frac * chord;
+            if incidence_deg == 0.0 {
+                ring.push([x, y, z]);
+            } else {
+                let dx = x - x_qc;
+                let dz = z - z_le;
+                ring.push([
+                    x_qc + dx * cos_t + dz * sin_t,
+                    y,
+                    z_le - dx * sin_t + dz * cos_t,
+                ]);
+            }
         }
         rings.push(ring);
     }
-    let raw = loft(&rings, EndCap::Fan, EndCap::Fan);
+    let mut raw = loft(&rings, EndCap::Fan, EndCap::Fan);
+    // `loft` winds a fuselage/nacelle ring outward, but the wing's Selig ring
+    // runs TE -> upper -> LE -> lower, the opposite direction in the chord
+    // plane, so its side faces came out inward and `validate_mesh` flipped
+    // them. Flip the winding here at the source: a built wing now has
+    // positive signed volume with `normals_auto_flipped = false` and no
+    // integrity repair line, so the validator is not masking a builder bug.
+    for tri in &mut raw.triangles {
+        tri.swap(1, 2);
+    }
     validate_generated("wing", params, raw)
 }
 
@@ -1952,6 +2459,151 @@ pub fn build_fuselage(params: &FuselageParams) -> Result<ValidatedMesh, CadError
 /// Builds a closed nacelle ring and validates it. The profile runs
 /// along the outer skin, across the flat back, back along the inner
 /// skin, and round a semicircular lip at the front.
+/// Circle ring in the YZ plane at axial position `x`, counter-clockwise from
+/// +Y toward +Z. Matches the ring order the `loft` helper winds outward.
+fn circle_ring(x: f64, radius: f64, radial_points: usize) -> Vec<[f64; 3]> {
+    (0..radial_points)
+        .map(|j| {
+            let a = 2.0 * std::f64::consts::PI * j as f64 / radial_points as f64;
+            [x, radius * a.cos(), radius * a.sin()]
+        })
+        .collect()
+}
+
+/// Radius of a rocket nose at axial position `x` from the tip (0..=length).
+fn rocket_nose_radius(shape: NoseShape, body_radius: f64, nose_length: f64, x: f64) -> f64 {
+    match shape {
+        NoseShape::Conical => body_radius * x / nose_length,
+        NoseShape::Ogive => {
+            let rho = (body_radius * body_radius + nose_length * nose_length)
+                / (2.0 * body_radius);
+            let dx = nose_length - x;
+            // sqrt domain guard at the tip (x = nose_length would be a
+            // caller error); the sampled stations are strictly inside.
+            (rho * rho - dx * dx).max(0.0).sqrt() + body_radius - rho
+        }
+    }
+}
+
+fn append_raw_mesh(dst: &mut RawMesh, src: RawMesh) {
+    let offset = dst.vertices.len();
+    dst.vertices.extend(src.vertices);
+    dst.triangles.extend(
+        src.triangles
+            .into_iter()
+            .map(|t| [t[0] + offset, t[1] + offset, t[2] + offset]),
+    );
+    dst.notes.extend(src.notes);
+}
+
+/// Trapezoidal fins: each fin is a closed plate spanning radial stations
+/// from `body_radius - thickness` (root embedded one thickness so the root
+/// meets the curved tube) to `body_radius + fin_span_m` (tip). Both trailing
+/// edges sit at `x = length_m`, so the nose-to-tail length is exact.
+fn build_rocket_fins(params: &RocketParams, body_radius: f64) -> RawMesh {
+    let n = params.fin_count;
+    let t = params.fin_thickness_m;
+    let r_root = body_radius - t;
+    let r_tip = body_radius + params.fin_span_m;
+    let x_te = params.length_m;
+    let x_le_root = x_te - params.fin_root_chord_m;
+    let x_le_tip = x_te - params.fin_tip_chord_m;
+    let mut raw = RawMesh::default();
+    for k in 0..n {
+        let theta = 2.0 * std::f64::consts::PI * k as f64 / n as f64;
+        let (sin_t, cos_t) = theta.sin_cos();
+        let radial = [0.0, cos_t, sin_t];
+        let tangential = [0.0, -sin_t, cos_t];
+        let point = |r: f64, x: f64, q: f64| -> [f64; 3] {
+            [
+                x,
+                r * radial[1] + q * tangential[1],
+                r * radial[2] + q * tangential[2],
+            ]
+        };
+        // Ring order gives outward winding with advance along +radial:
+        // root LE(-q), root LE(+q), tip TE(+q), root TE(-q).
+        let ring = |r: f64, x_le: f64| -> Vec<[f64; 3]> {
+            vec![
+                point(r, x_le, -0.5 * t),
+                point(r, x_le, 0.5 * t),
+                point(r, x_te, 0.5 * t),
+                point(r, x_te, -0.5 * t),
+            ]
+        };
+        let rings = vec![ring(r_root, x_le_root), ring(r_tip, x_le_tip)];
+        append_raw_mesh(&mut raw, loft(&rings, EndCap::Fan, EndCap::Fan));
+    }
+    raw
+}
+
+/// Closed annular motor-mount tube inside the aft body tube: outer skin, end
+/// annulus at the tail, inner skin back, and start annulus at the front.
+fn build_rocket_motor_mount(params: &RocketParams) -> RawMesh {
+    let nr = params.radial_points;
+    let r_out = 0.5 * params.motor_mount_outer_diameter_m;
+    let r_in = 0.5 * params.motor_mount_inner_diameter_m;
+    let x_end = params.length_m;
+    let x_start = x_end - params.motor_mount_length_m;
+    let rings = vec![
+        circle_ring(x_start, r_out, nr),
+        circle_ring(x_end, r_out, nr),
+        circle_ring(x_end, r_in, nr),
+        circle_ring(x_start, r_in, nr),
+    ];
+    let mut raw = loft(&rings, EndCap::Open, EndCap::Open);
+    // Close the annular cross-section: last ring (inner front) back to the
+    // first ring (outer front), same winding as a loft segment.
+    let last = (rings.len() - 1) * nr;
+    for j in 0..nr {
+        let j1 = (j + 1) % nr;
+        let (a, b, c, d) = (last + j, last + j1, j1, j);
+        raw.triangles.push([a, b, c]);
+        raw.triangles.push([a, c, d]);
+    }
+    raw
+}
+
+/// Builds a closed parametric rocket body (nose cone, body tube, trapezoidal
+/// fins, motor-mount tube) and validates it with the same checks as a loaded
+/// file. The nose tip is at `x = 0` and the aft faces are at `x = length_m`,
+/// so the mesh X extent equals `length_m`. All shells wind outward at the
+/// source (`normals_auto_flipped = false`, positive signed volume).
+///
+/// The Barrowman CP and static margin are separate functions
+/// ([`barrowman_cp`], [`rocket_static_margin`]) because they need a stated
+/// CG; the mesh itself is geometry only.
+pub fn build_rocket(params: &RocketParams) -> Result<ValidatedMesh, CadError> {
+    params.validate()?;
+    let nr = params.radial_points;
+    let body_radius = 0.5 * params.body_diameter_m;
+    let body_tube_length = params.length_m - params.nose_length_m;
+    let mut rings: Vec<Vec<[f64; 3]>> = Vec::new();
+    for i in 1..=params.nose_stations {
+        let x = params.nose_length_m * i as f64 / params.nose_stations as f64;
+        let radius = rocket_nose_radius(
+            params.nose_shape,
+            body_radius,
+            params.nose_length_m,
+            x,
+        );
+        rings.push(circle_ring(x, radius, nr));
+    }
+    for i in 1..=params.body_axial_stations {
+        let x = params.nose_length_m
+            + body_tube_length * i as f64 / params.body_axial_stations as f64;
+        rings.push(circle_ring(x, body_radius, nr));
+    }
+    let mut raw = loft(
+        &rings,
+        EndCap::Apex([0.0, 0.0, 0.0]),
+        EndCap::Fan,
+    );
+    append_raw_mesh(&mut raw, build_rocket_fins(params, body_radius));
+    append_raw_mesh(&mut raw, build_rocket_motor_mount(params));
+    validate_generated("rocket", params, raw)
+}
+
 pub fn build_nacelle(params: &NacelleParams) -> Result<ValidatedMesh, CadError> {
     params.validate()?;
     let na = params.axial_stations;
@@ -2111,7 +2763,7 @@ pub fn write_stl(path: &Path, mesh: &ValidatedMesh) -> Result<(), CadError> {
     })
 }
 
-/// Builds a wing, fuselage, or nacelle from its numbers, validates
+/// Builds a wing, fuselage, nacelle, or rocket from its numbers, validates
 /// it, writes it as a binary STL file, and writes the validation
 /// report next to it as `<name>.validation.json`. The report is
 /// written through the same validation path as a loaded file, so
@@ -2140,9 +2792,14 @@ pub fn build_and_write_body(
                 serde_json::from_value(params.clone()).map_err(|e| bad("nacelle", e))?;
             build_nacelle(&p)?
         }
+        "rocket" => {
+            let p: RocketParams =
+                serde_json::from_value(params.clone()).map_err(|e| bad("rocket", e))?;
+            build_rocket(&p)?
+        }
         other => {
             return Err(CadError::InvalidBody(format!(
-                "unknown body kind '{other}'; use wing, fuselage, or nacelle"
+                "unknown body kind '{other}'; use wing, fuselage, nacelle, or rocket"
             )))
         }
     };
@@ -2403,6 +3060,265 @@ mod tests {
         // Centre of mass sits at mid-span, inside the chord.
         assert!(res.report.center_of_mass_m[1].abs() < 1e-9);
         assert!(res.report.center_of_mass_m[0] > 0.0 && res.report.center_of_mass_m[0] < cr);
+    }
+
+    /// F8 gate: a cambered NACA 4-digit wing is watertight with outward
+    /// winding at the source. The builder used to emit inward faces and rely
+    /// on `validate_mesh`'s auto-flip; this asserts the validator did not
+    /// touch the mesh (`normals_auto_flipped = false`, no repair line) and the
+    /// signed volume is positive.
+    #[test]
+    fn a_naca2412_wing_is_watertight_outward_and_has_sane_volume() {
+        let params = WingParams {
+            airfoil: Some(WingAirfoilSpec::Naca4 {
+                code: "2412".to_string(),
+            }),
+            ..WingParams::default()
+        };
+        let res = build_wing(&params).unwrap();
+        assert!(res.report.valid_for_solver, "errors: {:?}", res.report.errors);
+        assert!(res.report.watertight);
+        assert_eq!(res.report.boundary_edges, 0);
+        assert_eq!(res.report.non_manifold_edges, 0);
+        assert_eq!(res.report.degenerate_triangles, 0);
+        assert!(
+            !res.report.normals_auto_flipped,
+            "builder must wind outward; validator auto-flipped the mesh"
+        );
+        assert!(
+            res.report.repairs.is_empty(),
+            "no repair line expected on a generated wing: {:?}",
+            res.report.repairs
+        );
+        assert!(
+            !res.report
+                .warnings
+                .iter()
+                .any(|w| w.contains("inward-facing")),
+            "unexpected inward-normal warning: {:?}",
+            res.report.warnings
+        );
+        assert!(signed_volume_for_test(&res) > 0.0);
+        assert!(res.report.volume_m3 > 0.0);
+
+        // Volume from the NACA thickness integral (camber adds only a tiny
+        // arc-length term for 2412), integrated over the linear taper.
+        let t = 0.12;
+        let cr = params.root_chord_m;
+        let ct = params.tip_chord_m;
+        let expected = 0.685879 * t * params.span_m * (cr * cr + cr * ct + ct * ct) / 3.0;
+        assert!(
+            (res.report.volume_m3 - expected).abs() / expected < 0.03,
+            "2412 wing volume {} vs expected {expected}",
+            res.report.volume_m3
+        );
+    }
+
+    /// F8 gate: NACA 2412 camber is visible in the bounds and centre of mass
+    /// against the symmetric NACA 0012 wing of the same thickness and planform.
+    #[test]
+    fn naca2412_camber_shows_in_bounds_and_centre_of_mass() {
+        let wing = |code: &str| {
+            build_wing(&WingParams {
+                airfoil: Some(WingAirfoilSpec::Naca4 {
+                    code: code.to_string(),
+                }),
+                ..WingParams::default()
+            })
+            .unwrap()
+        };
+        let symmetric = wing("0012");
+        let cambered = wing("2412");
+        assert!(cambered.report.valid_for_solver, "{:?}", cambered.report.errors);
+        assert!(symmetric.report.valid_for_solver, "{:?}", symmetric.report.errors);
+
+        // 2 % camber on a 1.5 m root chord lifts the section by ~0.03 m.
+        let max_rise = cambered.report.bbox_max_m[2] - symmetric.report.bbox_max_m[2];
+        let min_rise = cambered.report.bbox_min_m[2] - symmetric.report.bbox_min_m[2];
+        assert!(
+            max_rise > 0.015 && max_rise < 0.05,
+            "cambered bbox_max z rose {max_rise} vs 0012"
+        );
+        assert!(
+            min_rise > 0.015 && min_rise < 0.05,
+            "cambered bbox_min z rose {min_rise} vs 0012"
+        );
+        // Symmetric section CG sits on the chord plane; cambered sits above.
+        assert!(symmetric.report.center_of_mass_m[2].abs() < 1e-6);
+        assert!(
+            cambered.report.center_of_mass_m[2] > 0.004,
+            "cambered CG z {} should sit above the chord plane",
+            cambered.report.center_of_mass_m[2]
+        );
+        assert_ne!(cambered.report.sha256, symmetric.report.sha256);
+    }
+
+    /// F8 gate: linear twist rotates the section about its quarter-chord, so
+    /// the tip leading edge rises for positive tip incidence and the wing
+    /// stays a valid outward-wound body.
+    #[test]
+    fn twist_raises_the_tip_leading_edge() {
+        let flat = build_wing(&WingParams::default()).unwrap();
+        let twisted = build_wing(&WingParams {
+            root_incidence_deg: 0.0,
+            tip_incidence_deg: 5.0,
+            ..WingParams::default()
+        })
+        .unwrap();
+        assert!(twisted.report.valid_for_solver, "{:?}", twisted.report.errors);
+        assert!(!twisted.report.normals_auto_flipped);
+        assert!(signed_volume_for_test(&twisted) > 0.0);
+        assert_ne!(flat.report.sha256, twisted.report.sha256);
+
+        let half = WingParams::default().span_m * 0.5;
+        let tip_le_z = |mesh: &ValidatedMesh| -> f64 {
+            mesh.vertices_m
+                .iter()
+                .filter(|p| (p[1].abs() - half).abs() < 1e-9)
+                .min_by(|a, b| a[0].partial_cmp(&b[0]).unwrap())
+                .expect("tip vertices exist")[2]
+        };
+        let flat_z = tip_le_z(&flat);
+        let twisted_z = tip_le_z(&twisted);
+        // Quarter-chord rotation: LE is 0.25 * tip_chord ahead of the pivot.
+        let expected = 0.25 * WingParams::default().tip_chord_m * 5.0_f64.to_radians().sin();
+        assert!(
+            (flat_z - 0.0).abs() < 1e-9,
+            "untwisted tip LE z {flat_z}"
+        );
+        assert!(
+            (twisted_z - expected).abs() < 1e-6,
+            "twisted tip LE z {twisted_z} vs expected {expected}"
+        );
+
+        // Root incidence alone moves the root leading edge, not the tip.
+        let root_twist = build_wing(&WingParams {
+            root_incidence_deg: 4.0,
+            tip_incidence_deg: 0.0,
+            ..WingParams::default()
+        })
+        .unwrap();
+        assert!(root_twist.report.valid_for_solver, "{:?}", root_twist.report.errors);
+        let root_le_z = root_twist
+            .vertices_m
+            .iter()
+            .filter(|p| p[1].abs() < 1e-9)
+            .min_by(|a, b| a[0].partial_cmp(&b[0]).unwrap())
+            .unwrap()[2];
+        let expected_root = 0.25 * WingParams::default().root_chord_m * 4.0_f64.to_radians().sin();
+        assert!(
+            (root_le_z - expected_root).abs() < 1e-6,
+            "root LE z {root_le_z} vs expected {expected_root}"
+        );
+        assert!((tip_le_z(&root_twist) - 0.0).abs() < 1e-9);
+    }
+
+    /// F8 gate: an invalid NACA code or out-of-range section is refused by
+    /// name at validation, before any loft is attempted.
+    #[test]
+    fn bad_wing_airfoil_specs_are_refused_by_name() {
+        for (spec, needle) in [
+            (WingAirfoilSpec::Naca4 { code: "ab12".to_string() }, "NACA 4-digit"),
+            (WingAirfoilSpec::Naca4 { code: "241".to_string() }, "NACA 4-digit"),
+            (WingAirfoilSpec::Naca4 { code: "0000".to_string() }, "thickness ratio"),
+            (
+                WingAirfoilSpec::UiucDat { path: String::new() },
+                "uiuc_dat path",
+            ),
+            (
+                WingAirfoilSpec::Cst {
+                    upper_weights: vec![],
+                    lower_weights: vec![0.1],
+                    dz_te: 0.0,
+                },
+                "upper_weights",
+            ),
+            (
+                WingAirfoilSpec::Cst {
+                    upper_weights: vec![0.1, 0.2],
+                    lower_weights: vec![0.1],
+                    dz_te: 0.0,
+                },
+                "lower_weights",
+            ),
+        ] {
+            let err = build_wing(&WingParams {
+                airfoil: Some(spec),
+                ..WingParams::default()
+            })
+            .expect_err("bad airfoil spec must refuse");
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("airfoil") && msg.contains(needle),
+                "error should name the airfoil field and '{needle}': {msg}"
+            );
+        }
+
+        // A missing UIUC file and a malformed one refuse by path/content.
+        let missing = temp_path("no_such_airfoil_xyz.dat");
+        let _ = std::fs::remove_file(&missing);
+        let err = build_wing(&WingParams {
+            airfoil: Some(WingAirfoilSpec::UiucDat {
+                path: missing.display().to_string(),
+            }),
+            ..WingParams::default()
+        })
+        .expect_err("a missing .dat file must refuse");
+        assert!(format!("{err}").contains("could not read UIUC .dat"), "{err}");
+
+        let bad_dat = temp_path("bad_airfoil_xyz.dat");
+        std::fs::write(&bad_dat, "only a name\n").unwrap();
+        let err = build_wing(&WingParams {
+            airfoil: Some(WingAirfoilSpec::UiucDat {
+                path: bad_dat.display().to_string(),
+            }),
+            ..WingParams::default()
+        })
+        .expect_err("a malformed .dat file must refuse");
+        assert!(format!("{err}").contains("UIUC .dat"), "{err}");
+        let _ = std::fs::remove_file(&bad_dat);
+    }
+
+    /// F8 gate: the UIUC `.dat` and CST spec variants build the same valid
+    /// outward-wound wing through the core airfoil code.
+    #[test]
+    fn uiuc_dat_and_cst_wing_sections_build_watertight_wings() {
+        let foil = Airfoil::naca4("2412", 24).unwrap();
+        let mut dat = String::from("NACA 2412 (test)\n");
+        for p in &foil.points {
+            dat.push_str(&format!("{:.10} {:.10}\n", p[0], p[1]));
+        }
+        let dat_path = temp_path("wing_f8_2412.dat");
+        std::fs::write(&dat_path, &dat).unwrap();
+        let from_dat = build_wing(&WingParams {
+            airfoil: Some(WingAirfoilSpec::UiucDat {
+                path: dat_path.display().to_string(),
+            }),
+            ..WingParams::default()
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(&dat_path);
+        assert!(from_dat.report.valid_for_solver, "{:?}", from_dat.report.errors);
+        assert!(from_dat.report.watertight);
+        assert!(!from_dat.report.normals_auto_flipped);
+        assert!(signed_volume_for_test(&from_dat) > 0.0);
+
+        let cst = foil.cst.expect("NACA 2412 has a fitted CST section");
+        let from_cst = build_wing(&WingParams {
+            airfoil: Some(WingAirfoilSpec::Cst {
+                upper_weights: cst.upper_weights,
+                lower_weights: cst.lower_weights,
+                dz_te: cst.dz_te,
+            }),
+            ..WingParams::default()
+        })
+        .unwrap();
+        assert!(from_cst.report.valid_for_solver, "{:?}", from_cst.report.errors);
+        assert!(from_cst.report.watertight);
+        assert!(!from_cst.report.normals_auto_flipped);
+        assert!(signed_volume_for_test(&from_cst) > 0.0);
+        // Cambered section, so CG sits above the chord plane like 2412.
+        assert!(from_cst.report.center_of_mass_m[2] > 0.0);
     }
 
     #[test]
@@ -3278,5 +4194,275 @@ mod tests {
             msg.contains("furlongs") && msg.contains("m, mm, cm, in, or ft"),
             "{msg}"
         );
+    }
+
+    /// Expected signed mesh-shell volume of the reference rocket: outer body
+    /// (nose + cylinder), each fin prism, and the annular motor mount.
+    fn expected_rocket_shell_volume(p: &RocketParams, nose_volume: f64) -> f64 {
+        let body_r = 0.5 * p.body_diameter_m;
+        let body_len = p.length_m - p.nose_length_m;
+        let body = nose_volume + std::f64::consts::PI * body_r * body_r * body_len;
+        let fin_t = p.fin_thickness_m;
+        let fin_radial_height = p.fin_span_m + fin_t;
+        let fin_vol = fin_t
+            * 0.5
+            * (p.fin_root_chord_m + p.fin_tip_chord_m)
+            * fin_radial_height;
+        let r_out = 0.5 * p.motor_mount_outer_diameter_m;
+        let r_in = 0.5 * p.motor_mount_inner_diameter_m;
+        let motor = std::f64::consts::PI * (r_out * r_out - r_in * r_in) * p.motor_mount_length_m;
+        body + p.fin_count as f64 * fin_vol + motor
+    }
+
+    fn cone_volume(p: &RocketParams) -> f64 {
+        let r = 0.5 * p.body_diameter_m;
+        std::f64::consts::PI * r * r * p.nose_length_m / 3.0
+    }
+
+    #[test]
+    fn a_rocket_body_is_watertight_outward_and_matches_analytic_volume() {
+        let p = RocketParams::default();
+        let res = build_rocket(&p).unwrap();
+        assert!(res.report.valid_for_solver, "errors: {:?}", res.report.errors);
+        assert!(res.report.watertight);
+        assert_eq!(res.report.boundary_edges, 0);
+        assert_eq!(res.report.non_manifold_edges, 0);
+        assert_eq!(res.report.degenerate_triangles, 0);
+        assert!(
+            !res.report.normals_auto_flipped,
+            "rocket builder must wind outward; validator auto-flipped"
+        );
+        assert!(
+            res.report.repairs.is_empty(),
+            "no repair line expected on a generated rocket: {:?}",
+            res.report.repairs
+        );
+        assert!(signed_volume_for_test(&res) > 0.0);
+        let expected = expected_rocket_shell_volume(&p, cone_volume(&p));
+        assert!(
+            (res.report.volume_m3 - expected).abs() / expected < 0.02,
+            "rocket shell volume {} vs analytic {expected}",
+            res.report.volume_m3
+        );
+
+        // Exact length gate: nose tip at x = 0 and aft faces at x = length_m.
+        let length = res.report.bbox_max_m[0] - res.report.bbox_min_m[0];
+        assert!(
+            res.report.bbox_min_m[0].abs() < 1e-9,
+            "nose tip must sit at x = 0: {}",
+            res.report.bbox_min_m[0]
+        );
+        assert!(
+            (length - p.length_m).abs() < 1e-9,
+            "bbox length {length} vs requested {}",
+            p.length_m
+        );
+        // Four fins reach the exposed span around the body.
+        let r_tip = 0.5 * p.body_diameter_m + p.fin_span_m;
+        assert!((res.report.bbox_max_m[1] - r_tip).abs() < 1e-6);
+        assert!((res.report.bbox_min_m[1] + r_tip).abs() < 1e-6);
+        assert!((res.report.bbox_max_m[2] - r_tip).abs() < 1e-6);
+        assert!((res.report.bbox_min_m[2] + r_tip).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_rocket_ogive_nose_is_watertight_outward_and_full_between_cone_and_cylinder() {
+        let base = RocketParams::default();
+        let p = RocketParams {
+            nose_shape: NoseShape::Ogive,
+            ..base.clone()
+        };
+        let res = build_rocket(&p).unwrap();
+        assert!(res.report.valid_for_solver, "errors: {:?}", res.report.errors);
+        assert!(res.report.watertight);
+        assert!(!res.report.normals_auto_flipped, "outward winding expected");
+        assert!(res.report.repairs.is_empty(), "{:?}", res.report.repairs);
+
+        // Numeric integral of pi * y(x)^2 for the tangent-ogive nose.
+        let r = 0.5 * p.body_diameter_m;
+        let l = p.nose_length_m;
+        let steps = 10_000;
+        let mut integral = 0.0;
+        for i in 0..steps {
+            let x = l * (i as f64 + 0.5) / steps as f64;
+            let y = rocket_nose_radius(NoseShape::Ogive, r, l, x);
+            integral += std::f64::consts::PI * y * y * (l / steps as f64);
+        }
+        let expected = expected_rocket_shell_volume(&p, integral);
+        assert!(
+            (res.report.volume_m3 - expected).abs() / expected < 0.02,
+            "ogive shell volume {} vs numeric {expected}",
+            res.report.volume_m3
+        );
+        let cylinder_nose = std::f64::consts::PI * r * r * l;
+        let cone_nose = std::f64::consts::PI * r * r * l / 3.0;
+        assert!(integral > cone_nose && integral < cylinder_nose);
+
+        // Length is exact for the ogive too.
+        let length = res.report.bbox_max_m[0] - res.report.bbox_min_m[0];
+        assert!((length - p.length_m).abs() < 1e-9, "{length} vs {}", p.length_m);
+    }
+
+    #[test]
+    fn rocket_fin_count_variants_are_watertight_and_add_one_fin_volume() {
+        let three = RocketParams {
+            fin_count: 3,
+            ..RocketParams::default()
+        };
+        let four = RocketParams::default();
+        let m3 = build_rocket(&three).unwrap();
+        let m4 = build_rocket(&four).unwrap();
+        for (label, m) in [("3 fins", &m3), ("4 fins", &m4)] {
+            assert!(m.report.valid_for_solver, "{label}: {:?}", m.report.errors);
+            assert!(m.report.watertight, "{label}");
+            assert_eq!(m.report.non_manifold_edges, 0, "{label}");
+            assert!(!m.report.normals_auto_flipped, "{label}: outward winding");
+            assert!(m.report.repairs.is_empty(), "{label}: {:?}", m.report.repairs);
+            let length = m.report.bbox_max_m[0] - m.report.bbox_min_m[0];
+            assert!((length - four.length_m).abs() < 1e-9, "{label}: length {length}");
+        }
+        let fin_t = four.fin_thickness_m;
+        let fin_vol = fin_t
+            * 0.5
+            * (four.fin_root_chord_m + four.fin_tip_chord_m)
+            * (four.fin_span_m + fin_t);
+        let diff = m4.report.volume_m3 - m3.report.volume_m3;
+        assert!(
+            (diff - fin_vol).abs() / fin_vol < 0.02,
+            "one more fin should add {fin_vol} m3, got {diff}"
+        );
+        assert_ne!(m3.report.sha256, m4.report.sha256);
+    }
+
+    #[test]
+    fn rocket_barrowman_cp_is_behind_cg_with_static_margin_in_1_to_2_calibers() {
+        let p = RocketParams::default();
+        let cp = barrowman_cp(&p).unwrap();
+        assert!(cp.label.contains("Barrowman") && cp.label.contains("not validated"));
+        assert!(
+            (cp.nose_cp_x_m - 2.0 / 3.0 * p.nose_length_m).abs() < 1e-12,
+            "{} vs {}",
+            cp.nose_cp_x_m,
+            2.0 / 3.0 * p.nose_length_m
+        );
+        assert!(cp.cp_x_m > 0.0 && cp.cp_x_m < p.length_m);
+        // Reference value computed from the standard Barrowman equations.
+        assert!(
+            (cp.cp_x_m - 0.72343).abs() < 5e-4,
+            "reference rocket CP {} vs ~0.72343 m",
+            cp.cp_x_m
+        );
+
+        // A sane CG (0.60 m from the nose) gives a stable rocket with a
+        // 1-2 caliber margin.
+        let stability = rocket_static_margin(&p, 0.60, 0.5).unwrap();
+        assert!(stability.statically_stable);
+        assert!(stability.static_margin_m > 0.0);
+        assert!(
+            (1.0..=2.0).contains(&stability.static_margin_calibers),
+            "static margin {} cal not in 1..=2",
+            stability.static_margin_calibers
+        );
+        assert!(stability.label.contains("Barrowman") && stability.label.contains("not validated"));
+        assert!((stability.mass_kg - 0.5).abs() < 1e-12);
+
+        // An ogive nose moves the nose CP (and total CP) forward of conical.
+        let ogive = RocketParams {
+            nose_shape: NoseShape::Ogive,
+            ..p.clone()
+        };
+        let cp_ogive = barrowman_cp(&ogive).unwrap();
+        assert!(
+            cp_ogive.nose_cp_x_m < cp.nose_cp_x_m,
+            "ogive nose CP {} should be ahead of conical {}",
+            cp_ogive.nose_cp_x_m,
+            cp.nose_cp_x_m
+        );
+        assert!(cp_ogive.cp_x_m < cp.cp_x_m);
+
+        // A CG behind the CP is unstable, and reports a negative margin.
+        let unstable = rocket_static_margin(&p, 0.9, 0.5).unwrap();
+        assert!(!unstable.statically_stable);
+        assert!(unstable.static_margin_calibers < 0.0);
+    }
+
+    #[test]
+    fn rocket_invalid_parameters_are_refused_by_field_name() {
+        let cases: Vec<(RocketParams, &str)> = vec![
+            (
+                RocketParams { length_m: 0.0, ..Default::default() },
+                "length_m",
+            ),
+            (
+                RocketParams { nose_length_m: 1.2, ..Default::default() },
+                "nose_length_m",
+            ),
+            (
+                RocketParams {
+                    nose_shape: NoseShape::Ogive,
+                    nose_length_m: 0.04,
+                    ..Default::default()
+                },
+                "tangent ogive",
+            ),
+            (
+                RocketParams { fin_count: 5, ..Default::default() },
+                "fin_count",
+            ),
+            (
+                RocketParams { fin_count: 2, ..Default::default() },
+                "fin_count",
+            ),
+            (
+                RocketParams { fin_tip_chord_m: 0.2, ..Default::default() },
+                "fin_tip_chord_m",
+            ),
+            (
+                RocketParams { fin_span_m: -0.01, ..Default::default() },
+                "fin_span_m",
+            ),
+            (
+                RocketParams { fin_thickness_m: 0.06, ..Default::default() },
+                "fin_thickness_m",
+            ),
+            (
+                RocketParams { fin_root_chord_m: 0.95, ..Default::default() },
+                "fin_root_chord_m",
+            ),
+            (
+                RocketParams { motor_mount_outer_diameter_m: 0.1, ..Default::default() },
+                "motor_mount_outer_diameter_m",
+            ),
+            (
+                RocketParams {
+                    motor_mount_inner_diameter_m: 0.07,
+                    ..Default::default()
+                },
+                "motor_mount_inner_diameter_m",
+            ),
+            (
+                RocketParams { motor_mount_length_m: 0.9, ..Default::default() },
+                "motor_mount_length_m",
+            ),
+            (
+                RocketParams { radial_points: 5, ..Default::default() },
+                "radial_points",
+            ),
+        ];
+        for (params, needle) in cases {
+            let err = build_rocket(&params).expect_err("invalid rocket must refuse");
+            assert!(
+                err.to_string().contains(needle),
+                "expected '{needle}' in: {err}"
+            );
+        }
+        // Bad CG and mass inputs for stability refuse by name.
+        let p = RocketParams::default();
+        let err = rocket_static_margin(&p, -0.1, 0.5).expect_err("negative CG");
+        assert!(err.to_string().contains("cg_x_m"), "{err}");
+        let err = rocket_static_margin(&p, 1.5, 0.5).expect_err("CG past tail");
+        assert!(err.to_string().contains("cg_x_m"), "{err}");
+        let err = rocket_static_margin(&p, 0.6, 0.0).expect_err("zero mass");
+        assert!(err.to_string().contains("mass_kg"), "{err}");
     }
 }

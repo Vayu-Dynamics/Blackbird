@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# Core airfoil geometry (NACA 4-digit, UIUC .dat, CST) is reused instead of
+# duplicating section formulas in the CAD builders. Core does not depend on
+# blackbird-cad, so this adds no cycle.
+blackbird-core = { path = "../blackbird-core" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

@@ -2725,6 +2725,266 @@ fn cad_build_params_refuse_typos_and_apply_sweep() {
 }
 
 #[test]
+fn cad_build_wing_applies_airfoil_and_incidence_flags() {
+    // F8: `cad build wing --airfoil 2412 --root-incidence-deg ...
+    // --tip-incidence-deg ...` lifts the section into the body report and the
+    // builder winds outward with no validator auto-flip.
+    let dir = temp_dir("cad-build-airfoil");
+    let stl = dir.join("wing_2412.stl");
+    let built = assert_ok(
+        &run(
+            &dir,
+            &[
+                "cad",
+                "build",
+                "wing",
+                stl.to_str().unwrap(),
+                "--airfoil",
+                "2412",
+                "--root-incidence-deg",
+                "3",
+                "--tip-incidence-deg",
+                "-2",
+            ],
+        ),
+        "cad build wing --airfoil 2412",
+    );
+    assert_eq!(built["valid_for_solver"], true, "{built}");
+    assert_eq!(built["watertight"], true, "{built}");
+    assert_eq!(built["normals_auto_flipped"], false, "{built}");
+    assert!(
+        built["repairs"].as_array().map(|a| a.is_empty()).unwrap_or(true),
+        "repairs should be empty: {built}"
+    );
+    assert!(
+        built["volume_m3"].as_f64().unwrap() > 0.0,
+        "volume: {built}"
+    );
+    // Mixed signs of incidence must show in the z bounds around the datum.
+    let z_min = built["bbox_min_m"][2].as_f64().unwrap();
+    let z_max = built["bbox_max_m"][2].as_f64().unwrap();
+    assert!(z_max > 0.0 && z_min < 0.0, "twisted bounds z {z_min}..{z_max}");
+
+    // Invalid airfoil code refuses by name.
+    let err = assert_fails(
+        &run(
+            &dir,
+            &[
+                "cad",
+                "build",
+                "wing",
+                stl.to_str().unwrap(),
+                "--airfoil",
+                "ab12",
+            ],
+        ),
+        "cad build wing bad airfoil code",
+    );
+    assert!(
+        err.contains("airfoil") && err.contains("NACA 4-digit"),
+        "stderr: {err}"
+    );
+
+    // Wing-only flags on another body kind refuse by name.
+    let fus = dir.join("fus.stl");
+    let err = assert_fails(
+        &run(
+            &dir,
+            &[
+                "cad",
+                "build",
+                "fuselage",
+                fus.to_str().unwrap(),
+                "--airfoil",
+                "2412",
+            ],
+        ),
+        "cad build fuselage --airfoil",
+    );
+    assert!(err.contains("apply only to wing bodies"), "stderr: {err}");
+}
+
+#[test]
+fn cad_build_rocket_applies_geometry_and_barrowman_stability() {
+    // F1: `cad build rocket` builds the parametric body (nose + tube + fins
+    // + motor mount) with an exact X length, outward winding, and a labelled
+    // Barrowman CP/static margin when CG and mass are given.
+    let dir = temp_dir("cad-build-rocket");
+    let stl = dir.join("rocket.stl");
+    let built = assert_ok(
+        &run(&dir, &["cad", "build", "rocket", stl.to_str().unwrap()]),
+        "cad build rocket",
+    );
+    assert_eq!(built["valid_for_solver"], true, "{built}");
+    assert_eq!(built["watertight"], true, "{built}");
+    assert_eq!(built["normals_auto_flipped"], false, "{built}");
+    assert!(
+        built["repairs"].as_array().map(|a| a.is_empty()).unwrap_or(true),
+        "repairs should be empty: {built}"
+    );
+    let x_min = built["bbox_min_m"][0].as_f64().unwrap();
+    let x_max = built["bbox_max_m"][0].as_f64().unwrap();
+    assert!(x_min.abs() < 1e-6, "nose tip at 0: {x_min}");
+    assert!(
+        (x_max - x_min - 1.0).abs() < 1e-6,
+        "default rocket length {} vs 1.0",
+        x_max - x_min
+    );
+    assert!(built["barrowman"]["cp_x_m"].as_f64().unwrap() > 0.0, "{built}");
+    let label = built["barrowman"]["label"].as_str().unwrap();
+    assert!(label.contains("Barrowman") && label.contains("not validated"));
+    assert!(built.get("stability").is_none(), "no CG means no static margin: {built}");
+
+    // CG + mass add a Barrowman static margin; the reference rocket sits in
+    // the common 1-2 caliber stable band.
+    let stable = assert_ok(
+        &run(
+            &dir,
+            &[
+                "cad",
+                "build",
+                "rocket",
+                stl.to_str().unwrap(),
+                "--cg-x",
+                "0.6",
+                "--mass",
+                "0.5",
+            ],
+        ),
+        "cad build rocket with CG and mass",
+    );
+    let margin = stable["stability"]["static_margin_calibers"].as_f64().unwrap();
+    assert!(
+        (1.0..=2.0).contains(&margin),
+        "static margin {margin} cal not in 1..=2: {stable}"
+    );
+    assert_eq!(stable["stability"]["statically_stable"], true, "{stable}");
+    let label = stable["stability"]["label"].as_str().unwrap();
+    assert!(label.contains("Barrowman") && label.contains("not validated"));
+
+    // Custom params: tangent-ogive nose, 3 fins, exact stated length.
+    let params = write(
+        &dir,
+        "rocket_ogive3.json",
+        r#"{"length_m":1.4,"body_diameter_m":0.12,"nose_shape":"ogive",
+            "nose_length_m":0.35,"nose_stations":12,"body_axial_stations":8,
+            "radial_points":24,"fin_count":3,"fin_root_chord_m":0.2,
+            "fin_tip_chord_m":0.1,"fin_span_m":0.11,"fin_thickness_m":0.005,
+            "motor_mount_length_m":0.3,"motor_mount_outer_diameter_m":0.07,
+            "motor_mount_inner_diameter_m":0.06}"#,
+    );
+    let custom = assert_ok(
+        &run(
+            &dir,
+            &[
+                "cad",
+                "build",
+                "rocket",
+                stl.to_str().unwrap(),
+                "--params",
+                params.to_str().unwrap(),
+            ],
+        ),
+        "cad build rocket ogive 3 fins",
+    );
+    assert_eq!(custom["valid_for_solver"], true, "{custom}");
+    assert_eq!(custom["watertight"], true, "{custom}");
+    assert_eq!(custom["normals_auto_flipped"], false, "{custom}");
+    let length = custom["bbox_max_m"][0].as_f64().unwrap()
+        - custom["bbox_min_m"][0].as_f64().unwrap();
+    assert!((length - 1.4).abs() < 1e-6, "custom length {length} vs 1.4");
+
+    // Invalid rocket params refuse by field name (typo and bad fin count).
+    let bad_fins = write(
+        &dir,
+        "rocket_bad_fins.json",
+        r#"{"length_m":1.0,"body_diameter_m":0.1,"nose_shape":"conical",
+            "nose_length_m":0.2,"nose_stations":10,"body_axial_stations":8,
+            "radial_points":24,"fin_count":5,"fin_root_chord_m":0.15,
+            "fin_tip_chord_m":0.075,"fin_span_m":0.08,"fin_thickness_m":0.004,
+            "motor_mount_length_m":0.25,"motor_mount_outer_diameter_m":0.06,
+            "motor_mount_inner_diameter_m":0.05}"#,
+    );
+    let err = assert_fails(
+        &run(
+            &dir,
+            &[
+                "cad",
+                "build",
+                "rocket",
+                stl.to_str().unwrap(),
+                "--params",
+                bad_fins.to_str().unwrap(),
+            ],
+        ),
+        "cad build rocket bad fin count",
+    );
+    assert!(err.contains("fin_count"), "stderr: {err}");
+
+    let typo = write(
+        &dir,
+        "rocket_typo.json",
+        r#"{"length_m":1.0,"length_mm":1000.0,"body_diameter_m":0.1,
+            "nose_shape":"conical","nose_length_m":0.2,"nose_stations":10,
+            "body_axial_stations":8,"radial_points":24,"fin_count":4,
+            "fin_root_chord_m":0.15,"fin_tip_chord_m":0.075,"fin_span_m":0.08,
+            "fin_thickness_m":0.004,"motor_mount_length_m":0.25,
+            "motor_mount_outer_diameter_m":0.06,"motor_mount_inner_diameter_m":0.05}"#,
+    );
+    let err = assert_fails(
+        &run(
+            &dir,
+            &[
+                "cad",
+                "build",
+                "rocket",
+                stl.to_str().unwrap(),
+                "--params",
+                typo.to_str().unwrap(),
+            ],
+        ),
+        "cad build rocket typo params",
+    );
+    assert!(err.contains("length_mm"), "stderr: {err}");
+
+    // Stability flags are rocket-only and need both values.
+    let err = assert_fails(
+        &run(
+            &dir,
+            &[
+                "cad",
+                "build",
+                "wing",
+                dir.join("w.stl").to_str().unwrap(),
+                "--cg-x",
+                "0.5",
+                "--mass",
+                "0.2",
+            ],
+        ),
+        "cad build wing --cg-x",
+    );
+    assert!(err.contains("rocket"), "stderr: {err}");
+    let out = run(
+        &dir,
+        &[
+            "cad",
+            "build",
+            "rocket",
+            stl.to_str().unwrap(),
+            "--cg-x",
+            "0.6",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("--mass"),
+        "stderr: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
 fn direct_solver_resource_caps_and_extremes_refuse_by_name() {
     // Adversarial cycle 8 hunt: absurd direct-command inputs were
     // accepted and ran unbounded (lbm/rans/opt/fsi), aborted on

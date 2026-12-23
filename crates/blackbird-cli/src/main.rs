@@ -5,9 +5,9 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use blackbird_cad::{
-    BrepEditOp, CadUnits, FuselageParams, NacelleParams, RepairOptions, StepConverter, WingParams,
-    build_aircraft, build_and_write_body, edit_brep_external, import_step_external,
-    load_and_repair_mesh, load_and_validate_mesh,
+    BrepEditOp, CadUnits, FuselageParams, NacelleParams, RepairOptions, RocketParams, StepConverter,
+    WingParams, barrowman_cp, build_aircraft, build_and_write_body, edit_brep_external,
+    import_step_external, load_and_repair_mesh, load_and_validate_mesh, rocket_static_margin,
 };
 use blackbird_core::scene::sha256_hex;
 use blackbird_ext_host::{
@@ -1172,16 +1172,34 @@ enum CadCommands {
         #[arg(long)]
         repair_all: bool,
     },
-    /// Build a parametric body (wing, fuselage, or nacelle) from
+    /// Build a parametric body (wing, fuselage, nacelle, or rocket) from
     /// numbers, validate it, and write STL plus a validation report
     Build {
-        /// Body kind: wing, fuselage, or nacelle
+        /// Body kind: wing, fuselage, nacelle, or rocket
         kind: String,
         /// Output STL path
         out_file: PathBuf,
         /// JSON file with the body numbers; defaults are used when omitted
         #[arg(long)]
         params: Option<PathBuf>,
+        /// Rocket only: centre of gravity from the nose tip in metres (needs --mass)
+        #[arg(long, allow_negative_numbers = true, requires = "mass")]
+        cg_x: Option<f64>,
+        /// Rocket only: total mass in kilograms (needs --cg-x)
+        #[arg(long, allow_negative_numbers = true, requires = "cg_x")]
+        mass: Option<f64>,
+        /// Wing only: NACA 4-digit section code (e.g. 2412)
+        #[arg(long, conflicts_with = "airfoil_file")]
+        airfoil: Option<String>,
+        /// Wing only: UIUC .dat section file (Selig or Lednicer)
+        #[arg(long)]
+        airfoil_file: Option<PathBuf>,
+        /// Wing only: root incidence in degrees (positive raises the leading edge)
+        #[arg(long, allow_negative_numbers = true)]
+        root_incidence_deg: Option<f64>,
+        /// Wing only: tip incidence in degrees (negative gives washout)
+        #[arg(long, allow_negative_numbers = true)]
+        tip_incidence_deg: Option<f64>,
     },
     /// Import a STEP AP203/AP214/AP242 file via external FreeCAD or Gmsh CLI
     ImportStep {
@@ -2278,8 +2296,29 @@ fn run_cli() -> Result<()> {
                 },
         } => cmd_cad_validate(&mesh_file, &units, repair, repair_all),
         Commands::Cad {
-            action: CadCommands::Build { kind, out_file, params },
-        } => cmd_cad_build(&kind, &out_file, params.as_deref()),
+            action:
+                CadCommands::Build {
+                    kind,
+                    out_file,
+                    params,
+                    cg_x,
+                    mass,
+                    airfoil,
+                    airfoil_file,
+                    root_incidence_deg,
+                    tip_incidence_deg,
+                },
+        } => cmd_cad_build(CadBuildRequest {
+            kind: &kind,
+            out_file: &out_file,
+            params_file: params.as_deref(),
+            cg_x,
+            mass,
+            airfoil: airfoil.as_deref(),
+            airfoil_file: airfoil_file.as_deref(),
+            root_incidence_deg,
+            tip_incidence_deg,
+        }),
         Commands::Cad {
             action:
                 CadCommands::ImportStep {
@@ -3962,7 +4001,30 @@ fn cmd_cad_validate(
     Ok(())
 }
 
-fn cmd_cad_build(kind: &str, out_file: &Path, params_file: Option<&Path>) -> Result<()> {
+struct CadBuildRequest<'a> {
+    kind: &'a str,
+    out_file: &'a Path,
+    params_file: Option<&'a Path>,
+    cg_x: Option<f64>,
+    mass: Option<f64>,
+    airfoil: Option<&'a str>,
+    airfoil_file: Option<&'a Path>,
+    root_incidence_deg: Option<f64>,
+    tip_incidence_deg: Option<f64>,
+}
+
+fn cmd_cad_build(req: CadBuildRequest<'_>) -> Result<()> {
+    let CadBuildRequest {
+        kind,
+        out_file,
+        params_file,
+        cg_x,
+        mass,
+        airfoil,
+        airfoil_file,
+        root_incidence_deg,
+        tip_incidence_deg,
+    } = req;
     let read_params = |default_json: serde_json::Value| -> Result<serde_json::Value> {
         match params_file {
             Some(p) => {
@@ -3974,11 +4036,43 @@ fn cmd_cad_build(kind: &str, out_file: &Path, params_file: Option<&Path>) -> Res
             None => Ok(default_json),
         }
     };
+    if kind != "wing"
+        && (airfoil.is_some()
+            || airfoil_file.is_some()
+            || root_incidence_deg.is_some()
+            || tip_incidence_deg.is_some())
+    {
+        anyhow::bail!(
+            "--airfoil, --airfoil-file, --root-incidence-deg and --tip-incidence-deg apply only to wing bodies (kind '{kind}')"
+        );
+    }
+    if kind != "rocket" && (cg_x.is_some() || mass.is_some()) {
+        anyhow::bail!("--cg-x and --mass apply only to rocket bodies (kind '{kind}')");
+    }
+    let apply_wing_flags = |value: &mut serde_json::Value| -> Result<()> {
+        if let Some(code) = airfoil {
+            value["airfoil"] = serde_json::json!({"kind": "naca4", "code": code});
+        }
+        if let Some(file) = airfoil_file {
+            let path = file.to_str().ok_or_else(|| {
+                anyhow::anyhow!("--airfoil-file path is not valid UTF-8: {}", file.display())
+            })?;
+            value["airfoil"] = serde_json::json!({"kind": "uiuc_dat", "path": path});
+        }
+        if let Some(deg) = root_incidence_deg {
+            value["root_incidence_deg"] = serde_json::json!(deg);
+        }
+        if let Some(deg) = tip_incidence_deg {
+            value["tip_incidence_deg"] = serde_json::json!(deg);
+        }
+        Ok(())
+    };
     let (label, value) = match kind {
-        "wing" => (
-            "wing",
-            read_params(serde_json::to_value(WingParams::default())?)?,
-        ),
+        "wing" => {
+            let mut value = read_params(serde_json::to_value(WingParams::default())?)?;
+            apply_wing_flags(&mut value)?;
+            ("wing", value)
+        },
         "fuselage" => (
             "fuselage",
             read_params(serde_json::to_value(FuselageParams::default())?)?,
@@ -3987,11 +4081,27 @@ fn cmd_cad_build(kind: &str, out_file: &Path, params_file: Option<&Path>) -> Res
             "nacelle",
             read_params(serde_json::to_value(NacelleParams::default())?)?,
         ),
-        other => anyhow::bail!("unknown body kind '{other}'; use wing, fuselage, or nacelle"),
+        "rocket" => (
+            "rocket",
+            read_params(serde_json::to_value(RocketParams::default())?)?,
+        ),
+        other => anyhow::bail!("unknown body kind '{other}'; use wing, fuselage, nacelle, or rocket"),
     };
     let built = build_and_write_body(label, &value, out_file)
         .map_err(|e| anyhow::anyhow!("building {label} body: {e}"))?;
-    let json = serde_json::to_string_pretty(&built.report)?;
+    let mut report_json = serde_json::to_value(&built.report)?;
+    if kind == "rocket" {
+        let p: RocketParams = serde_json::from_value(value.clone())
+            .map_err(|e| anyhow::anyhow!("bad rocket parameters: {e}"))?;
+        let cp = barrowman_cp(&p).map_err(|e| anyhow::anyhow!("rocket Barrowman CP: {e}"))?;
+        report_json["barrowman"] = serde_json::to_value(&cp)?;
+        if let (Some(cg), Some(mass)) = (cg_x, mass) {
+            let stability = rocket_static_margin(&p, cg, mass)
+                .map_err(|e| anyhow::anyhow!("rocket stability: {e}"))?;
+            report_json["stability"] = serde_json::to_value(&stability)?;
+        }
+    }
+    let json = serde_json::to_string_pretty(&report_json)?;
     println!("{json}");
     if !built.report.valid_for_solver {
         anyhow::bail!(

@@ -1702,6 +1702,9 @@ fn assembly_bodies(
                         chord_points: (*chord_points).max(4),
                         sweep_deg: *sweep_deg,
                         dihedral_deg: *dihedral_deg,
+                        airfoil: None,
+                        root_incidence_deg: 0.0,
+                        tip_incidence_deg: 0.0,
                     };
                     match blackbird_cad::build_wing(&params) {
                         Ok(mesh) => {
@@ -2018,6 +2021,9 @@ fn assembly_bodies(
                     chord_points: *chord_points,
                     sweep_deg: *sweep_deg,
                     dihedral_deg: *dihedral_deg,
+                    airfoil: None,
+                    root_incidence_deg: 0.0,
+                    tip_incidence_deg: 0.0,
                 };
                 match blackbird_cad::build_wing(&params) {
                     Ok(mesh) => {
@@ -2084,6 +2090,9 @@ fn assembly_bodies(
                     chord_points: *chord_points,
                     sweep_deg: *sweep_deg,
                     dihedral_deg: 0.0,
+                    airfoil: None,
+                    root_incidence_deg: 0.0,
+                    tip_incidence_deg: 0.0,
                 };
                 match blackbird_cad::build_wing(&params) {
                     Ok(mesh) => {
