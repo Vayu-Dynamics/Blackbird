@@ -1,4 +1,4 @@
-//! Workspaces + action registry + command palette model (Slice 2,
+//! Workspaces + action registry + command palette model (Slice 2/3,
 //! `docs/UI_DESIGN.md`).
 //!
 //! Pure data, no egui: the shell (`main.rs`) renders from these tables and
@@ -6,6 +6,9 @@
 //! the Ctrl+K palette and shortcuts — no orphan buttons. The palette's
 //! fuzzy search and the workspace tab state are unit-tested here; the
 //! wiring in `main.rs` is exercised by the screenshot evidence.
+
+use crate::design::ThemeKind;
+use crate::viewport::BackdropKind;
 
 /// Blender-style workspace tabs. Each curates which docked panels are
 /// visible; capabilities stay reachable from every workspace via the
@@ -83,6 +86,76 @@ impl Workspace {
     }
 }
 
+/// Top-level cascading menu category for actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ActionCategory {
+    File,
+    Edit,
+    View,
+    Model,
+    Mesh,
+    Solve,
+    Results,
+    Tools,
+    Help,
+}
+
+impl ActionCategory {
+    pub const ALL: [ActionCategory; 9] = [
+        Self::File,
+        Self::Edit,
+        Self::View,
+        Self::Model,
+        Self::Mesh,
+        Self::Solve,
+        Self::Results,
+        Self::Tools,
+        Self::Help,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::File => "File",
+            Self::Edit => "Edit",
+            Self::View => "View",
+            Self::Model => "Model",
+            Self::Mesh => "Mesh",
+            Self::Solve => "Solve",
+            Self::Results => "Results",
+            Self::Tools => "Tools",
+            Self::Help => "Help",
+        }
+    }
+}
+
+/// Active tab inside the resizable bottom dock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BottomTab {
+    #[default]
+    Residuals,
+    CpPlot,
+    Console,
+    Agent,
+}
+
+impl BottomTab {
+    pub const ALL: [BottomTab; 4] = [
+        Self::Residuals,
+        Self::CpPlot,
+        Self::Console,
+        Self::Agent,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Residuals => "Residuals",
+            Self::CpPlot => "Cp Plot",
+            Self::Console => "Console",
+            Self::Agent => "Agent",
+        }
+    }
+}
+
 /// Stable action identifiers — the registry's keys. Renaming one is a
 /// breaking change for saved layouts/shortcut maps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -101,18 +174,43 @@ pub enum ActionId {
     FrameModel,
     ResetLayout,
     CommandPalette,
-    /// Switch to a workspace (payload carried separately by the caller).
+    /// Switch to a workspace.
     SwitchWorkspace(Workspace),
-    /// Run the demo suite (existing left-panel button, Slice 2 registry).
+    /// Run the demo suite.
     RunDemoSuite,
+    /// Theme & scale actions.
+    ToggleTheme,
+    SetTheme(ThemeKind),
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    SetScale(u16),
+    ToggleDensity,
+    /// Dock panel toggles.
+    ToggleOutliner,
+    ToggleInspector,
+    ToggleConsole,
+    SelectBottomTab(BottomTab),
+    /// Viewport display toggles.
+    SetBackdrop(BackdropKind),
+    ToggleGrid,
+    ToggleWireframe,
+    ToggleFlatShading,
+    ToggleContour,
+    ToggleClip,
+    ToggleStreamlines,
+    /// Help / diagnostics.
+    CopyDiagnostics,
+    OpenAbout,
 }
 
-/// One registry row: what an action is called, what it does (icon glyph +
-/// tooltip), its shortcut text, and the workspace it belongs to (if any).
+/// One registry row: what an action is called, what category it belongs to,
+/// its icon glyph, shortcut text, and owning workspace (if any).
 #[derive(Clone, Copy, Debug)]
 pub struct ActionDef {
     pub id: ActionId,
     pub label: &'static str,
+    pub category: ActionCategory,
     /// Icon glyph from [`crate::design::icons`].
     pub icon: &'static str,
     /// Shortcut display text ("" when unbound).
@@ -123,29 +221,72 @@ pub struct ActionDef {
 
 impl ActionDef {
     pub fn matches(&self, query: &str) -> bool {
-        fuzzy_match(query, self.label)
+        fuzzy_match(query, self.label) || fuzzy_match(query, self.category.label())
     }
 }
 
-/// The action registry seed: every current menu item plus Frame, Reset
-/// Layout and the palette itself. Slice 3 adds outliner/inspector actions.
+/// The action registry seed: drives cascading menus, toolbar, shortcuts,
+/// and the `Ctrl+K` Command Palette from one table.
 pub fn default_actions() -> Vec<ActionDef> {
+    use crate::design::icons;
     vec![
-        ActionDef { id: ActionId::OpenProject, label: "Open Project…", icon: crate::design::icons::OPEN, shortcut: "", workspace: None },
-        ActionDef { id: ActionId::SaveProject, label: "Save Project…", icon: crate::design::icons::SAVE, shortcut: "", workspace: None },
-        ActionDef { id: ActionId::Preferences, label: "Preferences…", icon: "", shortcut: "", workspace: None },
-        ActionDef { id: ActionId::MaterialsLibrary, label: "Materials Library…", icon: "", shortcut: "", workspace: None },
-        ActionDef { id: ActionId::NamedSelections, label: "Named Selections…", icon: "", shortcut: "", workspace: Some(Workspace::Mesh) },
-        ActionDef { id: ActionId::TestSelection, label: "Test Selection…", icon: "", shortcut: "", workspace: None },
-        ActionDef { id: ActionId::WorkbenchStudio, label: "Workbench Studio…", icon: "", shortcut: "", workspace: None },
-        ActionDef { id: ActionId::RigidBodies, label: "Rigid Bodies (Live)…", icon: "", shortcut: "", workspace: Some(Workspace::Solve) },
-        ActionDef { id: ActionId::ExtensionsManager, label: "Extensions Manager…", icon: "", shortcut: "", workspace: None },
-        ActionDef { id: ActionId::Versioning, label: "Versioning…", icon: "", shortcut: "", workspace: None },
-        ActionDef { id: ActionId::RemoteJobs, label: "Remote Jobs…", icon: "", shortcut: "", workspace: None },
-        ActionDef { id: ActionId::FrameModel, label: "Frame Model", icon: crate::design::icons::FRAME, shortcut: "F", workspace: None },
-        ActionDef { id: ActionId::ResetLayout, label: "Reset Layout", icon: crate::design::icons::RESET, shortcut: "", workspace: None },
-        ActionDef { id: ActionId::RunDemoSuite, label: "Run Demo Suite", icon: crate::design::icons::RUN, shortcut: "", workspace: Some(Workspace::Solve) },
-        ActionDef { id: ActionId::CommandPalette, label: "Command Palette", icon: crate::design::icons::PALETTE, shortcut: "Ctrl+K", workspace: None },
+        // File
+        ActionDef { id: ActionId::OpenProject, label: "Open Project…", category: ActionCategory::File, icon: icons::OPEN, shortcut: "", workspace: None },
+        ActionDef { id: ActionId::SaveProject, label: "Save Project…", category: ActionCategory::File, icon: icons::SAVE, shortcut: "", workspace: None },
+        ActionDef { id: ActionId::Versioning, label: "Versioning…", category: ActionCategory::File, icon: "", shortcut: "", workspace: None },
+        // Edit
+        ActionDef { id: ActionId::Preferences, label: "Preferences…", category: ActionCategory::Edit, icon: "", shortcut: "", workspace: None },
+        ActionDef { id: ActionId::CopyDiagnostics, label: "Copy Diagnostics", category: ActionCategory::Edit, icon: "", shortcut: "", workspace: None },
+        // View
+        ActionDef { id: ActionId::FrameModel, label: "Frame Model", category: ActionCategory::View, icon: icons::FRAME, shortcut: "F", workspace: None },
+        ActionDef { id: ActionId::ToggleTheme, label: "Toggle Dark / Light Theme", category: ActionCategory::View, icon: icons::SUN, shortcut: "Ctrl+Shift+T", workspace: None },
+        ActionDef { id: ActionId::SetTheme(ThemeKind::Dark), label: "Theme: Dark (Obsidian Pro)", category: ActionCategory::View, icon: icons::MOON, shortcut: "", workspace: None },
+        ActionDef { id: ActionId::SetTheme(ThemeKind::Light), label: "Theme: Light (Daylight Studio)", category: ActionCategory::View, icon: icons::SUN, shortcut: "", workspace: None },
+        ActionDef { id: ActionId::ZoomIn, label: "Zoom UI In", category: ActionCategory::View, icon: icons::PLUS, shortcut: "Ctrl+=", workspace: None },
+        ActionDef { id: ActionId::ZoomOut, label: "Zoom UI Out", category: ActionCategory::View, icon: icons::MINUS, shortcut: "Ctrl+-", workspace: None },
+        ActionDef { id: ActionId::ZoomReset, label: "Reset UI Scale (100%)", category: ActionCategory::View, icon: "", shortcut: "Ctrl+0", workspace: None },
+        ActionDef { id: ActionId::SetScale(85), label: "UI Scale: 85%", category: ActionCategory::View, icon: "", shortcut: "", workspace: None },
+        ActionDef { id: ActionId::SetScale(100), label: "UI Scale: 100%", category: ActionCategory::View, icon: "", shortcut: "", workspace: None },
+        ActionDef { id: ActionId::SetScale(110), label: "UI Scale: 110%", category: ActionCategory::View, icon: "", shortcut: "", workspace: None },
+        ActionDef { id: ActionId::SetScale(125), label: "UI Scale: 125%", category: ActionCategory::View, icon: "", shortcut: "", workspace: None },
+        ActionDef { id: ActionId::SetScale(150), label: "UI Scale: 150%", category: ActionCategory::View, icon: "", shortcut: "", workspace: None },
+        ActionDef { id: ActionId::SetScale(175), label: "UI Scale: 175%", category: ActionCategory::View, icon: "", shortcut: "", workspace: None },
+        ActionDef { id: ActionId::SetScale(200), label: "UI Scale: 200%", category: ActionCategory::View, icon: "", shortcut: "", workspace: None },
+        ActionDef { id: ActionId::ToggleDensity, label: "Toggle Compact / Comfortable Density", category: ActionCategory::View, icon: icons::DENSITY, shortcut: "", workspace: None },
+        ActionDef { id: ActionId::ToggleOutliner, label: "Toggle Outliner Panel", category: ActionCategory::View, icon: icons::PANEL_LEFT, shortcut: "Ctrl+B", workspace: None },
+        ActionDef { id: ActionId::ToggleInspector, label: "Toggle Inspector Panel", category: ActionCategory::View, icon: icons::PANEL_RIGHT, shortcut: "Ctrl+I", workspace: None },
+        ActionDef { id: ActionId::ToggleConsole, label: "Toggle Bottom Dock", category: ActionCategory::View, icon: icons::PANEL_BOTTOM, shortcut: "Ctrl+J", workspace: None },
+        ActionDef { id: ActionId::ResetLayout, label: "Reset Layout", category: ActionCategory::View, icon: icons::RESET, shortcut: "", workspace: None },
+        ActionDef { id: ActionId::SetBackdrop(BackdropKind::MatchTheme), label: "Backdrop: Match UI Theme", category: ActionCategory::View, icon: "", shortcut: "", workspace: None },
+        ActionDef { id: ActionId::SetBackdrop(BackdropKind::StudioDark), label: "Backdrop: Studio Dark", category: ActionCategory::View, icon: "", shortcut: "", workspace: None },
+        ActionDef { id: ActionId::SetBackdrop(BackdropKind::StudioLight), label: "Backdrop: Studio Light", category: ActionCategory::View, icon: "", shortcut: "", workspace: None },
+        ActionDef { id: ActionId::SetBackdrop(BackdropKind::OutdoorSky), label: "Backdrop: Outdoor Sky", category: ActionCategory::View, icon: "", shortcut: "", workspace: None },
+        ActionDef { id: ActionId::ToggleGrid, label: "Toggle Grid & Axes", category: ActionCategory::View, icon: "", shortcut: "G", workspace: None },
+        ActionDef { id: ActionId::ToggleWireframe, label: "Toggle Wireframe", category: ActionCategory::View, icon: icons::WIREFRAME, shortcut: "W", workspace: None },
+        ActionDef { id: ActionId::ToggleFlatShading, label: "Toggle Flat Shading", category: ActionCategory::View, icon: "", shortcut: "", workspace: None },
+        ActionDef { id: ActionId::ToggleContour, label: "Toggle Contour / PBR Shading", category: ActionCategory::View, icon: icons::CONTOUR, shortcut: "", workspace: None },
+        ActionDef { id: ActionId::ToggleClip, label: "Toggle Clip Plane", category: ActionCategory::View, icon: icons::SECTION, shortcut: "", workspace: None },
+        ActionDef { id: ActionId::ToggleStreamlines, label: "Toggle Streamlines", category: ActionCategory::View, icon: "", shortcut: "", workspace: None },
+        ActionDef { id: ActionId::CommandPalette, label: "Command Palette", category: ActionCategory::View, icon: icons::PALETTE, shortcut: "Ctrl+K", workspace: None },
+        // Model
+        ActionDef { id: ActionId::MaterialsLibrary, label: "Materials Library…", category: ActionCategory::Model, icon: "", shortcut: "", workspace: None },
+        ActionDef { id: ActionId::WorkbenchStudio, label: "Workbench Studio…", category: ActionCategory::Model, icon: "", shortcut: "", workspace: None },
+        // Mesh
+        ActionDef { id: ActionId::NamedSelections, label: "Named Selections…", category: ActionCategory::Mesh, icon: "", shortcut: "", workspace: Some(Workspace::Mesh) },
+        ActionDef { id: ActionId::TestSelection, label: "Test Selection…", category: ActionCategory::Mesh, icon: "", shortcut: "", workspace: None },
+        // Solve
+        ActionDef { id: ActionId::RunDemoSuite, label: "Run Demo Suite", category: ActionCategory::Solve, icon: icons::RUN, shortcut: "", workspace: Some(Workspace::Solve) },
+        ActionDef { id: ActionId::RigidBodies, label: "Rigid Bodies (Live)…", category: ActionCategory::Solve, icon: "", shortcut: "", workspace: Some(Workspace::Solve) },
+        ActionDef { id: ActionId::RemoteJobs, label: "Remote Jobs…", category: ActionCategory::Solve, icon: "", shortcut: "", workspace: None },
+        // Results
+        ActionDef { id: ActionId::SelectBottomTab(BottomTab::Residuals), label: "Show Residuals Tab", category: ActionCategory::Results, icon: "", shortcut: "", workspace: Some(Workspace::Solve) },
+        ActionDef { id: ActionId::SelectBottomTab(BottomTab::CpPlot), label: "Show Cp Plot Tab", category: ActionCategory::Results, icon: "", shortcut: "", workspace: Some(Workspace::Results) },
+        ActionDef { id: ActionId::SelectBottomTab(BottomTab::Console), label: "Show Console Tab", category: ActionCategory::Results, icon: "", shortcut: "", workspace: None },
+        ActionDef { id: ActionId::SelectBottomTab(BottomTab::Agent), label: "Show Agent Tab", category: ActionCategory::Results, icon: "", shortcut: "", workspace: Some(Workspace::Agent) },
+        // Tools
+        ActionDef { id: ActionId::ExtensionsManager, label: "Extensions Manager…", category: ActionCategory::Tools, icon: "", shortcut: "", workspace: None },
+        // Help
+        ActionDef { id: ActionId::OpenAbout, label: "About Blackbird", category: ActionCategory::Help, icon: "", shortcut: "", workspace: None },
     ]
     .into_iter()
     .chain(Workspace::ALL.iter().map(|w| ActionDef {
@@ -158,6 +299,7 @@ pub fn default_actions() -> Vec<ActionDef> {
             Workspace::Results => "Switch to Results workspace",
             Workspace::Agent => "Switch to Agent workspace",
         },
+        category: ActionCategory::View,
         icon: "",
         shortcut: "",
         workspace: Some(*w),
@@ -192,10 +334,11 @@ pub fn fuzzy_match(query: &str, target: &str) -> bool {
 /// shorter labels (closer to the query). Stable for equal scores.
 pub fn palette_search<'a>(actions: &'a [ActionDef], query: &str) -> Vec<&'a ActionDef> {
     let q = query.trim();
+    let ql = q.to_ascii_lowercase();
     let mut hits: Vec<&ActionDef> = actions.iter().filter(|a| a.matches(q)).collect();
     hits.sort_by(|a, b| {
-        let pa = a.label.to_ascii_lowercase().starts_with(&q.to_ascii_lowercase());
-        let pb = b.label.to_ascii_lowercase().starts_with(&q.to_ascii_lowercase());
+        let pa = a.label.to_ascii_lowercase().starts_with(&ql);
+        let pb = b.label.to_ascii_lowercase().starts_with(&ql);
         pb.cmp(&pa).then(a.label.len().cmp(&b.label.len()))
     });
     hits
@@ -262,8 +405,6 @@ mod tests {
 
     #[test]
     fn workspace_panel_visibility_is_curated_not_hidden_capabilities() {
-        // Outliner everywhere; inspector off in Solve/Agent; console on in
-        // Solve/Agent. Every workspace still reaches the registry.
         for w in Workspace::ALL {
             assert!(w.show_outliner(), "{w:?} outliner");
         }
@@ -285,6 +426,9 @@ mod tests {
             ActionId::WorkbenchStudio, ActionId::RigidBodies, ActionId::ExtensionsManager,
             ActionId::Versioning, ActionId::RemoteJobs, ActionId::FrameModel,
             ActionId::ResetLayout, ActionId::CommandPalette, ActionId::RunDemoSuite,
+            ActionId::ToggleTheme, ActionId::ZoomIn, ActionId::ZoomOut, ActionId::ZoomReset,
+            ActionId::ToggleDensity, ActionId::ToggleOutliner, ActionId::ToggleInspector,
+            ActionId::ToggleConsole, ActionId::CopyDiagnostics, ActionId::OpenAbout,
         ] {
             assert!(a.iter().any(|d| d.id == id), "{id:?} missing from registry");
         }
@@ -317,6 +461,8 @@ mod tests {
         let hits = palette_search(&a, "ext");
         assert!(hits.iter().any(|d| d.id == ActionId::ExtensionsManager));
         assert!(palette_search(&a, "").len() == a.len());
+        let theme_hits = palette_search(&a, "theme");
+        assert!(theme_hits.iter().any(|d| d.id == ActionId::ToggleTheme));
     }
 
     #[test]
@@ -336,13 +482,9 @@ mod tests {
 
     #[test]
     fn duplicate_ids_are_refused_by_construction() {
-        // A registry with a duplicated id would dispatch ambiguously; the
-        // seed must be unique (the palette test above would pass either way).
         let a = default_actions();
         let mut seen = std::collections::HashSet::new();
         for d in &a {
-            // ActionId is not Hash for the workspace variant payload in eq
-            // terms — compare by discriminant + payload via Debug string.
             let key = format!("{:?}", d.id);
             assert!(seen.insert(key), "duplicate action id {:?}", d.id);
         }
