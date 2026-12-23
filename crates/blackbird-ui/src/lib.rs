@@ -6,6 +6,7 @@ pub mod design;
 pub mod extensions_manager;
 pub mod gizmo;
 pub mod measures;
+pub mod launcher_panel;
 pub mod lbm_panel;
 pub mod mesh_field;
 pub mod q_window;

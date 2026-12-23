@@ -1217,6 +1217,9 @@ struct BlackbirdApp {
     /// lazily the first time it opens, so a view of a saved run never loads a
     /// mod unless the user asks for the window.
     extensions_dialog: bool,
+    /// Personalised launcher window open, if any.
+    launcher_dialog: bool,
+    launcher_panel: blackbird_ui::launcher_panel::LauncherPanel,
     /// The manager itself: the registry, the loaded panels, the 3D overlays.
     extensions: blackbird_ui::extensions_manager::ExtensionsManager,
     /// The snapshot as the scene built it, before any mod overlay was
@@ -1368,6 +1371,8 @@ struct StartArgs {
     /// Open the command palette at start (--open-palette): puts the
     /// fuzzy-search surface in the frame a screenshot captures.
     open_palette: bool,
+    /// Open the personalised launcher at start (--open-launcher).
+    open_launcher: bool,
     /// Optional theme override (`--theme dark|light`).
     theme: Option<ThemeKind>,
     /// Optional UI zoom scale override (`--ui-scale 0.85..=2.0`).
@@ -1410,6 +1415,7 @@ impl BlackbirdApp {
             screenshot_size,
             start_workspace,
             open_palette,
+            open_launcher,
             theme: cli_theme,
             ui_scale: cli_scale,
             density: cli_density,
@@ -1618,6 +1624,8 @@ impl BlackbirdApp {
             rigid_running: false,
             rigid_source: String::new(),
             extensions_dialog: false,
+            launcher_dialog: false,
+            launcher_panel: blackbird_ui::launcher_panel::LauncherPanel::new(),
             extensions: blackbird_ui::extensions_manager::ExtensionsManager::new(extensions_root),
             base_snapshot,
             overlay_drawn: None,
@@ -1692,6 +1700,9 @@ impl BlackbirdApp {
         }
         if open_palette {
             app.palette.open();
+        }
+        if open_launcher {
+            app.launcher_dialog = true;
         }
         app
     }
@@ -2704,6 +2715,7 @@ impl BlackbirdApp {
                 self.versioning_dialog = true;
             }
             A::RemoteJobs => self.remote_dialog = true,
+            A::Launcher => self.launcher_dialog = true,
             A::FrameModel => self.frame_model(),
             A::ResetLayout => self.reset_layout(),
             A::CommandPalette => self.palette.open(),
@@ -5085,6 +5097,11 @@ impl eframe::App for BlackbirdApp {
         if self.extensions_dialog {
             self.extensions.show(&ctx, &mut self.extensions_dialog);
         }
+        if self.launcher_dialog {
+            if let Some(notice) = self.launcher_panel.show(&ctx, &mut self.launcher_dialog) {
+                self.set_status_notice(notice);
+            }
+        }
         // Recompose the viewport when the overlay set changed. A manager with
         // no overlays restores the base snapshot exactly, so unloading a mod
         // that drew something leaves the scene as it was.
@@ -6595,6 +6612,7 @@ fn main() -> eframe::Result<()> {
         }
     }
     let open_palette = args.iter().any(|a| a == "--open-palette");
+    let open_launcher = args.iter().any(|a| a == "--open-launcher");
     let cli_theme = args.iter().position(|a| a == "--theme").and_then(|pos| {
         args.get(pos + 1).map(|v| ThemeKind::from_pref(v))
     });
@@ -6635,6 +6653,7 @@ fn main() -> eframe::Result<()> {
                     screenshot_size,
                     start_workspace,
                     open_palette,
+                    open_launcher,
                     theme: cli_theme,
                     ui_scale: cli_scale,
                     density: cli_density,
@@ -6946,6 +6965,8 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         rigid_running: false,
         rigid_source: String::new(),
         extensions_dialog: false,
+            launcher_dialog: false,
+            launcher_panel: blackbird_ui::launcher_panel::LauncherPanel::new(),
         extensions: blackbird_ui::extensions_manager::ExtensionsManager::new("."),
         base_snapshot: Arc::clone(&snap_base),
         overlay_drawn: None,

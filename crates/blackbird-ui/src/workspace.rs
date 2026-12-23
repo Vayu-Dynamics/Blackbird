@@ -169,6 +169,7 @@ pub enum ActionId {
     WorkbenchStudio,
     RigidBodies,
     ExtensionsManager,
+    Launcher,
     Versioning,
     RemoteJobs,
     FrameModel,
@@ -285,6 +286,7 @@ pub fn default_actions() -> Vec<ActionDef> {
         ActionDef { id: ActionId::SelectBottomTab(BottomTab::Agent), label: "Show Agent Tab", category: ActionCategory::Results, icon: "", shortcut: "", workspace: Some(Workspace::Agent) },
         // Tools
         ActionDef { id: ActionId::ExtensionsManager, label: "Extensions Manager…", category: ActionCategory::Tools, icon: "", shortcut: "", workspace: None },
+        ActionDef { id: ActionId::Launcher, label: "Launcher — Choose Modules…", category: ActionCategory::Tools, icon: "", shortcut: "", workspace: None },
         // Help
         ActionDef { id: ActionId::OpenAbout, label: "About Blackbird", category: ActionCategory::Help, icon: "", shortcut: "", workspace: None },
     ]
@@ -478,6 +480,20 @@ mod tests {
         assert_eq!(p.selected, 0);
         p.close();
         assert!(!p.open);
+    }
+
+    #[test]
+    fn launcher_action_is_registered_for_palette_and_menu() {
+        // No orphan buttons: the launcher is reachable from the same
+        // registry that drives menu, toolbar and Ctrl+K palette.
+        let a = default_actions();
+        assert!(a.iter().any(|d| d.id == ActionId::Launcher));
+        assert!(palette_search(&a, "launcher")
+            .iter()
+            .any(|d| d.id == ActionId::Launcher));
+        assert!(palette_search(&a, "modules")
+            .iter()
+            .any(|d| d.id == ActionId::Launcher));
     }
 
     #[test]
