@@ -509,6 +509,49 @@ pub fn stations_from_planform(
     sweep_deg: f64,
     dihedral_deg: f64,
 ) -> Vec<VlmStation> {
+    stations_from_wing_planform(
+        span_m,
+        root_chord_m,
+        tip_chord_m,
+        sweep_deg,
+        dihedral_deg,
+        0.0,
+        0.0,
+    )
+}
+
+/// The lattice stations a tapered wing with sweep, dihedral and linear
+/// root-to-tip twist describes (F9: the CAD wing -> VLM seam).
+///
+/// This is the one authority for turning a parametric wing planform into
+/// lattice geometry. It extends [`stations_from_planform`] with the two
+/// incidence numbers `blackbird-cad::WingParams` carries:
+///
+/// - chord varies linearly with `|y|`: root at the centreline, tip at both
+///   tips, exactly as `build_wing` lofts it;
+/// - leading edges sit at `x = |y| * tan(sweep)`, `z = |y| * tan(dihedral)`,
+///   the same shear both the loft and [`stations_from_planform`] use;
+/// - section incidence varies linearly from `root_incidence_deg` at the
+///   centreline to `tip_incidence_deg` at both tips (root > tip is washout),
+///   matching the linear twist `build_wing` rotates each section through.
+///
+/// Zero twist delegates to a zero `ainc_deg` at every station, so the old
+/// planform list is unchanged. The airfoil section itself (camber, thickness,
+/// UIUC `.dat` / CST coordinates) is *not* part of the VLM lattice: this
+/// solver is a lifting-surface horseshoe model with no section shape.
+///
+/// `blackbird-cad` is standalone and does not depend on this crate, so the
+/// formula is written here beside the lattice it feeds; the CAD builder and
+/// this function are pinned to the same placement by the tests in both crates.
+pub fn stations_from_wing_planform(
+    span_m: f64,
+    root_chord_m: f64,
+    tip_chord_m: f64,
+    sweep_deg: f64,
+    dihedral_deg: f64,
+    root_incidence_deg: f64,
+    tip_incidence_deg: f64,
+) -> Vec<VlmStation> {
     let half_b = 0.5 * span_m;
     let tan_sweep = sweep_deg.to_radians().tan();
     let tan_dihedral = dihedral_deg.to_radians().tan();
@@ -516,17 +559,28 @@ pub fn stations_from_planform(
         .map(|k| {
             let t = -1.0 + 2.0 * k as f64 / (PLANFORM_STATIONS - 1) as f64;
             let y = t * half_b;
-            let chord = root_chord_m + (tip_chord_m - root_chord_m) * t.abs();
+            let taper = t.abs();
+            let chord = root_chord_m + (tip_chord_m - root_chord_m) * taper;
+            let incidence_deg =
+                root_incidence_deg + (tip_incidence_deg - root_incidence_deg) * taper;
             VlmStation {
                 y_m: y,
                 chord_m: chord,
                 x_le_m: y.abs() * tan_sweep,
                 z_le_m: y.abs() * tan_dihedral,
-                ainc_deg: 0.0,
+                ainc_deg: incidence_deg,
             }
         })
         .collect()
 }
+
+/// Honest label for a CAD-wing-parameter VLM solve (F9).
+///
+/// Stated beside the solver once so the CLI, docs and tests quote one wording:
+/// the VLM tier is unchanged, the CAD planform is an approximation of the
+/// lofted wing, the section shape is not consumed, and the validation gates
+/// S2/S3/S4 are untouched.
+pub const CAD_WING_VLM_APPROXIMATION_NOTE: &str = "VLM tier unchanged (inviscid horseshoe lattice). The CAD wing planform is approximated by span, root/tip chord taper, sweep, dihedral and linear root-to-tip twist about the quarter-chord; the airfoil section shape (camber, thickness, and UIUC .dat / CST coordinates) is not used. Validation gates S2/S3/S4 are untouched.";
 
 /// Solve a wing whose planform carries sweep and dihedral, station by station.
 ///
@@ -1623,6 +1677,123 @@ mod tests {
         assert!((stations[0].x_le_m - half_b * tan_sweep).abs() < 1e-12);
         assert!((stations[2].z_le_m - half_b * tan_dihedral).abs() < 1e-12);
         assert!((stations[0].z_le_m - half_b * tan_dihedral).abs() < 1e-12);
+    }
+
+    /// F9: the CAD wing planform seam carries linear root-to-tip twist and
+    /// leaves the zero-twist planform bit-identical to the old station list.
+    #[test]
+    fn wing_planform_stations_carry_linear_twist_and_delegate_zero_twist() {
+        let (span, root, tip, sweep, dihedral) = (10.0, 1.5, 0.8, 15.0, 3.0);
+        let twisted = stations_from_wing_planform(
+            span, root, tip, sweep, dihedral, 2.0, -3.0,
+        );
+        assert_eq!(twisted.len(), 3);
+        assert!((twisted[1].y_m).abs() < 1e-12);
+        assert!((twisted[1].chord_m - root).abs() < 1e-12);
+        assert!((twisted[0].chord_m - tip).abs() < 1e-12);
+        assert!((twisted[2].chord_m - tip).abs() < 1e-12);
+        // Root incidence at the centreline, tip incidence at both tips (a
+        // linear washout), the same distribution `build_wing` lofts.
+        assert!((twisted[1].ainc_deg - 2.0).abs() < 1e-12);
+        assert!((twisted[0].ainc_deg + 3.0).abs() < 1e-12);
+        assert!((twisted[2].ainc_deg + 3.0).abs() < 1e-12);
+
+        let zero_twist = stations_from_wing_planform(
+            span, root, tip, sweep, dihedral, 0.0, 0.0,
+        );
+        let old = stations_from_planform(span, root, tip, sweep, dihedral);
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            serde_json::to_string(&zero_twist).unwrap(),
+            "zero twist must reproduce the old planform list exactly"
+        );
+    }
+
+    /// F9: a tapered, twisted CAD wing solves to finite coefficients with a
+    /// physically defensible sign and scaling — washout lowers lift at fixed
+    /// root angle and unloads the tips; taper unloads the tips compared with
+    /// the same-area rectangular wing.
+    #[test]
+    fn tapered_twisted_wing_is_finite_and_washout_lowers_tip_loading() {
+        let span = 10.0;
+        let root = 1.5;
+        let tip = 0.8;
+        let alpha = 5.0;
+        let cfg_tapered = VlmWingConfig {
+            span_m: span,
+            root_chord_m: root,
+            tip_chord_m: tip,
+            n_span: 24,
+            n_chord: 4,
+            alpha_deg: alpha,
+            ..Default::default()
+        };
+        let flat_stations =
+            stations_from_wing_planform(span, root, tip, 15.0, 3.0, 0.0, 0.0);
+        let twisted_stations =
+            stations_from_wing_planform(span, root, tip, 15.0, 3.0, 0.0, -4.0);
+        let flat = solve_vlm_wing_with_stations(&cfg_tapered, &flat_stations, None).unwrap();
+        let twisted =
+            solve_vlm_wing_with_stations(&cfg_tapered, &twisted_stations, None).unwrap();
+        for (name, r) in [("flat", &flat), ("twisted", &twisted)] {
+            assert!(r.cl.is_finite(), "{name} cl");
+            assert!(r.cdi.is_finite(), "{name} cdi");
+            assert!(r.cl > 0.0, "{name} cl must be positive at +5 deg: {}", r.cl);
+            assert!(r.cdi > 0.0, "{name} cdi: {}", r.cdi);
+        }
+        assert!(
+            twisted.cl < flat.cl,
+            "washout (root 0, tip -4 deg) must lower CL at the same alpha: {} vs {}",
+            twisted.cl,
+            flat.cl
+        );
+        let tip_loading = |r: &VlmResult, root_c: f64, tip_c: f64| {
+            let n = r.spanwise_cl.len();
+            let half_b = 0.5 * span;
+            let chord_at = |y: f64| root_c + (tip_c - root_c) * (y.abs() / half_b);
+            let lift_at = |i: usize| r.spanwise_cl[i].abs() * chord_at(r.spanwise_y[i]);
+            let tip_avg = 0.5 * (lift_at(0) + lift_at(n - 1));
+            let root_val = lift_at(n / 2);
+            tip_avg / root_val
+        };
+        assert!(
+            tip_loading(&twisted, root, tip) < tip_loading(&flat, root, tip),
+            "washout must unload the local lift toward the tips: twisted {} vs flat {}",
+            tip_loading(&twisted, root, tip),
+            tip_loading(&flat, root, tip)
+        );
+
+        // Same span and reference area, rectangular chord = mean chord.
+        let mean_chord = 0.5 * (root + tip);
+        let cfg_rect = VlmWingConfig {
+            span_m: span,
+            root_chord_m: mean_chord,
+            tip_chord_m: mean_chord,
+            ..cfg_tapered
+        };
+        let rect = solve_vlm_wing(&cfg_rect).unwrap();
+        assert!(rect.cl.is_finite() && rect.cdi.is_finite());
+        // Classical taper benefit at fixed aspect ratio: the induced-drag
+        // factor cdi / cl^2 is lower for the tapered planform than for the
+        // same-area rectangular one.
+        let drag_factor = |r: &VlmResult| r.cdi / (r.cl * r.cl);
+        assert!(
+            drag_factor(&flat) < drag_factor(&rect),
+            "taper must reduce the induced-drag factor cdi/cl^2: tapered {} vs rectangular {}",
+            drag_factor(&flat),
+            drag_factor(&rect)
+        );
+        assert!(
+            tip_loading(&flat, root, tip) < tip_loading(&rect, mean_chord, mean_chord),
+            "the tapered wing must carry less local lift at its tips than the \
+             same-area rectangular wing: tapered {} vs rectangular {}",
+            tip_loading(&flat, root, tip),
+            tip_loading(&rect, mean_chord, mean_chord)
+        );
+        assert!(
+            (flat.aspect_ratio - rect.aspect_ratio).abs() < 1e-12,
+            "both wings have the same span and reference area"
+        );
     }
 
     /// The preflight bands are the solver's bands.

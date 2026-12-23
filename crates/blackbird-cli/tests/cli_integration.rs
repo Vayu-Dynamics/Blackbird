@@ -1839,6 +1839,107 @@ fn aircraft_test_and_vlm_avl_solve_the_named_geometry() {
 }
 
 #[test]
+fn vlm_params_consumes_cad_wing_planform_and_refuses_invalid() {
+    // F9: `vlm --params` reads the same WingParams JSON as
+    // `cad build wing --params`, derives the planform/twist stations and
+    // labels the approximation honestly.
+    let dir = temp_dir("vlm-cad-params");
+    let twisted = write(
+        &dir,
+        "wing_twisted.json",
+        r#"{"span_m":10.0,"root_chord_m":1.5,"tip_chord_m":0.8,
+            "thickness_ratio":0.12,"span_stations":9,"chord_points":24,
+            "sweep_deg":15.0,"dihedral_deg":3.0,
+            "root_incidence_deg":0.0,"tip_incidence_deg":-4.0}"#,
+    );
+    let out = assert_ok(
+        &run(
+            &dir,
+            &["vlm", "--params", twisted.to_str().unwrap(), "--alpha", "5"],
+        ),
+        "vlm --params twisted wing",
+    );
+    assert_eq!(out["geometry_source"], "cad_wing_params_planform", "{out}");
+    let res = &out["vlm"];
+    let cl = res["cl"].as_f64().unwrap();
+    let cdi = res["cdi"].as_f64().unwrap();
+    assert!(cl.is_finite() && cl > 0.0, "twisted wing Cl {cl}");
+    assert!(cdi.is_finite() && cdi > 0.0, "twisted wing CDi {cdi}");
+    let stations = out["planform"]["stations"].as_array().unwrap();
+    assert_eq!(stations.len(), 3, "{out}");
+    assert!(
+        out["approximation_note"]
+            .as_str()
+            .unwrap()
+            .contains("camber")
+            && out["approximation_note"].as_str().unwrap().contains("S2/S3/S4"),
+        "honest labels missing: {}",
+        out["approximation_note"]
+    );
+
+    // Washout lowers CL at the same alpha against the same planform flat.
+    let flat = write(
+        &dir,
+        "wing_flat.json",
+        r#"{"span_m":10.0,"root_chord_m":1.5,"tip_chord_m":0.8,
+            "thickness_ratio":0.12,"span_stations":9,"chord_points":24,
+            "sweep_deg":15.0,"dihedral_deg":3.0,
+            "root_incidence_deg":0.0,"tip_incidence_deg":0.0}"#,
+    );
+    let flat_out = assert_ok(
+        &run(
+            &dir,
+            &["vlm", "--params", flat.to_str().unwrap(), "--alpha", "5"],
+        ),
+        "vlm --params flat wing",
+    );
+    let flat_cl = flat_out["vlm"]["cl"].as_f64().unwrap();
+    assert!(
+        cl < flat_cl,
+        "washout must lower CL: twisted {cl} vs flat {flat_cl}"
+    );
+
+    // Invalid wing params refuse by field name (not silently solved).
+    let bad_taper = write(
+        &dir,
+        "bad_taper.json",
+        r#"{"span_m":10.0,"root_chord_m":1.0,"tip_chord_m":1.5,
+            "thickness_ratio":0.12,"span_stations":9,"chord_points":24}"#,
+    );
+    let err = assert_fails(
+        &run(&dir, &["vlm", "--params", bad_taper.to_str().unwrap()]),
+        "vlm --params tip > root",
+    );
+    assert!(err.contains("tip_chord_m"), "stderr: {err}");
+
+    let typo = write(
+        &dir,
+        "typo.json",
+        r#"{"span_m":10.0,"span_mm":10000.0,"root_chord_m":1.5,"tip_chord_m":1.0,
+            "thickness_ratio":0.12,"span_stations":9,"chord_points":24}"#,
+    );
+    let err = assert_fails(
+        &run(&dir, &["vlm", "--params", typo.to_str().unwrap()]),
+        "vlm --params unknown field",
+    );
+    assert!(err.contains("span_mm"), "stderr: {err}");
+
+    // New surface conflicts with the old geometry flags (usage error).
+    let avl = repo_path(&["cases", "avl_rect_wing", "rect_wing.avl"]);
+    let out = run(
+        &dir,
+        &[
+            "vlm",
+            "--params",
+            flat.to_str().unwrap(),
+            "--avl",
+            avl.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+}
+
+#[test]
 fn script_fmt_formats_or_refuses_without_rewriting_bad_scripts() {
     let dir = temp_dir("script-fmt");
     let script = write(&dir, "fmt.rn", "pub fn main() {    7 }\n");

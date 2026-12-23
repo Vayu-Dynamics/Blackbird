@@ -201,6 +201,11 @@ enum Commands {
         /// Import an AVL `.avl` geometry file; conflicts with --span/--chord
         #[arg(long, conflicts_with_all = ["span", "chord", "gust_amp"])]
         avl: Option<PathBuf>,
+        /// JSON file of wing parameters matching `cad build wing --params`
+        /// (F9 seam: derives the VLM planform and twist from the CAD wing
+        /// numbers; airfoil section shape is not used; S2/S3/S4 untouched)
+        #[arg(long, conflicts_with_all = ["avl", "span", "chord", "gust_amp"])]
+        params: Option<PathBuf>,
         /// Wing span in metres
         #[arg(long, allow_negative_numbers = true, default_value_t = 6.0)]
         span: f64,
@@ -2545,6 +2550,7 @@ fn run_cli() -> Result<()> {
         }
         Commands::Vlm {
             avl,
+            params,
             span,
             chord,
             alpha,
@@ -2564,6 +2570,61 @@ fn run_cli() -> Result<()> {
                     alpha,
                     mach,
                 )?;
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                return Ok(());
+            }
+            if let Some(params_path) = params {
+                let text = std::fs::read_to_string(&params_path).with_context(|| {
+                    format!(
+                        "failed to read wing parameters '{}'",
+                        params_path.display()
+                    )
+                })?;
+                let params: WingParams = serde_json::from_str(&text).with_context(|| {
+                    format!(
+                        "parsing wing parameters '{}' (expected wing parameter JSON matching \
+                         `cad build wing --params`)",
+                        params_path.display()
+                    )
+                })?;
+                params
+                    .validate()
+                    .map_err(|e| anyhow::anyhow!("invalid wing parameters: {e}"))?;
+                let cfg = blackbird_solvers::VlmWingConfig {
+                    span_m: params.span_m,
+                    root_chord_m: params.root_chord_m,
+                    tip_chord_m: params.tip_chord_m,
+                    n_span: params.span_stations,
+                    alpha_deg: alpha,
+                    mach,
+                    ground_height_m: ground_height,
+                    ..Default::default()
+                };
+                let stations = blackbird_solvers::stations_from_wing_planform(
+                    params.span_m,
+                    params.root_chord_m,
+                    params.tip_chord_m,
+                    params.sweep_deg,
+                    params.dihedral_deg,
+                    params.root_incidence_deg,
+                    params.tip_incidence_deg,
+                );
+                let res = blackbird_solvers::solve_vlm_wing_with_stations(&cfg, &stations, None)?;
+                let out = serde_json::json!({
+                    "vlm": res,
+                    "geometry_source": "cad_wing_params_planform",
+                    "planform": {
+                        "span_m": params.span_m,
+                        "root_chord_m": params.root_chord_m,
+                        "tip_chord_m": params.tip_chord_m,
+                        "sweep_deg": params.sweep_deg,
+                        "dihedral_deg": params.dihedral_deg,
+                        "root_incidence_deg": params.root_incidence_deg,
+                        "tip_incidence_deg": params.tip_incidence_deg,
+                        "stations": stations,
+                    },
+                    "approximation_note": blackbird_solvers::CAD_WING_VLM_APPROXIMATION_NOTE,
+                });
                 println!("{}", serde_json::to_string_pretty(&out)?);
                 return Ok(());
             }

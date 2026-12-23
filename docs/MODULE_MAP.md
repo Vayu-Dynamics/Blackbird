@@ -71,7 +71,7 @@ breadth works today"); the strict number is the honest "done" count.
 |---|---|---|---|---|
 | C1 | 2D panel + integral boundary layer (Drela 1989) | DONE | `blackbird-solvers::panel_2d` | verify `airfoil` group: NACA 0012/2412 Cl within 3%, Cd within 10%, sweep < 5 s |
 | C2 | NeuralFoil-style second-opinion cross-check | DONE | `blackbird-solvers::neuralfoil` | surrogate (not MIT MLP weights), flags dCl > 0.12 / dCd > 35%; labelled |
-| C3 | 3D horseshoe VLM (ground effect, sweep, dihedral, sideslip, spanwise gust) | DONE | `blackbird-solvers::vlm` | verify `scene` group (`vlm` induced drag vs lifting line 5%); sweep convergence test; gust roll test |
+| C3 | 3D horseshoe VLM (ground effect, sweep, dihedral, sideslip, spanwise gust) | DONE | `blackbird-solvers::vlm` | verify `scene` group (`vlm` induced drag vs lifting line 5%); sweep convergence test; gust roll test; `vlm --params wing.json` derives planform/twist stations from CAD wing params (F9 seam; airfoil camber/thickness not used, approximation labelled in output) |
 | C4 | AVL `.avl` geometry import | PARTIAL | `blackbird-solvers::avl` | first surface parsed/solved; control surfaces/sweep/dihedral warned; AVL-numbers comparison deferred |
 | C5 | Viscous/compressible VLM (Karman–Tsien, Mach limit 0.88) | PARTIAL | `blackbird-solvers::vlm` | `cfd vlm-viscous`; incompressible lattice + KT once; no stored reference gate |
 | C6 | Propeller BEMT (hover + axial) + actuator-disk propwash | DONE | `blackbird-solvers::propulsion` | verify `scene` group (slipstream vs actuator disk 5%); hover figure of merit measured |

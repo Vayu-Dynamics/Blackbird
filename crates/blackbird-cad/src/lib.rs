@@ -1994,7 +1994,12 @@ fn need_finite_positive(name: &str, value: f64) -> Result<(), CadError> {
 }
 
 impl WingParams {
-    fn validate(&self) -> Result<(), CadError> {
+    /// Validate every wing loft input, naming the offending field.
+    ///
+    /// Public so a non-lofting consumer (the F9 `vlm --params` seam) refuses
+    /// the same bad parameters the CAD builder refuses, instead of accepting
+    /// geometry `build_wing` would reject.
+    pub fn validate(&self) -> Result<(), CadError> {
         need_finite_positive("span_m", self.span_m)?;
         need_finite_positive("root_chord_m", self.root_chord_m)?;
         need_finite_positive("tip_chord_m", self.tip_chord_m)?;
