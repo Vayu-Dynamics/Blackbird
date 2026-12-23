@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-use blackbird_core::{CancelToken, CaseScene, RunReceipt};
+use blackbird_core::{CancelToken, CaseScene, LauncherSelection, RunReceipt};
 use blackbird_solvers::{
     SceneRunError, SceneRunOutput, build_receipt, gpu_lbm_params, run_scene_cancellable,
 };
@@ -308,6 +308,12 @@ pub struct PersistentJobQueue {
     /// Installed by an adapter that owns an extension host; `None` runs the
     /// direct `run_scene_cancellable` path.
     scene_executor: Arc<Mutex<Option<SceneExecutor>>>,
+    /// Launcher selection this daemon booted with (`--launcher` /
+    /// `$BLACKBIRD_LAUNCHER`), installed by the adapter like the scene
+    /// executor. `None` = no selection stated, every solver admitted.
+    /// When set, `submit` refuses a scene whose solver module is not
+    /// enabled, by name, before any job record exists.
+    launcher: Arc<Mutex<Option<LauncherSelection>>>,
 }
 
 impl PersistentJobQueue {
@@ -383,6 +389,7 @@ impl PersistentJobQueue {
             cancel_flags: Arc::new(Mutex::new(HashMap::new())),
             execution_slots: ExecutionSlots::new(config.max_concurrent_gpu_jobs),
             scene_executor: Arc::new(Mutex::new(None)),
+            launcher: Arc::new(Mutex::new(None)),
             config,
         };
         if recovered_interrupted {
@@ -409,6 +416,37 @@ impl PersistentJobQueue {
         }
     }
 
+    /// Installs the launcher selection `submit` gates on and health
+    /// advertises. Called once at adapter startup.
+    pub fn set_launcher(&self, selection: Option<LauncherSelection>) {
+        if let Ok(mut slot) = self.launcher.lock() {
+            *slot = selection;
+        }
+    }
+
+    /// The installed launcher selection, if any.
+    pub fn launcher(&self) -> Option<LauncherSelection> {
+        self.launcher.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Health payload: status plus, when a launcher selection is
+    /// installed, its profile/modules/hash so an agent can see what
+    /// this daemon will and will not run before submitting.
+    pub fn health_json(&self) -> serde_json::Value {
+        match self.launcher() {
+            Some(sel) => serde_json::json!({
+                "status": "ok",
+                "launcher": {
+                    "profile": sel.profile.label(),
+                    "modules_on": sel.enabled_modules.len(),
+                    "enabled_modules": sel.enabled_modules,
+                    "selection_hash": sel.selection_hash(),
+                },
+            }),
+            None => serde_json::json!({ "status": "ok", "launcher": null }),
+        }
+    }
+
     fn persist(&self) -> Result<(), DaemonError> {
         let guard = lock_named(&self.jobs, "jobs", &self.state_file)?;
         Ok(write_snapshot(&self.state_file, &guard)?)
@@ -416,6 +454,10 @@ impl PersistentJobQueue {
 
     /// Enqueues a scene (idempotent by `scene_hash` unless `force = true`) and executes on a worker.
     pub fn submit(&self, scene: CaseScene, force: bool) -> Result<String, DaemonError> {
+        if let Some(sel) = self.launcher() {
+            sel.check_solver_enabled(&scene.solver)
+                .map_err(DaemonError::Scene)?;
+        }
         let scene_hash = scene.canonical_hash().map_err(|e| DaemonError::Scene(e.to_string()))?;
         let job_id = format!("job-{}", &scene_hash[..12]);
 
@@ -775,7 +817,7 @@ fn handle_connection(mut stream: TcpStream, queue: &PersistentJobQueue) {
         )
     } else {
         match (method.as_str(), path.as_str()) {
-        ("GET", "/health") => (200, "OK", r#"{"status":"ok"}"#.to_string()),
+        ("GET", "/health") => (200, "OK", queue.health_json().to_string()),
         ("POST", "/jobs") => match CaseScene::from_json_str(&body_text) {
             Ok(scene) => match queue.submit(scene, force) {
                 Ok(job_id) => (
@@ -1212,6 +1254,32 @@ fn execute_scene(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launcher_selection_gates_submit_and_health_advertises_it() {
+        use blackbird_core::{LauncherProfile, LauncherSelection};
+        let dir = std::env::temp_dir().join(format!(
+            "bb-daemon-launcher-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let queue =
+            PersistentJobQueue::open(dir.join("jobs.json"), dir.clone()).unwrap();
+        assert_eq!(queue.health_json()["launcher"], serde_json::Value::Null);
+        queue.set_launcher(Some(
+            LauncherSelection::from_profile(LauncherProfile::KernelOnly).unwrap(),
+        ));
+        let health = queue.health_json();
+        assert_eq!(health["status"], "ok");
+        assert_eq!(health["launcher"]["profile"], "Kernel only");
+        assert_eq!(health["launcher"]["modules_on"], 0);
+        // Default scene is panel_2d (C1): refused by name, no job made.
+        let err = queue.submit(CaseScene::first_flight_naca0012_scene().unwrap(), false).unwrap_err();
+        assert!(err.to_string().contains("C1"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     /// `JobStatus::as_str` is the wire name, and it is the same one serde
     /// writes. Two spellings of a status in one API is a client bug waiting to

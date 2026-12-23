@@ -15,12 +15,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use blackbird_mcp::http::{read_token_env, McpHttpConfig, McpHttpServer, DEFAULT_HTTP_BIND};
+use blackbird_core::load_launcher_selection;
+use blackbird_daemon::DaemonConfig;
 use blackbird_mcp::McpServer;
 
 fn usage() -> &'static str {
     "blackbird-mcp: MCP JSON-RPC server\n\
      \n\
-     usage: blackbird-mcp [--project DIR] [--listen [ADDR]] [--token-env VAR]\n\
+     usage: blackbird-mcp [--project DIR] [--listen [ADDR]] [--token-env VAR]\
+            [--launcher FILE]\n\
      \n\
        --project DIR    project root for scene-relative paths (default: cwd)\n\
        --listen [ADDR]  serve JSON-RPC over HTTP on POST /mcp instead of stdio\n\
@@ -28,6 +31,9 @@ fn usage() -> &'static str {
        --token-env VAR  read the HTTP bearer token from environment variable VAR\n\
                         (required for a non-loopback bind; optional on loopback,\n\
                         where every route except GET /health then needs it)\n\
+       --launcher FILE  launcher.json selection gating which modules'\
+                        tools are advertised/callable (else\
+                        $BLACKBIRD_LAUNCHER)\
        --help           this text\n\
      \n\
      With no flags the server speaks one JSON object per line on stdin/stdout.\n"
@@ -37,6 +43,7 @@ fn main() {
     let mut project = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut listen: Option<String> = None;
     let mut token_env: Option<String> = None;
+    let mut launcher: Option<PathBuf> = None;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -72,12 +79,35 @@ fn main() {
                     _ => fail("--token-env needs an environment variable name"),
                 }
             }
+            "--launcher" => {
+                i += 1;
+                match args.get(i) {
+                    Some(p) => launcher = Some(PathBuf::from(p)),
+                    None => fail("--launcher needs a launcher.json path"),
+                }
+            }
             other => fail(&format!("unknown argument '{other}'")),
         }
         i += 1;
     }
 
-    let server = match McpServer::new(project) {
+    let selection = match load_launcher_selection(launcher.as_deref()) {
+        Ok(sel) => sel,
+        Err(e) => fail(&e),
+    };
+    if let Some(sel) = &selection {
+        eprintln!(
+            "blackbird-mcp launcher: {} ({} modules on, hash {})",
+            sel.profile.label(),
+            sel.enabled_modules.len(),
+            &sel.selection_hash()[..12]
+        );
+    }
+    let server = match McpServer::with_daemon_config_and_launcher(
+        project,
+        DaemonConfig::default(),
+        selection,
+    ) {
         Ok(server) => Arc::new(server),
         Err(e) => {
             eprintln!("blackbird-mcp: failed to initialize server: {e}");

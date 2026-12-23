@@ -20,7 +20,7 @@ use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use blackbird_core::CaseScene;
+use blackbird_core::{load_launcher_selection, CaseScene};
 use blackbird_daemon::{DaemonConfig, DaemonRestServer, PersistentJobQueue};
 use serde_json::{Value, json};
 
@@ -35,6 +35,8 @@ fn usage() -> &'static str {
        --max-concurrent-gpu-jobs N\n\
                         concurrent scene executions admitted (default 1;\n\
                         excess jobs queue) -- bounds GPU jobs too\n\
+       --launcher FILE  launcher.json selection gating which solver\
+                        modules may submit (else $BLACKBIRD_LAUNCHER)\
        --listen [ADDR]  serve the REST API instead of stdio JSON-RPC\n\
                         (default address: the daemon's own 127.0.0.1:7840)\n\
        --help           this text\n"
@@ -45,6 +47,7 @@ fn main() {
     let mut state: Option<PathBuf> = None;
     let mut listen: Option<String> = None;
     let mut config = DaemonConfig::default();
+    let mut launcher: Option<PathBuf> = None;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -90,6 +93,13 @@ fn main() {
                     ),
                 }
             }
+            "--launcher" => {
+                i += 1;
+                match args.get(i) {
+                    Some(p) => launcher = Some(PathBuf::from(p)),
+                    None => fail("--launcher needs a launcher.json path"),
+                }
+            }
             other => fail(&format!("unknown argument '{other}'")),
         }
         i += 1;
@@ -107,6 +117,23 @@ fn main() {
             state_path.display()
         )),
     };
+
+    // Launcher selection: explicit flag wins, else $BLACKBIRD_LAUNCHER.
+    // A stated-but-invalid file refuses at startup, by name.
+    match load_launcher_selection(launcher.as_deref()) {
+        Ok(selection) => {
+            if let Some(sel) = &selection {
+                eprintln!(
+                    "blackbird-d launcher: {} ({} modules on, hash {})",
+                    sel.profile.label(),
+                    sel.enabled_modules.len(),
+                    &sel.selection_hash()[..12]
+                );
+            }
+            queue.set_launcher(selection);
+        }
+        Err(e) => fail(&e),
+    }
 
     match listen {
         Some(addr) => {
@@ -191,10 +218,12 @@ fn handle(queue: &PersistentJobQueue, method: &str, params: &Value) -> Result<Va
     };
     match method {
         // Liveness, and a statement of what this daemon can do.
-        "health" => Ok(json!({
-            "status": "ok",
-            "methods": ["health", "jobs.submit", "jobs.get", "jobs.results", "jobs.cancel"],
-        })),
+        "health" => {
+            let mut health = queue.health_json();
+            health["methods"] =
+                json!(["health", "jobs.submit", "jobs.get", "jobs.results", "jobs.cancel"]);
+            Ok(health)
+        }
         "jobs.submit" => {
             let scene_value = params
                 .get("scene")

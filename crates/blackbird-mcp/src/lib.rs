@@ -14,7 +14,10 @@ use std::sync::{
     Arc, Mutex,
 };
 
-use blackbird_core::{selection_list_json, AircraftAssembly, CancelToken, CaseScene};
+use blackbird_core::{
+    module_for_mcp_tool, selection_list_json, AircraftAssembly, CancelToken, CaseScene,
+    LauncherSelection,
+};
 use blackbird_daemon::{DaemonConfig, PersistentJobQueue};
 use blackbird_script::{
     check_script, run_design_study_file, run_script, AdmissionReport, ScriptConfig, ScriptOutcome,
@@ -2139,6 +2142,14 @@ pub struct McpServer {
     /// What the boot pass did: refused loads and rejected manifests. Kept so
     /// `ext.list` reports the same shape the CLI does.
     pub extension_boot: blackbird_ext_host::BootReport,
+    /// Launcher selection this server booted with (`--launcher` /
+    /// `$BLACKBIRD_LAUNCHER`); `None` = no selection stated, every
+    /// tool advertised and callable. When set, `tools/list` hides
+    /// tools whose module is off, `tools/call` refuses them by name,
+    /// `run.submit` refuses scenes whose solver module is off (the
+    /// queue is gated with the same selection), and `initialize`
+    /// advertises profile/modules/hash.
+    pub launcher: Option<LauncherSelection>,
 }
 
 /// Wraps a tool result as MCP `content` text.
@@ -2166,6 +2177,16 @@ impl McpServer {
     pub fn with_daemon_config(
         project_root: PathBuf,
         daemon_cfg: DaemonConfig,
+    ) -> Result<Self, String> {
+        Self::with_daemon_config_and_launcher(project_root, daemon_cfg, None)
+    }
+
+    /// Opens with a daemon config and the launcher selection the
+    /// server (and its job queue) gate on.
+    pub fn with_daemon_config_and_launcher(
+        project_root: PathBuf,
+        daemon_cfg: DaemonConfig,
+        launcher: Option<LauncherSelection>,
     ) -> Result<Self, String> {
         let state_file = project_root.join(".blackbird").join("jobs.json");
         let queue =
@@ -2199,7 +2220,9 @@ impl McpServer {
             lbm_cancel_tokens: Arc::new(Mutex::new(HashMap::new())),
             extensions: Arc::new(Mutex::new(extensions)),
             extension_boot,
+            launcher,
         };
+        server.queue.set_launcher(server.launcher.clone());
         // A queued `run.submit` must run through the same extension host an
         // interactive `run` does. The queue cannot depend on the host (the host
         // depends on it, through scripts), so the adapter installs the closure
@@ -2301,7 +2324,14 @@ impl McpServer {
             "initialize" => Ok(json!({
                 "protocolVersion": "2026-07-28",
                 "serverInfo": { "name": "blackbird-mcp", "version": env!("CARGO_PKG_VERSION") },
-                "capabilities": { "tools": {} }
+                "capabilities": { "tools": {} },
+                "launcher": self.launcher.as_ref().map(|sel| json!({
+                    "profile": sel.profile.label(),
+                    "modules_on": sel.enabled_modules.len(),
+                    "enabled_modules": sel.enabled_modules,
+                    "selection_hash": sel.selection_hash(),
+                    "note": "tools/list hides tools whose module is off; calls to them refuse by name",
+                })),
             })),
             "tools/list" => {
                 let mut payload = json!({
@@ -2360,7 +2390,24 @@ impl McpServer {
                     { "name": "remote.result", "description": "Fetch a completed remote job's result bundle and verify it locally: receipt results_hash recomputed and every artifact sha256 checked; a mismatch is refused by name and quarantined under out_dir" },
                 ]
                 });
-                self.merge_extension_tools(&mut payload);
+                if let Some(sel) = &self.launcher {
+                    if let Some(tools) = payload.get_mut("tools").and_then(|t| t.as_array_mut()) {
+                        tools.retain(|t| {
+                            t.get("name")
+                                .and_then(|n| n.as_str())
+                                .map(|name| sel.check_tool_enabled(name).is_ok())
+                                .unwrap_or(true)
+                        });
+                    }
+                }
+                if self
+                    .launcher
+                    .as_ref()
+                    .map(|sel| sel.is_enabled("G6"))
+                    .unwrap_or(true)
+                {
+                    self.merge_extension_tools(&mut payload);
+                }
                 Ok(payload)
             }
             "tools/call" => self.call_tool(&params),
@@ -2837,6 +2884,13 @@ impl McpServer {
         }))
     }
 
+    fn is_extension_tool(&self, name: &str) -> bool {
+        self.extensions
+            .lock()
+            .map(|r| r.mcp_tools().iter().any(|b| b.tool_name == name))
+            .unwrap_or(false)
+    }
+
     fn call_tool(&self, params: &Value) -> Result<Value, String> {
         let name = req_str(params, "name")?;
         let args = params
@@ -2847,6 +2901,17 @@ impl McpServer {
         // declare is a typo until proven otherwise, and solving past
         // it answers a different question than the caller asked.
         check_known_args(name, &args)?;
+        if let Some(sel) = &self.launcher {
+            // Built-in gated tools refuse by module name; a name with
+            // no built-in module is an extension tool, gated by G6.
+            match module_for_mcp_tool(name) {
+                Some(_) => sel.check_tool_enabled(name)?,
+                None if self.is_extension_tool(name) => {
+                    sel.check_module_enabled("G6", &format!("extension tool '{name}'"))?;
+                }
+                None => {}
+            }
+        }
         match name {
             "run.submit" => {
                 let scene_val = args
@@ -2860,6 +2925,9 @@ impl McpServer {
                 // migration. The version error names the version.
                 let scene_str = serde_json::to_string(&scene_val).map_err(|e| e.to_string())?;
                 let scene = CaseScene::from_json_str(&scene_str).map_err(|e| e.to_string())?;
+                if let Some(sel) = &self.launcher {
+                    sel.check_solver_enabled(&scene.solver)?;
+                }
                 let task_id = self.queue.submit(scene, false).map_err(|e| e.to_string())?;
                 Ok(
                     json!({ "content": [{ "type": "text", "text": json!({ "task_id": task_id, "status": "submitted" }).to_string() }] }),
@@ -4232,6 +4300,63 @@ impl McpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launcher_selection_gates_tools_list_call_and_initialize() {
+        use blackbird_core::{LauncherProfile, LauncherSelection};
+        let dir = std::env::temp_dir().join(format!(
+            "bb-mcp-launcher-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let kernel = LauncherSelection::from_profile(LauncherProfile::KernelOnly).unwrap();
+        let srv = McpServer::with_daemon_config_and_launcher(
+            dir.clone(),
+            DaemonConfig::default(),
+            Some(kernel),
+        )
+        .unwrap();
+
+        let init = srv
+            .handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#)
+            .unwrap();
+        assert_eq!(init["result"]["launcher"]["profile"], "Kernel only");
+        assert_eq!(init["result"]["launcher"]["modules_on"], 0);
+
+        let list = srv
+            .handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+            .unwrap();
+        let names: Vec<&str> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"run.submit"), "kernel tools stay: {names:?}");
+        assert!(!names.contains(&"cfd.lbm_external"), "C11 off, hidden: {names:?}");
+        assert!(!names.contains(&"vehicle.build"), "A11 off, hidden: {names:?}");
+
+        // A direct call to a hidden tool refuses by module name.
+        let call = srv
+            .handle_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cfd.lbm_external","arguments":{}}}"#,
+            )
+            .unwrap();
+        let err = call["error"]["message"].as_str().unwrap_or("");
+        assert!(err.contains("C11") && err.contains("launcher"), "{err}");
+
+        // run.submit with a panel scene refuses: C1 is off.
+        let scene = serde_json::to_string(&CaseScene::first_flight_naca0012_scene().unwrap()).unwrap();
+        let req = format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"run.submit","arguments":{{"scene":{scene}}}}}}}"#
+        );
+        let resp = srv.handle_jsonrpc_line(&req).unwrap();
+        let err = resp["error"]["message"].as_str().unwrap_or("");
+        assert!(err.contains("C1"), "panel gated by C1: {resp}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     /// An agent that omits `msh_path` gets a channel answer. The sibling LBM
     /// tool labelled its demo cube; this one returned numbers with nothing saying

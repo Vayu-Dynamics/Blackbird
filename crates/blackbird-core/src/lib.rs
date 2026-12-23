@@ -56,7 +56,8 @@ pub use project::{
     Project, ProjectError, ProjectLoadReport, ProjectRunRef, ProjectSettings, UiState,
 };
 pub use launcher::{
-    dependencies, module_by_id, AutoEnabled, LauncherError, LauncherModule, LauncherProfile,
+    dependencies, load_launcher_selection, module_by_id, module_for_mcp_tool, module_for_solver,
+    AutoEnabled, LauncherError, LauncherModule, LauncherProfile,
     LauncherProposal, LauncherSelection, LauncherSummary, ModuleStatus, ProposalState,
     FULL_BINARY_MB, HONEST_RAM_NOTE, KERNEL_BASE_MB, LAUNCHER_ENV_VAR, LAUNCHER_SCHEMA_VERSION,
     MODULE_REGISTRY,

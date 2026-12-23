@@ -545,6 +545,118 @@ impl LauncherProposal {
     }
 }
 
+/// Load the shared selection for a headless adapter (CLI/MCP/daemon):
+/// an explicit `--launcher` path wins, else `$BLACKBIRD_LAUNCHER`.
+/// `Ok(None)` means no selection was stated (boot everything, the
+/// pre-launcher behaviour); a stated-but-invalid file refuses by name
+/// instead of silently booting everything.
+pub fn load_launcher_selection(
+    explicit: Option<&std::path::Path>,
+) -> Result<Option<LauncherSelection>, String> {
+    let path = match explicit {
+        Some(p) => Some(p.to_path_buf()),
+        None => std::env::var_os(LAUNCHER_ENV_VAR).map(std::path::PathBuf::from),
+    };
+    let Some(path) = path else { return Ok(None) };
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("reading launcher file {}: {e}", path.display()))?;
+    LauncherSelection::from_json(&text)
+        .map(Some)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The launcher module an MCP tool belongs to, if it is gated.
+/// Kernel tools (`run.status`/`run.results`/`run.cancel`, and
+/// `run.submit` — gated by the scene's solver instead) and unknown
+/// names (extension `mcp_tool`s, gated by G6 at merge time) return
+/// `None`: always callable. Every built-in tool in `tools/list`
+/// must appear here or be a named kernel tool; the MCP tests pin that.
+pub fn module_for_mcp_tool(tool: &str) -> Option<&'static str> {
+    Some(match tool {
+        "script.check" | "script.run" => "G2",
+        "design.study" => "F1",
+        "aircraft.build" | "aircraft.list" => "A1",
+        "vehicle.build" | "vehicle.report" => "A11",
+        "cad.validate" => "A2",
+        "cad.step.export" | "cad.step.import" => "A4",
+        "selection.list" => "B7",
+        "vlm.avl" => "C4",
+        "cfd.rans_unstructured" => "C10",
+        "cfd.lbm_external" => "C11",
+        "cfd.vlm_viscous" => "C5",
+        "multiphysics.cht" => "C15",
+        "multiphysics.acoustics" => "C16",
+        "multiphysics.emag" => "E1",
+        "multiphysics.fsi" => "C17",
+        "opt.doe_nsga2" => "F2",
+        "cluster.inventory" => "G9",
+        "cad.sketch" => "A7",
+        "cad.feature_tree" => "A8",
+        "cad.mates" => "A9",
+        _ if tool.starts_with("ext.") => "G6",
+        _ if tool.starts_with("vcs.") => "G7",
+        _ if tool.starts_with("remote.") => "G8",
+        _ => return None,
+    })
+}
+
+/// The launcher module a scene solver belongs to. This is what gates
+/// `run.submit` (MCP) and daemon `submit`: unselected solvers never
+/// allocate, per the launcher's honest-RAM contract.
+pub fn module_for_solver(solver: &crate::scene::SolverChoice) -> &'static str {
+    use crate::scene::SolverChoice as S;
+    match solver {
+        S::Panel2d => "C1",
+        S::Vlm { .. } => "C3",
+        S::Propwash { .. } => "C6",
+        S::Unsteady { .. } => "C7",
+        S::Rans { .. } => "C9",
+        S::Cht { .. } => "C15",
+        S::Compressible { .. } => "C13",
+        S::LbmPoiseuilleCpu { .. } | S::GpuLbmBench { .. } => "C12",
+        S::Rigid { .. } => "D10",
+        S::Structures { .. } => "D1",
+        S::Extension { .. } => "G6",
+    }
+}
+
+impl LauncherSelection {
+    /// Refuse `what` (a tool or solver name) when its module is not
+    /// enabled, naming the module, the profile, and the remedy.
+    pub fn check_module_enabled(&self, module_id: &str, what: &str) -> Result<(), String> {
+        if self.is_enabled(module_id) {
+            return Ok(());
+        }
+        let name = module_by_id(module_id).map(|m| m.name).unwrap_or(module_id);
+        Err(format!(
+            "launcher: {what} needs module {module_id} ({name}), which the \
+             '{}' launcher selection does not enable; enable it in the \
+             launcher (or point --launcher/$BLACKBIRD_LAUNCHER at a \
+             selection that includes {module_id}) and restart",
+            self.profile.label()
+        ))
+    }
+
+    /// Gate an MCP tool call; kernel/extension tools pass.
+    pub fn check_tool_enabled(&self, tool: &str) -> Result<(), String> {
+        match module_for_mcp_tool(tool) {
+            Some(id) => self.check_module_enabled(id, &format!("tool '{tool}'")),
+            None => Ok(()),
+        }
+    }
+
+    /// Gate a scene submission by its solver's module.
+    pub fn check_solver_enabled(
+        &self,
+        solver: &crate::scene::SolverChoice,
+    ) -> Result<(), String> {
+        self.check_module_enabled(
+            module_for_solver(solver),
+            &format!("solver '{}'", solver.name()),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,6 +739,38 @@ mod tests {
         let est = everything.summary().est_idle_ram_mb;
         assert!((est - FULL_BINARY_MB).abs() < 0.01, "everything ≈ measured full: {est}");
         assert!(everything.summary().honest_note.contains("small"));
+    }
+
+    #[test]
+    fn tool_and_solver_gates_refuse_by_name() {
+        let kernel = LauncherSelection::from_profile(LauncherProfile::KernelOnly).unwrap();
+        // Kernel tools always pass; gated tools refuse naming module+remedy.
+        kernel.check_tool_enabled("run.status").unwrap();
+        kernel.check_tool_enabled("run.submit").unwrap();
+        let err = kernel.check_tool_enabled("cfd.lbm_external").unwrap_err();
+        assert!(err.contains("C11") && err.contains("S4") || err.contains("GPU LBM"), "{err}");
+        assert!(err.contains("Kernel only"), "{err}");
+        // Extension tools are not in the built-in table (G6 gates at merge).
+        kernel.check_tool_enabled("user.my_mod_tool").unwrap();
+        assert_eq!(module_for_mcp_tool("ext.load"), Some("G6"));
+        assert_eq!(module_for_mcp_tool("vcs.log"), Some("G7"));
+        // Solver gate: panel needs C1.
+        let err = kernel
+            .check_solver_enabled(&crate::scene::SolverChoice::Panel2d)
+            .unwrap_err();
+        assert!(err.contains("C1") && err.contains("panel_2d"), "{err}");
+        let everything = LauncherSelection::from_profile(LauncherProfile::Everything).unwrap();
+        everything.check_tool_enabled("cfd.lbm_external").unwrap();
+        everything
+            .check_solver_enabled(&crate::scene::SolverChoice::Panel2d)
+            .unwrap();
+        // Every mapped module id is a real registry id.
+        for tool in [
+            "script.run", "design.study", "vehicle.build", "cad.validate", "vlm.avl",
+            "cfd.rans_unstructured", "multiphysics.emag", "opt.doe_nsga2", "cad.mates",
+        ] {
+            assert!(module_by_id(module_for_mcp_tool(tool).unwrap()).is_some(), "{tool}");
+        }
     }
 
     #[test]

@@ -893,6 +893,20 @@ Materials layout could only be checked by hand.
 
 ### MCP server (`blackbird-mcp`, stdio or HTTP JSON-RPC)
 
+Launcher selection (2026-12-24 UI loop): `blackbird-core::launcher` is the
+shared selection model (`launcher.json`: profile + enabled MODULE_MAP module
+ids, dependency-closed, S2/S3/S4 stay red; `blackbird launcher
+profiles|show|write|validate`). UI, CLI, MCP and daemon all boot from
+`--launcher FILE` or `$BLACKBIRD_LAUNCHER` (`load_launcher_selection`; a
+stated-but-invalid file refuses by name, no selection = everything on).
+MCP hides/refuses tools whose module is off (`module_for_mcp_tool`;
+`run.*` are kernel, `run.submit` gates on the scene solver via
+`module_for_solver`), extension tools gate on G6, and `initialize`
+advertises profile/modules/`selection_hash`. The daemon gates `submit`
+the same way and advertises the selection in health (stdio + REST).
+Honest limit: selection controls what boots/is callable; idle-RAM saving
+is ~0.1 MB measured until domain modules are loadable.
+
 Tools: `run.submit`, `run.status`, `run.results`, `run.cancel` (backed by
 `PersistentJobQueue`, state at `.blackbird/jobs.json` under the project
 root) and `script.check`, `script.run` (task-based, returns `task_id`
