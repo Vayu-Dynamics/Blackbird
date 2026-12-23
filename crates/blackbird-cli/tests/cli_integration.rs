@@ -4143,3 +4143,52 @@ fn struct_nonlinear_explicit_and_composite_match_the_library() {
     );
     assert!(err.contains("thickness"), "stderr: {err}");
 }
+
+#[test]
+fn launcher_profiles_write_validate_and_boot_refusal() {
+    let dir = temp_dir("launcher");
+    // Profiles list: honest counts, red gates visible on Everything.
+    let out = run(&dir, &["launcher", "profiles"]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let profiles: Value = serde_json::from_slice(&out.stdout).expect("profiles JSON");
+    let rows = profiles.as_array().expect("array");
+    assert_eq!(rows.len(), 7);
+    let everything = rows.iter().find(|r| r["label"] == "Everything").unwrap();
+    assert_eq!(everything["modules_on"], 69);
+    assert_eq!(everything["modules_total"], 78);
+    let red = everything["red_gates_on"].to_string();
+    assert!(red.contains("S2/S3") && red.contains("S4"), "red gates shown: {red}");
+
+    // Write a drones selection with C10 enabled: deps B2/B3 auto-enabled.
+    let file = dir.join("launcher.json");
+    let out = run(
+        &dir,
+        &["launcher", "write", "--profile", "drones", "--enable", "C10", "--out",
+          file.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let written: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(written["selection_hash"].as_str().unwrap().len() == 64);
+    let text = std::fs::read_to_string(&file).unwrap();
+    for id in ["\"C10\"", "\"B2\"", "\"B3\""] {
+        assert!(text.contains(id), "dependency-closed file contains {id}");
+    }
+
+    // Validate round-trips; boot with --launcher accepts it.
+    let out = run(&dir, &["launcher", "validate", file.to_str().unwrap()]);
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["valid"], true);
+    let out = run(&dir, &["--launcher", file.to_str().unwrap(), "launcher", "profiles"]);
+    assert!(out.status.success(), "boot with launcher: {}", String::from_utf8_lossy(&out.stderr));
+
+    // Unknown profile and MISSING module refused by name.
+    let out = run(&dir, &["launcher", "show", "--profile", "submarines"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("submarines"));
+    let bad = dir.join("bad.json");
+    std::fs::write(&bad, r#"{"profile":"custom","enabled_modules":["A13"]}"#).unwrap();
+    let out = run(&dir, &["--launcher", bad.to_str().unwrap(), "launcher", "profiles"]);
+    assert!(!out.status.success(), "MISSING module must refuse at boot");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("A13"));
+}

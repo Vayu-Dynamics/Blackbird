@@ -15,7 +15,8 @@ use blackbird_ext_host::{
     ExtensionRegistry, ScaffoldRequest,
 };
 use blackbird_core::{
-    load_reference_manifest, selection_list_json, validate_reference_library,
+    load_reference_manifest, module_by_id, selection_list_json, validate_reference_library,
+    LauncherProfile, LauncherSelection, MODULE_REGISTRY,
     AircraftAssembly, Airfoil, CaseScene, HardwareTier, MaterialAssignment, NamedSelection,
     Preferences, Project, SelectionTarget, VerifyGroup,
 };
@@ -63,6 +64,12 @@ struct Cli {
     /// Append an extension discovery root (searched after the standard ones)
     #[arg(long, global = true, value_name = "PATH")]
     ext_dir: Vec<PathBuf>,
+    /// Personalised launcher selection (`launcher.json`, also
+    /// `$BLACKBIRD_LAUNCHER`): validated at boot, refused by name if
+    /// invalid; maps to the extension boot profile when `--profile`
+    /// is not given, so UI/CLI/MCP/daemon boot the identical selection
+    #[arg(long, global = true, value_name = "FILE")]
+    launcher: Option<PathBuf>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -418,6 +425,11 @@ enum Commands {
         #[command(subcommand)]
         action: ClusterCommands,
     },
+    /// Personalised launcher: profiles, module selection, RAM estimate
+    Launcher {
+        #[command(subcommand)]
+        action: LauncherCommands,
+    },
     /// Dynamic extensions: list, inspect, scaffold, build, load, call
     Ext {
         #[command(subcommand)]
@@ -676,6 +688,33 @@ enum VcsCommands {
         /// Machine-readable JSON output
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum LauncherCommands {
+    /// List launcher profiles with module counts and RAM estimates (JSON)
+    Profiles,
+    /// Show one profile's selection, summary and module tree (JSON)
+    Show {
+        /// fixed-wing | drones | rocketry | structures | everything | kernel-only
+        #[arg(long, default_value = "fixed-wing")]
+        profile: String,
+    },
+    /// Write a profile's `launcher.json` (dependency-closed) to a file
+    Write {
+        #[arg(long, default_value = "fixed-wing")]
+        profile: String,
+        /// Also enable these module ids (comma-separated, e.g. C10,C11)
+        #[arg(long, value_delimiter = ',')]
+        enable: Vec<String>,
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+    },
+    /// Validate a `launcher.json` and print its summary (JSON)
+    Validate {
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
     },
 }
 
@@ -2178,6 +2217,97 @@ fn lbm_cases_report(quick: bool) -> Result<serde_json::Value> {
     Ok(report)
 }
 
+fn launcher_profile_or_refuse(name: &str) -> Result<LauncherProfile> {
+    LauncherProfile::from_name(name).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unknown launcher profile '{name}' (fixed-wing | drones | rocketry |              structures | everything | kernel-only | custom)"
+        )
+    })
+}
+
+fn cmd_launcher(action: LauncherCommands) -> Result<()> {
+    match action {
+        LauncherCommands::Profiles => {
+            let rows: Vec<_> = LauncherProfile::ALL
+                .into_iter()
+                .map(|p| {
+                    let sel = LauncherSelection::from_profile(p)?;
+                    let sum = sel.summary();
+                    Ok(serde_json::json!({
+                        "profile": format!("{p:?}"),
+                        "label": p.label(),
+                        "modules_on": sum.modules_on,
+                        "modules_total": sum.modules_total,
+                        "done_on": sum.done_on,
+                        "partial_on": sum.partial_on,
+                        "red_gates_on": sum.red_gates_on,
+                        "est_idle_ram_mb": sum.est_idle_ram_mb,
+                        "boot_profile": sum.boot_profile,
+                        "honest_note": sum.honest_note,
+                    }))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            println!("{}", serde_json::to_string_pretty(&rows)?);
+        }
+        LauncherCommands::Show { profile } => {
+            let sel = LauncherSelection::from_profile(launcher_profile_or_refuse(&profile)?)?;
+            let tree: Vec<_> = MODULE_REGISTRY
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "id": m.id, "domain": m.domain().to_string(), "name": m.name,
+                        "status": m.status.label(), "crate": m.crate_name,
+                        "red_gate": m.red_gate, "enabled": sel.is_enabled(m.id),
+                        "depends_on": blackbird_core::dependencies(m.id)
+                            .iter().map(|(d, r)| serde_json::json!({"id": d, "reason": r}))
+                            .collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "selection": sel, "summary": sel.summary(),
+                    "selection_hash": sel.selection_hash(), "modules": tree,
+                }))?
+            );
+        }
+        LauncherCommands::Write { profile, enable, out } => {
+            let mut sel =
+                LauncherSelection::from_profile(launcher_profile_or_refuse(&profile)?)?;
+            for id in &enable {
+                if module_by_id(id).is_none() {
+                    anyhow::bail!("unknown launcher module id '{id}'");
+                }
+                sel.set_module(id, true).map_err(|e| anyhow::anyhow!("{e}"))?;
+            }
+            std::fs::write(&out, sel.to_json())
+                .with_context(|| format!("writing {}", out.display()))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "written": out.display().to_string(), "summary": sel.summary(),
+                    "selection_hash": sel.selection_hash(),
+                }))?
+            );
+        }
+        LauncherCommands::Validate { file } => {
+            let text = std::fs::read_to_string(&file)
+                .with_context(|| format!("reading {}", file.display()))?;
+            let sel = LauncherSelection::from_json(&text)
+                .map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "valid": true, "summary": sel.summary(),
+                    "selection_hash": sel.selection_hash(),
+                }))?
+            );
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     // A debug build of this crate's clap tree needs more stack than Windows
     // gives the main thread. `augment_subcommands` is one generated function
@@ -2211,8 +2341,29 @@ fn run_cli() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    // Launcher selection: explicit flag wins, else $BLACKBIRD_LAUNCHER.
+    // Validated before any command runs; an invalid file refuses by name
+    // instead of silently booting everything.
+    let launcher_path = cli.launcher.clone().or_else(|| {
+        std::env::var_os(blackbird_core::LAUNCHER_ENV_VAR).map(PathBuf::from)
+    });
+    let launcher_selection = match &launcher_path {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading launcher file {}", path.display()))?;
+            Some(
+                LauncherSelection::from_json(&text)
+                    .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?,
+            )
+        }
+        None => None,
+    };
     let ext_flags = ExtFlags {
-        profile: cli.profile,
+        profile: cli.profile.or_else(|| {
+            launcher_selection
+                .as_ref()
+                .map(|s| s.profile.boot_profile().to_string())
+        }),
         ext: cli.ext,
         dirs: cli.ext_dir,
     };
@@ -2237,6 +2388,7 @@ fn run_cli() -> Result<()> {
             },
             &ext_flags,
         ),
+        Commands::Launcher { action } => cmd_launcher(action),
         Commands::Ext { action } => cmd_ext(action, &ext_flags),
         Commands::Vcs { action } => cmd_vcs(action),
         Commands::Worker { action } => cmd_worker(action, &ext_flags),

@@ -13,6 +13,7 @@ pub mod flight;
 pub mod governor;
 pub mod ground;
 pub mod lattice;
+pub mod launcher;
 pub mod named_selection;
 pub mod preflight;
 pub mod preferences;
@@ -53,6 +54,12 @@ pub use preflight::{
 };
 pub use project::{
     Project, ProjectError, ProjectLoadReport, ProjectRunRef, ProjectSettings, UiState,
+};
+pub use launcher::{
+    dependencies, module_by_id, AutoEnabled, LauncherError, LauncherModule, LauncherProfile,
+    LauncherProposal, LauncherSelection, LauncherSummary, ModuleStatus, ProposalState,
+    FULL_BINARY_MB, HONEST_RAM_NOTE, KERNEL_BASE_MB, LAUNCHER_ENV_VAR, LAUNCHER_SCHEMA_VERSION,
+    MODULE_REGISTRY,
 };
 pub use preferences::{Preferences, PreferencesError, Units};
 pub use reference_data::{
