@@ -13,6 +13,7 @@ pub mod remote_panel;
 pub mod rigid_view;
 pub mod run_file;
 pub mod styled_plot;
+pub mod ui_kit;
 pub mod versioning_panel;
 pub mod viewport;
 pub mod vtu;
