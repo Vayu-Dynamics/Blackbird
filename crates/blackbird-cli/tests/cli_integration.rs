@@ -3617,3 +3617,156 @@ fn ext_list_boot_reports_the_loaded_mods_resident_memory() {
     assert_eq!(report["extensions"][0]["vram_bytes"], 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+/// D7/D8 CLI surface: nonlinear static, explicit dynamics and composite
+/// laminates run through the `struct` command and match the library call.
+#[test]
+fn struct_nonlinear_explicit_and_composite_match_the_library() {
+    use blackbird_structures::composites::{PlySpec, analyze_clt_laminate};
+    use blackbird_structures::element::BeamSection;
+    use blackbird_structures::explicit::{run_sphere_drop_test, run_taylor_impact_1d};
+    use blackbird_structures::nonlinear::solve_large_deflection_cantilever;
+
+    let repo = repo_path(&[]);
+
+    // D7 nonlinear static: Mattiasson cantilever P L^2 / EI = 4.
+    let nl = assert_ok(
+        &run(&repo, &["struct", "nonlinear", "--elements", "40", "--steps", "10"]),
+        "struct nonlinear",
+    );
+    let res = &nl["result"];
+    let tip_y = res["tip_y_m"].as_f64().unwrap();
+    let tip_x = res["tip_x_m"].as_f64().unwrap();
+    assert!(
+        (tip_y.abs() - 0.66996).abs() / 0.66996 < 0.03,
+        "tip_y/L = {} vs Mattiasson 0.66996 ({nl})",
+        tip_y.abs()
+    );
+    assert!(tip_x < 0.9, "large deflection must shorten the projection: {nl}");
+    let sec = BeamSection::rectangular(0.02, 0.02);
+    let p_tip = 4.0 * 200.0e9 * sec.iz_m4;
+    let lib_nl = solve_large_deflection_cantilever(1.0, 200.0e9, 0.3, sec, -p_tip, 40, 10).unwrap();
+    assert!((tip_y - lib_nl.tip_y_m).abs() < 1e-12, "{nl} vs {lib_nl:?}");
+    assert_eq!(res["results_hash"].as_str().unwrap(), lib_nl.results_hash);
+    let err = assert_fails(
+        &run(&repo, &["struct", "nonlinear", "--nu", "0.6"]),
+        "struct nonlinear bad nu",
+    );
+    assert!(err.contains("nu"), "stderr: {err}");
+    let err = assert_fails(
+        &run(&repo, &["struct", "nonlinear", "--elements", "0"]),
+        "struct nonlinear zero elements",
+    );
+    assert!(err.contains("--elements"), "stderr: {err}");
+
+    // D7 explicit Taylor rod impact: rigid-plastic limit Lf/L0 = exp(-rho v0^2 / (2 Y)).
+    let tay = assert_ok(
+        &run(&repo, &["struct", "explicit", "--problem", "taylor"]),
+        "struct explicit taylor",
+    );
+    let tres = &tay["result"];
+    let lf = tres["final_length_m"].as_f64().unwrap();
+    let expected_lf: f64 = 0.0324 * (-(8930.0_f64 * 200.0 * 200.0) / (2.0 * 400.0e6)).exp();
+    assert!(
+        (lf - expected_lf).abs() / expected_lf < 0.05,
+        "Taylor Lf = {lf} vs {expected_lf} ({tay})"
+    );
+    let lib_tay = run_taylor_impact_1d(
+        0.0324, 0.0032, 8930.0, 117.0e9, 400.0e6, 0.0, 2.0, 200.0, 40, 1.0, 1.2e-4,
+    )
+    .unwrap();
+    assert!((lf - lib_tay.final_length_m).abs() < 1e-12, "{tay} vs {lib_tay:?}");
+    assert_eq!(tres["results_hash"].as_str().unwrap(), lib_tay.results_hash);
+    assert_eq!(tres["eroded_elements"], lib_tay.eroded_elements);
+    let err = assert_fails(
+        &run(&repo, &["struct", "explicit", "--problem", "taylor", "--mass-scale", "0.5"]),
+        "struct explicit bad mass scale",
+    );
+    assert!(err.contains("mass_scale_factor"), "stderr: {err}");
+
+    // D7 explicit Hertzian sphere drop: energy balance gives peak force.
+    let drop = assert_ok(
+        &run(&repo, &["struct", "explicit", "--problem", "drop"]),
+        "struct explicit drop",
+    );
+    let dres = &drop["result"];
+    assert_eq!(dres["contact_occurred"], true, "{drop}");
+    let peak = dres["peak_contact_force_n"].as_f64().unwrap();
+    let k = (4.0 / 3.0) * (200.0e9 / (1.0 - 0.09)) * 0.05_f64.sqrt();
+    let v0 = (2.0 * 9.81 * 0.5_f64).sqrt();
+    let delta = (1.25 * 1.0 * v0 * v0 / k).powf(0.4);
+    let f_exact = k * delta.powf(1.5);
+    assert!(
+        (peak - f_exact).abs() / f_exact < 0.02,
+        "Hertz peak {peak} vs {f_exact} ({drop})"
+    );
+    let lib_drop = run_sphere_drop_test(0.05, 1.0, 200.0e9, 0.3, 0.5, 1.0e-8, 0.005).unwrap();
+    assert!((peak - lib_drop.peak_contact_force_n).abs() < 1e-9, "{drop} vs {lib_drop:?}");
+    assert_eq!(dres["results_hash"].as_str().unwrap(), lib_drop.results_hash);
+    let err = assert_fails(
+        &run(&repo, &["struct", "explicit", "--problem", "drop", "--nu", "0.5"]),
+        "struct explicit bad nu",
+    );
+    assert!(err.contains("nu"), "stderr: {err}");
+
+    // D8 composite laminate: [0/45/-45/90]s CFRP under Nx = 1e5 N/m.
+    let comp = assert_ok(
+        &run(
+            &repo,
+            &[
+                "struct",
+                "composite",
+                "--material",
+                "CFRP Unidirectional",
+                "--layup",
+                "0,45,-45,90,90,-45,45,0",
+                "--ply-thickness-m",
+                "1.25e-4",
+                "--nx-n-m",
+                "1e5",
+            ],
+        ),
+        "struct composite",
+    );
+    let cres = &comp["result"];
+    let eps0 = cres["midplane_strain"].as_array().unwrap();
+    assert!(eps0[0].as_f64().unwrap() > 0.0, "{comp}");
+    assert!(
+        cres["curvature"].as_array().unwrap().iter().all(|v| v.as_f64().unwrap().abs() < 1e-9),
+        "a symmetric layup must stay flat: {comp}"
+    );
+    let fpf = cres["first_ply_failure_load_factor"].as_f64().unwrap();
+    assert!(fpf.is_finite() && fpf > 1.0, "first-ply load factor {fpf} ({comp})");
+    assert_eq!(cres["plies"].as_array().unwrap().len(), 8, "{comp}");
+    assert_eq!(cres["implemented_criteria"].as_array().unwrap().len(), 4, "{comp}");
+
+    let plies: Vec<PlySpec> = [0.0, 45.0, -45.0, 90.0, 90.0, -45.0, 45.0, 0.0]
+        .iter()
+        .map(|&angle_deg| PlySpec { angle_deg, thickness_m: 1.25e-4 })
+        .collect();
+    let lib_comp = analyze_clt_laminate(
+        "cli_composite",
+        "CFRP Unidirectional",
+        &plies,
+        [1.0e5, 0.0, 0.0],
+        [0.0; 3],
+        Some(&repo.join("materials")),
+    )
+    .unwrap();
+    assert!(
+        (eps0[0].as_f64().unwrap() - lib_comp.midplane_strain[0]).abs() < 1e-15,
+        "{comp} vs {lib_comp:?}"
+    );
+    assert!((fpf - lib_comp.first_ply_failure_load_factor).abs() < 1e-12);
+    assert_eq!(cres["results_hash"].as_str().unwrap(), lib_comp.results_hash);
+
+    let err = assert_fails(
+        &run(&repo, &["struct", "composite", "--layup", "0,abc"]),
+        "struct composite bad layup",
+    );
+    assert!(err.contains("layup"), "stderr: {err}");
+    let err = assert_fails(
+        &run(&repo, &["struct", "composite", "--ply-thickness-m", "0"]),
+        "struct composite zero ply thickness",
+    );
+    assert!(err.contains("thickness"), "stderr: {err}");
+}

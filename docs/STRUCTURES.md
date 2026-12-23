@@ -28,4 +28,8 @@
 .\scripts\cargo-msvc.ps1 run --release --bin blackbird -- struct fatigue <fatigue.json>
 .\scripts\cargo-msvc.ps1 run --release --bin blackbird -- struct fracture <fracture.json>
 .\scripts\cargo-msvc.ps1 run --release --bin blackbird -- struct optimize --nx 18 --ny 6 --vol-frac 0.5
+.\scripts\cargo-msvc.ps1 run --release --bin blackbird -- struct nonlinear --elements 40 --steps 10
+.\scripts\cargo-msvc.ps1 run --release --bin blackbird -- struct explicit --problem taylor
+.\scripts\cargo-msvc.ps1 run --release --bin blackbird -- struct explicit --problem drop
+.\scripts\cargo-msvc.ps1 run --release --bin blackbird -- struct composite --material "CFRP Unidirectional" --layup 0,45,-45,90,90,-45,45,0 --nx-n-m 1e5
 ```

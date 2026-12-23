@@ -731,11 +731,15 @@ pipeline audit; `--help` is the authority for flags):
   --gust-phase ..]` (`--avl` imports an AVL `.avl` geometry file and
   solves its first lifting surface; conflicts with `--span`/`--chord`),
   `propwash [--rpm ..] [--airspeed ..]`, `unsteady [--k ..]
-  [--altitude ..] [--wind-20ft ..]`, `struct
-  run|validate|modal|thermal|buckling|fatigue|fracture <scene.json>`
-  and `struct optimize [--nx ..] [--ny ..] [--vol-frac ..]` (struct
-  scenes resolve materials from `materials/` beside the working
-  directory — there is no `--materials-dir` flag; unknown scene
+  [--altitude ..] [--wind-20ft ..]`, `struct run|validate|modal|thermal|buckling|fatigue|fracture <scene.json>`,
+  `struct optimize [--nx ..] [--ny ..] [--vol-frac ..]`,
+  `struct nonlinear [--length-m .. --e-pa .. --nu .. --width-m .. --height-m ..
+  --tip-load-n .. --elements .. --steps ..]`,
+  `struct explicit --problem taylor|drop [flags]`, and `struct composite
+  [--material .. --layup 0,45,-45,90 .. --ply-thickness-m .. --nx-n-m ..
+  --materials-dir ..]` (D7/D8 CLI surface; invalid inputs refuse by name),
+  and scene-based `struct` commands resolve materials from `materials/` beside the working
+  directory — no `--materials-dir` flag on those (`struct composite` has one); unknown scene
   fields, nested ones included — thermal BCs, `ConstraintPreset`
   variants, material property blocks — are refused naming file and
   field), `cfd rans-unstructured [--msh <file>] [--re ..]

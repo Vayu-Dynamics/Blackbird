@@ -21,9 +21,9 @@
 _Counts computed from the table below (rows = modules; see §4 for the command)._
 
 - **Modules total**: 78
-- **DONE**: 51  ·  **PARTIAL**: 18  ·  **MISSING**: 9
-- **Strict breadth (DONE / total)**: 65.4% (51 / 78)
-- **Weighted breadth (DONE=1, PARTIAL=0.5, MISSING=0)**: 76.9% (60 / 78)
+- **DONE**: 53  ·  **PARTIAL**: 16  ·  **MISSING**: 9
+- **Strict breadth (DONE / total)**: 67.9% (53 / 78)
+- **Weighted breadth (DONE=1, PARTIAL=0.5, MISSING=0)**: 78.2% (61 / 78)
 - **Verified accuracy gates currently red**: S2 Ladson RANS drag
   (+45.6 counts vs 5 at 112,640 cells; ~17 h to close), S3 RANS grid study
   (14.86% → 10.80% vs < 3%), S4 GPU-LBM cylinder drag (finest Cd 1.0954,
@@ -101,8 +101,8 @@ breadth works today"); the strict number is the honest "done" count.
 | D4 | Linear eigenvalue buckling | DONE | `blackbird-structures` (`buckling.rs`) | `struct buckling`; crate tests |
 | D5 | S-N + rainflow fatigue | DONE | `blackbird-structures` (`fatigue.rs`) | 5 tests; `struct fatigue`; live `MinerFatigueStepper` |
 | D6 | Fracture mechanics (K_I, J-integral, Paris growth) | DONE | `blackbird-structures` (`fracture.rs`) | 6 tests; `struct fracture`; live `ParisCrackStepper` |
-| D7 | Nonlinear static + explicit dynamics | PARTIAL | `blackbird-structures` (`nonlinear.rs`, `explicit.rs`) | 8 + 7 unit tests; library modules, no dedicated CLI subcommand |
-| D8 | Composite laminates | PARTIAL | `blackbird-structures` (`composites.rs`) | 6 unit tests; library only |
+| D7 | Nonlinear static + explicit dynamics | DONE | `blackbird-structures` (`nonlinear.rs`, `explicit.rs`) | CLI `struct nonlinear` and `struct explicit --problem taylor|drop`; 8 + 7 crate tests + `cli_integration` gate matching the library (Mattiasson, Hertz, Taylor) |
+| D8 | Composite laminates | DONE | `blackbird-structures` (`composites.rs`) | CLI `struct composite`; 6 crate tests + `cli_integration` gate matching the CLT library ([0/45/-45/90]s) |
 | D9 | Topology optimisation (2D SIMP MBB) | DONE | `blackbird-structures` (`optimize.rs`) | 6 tests; `struct optimize`; `MAX_SIMP_DENSE_DOF = 2048` |
 | D10 | Rigid-body contact dynamics (GJK/EPA, BVH, XPBD joints, CCD, terrain/mesh colliders) | DONE | `blackbird-rigid` | 15 `rigid` verify gates |
 | D11 | Suspension / oleo gear (quarter car, half car) | DONE | `blackbird-core::suspension` | `Result` APIs; `scenario quarter-car-bump` |
@@ -150,8 +150,8 @@ breadth works today"); the strict number is the honest "done" count.
 
 ## 3. What the 80%-by-June-2027 set is
 
-Today the weighted score is **76.9%** (51 DONE, 18 PARTIAL, 9 MISSING out of
-78). **≥ 80% weighted** needs 62.4 / 78, i.e. about **5 of the 18 PARTIAL
+Today the weighted score is **78.2%** (53 DONE, 16 PARTIAL, 9 MISSING out of
+78). **≥ 80% weighted** needs 62.4 / 78, i.e. about **3 of the 16 PARTIAL
 rows reaching DONE** (each PARTIAL→DONE is +0.64%). With the weighted score
 as the planning measure, the shortest honest path to **≥ 80% weighted**
 (while keeping fixed-wing + drone/mechatronics learning as the priority)
@@ -174,7 +174,7 @@ is the following named set — in this order:
    5-minute quickstart, crash-log path (G15), and one teammate actually
    running it (the only thing that turns G15 from PARTIAL to DONE).
 5. **Tests/gates on every PARTIAL item that is code-only** (A3–A5, B3, B5,
-   C9–C11, C18, D7–D8, G5, G8–G9, F4): each needs either a named gate
+   C9–C11, C18, G5, G8–G9, F4): each needs either a named gate
    or an explicit "not needed for alpha" record.
 6. **Keep CI green and under 15 min** on both OS; the CI split is in
    (`ec6454b`), evidence pending on the current run.

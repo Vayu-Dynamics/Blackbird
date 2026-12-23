@@ -989,6 +989,103 @@ enum StructCommands {
         #[arg(long, allow_negative_numbers = true, default_value_t = 0.5)]
         vol_frac: f64,
     },
+    /// Run a large-deflection co-rotational cantilever (nonlinear static)
+    Nonlinear {
+        #[arg(long, allow_negative_numbers = true, default_value_t = 1.0)]
+        length_m: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 200.0e9)]
+        e_pa: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.3)]
+        nu: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.02)]
+        width_m: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.02)]
+        height_m: f64,
+        /// Tip transverse load, negative downward (default: Mattiasson P L^2/EI = 4)
+        #[arg(long, allow_negative_numbers = true)]
+        tip_load_n: Option<f64>,
+        #[arg(long, default_value_t = 20)]
+        elements: usize,
+        #[arg(long, default_value_t = 10)]
+        steps: usize,
+    },
+    /// Run an explicit dynamics test (Taylor rod impact or Hertzian sphere drop)
+    Explicit {
+        /// Which explicit dynamics problem to run
+        #[arg(long, value_enum, default_value_t = ExplicitProblem::Taylor)]
+        problem: ExplicitProblem,
+        // Taylor rod impact inputs
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.0324)]
+        length_m: f64,
+        /// Rod radius (taylor, default 0.0032 m) or sphere radius (drop, default 0.05 m)
+        #[arg(long, allow_negative_numbers = true)]
+        radius_m: Option<f64>,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 8930.0)]
+        rho_kg_m3: f64,
+        /// Young's modulus (default 117 GPa for taylor, 200 GPa for drop)
+        #[arg(long, allow_negative_numbers = true)]
+        e_pa: Option<f64>,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 400.0e6)]
+        sigma_y_pa: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.0)]
+        e_tan_pa: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 2.0)]
+        erosion_strain: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 200.0)]
+        v0_mps: f64,
+        #[arg(long, default_value_t = 40)]
+        elements: usize,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 1.0)]
+        mass_scale: f64,
+        /// Simulated time (default 1.2e-4 s for taylor, 0.005 s for drop)
+        #[arg(long, allow_negative_numbers = true)]
+        duration_s: Option<f64>,
+        // Hertzian sphere drop inputs
+        #[arg(long, allow_negative_numbers = true, default_value_t = 1.0)]
+        mass_kg: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.3)]
+        nu: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.5)]
+        drop_height_m: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 1.0e-8)]
+        dt_s: f64,
+    },
+    /// Run classical laminate theory (CLT) on a composite layup
+    Composite {
+        /// Material name from the materials database
+        #[arg(long, default_value = "CFRP Unidirectional")]
+        material: String,
+        /// Comma-separated ply angles in degrees, bottom to top
+        #[arg(long, default_value = "0,45,-45,90,90,-45,45,0")]
+        layup: String,
+        /// Thickness of each ply in metres
+        #[arg(long, allow_negative_numbers = true, default_value_t = 1.25e-4)]
+        ply_thickness_m: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 1.0e5)]
+        nx_n_m: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.0)]
+        ny_n_m: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.0)]
+        nxy_n_m: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.0)]
+        mx_n: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.0)]
+        my_n: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.0)]
+        mxy_n: f64,
+        /// Materials directory (default "materials" relative to the current directory)
+        #[arg(long)]
+        materials_dir: Option<PathBuf>,
+    },
+}
+
+/// Explicit dynamics problem selector for `struct explicit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum ExplicitProblem {
+    /// 1D Lagrangian Taylor rod impact with plasticity and element erosion
+    Taylor,
+    /// Elastic sphere dropped onto a rigid plate (Hertzian contact)
+    Drop,
 }
 
 #[derive(Subcommand)]
@@ -2702,6 +2799,72 @@ fn run_cli() -> Result<()> {
             StructCommands::Fatigue { scene_file } => cmd_struct_fatigue(&scene_file),
             StructCommands::Fracture { scene_file } => cmd_struct_fracture(&scene_file),
             StructCommands::Optimize { nx, ny, vol_frac } => cmd_struct_optimize(nx, ny, vol_frac),
+            StructCommands::Nonlinear {
+                length_m,
+                e_pa,
+                nu,
+                width_m,
+                height_m,
+                tip_load_n,
+                elements,
+                steps,
+            } => cmd_struct_nonlinear(
+                length_m, e_pa, nu, width_m, height_m, tip_load_n, elements, steps,
+            ),
+            StructCommands::Explicit {
+                problem,
+                length_m,
+                radius_m,
+                rho_kg_m3,
+                e_pa,
+                sigma_y_pa,
+                e_tan_pa,
+                erosion_strain,
+                v0_mps,
+                elements,
+                mass_scale,
+                duration_s,
+                mass_kg,
+                nu,
+                drop_height_m,
+                dt_s,
+            } => cmd_struct_explicit(
+                problem,
+                length_m,
+                radius_m,
+                rho_kg_m3,
+                e_pa,
+                sigma_y_pa,
+                e_tan_pa,
+                erosion_strain,
+                v0_mps,
+                elements,
+                mass_scale,
+                duration_s,
+                mass_kg,
+                nu,
+                drop_height_m,
+                dt_s,
+            ),
+            StructCommands::Composite {
+                material,
+                layup,
+                ply_thickness_m,
+                nx_n_m,
+                ny_n_m,
+                nxy_n_m,
+                mx_n,
+                my_n,
+                mxy_n,
+                materials_dir,
+            } => cmd_struct_composite(
+                &material,
+                &layup,
+                ply_thickness_m,
+                [nx_n_m, ny_n_m, nxy_n_m],
+                [mx_n, my_n, mxy_n],
+                materials_dir.as_deref(),
+            ),
         },
         Commands::Demo { progress, solvers } => cmd_demo(progress, solvers.as_deref()),
         Commands::Report { group } => cmd_report(group.as_deref()),
@@ -5412,6 +5575,213 @@ fn cmd_struct_fracture(scene_file: &Path) -> Result<()> {
 fn cmd_struct_optimize(nx: usize, ny: usize, vol_frac: f64) -> Result<()> {
     let res = run_simp_mbb_2d(nx, ny, vol_frac, 3.0, 1.5, 25)?;
     println!("{}", serde_json::to_string_pretty(&res)?);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_struct_nonlinear(
+    length_m: f64,
+    e_pa: f64,
+    nu: f64,
+    width_m: f64,
+    height_m: f64,
+    tip_load_n: Option<f64>,
+    elements: usize,
+    steps: usize,
+) -> Result<()> {
+    use blackbird_structures::element::BeamSection;
+    use blackbird_structures::nonlinear::solve_large_deflection_cantilever;
+    anyhow::ensure!(
+        elements >= 1,
+        "--elements must be at least 1, got 0: a beam needs at least one element"
+    );
+    anyhow::ensure!(
+        steps >= 1,
+        "--steps must be at least 1, got 0: zero load steps cannot converge"
+    );
+    anyhow::ensure!(
+        width_m.is_finite() && width_m > 0.0 && height_m.is_finite() && height_m > 0.0,
+        "--width-m and --height-m must be finite and positive, got {width_m} x {height_m}"
+    );
+    let sec = BeamSection::rectangular(width_m, height_m);
+    let fy = match tip_load_n {
+        Some(v) => v,
+        None => -4.0 * e_pa * sec.iz_m4 / (length_m * length_m),
+    };
+    let res = solve_large_deflection_cantilever(length_m, e_pa, nu, sec, fy, elements, steps)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let out = serde_json::json!({
+        "case": "large-deflection co-rotational cantilever (Newton-Raphson)",
+        "config": {
+            "length_m": length_m,
+            "e_pa": e_pa,
+            "nu": nu,
+            "width_m": width_m,
+            "height_m": height_m,
+            "tip_load_n": fy,
+            "elements": elements,
+            "steps": steps,
+        },
+        "result": serde_json::to_value(&res)?,
+    });
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_struct_explicit(
+    problem: ExplicitProblem,
+    length_m: f64,
+    radius_m: Option<f64>,
+    rho_kg_m3: f64,
+    e_pa: Option<f64>,
+    sigma_y_pa: f64,
+    e_tan_pa: f64,
+    erosion_strain: f64,
+    v0_mps: f64,
+    elements: usize,
+    mass_scale: f64,
+    duration_s: Option<f64>,
+    mass_kg: f64,
+    nu: f64,
+    drop_height_m: f64,
+    dt_s: f64,
+) -> Result<()> {
+    use blackbird_structures::explicit::{run_sphere_drop_test, run_taylor_impact_1d};
+    let out = match problem {
+        ExplicitProblem::Taylor => {
+            let radius_m = radius_m.unwrap_or(0.0032);
+            let e_pa = e_pa.unwrap_or(117.0e9);
+            let duration_s = duration_s.unwrap_or(1.2e-4);
+            anyhow::ensure!(
+                elements >= 1,
+                "--elements must be at least 1, got 0: the rod needs at least one element"
+            );
+            let res = run_taylor_impact_1d(
+                length_m,
+                radius_m,
+                rho_kg_m3,
+                e_pa,
+                sigma_y_pa,
+                e_tan_pa,
+                erosion_strain,
+                v0_mps,
+                elements,
+                mass_scale,
+                duration_s,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            serde_json::json!({
+                "case": "1D explicit Lagrangian Taylor rod impact (symplectic Euler, von Mises plasticity, erosion)",
+                "config": {
+                    "length_m": length_m,
+                    "radius_m": radius_m,
+                    "rho_kg_m3": rho_kg_m3,
+                    "e_pa": e_pa,
+                    "sigma_y_pa": sigma_y_pa,
+                    "e_tan_pa": e_tan_pa,
+                    "erosion_strain": erosion_strain,
+                    "v0_mps": v0_mps,
+                    "elements": elements,
+                    "mass_scale": mass_scale,
+                    "duration_s": duration_s,
+                },
+                "result": serde_json::to_value(&res)?,
+            })
+        }
+        ExplicitProblem::Drop => {
+            let radius_m = radius_m.unwrap_or(0.05);
+            let e_pa = e_pa.unwrap_or(200.0e9);
+            let duration_s = duration_s.unwrap_or(0.005);
+            let res = run_sphere_drop_test(
+                radius_m,
+                mass_kg,
+                e_pa,
+                nu,
+                drop_height_m,
+                dt_s,
+                duration_s,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            serde_json::json!({
+                "case": "elastic sphere dropped onto a rigid plate (symplectic Euler, Hertzian contact)",
+                "config": {
+                    "radius_m": radius_m,
+                    "mass_kg": mass_kg,
+                    "e_pa": e_pa,
+                    "nu": nu,
+                    "drop_height_m": drop_height_m,
+                    "dt_s": dt_s,
+                    "duration_s": duration_s,
+                },
+                "result": serde_json::to_value(&res)?,
+            })
+        }
+    };
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+fn parse_layup_angles(layup: &str) -> Result<Vec<f64>> {
+    let trimmed = layup.trim();
+    anyhow::ensure!(
+        !trimmed.is_empty(),
+        "--layup is empty: give at least one ply angle in degrees (e.g. 0,45,-45,90)"
+    );
+    trimmed
+        .split(',')
+        .map(|tok| {
+            let token = tok.trim();
+            token.parse::<f64>().map_err(|e| {
+                anyhow::anyhow!(
+                    "--layup token '{token}' is not a number in degrees: {e}\n\
+                     (expected comma-separated angles such as 0,45,-45,90)"
+                )
+            })
+        })
+        .collect()
+}
+
+fn cmd_struct_composite(
+    material: &str,
+    layup: &str,
+    ply_thickness_m: f64,
+    n_resultant: [f64; 3],
+    m_resultant: [f64; 3],
+    materials_dir: Option<&Path>,
+) -> Result<()> {
+    use blackbird_structures::composites::{PlySpec, analyze_clt_laminate};
+    let angles = parse_layup_angles(layup)?;
+    let plies: Vec<PlySpec> = angles
+        .into_iter()
+        .map(|angle_deg| PlySpec {
+            angle_deg,
+            thickness_m: ply_thickness_m,
+        })
+        .collect();
+    let dir = materials_dir.unwrap_or(Path::new(DEFAULT_MATERIALS_DIR));
+    let res = analyze_clt_laminate(
+        "cli_composite",
+        material,
+        &plies,
+        n_resultant,
+        m_resultant,
+        Some(dir),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let out = serde_json::json!({
+        "case": "classical laminate theory (CLT) with in-plane failure indices",
+        "config": {
+            "material": material,
+            "layup_deg": layup,
+            "ply_thickness_m": ply_thickness_m,
+            "n_resultant_n_m": n_resultant,
+            "m_resultant_n": m_resultant,
+            "materials_dir": dir.display().to_string(),
+        },
+        "result": serde_json::to_value(&res)?,
+    });
+    println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
 }
 
