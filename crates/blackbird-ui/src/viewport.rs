@@ -29,6 +29,142 @@ struct Uniforms {
     cloud_deck: [f32; 4],
     /// Inverse of `view_proj`, for the sky background's unprojection.
     inv_view_proj: [[f32; 4]; 4],
+    /// Color grading: x = exposure_ev, y = contrast, z = saturation,
+    /// w = tonemap_mode (0 = ACES, 1 = Reinhard, 2 = Linear).
+    grade: [f32; 4],
+    /// Resolved backdrop mode: x = 0 (StudioDark), 1 (StudioLight), 2 (OutdoorSky).
+    backdrop: [f32; 4],
+}
+
+/// Viewport background style.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BackdropKind {
+    #[default]
+    MatchTheme,
+    StudioDark,
+    StudioLight,
+    OutdoorSky,
+}
+
+impl BackdropKind {
+    pub const ALL: [Self; 4] = [
+        Self::MatchTheme,
+        Self::StudioDark,
+        Self::StudioLight,
+        Self::OutdoorSky,
+    ];
+
+    pub fn from_pref(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "studio_dark" | "studiodark" | "dark" => Self::StudioDark,
+            "studio_light" | "studiolight" | "light" => Self::StudioLight,
+            "outdoor_sky" | "outdoorsky" | "sky" | "outdoor" => Self::OutdoorSky,
+            _ => Self::MatchTheme,
+        }
+    }
+
+    pub fn as_pref(self) -> &'static str {
+        match self {
+            Self::MatchTheme => "match_theme",
+            Self::StudioDark => "studio_dark",
+            Self::StudioLight => "studio_light",
+            Self::OutdoorSky => "outdoor_sky",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MatchTheme => "Match Theme",
+            Self::StudioDark => "Studio Dark",
+            Self::StudioLight => "Studio Light",
+            Self::OutdoorSky => "Outdoor Sky",
+        }
+    }
+
+    /// Resolve to shader uniform slot `backdrop.x`:
+    /// `0.0` = StudioDark, `1.0` = StudioLight, `2.0` = OutdoorSky.
+    pub fn resolve_shader_mode(self, theme_is_light: bool) -> f32 {
+        match self {
+            Self::MatchTheme => {
+                if theme_is_light {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Self::StudioDark => 0.0,
+            Self::StudioLight => 1.0,
+            Self::OutdoorSky => 2.0,
+        }
+    }
+
+    pub fn clear_color(self, theme_is_light: bool) -> wgpu::Color {
+        match self.resolve_shader_mode(theme_is_light) as u32 {
+            1 => wgpu::Color { r: 0.72, g: 0.76, b: 0.83, a: 1.0 },
+            2 => wgpu::Color { r: 0.06, g: 0.075, b: 0.10, a: 1.0 },
+            _ => wgpu::Color { r: 0.02, g: 0.026, b: 0.038, a: 1.0 },
+        }
+    }
+}
+
+/// Filmic tone-mapping curve for the PBR shading path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TonemapMode {
+    #[default]
+    Aces,
+    Reinhard,
+    Linear,
+}
+
+impl TonemapMode {
+    pub const ALL: [Self; 3] = [Self::Aces, Self::Reinhard, Self::Linear];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Aces => "ACES Filmic",
+            Self::Reinhard => "Reinhard",
+            Self::Linear => "Linear",
+        }
+    }
+
+    pub fn shader_id(self) -> f32 {
+        match self {
+            Self::Aces => 0.0,
+            Self::Reinhard => 1.0,
+            Self::Linear => 2.0,
+        }
+    }
+}
+
+/// Per-frame viewport color grading parameters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorGrade {
+    pub exposure_ev: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    pub tonemap: TonemapMode,
+}
+
+impl Default for ColorGrade {
+    fn default() -> Self {
+        Self {
+            exposure_ev: 0.0,
+            contrast: 1.05,
+            saturation: 1.05,
+            tonemap: TonemapMode::Aces,
+        }
+    }
+}
+
+impl ColorGrade {
+    pub fn uniform(self) -> [f32; 4] {
+        [
+            self.exposure_ev.clamp(-4.0, 4.0),
+            self.contrast.clamp(0.5, 1.6),
+            self.saturation.clamp(0.0, 1.8),
+            self.tonemap.shader_id(),
+        ]
+    }
 }
 
 /// Whether the render target applies the sRGB transfer function itself.
@@ -358,6 +494,8 @@ impl ViewportRenderResources {
                 cloud: Lighting::default().uniform_cloud(),
                 cloud_deck: Lighting::default().uniform_cloud_deck(),
                 inv_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+                grade: ColorGrade::default().uniform(),
+                backdrop: [0.0, 0.0, 0.0, 0.0],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -1077,6 +1215,9 @@ pub struct ViewportCallback {
     pub flat_shading: bool,
     pub clip_z: Option<f32>,
     pub viewport_px: [u32; 2],
+    pub color_grade: ColorGrade,
+    pub backdrop: BackdropKind,
+    pub theme_is_light: bool,
 }
 
 impl egui_wgpu::CallbackTrait for ViewportCallback {
@@ -1155,6 +1296,13 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
             cloud: self.lighting.uniform_cloud(),
             cloud_deck: self.lighting.uniform_cloud_deck(),
             inv_view_proj: vp.inverse().to_cols_array_2d(),
+            grade: self.color_grade.uniform(),
+            backdrop: [
+                self.backdrop.resolve_shader_mode(self.theme_is_light),
+                0.0,
+                0.0,
+                0.0,
+            ],
         };
         queue.write_buffer(&res.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
@@ -1195,12 +1343,9 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
                     depth_slice: None,
                     resolve_target: Some(&off.resolved_view),
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.06,
-                            g: 0.075,
-                            b: 0.10,
-                            a: 1.0,
-                        }),
+                        load: wgpu::LoadOp::Clear(
+                            self.backdrop.clear_color(self.theme_is_light),
+                        ),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
