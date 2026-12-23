@@ -4192,3 +4192,39 @@ fn launcher_profiles_write_validate_and_boot_refusal() {
     assert!(!out.status.success(), "MISSING module must refuse at boot");
     assert!(String::from_utf8_lossy(&out.stderr).contains("A13"));
 }
+
+#[test]
+fn cad_inspect_and_render_agent_art_path() {
+    let dir = temp_dir("cad-art");
+    let stl = dir.join("rocket.stl");
+    let out = run(&dir, &["cad", "build", "rocket", stl.to_str().unwrap()]);
+    assert!(out.status.success(), "build: {}", String::from_utf8_lossy(&out.stderr));
+
+    let out = run(&dir, &["cad", "inspect", stl.to_str().unwrap(), "--units", "m"]);
+    assert!(out.status.success(), "inspect: {}", String::from_utf8_lossy(&out.stderr));
+    let insp: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(insp["watertight"], true);
+    assert!(insp["dimensions_m"][0].as_f64().unwrap() > 0.9);
+    assert!(insp["surface_area_m2"].as_f64().unwrap() > 0.0);
+
+    let png = dir.join("rocket.png");
+    let out = run(
+        &dir,
+        &["cad", "render", stl.to_str().unwrap(), "--units", "m", "--out",
+          png.to_str().unwrap(), "--width", "320", "--height", "240", "--color", "c8553d"],
+    );
+    assert!(out.status.success(), "render: {}", String::from_utf8_lossy(&out.stderr));
+    let bytes = std::fs::read(&png).unwrap();
+    assert_eq!(&bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["inspect"]["watertight"], true);
+
+    // Bad colour / up axis refused by name.
+    let out = run(
+        &dir,
+        &["cad", "render", stl.to_str().unwrap(), "--units", "m", "--out",
+          png.to_str().unwrap(), "--color", "red"],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--color"));
+}

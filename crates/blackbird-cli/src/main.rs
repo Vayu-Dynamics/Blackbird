@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use blackbird_cad::{
     BrepEditOp, CadUnits, FuselageParams, NacelleParams, RepairOptions, RocketParams, StepConverter,
     WingParams, barrowman_cp, build_aircraft, build_and_write_body, edit_brep_external,
+    inspect_mesh, render_mesh_png, RenderOptions,
     import_step_external, load_and_repair_mesh, load_and_validate_mesh, rocket_static_margin,
 };
 use blackbird_core::scene::sha256_hex;
@@ -1205,6 +1206,37 @@ enum PrefsCommands {
 
 #[derive(Subcommand)]
 enum CadCommands {
+    /// Agent-facing mesh description as JSON (bbox, volume, area,
+    /// centroid, watertight, counts, hash) — verify a build headlessly
+    Inspect {
+        mesh_file: PathBuf,
+        #[arg(long)]
+        units: String,
+    },
+    /// Headless render oracle: deterministic software-rendered PNG of a
+    /// mesh (no GPU/window), for agent visual verification
+    Render {
+        mesh_file: PathBuf,
+        #[arg(long)]
+        units: String,
+        /// Output PNG path
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 960)]
+        width: u32,
+        #[arg(long, default_value_t = 640)]
+        height: u32,
+        #[arg(long, default_value_t = -35.0, allow_negative_numbers = true)]
+        azimuth_deg: f64,
+        #[arg(long, default_value_t = 22.0, allow_negative_numbers = true)]
+        elevation_deg: f64,
+        /// Base material colour as RRGGBB hex
+        #[arg(long, default_value = "b0bcc8")]
+        color: String,
+        /// World up axis: x, y (default) or z (wing bodies: z)
+        #[arg(long, default_value = "y")]
+        up: String,
+    },
     Validate {
         mesh_file: PathBuf,
         #[arg(long)]
@@ -2452,6 +2484,23 @@ fn run_cli() -> Result<()> {
                     repair_all,
                 },
         } => cmd_cad_validate(&mesh_file, &units, repair, repair_all),
+        Commands::Cad {
+            action: CadCommands::Inspect { mesh_file, units },
+        } => cmd_cad_inspect(&mesh_file, &units),
+        Commands::Cad {
+            action:
+                CadCommands::Render {
+                    mesh_file,
+                    units,
+                    out,
+                    width,
+                    height,
+                    azimuth_deg,
+                    elevation_deg,
+                    color,
+                    up,
+                },
+        } => cmd_cad_render(&mesh_file, &units, &out, width, height, azimuth_deg, elevation_deg, &color, &up),
         Commands::Cad {
             action:
                 CadCommands::Build {
@@ -4183,6 +4232,63 @@ fn cmd_materials_curve(name: &str, samples: usize, dir: Option<&Path>) -> Result
         "points": points,
     });
     println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+fn cmd_cad_inspect(mesh_file: &Path, units_flag: &str) -> Result<()> {
+    let units = CadUnits::from_flag(units_flag)?;
+    let validated = load_and_validate_mesh(mesh_file, units)?;
+    println!("{}", serde_json::to_string_pretty(&inspect_mesh(&validated))?);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_cad_render(
+    mesh_file: &Path,
+    units_flag: &str,
+    out: &Path,
+    width: u32,
+    height: u32,
+    azimuth_deg: f64,
+    elevation_deg: f64,
+    color: &str,
+    up: &str,
+) -> Result<()> {
+    let units = CadUnits::from_flag(units_flag)?;
+    let validated = load_and_validate_mesh(mesh_file, units)?;
+    let hex = color.trim().trim_start_matches('#');
+    let parse = |i: usize| -> Result<u8> {
+        u8::from_str_radix(hex.get(i..i + 2).unwrap_or(""), 16)
+            .map_err(|_| anyhow::anyhow!("--color must be RRGGBB hex, got '{color}'"))
+    };
+    if hex.len() != 6 {
+        anyhow::bail!("--color must be RRGGBB hex, got '{color}'");
+    }
+    let opts = RenderOptions {
+        width,
+        height,
+        azimuth_deg,
+        elevation_deg,
+        base_rgb: [parse(0)?, parse(2)?, parse(4)?],
+        up_axis: match up.trim().to_ascii_lowercase().as_str() {
+            "x" => [1.0, 0.0, 0.0],
+            "y" => [0.0, 1.0, 0.0],
+            "z" => [0.0, 0.0, 1.0],
+            other => anyhow::bail!("--up must be x, y or z, got '{other}'"),
+        },
+    };
+    let png = render_mesh_png(&validated, &opts)?;
+    std::fs::write(out, &png).with_context(|| format!("writing {}", out.display()))?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "rendered": out.display().to_string(),
+            "bytes": png.len(),
+            "width": width,
+            "height": height,
+            "inspect": inspect_mesh(&validated),
+        }))?
+    );
     Ok(())
 }
 
