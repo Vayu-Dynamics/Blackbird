@@ -79,8 +79,8 @@ pub struct MeshVertex {
     /// ground quad or the terrain). The shader chooses the procedural texture's
     /// frequency from this: a material's wear pattern should have a consistent
     /// cell count across the *body*, while the ground's should have one across
-    /// the *scene*. A single scene-wide frequency cannot do both ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â a 240 m
-    /// terrain and a 6 m wing in one scene differ by 40x ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â so the two classes are
+    /// the *scene*. A single scene-wide frequency cannot do both — a 240 m
+    /// terrain and a 6 m wing in one scene differ by 40x — so the two classes are
     /// separated here. `y` is reserved and currently always `0.0`.
     ///
     /// This was a `uv` channel holding world/chord coordinates that no code
@@ -182,12 +182,12 @@ pub struct DisplaySnapshot {
     pub bbox_min: Vec3,
     pub bbox_max: Vec3,
     /// Span of the ground receiver (the terrain, when the case has one, or the
-    /// shadow-catcher quad), metres ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â measured from the emitted vertices, so it
+    /// shadow-catcher quad), metres — measured from the emitted vertices, so it
     /// is whatever was actually drawn rather than a re-derived guess.
     ///
     /// The shader derives the ground's procedural texture cell size from this.
-    /// A body and its ground cannot share a texel density ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â a 6 m wing over a
-    /// 240 m terrain differ by 40x ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â so the two scales travel separately and
+    /// A body and its ground cannot share a texel density — a 6 m wing over a
+    /// 240 m terrain differ by 40x — so the two scales travel separately and
     /// this is the only place the scene side is known.
     pub ground_extent_m: f32,
     /// Bounds of the ground receiver as drawn: the terrain when the case has
@@ -1340,7 +1340,7 @@ struct PendingBody {
 /// (x = length), with rings in the local y/z plane. The display frame
 /// is x aft from the wing root leading edge, y up, z span, so the
 /// mapping is `x = centre.x + (x_cad - length/2)`, `y = centre.y +
-/// z_cad`, `z = centre.z - y_cad` ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â a rotation about the body axis,
+/// z_cad`, `z = centre.z - y_cad` — a rotation about the body axis,
 /// so winding and outward normals survive it.
 fn cad_body_to_display(
     mesh: &blackbird_cad::ValidatedMesh,
@@ -1405,7 +1405,7 @@ fn actuator_disk_mesh(radius_m: f32, centre: Vec3) -> BodyMesh {
 
 /// Neutral material colours for non-lifting bodies. They are geometry,
 /// not a field: no Cp ramp, no fake pressure. Nacelle and engine
-/// housing share a colour on purpose ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â in the trainer they are the
+/// housing share a colour on purpose — in the trainer they are the
 /// same numbers at the same place, and identical colours make the
 /// coincident surfaces read as one tube instead of z-fighting.
 const FUSELAGE_COLOUR: [f32; 4] = [0.60, 0.64, 0.68, 1.0];
@@ -1628,7 +1628,7 @@ fn landing_gear_mesh(
 ///   mapped to `(0.25*root_chord - x_fwd, z_up, y_span)`.
 /// - Fuselage (no declared position): centreline, wing plane, with
 ///   the wing quarter-chord at 40% of the fuselage length from the
-///   nose ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â a conventional trainer layout, labelled as a default.
+///   nose — a conventional trainer layout, labelled as a default.
 /// - Standalone nacelle (no declared position): at the matching
 ///   engine's declared position (matched by the `_left` / `_right`
 ///   name suffix, else the first engine), labelled as a default.
@@ -2767,7 +2767,7 @@ fn build_wing_snapshot(
     // The sweep term is `|z|`, not `z`: sweep shears the whole span the same way,
     // so both tips go aft. The signed form moved one tip forward and drew the
     // wing as a chevron with a kink at the centreline - alt text in
-    // `docs/VALIDATION_GATES.md` ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§11, and `swept_wing_render` was the picture.
+    // `docs/VALIDATION_GATES.md` §11, and `swept_wing_render` was the picture.
     let chord_at = |z: f32| -> f32 {
         let t = (z.abs() / half_b).clamp(0.0, 1.0);
         root_chord_m + (tip_chord_m - root_chord_m) * t
@@ -3548,7 +3548,7 @@ fn ray_intersects_aabb(ro: Vec3, rd: Vec3, bmin: Vec3, bmax: Vec3) -> bool {
 /// `x_over_c` is measured from the hit body's bounding box along the
 /// scene's streamwise axis: a wing's box runs from its leading edge at
 /// `x_min` to its trailing edge at `x_max`, so `x_over_c` is the fraction
-/// of chord the hit point sits at ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â 0 at the leading edge, 1 at the
+/// of chord the hit point sits at — 0 at the leading edge, 1 at the
 /// trailing edge. It is the raw fraction: a hit point outside the box
 /// (possible only through float error on a grazing ray) reports a value
 /// outside `[0, 1]` as measured, never a clamped sticker. `class` is the
@@ -3573,7 +3573,7 @@ pub struct ProbeHit {
 /// Probe the drawn surface at a ray: the nearest hit triangle, its
 /// component class, and the chordwise fraction of the hit.
 ///
-/// A miss returns `None` ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â a ray that touches nothing has no probe
+/// A miss returns `None` — a ray that touches nothing has no probe
 /// answer, and inventing one (snapping to the nearest point, reporting
 /// the ray origin) would put a sticker on a place the cursor never
 /// touched. A hit on a body whose streamwise extent is zero reports
@@ -3968,7 +3968,7 @@ pub fn build_live_snapshot(
             // No floor: `cp_min` is seeded at -1.5 and `cp_max` at 1.0, so the
             // span starts at 2.5 and `.min()`/`.max()` can only widen it. It was
             // `(cp_max - cp_min).max(1e-4)`, a guard that provably cannot act on
-            // any input ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the kind of line that makes the next reader believe a
+            // any input — the kind of line that makes the next reader believe a
             // degenerate case exists here.
             let span_cp = cp_max - cp_min;
             let mut bmin = Vec3::splat(f32::INFINITY);
@@ -4407,8 +4407,8 @@ mod tests {
         v
     }
 
-    /// Item 19 (probe fields): on a known plane ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â a flat wing plate whose
-    /// streamwise extent is exactly [0, 2] m ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â a downward ray at x = 0.5 m
+    /// Item 19 (probe fields): on a known plane — a flat wing plate whose
+    /// streamwise extent is exactly [0, 2] m — a downward ray at x = 0.5 m
     /// reports class `Wing`, x/c = 0.25, and the hit triangle; a ray that
     /// misses the plate reports `None` rather than a clamped sticker.
     #[test]
@@ -4665,7 +4665,7 @@ mod tests {
 
     /// The von Mises colour scale is the field's own maximum, never a floor.
     ///
-    /// The scale used to be `(max / 1e6).max(1e-3)` ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â 1 kPa. On a lightly loaded
+    /// The scale used to be `(max / 1e6).max(1e-3)` — 1 kPa. On a lightly loaded
     /// model (peak a few hundred Pa) that made the peak element map to `0.4` of
     /// the colormap and printed `0.001 MPa` beside the bar, so a loaded beam
     /// looked unloaded and the legend disagreed with the results. A zero peak
@@ -5053,7 +5053,7 @@ mod tests {
     /// The display vertex channel used to hold `uv` coordinates that nothing
     /// read. It is the surface class now: 0 for a modelled body, 1 for the
     /// ground. The shader needs it because a body and its ground cannot share a
-    /// texel density ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â a 6 m wing over a 240 m terrain differ by 40x ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â and a
+    /// texel density — a 6 m wing over a 240 m terrain differ by 40x — and a
     /// single scene-wide frequency makes one of them wrong.
     /// A wing is drawn at the height the case flies it at.
     ///
