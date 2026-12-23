@@ -52,7 +52,14 @@ use blackbird_ui::run_file::{
     MatchedScene, SavedRun, case_tree_lines, find_scene_by_hash, load_run_file,
     resolve_airfoil, scene_lines,
 };
-use blackbird_ui::viewport::{Lighting, ViewportCallback, ViewportRenderResources};
+use blackbird_ui::design::{
+    Density, DesignTheme, ThemeKind, UI_SCALE_PRESETS, format_ui_scale, icons, step_ui_scale,
+};
+use blackbird_ui::ui_kit::{self, BadgeTone};
+use blackbird_ui::viewport::{
+    BackdropKind, ColorGrade, Lighting, TonemapMode, ViewportCallback, ViewportRenderResources,
+};
+use blackbird_ui::workspace::{ActionCategory, ActionId, BottomTab, Workspace};
 use eframe::egui;
 
 
@@ -175,11 +182,11 @@ fn live_mode_from_project_str(name: &str) -> Option<LiveSimMode> {
 /// Stored XFoil reference `(ref_cl, ref_cd, source_label)` for an open
 /// panel run, if one exists.
 ///
-/// Returns `None` ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â and the receipt lines say "no stored reference" ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â
+/// Returns `None` — and the receipt lines say "no stored reference" —
 /// unless ALL of these hold: the run's solver is `panel_2d`; the matched
 /// scene has a NACA 4-digit airfoil with code `0012` or `2412`; a stored
 /// reference table is found; and the table has a point at the run's alpha
-/// (exact within 0.01 deg ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â `xfoil_point_at_alpha`; no nearest-point
+/// (exact within 0.01 deg — `xfoil_point_at_alpha`; no nearest-point
 /// fallback, so a missing alpha says "no stored reference at this alpha").
 /// Table search order: `<current_dir>/cases/naca{code}_re1e6/xfoil_ref.json`,
 /// then `<matched scene base dir>/cases/naca{code}_re1e6/xfoil_ref.json`.
@@ -188,7 +195,7 @@ fn live_mode_from_project_str(name: &str) -> Option<LiveSimMode> {
 ///
 /// Note: the spec names this helper with `Option<&CaseScene>`, but the
 /// second search path needs the matched scene's `base_dir`, which only
-/// `MatchedScene` carries ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â hence `Option<&MatchedScene>`.
+/// `MatchedScene` carries — hence `Option<&MatchedScene>`.
 fn xfoil_reference_for_run(
     run: &SavedRun,
     matched: Option<&MatchedScene>,
@@ -217,7 +224,7 @@ fn xfoil_reference_for_run(
     for path in candidates {
         if let Ok(table) = load_xfoil_ref(&path) {
             // A table was found: no fallback to the other path, and no
-            // nearest-point fallback ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â a missing alpha is "no reference".
+            // nearest-point fallback — a missing alpha is "no reference".
             return xfoil_point_at_alpha(&table, alpha).map(|pt| {
                 (
                     pt.cl,
@@ -238,14 +245,19 @@ fn xfoil_reference_for_run(
 /// minimum and maximum, and labels ticks (including zero when the range
 /// straddles it, because a diverging ramp's neutral value is Cp = 0).
 fn colour_bar(ui: &mut egui::Ui, cmap: &ColorMap, range: &ScalarRange) {
+    let tk = match ui.ctx().theme() {
+        egui::Theme::Dark => blackbird_ui::design::Tokens::DARK,
+        egui::Theme::Light => blackbird_ui::design::Tokens::LIGHT,
+    };
     const BAR_H: f32 = 132.0;
     const BAR_W: f32 = 16.0;
-    const TEXT_W: f32 = 74.0;
+    const TEXT_W: f32 = 84.0;
+    const TOP_GAP: f32 = 24.0;
     let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(BAR_W + TEXT_W, BAR_H + 18.0),
+        egui::vec2(BAR_W + TEXT_W, BAR_H + TOP_GAP + 6.0),
         egui::Sense::hover(),
     );
-    let bar = egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 16.0), egui::vec2(BAR_W, BAR_H));
+    let bar = egui::Rect::from_min_size(rect.min + egui::vec2(0.0, TOP_GAP), egui::vec2(BAR_W, BAR_H));
     let painter = ui.painter();
     let steps = 44;
     for i in 0..steps {
@@ -271,15 +283,15 @@ fn colour_bar(ui: &mut egui::Ui, cmap: &ColorMap, range: &ScalarRange) {
     painter.rect_stroke(
         bar,
         0.0,
-        egui::Stroke::new(1.0, egui::Color32::from_gray(120)),
+        egui::Stroke::new(1.0, tk.border_strong),
         egui::StrokeKind::Inside,
     );
     painter.text(
         egui::pos2(bar.left(), rect.top()),
         egui::Align2::LEFT_TOP,
         &range.label,
-        egui::FontId::proportional(12.0),
-        egui::Color32::LIGHT_GRAY,
+        egui::FontId::proportional(11.5),
+        tk.text_primary,
     );
     let span = range.max_val - range.min_val;
     for v in colour_bar_ticks(range.min_val, range.max_val, 5) {
@@ -291,14 +303,14 @@ fn colour_bar(ui: &mut egui::Ui, cmap: &ColorMap, range: &ScalarRange) {
         let y = bar.bottom() - t * BAR_H;
         painter.line_segment(
             [egui::pos2(bar.right(), y), egui::pos2(bar.right() + 4.0, y)],
-            egui::Stroke::new(1.0, egui::Color32::from_gray(140)),
+            egui::Stroke::new(1.0, tk.border_strong),
         );
         painter.text(
             egui::pos2(bar.right() + 6.0, y),
             egui::Align2::LEFT_CENTER,
             format!("{v:.3}"),
-            egui::FontId::monospace(11.0),
-            egui::Color32::LIGHT_GRAY,
+            egui::FontId::monospace(10.5),
+            tk.text_secondary,
         );
     }
 }
@@ -376,7 +388,7 @@ fn display_wing(
     colormap: ColorMap,
 ) -> (blackbird_ui::mesh_field::WingDisplay, Option<String>) {
     /// Panels for a span: one per `DISPLAY_SPAN_SEGMENT_M`, within the mesher's
-    /// range. A solver panel count is the wrong number here ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the trainer's
+    /// range. A solver panel count is the wrong number here — the trainer's
     /// 9 VLM panels across 10 m rendered as nine 1.1 m strips.
     fn panels_for(span_m: f32) -> usize {
         let n = (span_m / blackbird_ui::mesh_field::DISPLAY_SPAN_SEGMENT_M).round();
@@ -573,7 +585,7 @@ mod display_wing_tests {
 /// A scene that states `wind` moves its clouds at that wind's speed. The two used
 /// to be unrelated: `scene_run` solved the turbulence the scene declared, and the
 /// shadow overhead drifted at whatever `lighting.cloud_advection_m_s` happened to
-/// be ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â default 10 m/s, or nothing at all ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â so the view showed weather the solve
+/// be — default 10 m/s, or nothing at all — so the view showed weather the solve
 /// was not using. The stated `lighting.cloud_advection_m_s` still wins, because a
 /// render override is a decision the case made on purpose; with no override the
 /// mean wind at the flight height is used, which is the number
@@ -949,7 +961,7 @@ fn run_test_group(group: VerifyGroup, root: &Path) -> (TestStatus, String) {
                     Some(true) => (TestStatus::Passed, format!("banner: {banner}")),
                     Some(false) => (
                         TestStatus::Failed,
-                        format!("banner: {banner} ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â a tier check failed"),
+                        format!("banner: {banner} — a tier check failed"),
                     ),
                     None => (
                         TestStatus::Failed,
@@ -974,12 +986,12 @@ fn run_test_group(group: VerifyGroup, root: &Path) -> (TestStatus, String) {
                     if passed {
                         format!("MLUPS {:.1}", b.mlups)
                     } else {
-                        format!("MLUPS {:.1} ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the bench reported no throughput", b.mlups)
+                        format!("MLUPS {:.1} — the bench reported no throughput", b.mlups)
                     },
                 )
             }
             Err(blackbird_gpu::GpuError::NoAdapter) => {
-                (TestStatus::Skipped, "skipped ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â no adapter".to_string())
+                (TestStatus::Skipped, "skipped — no adapter".to_string())
             }
             Err(e) => (TestStatus::Failed, format!("GPU bench failed: {e}")),
         },
@@ -1046,7 +1058,7 @@ fn run_test_group(group: VerifyGroup, root: &Path) -> (TestStatus, String) {
     }
 }
 
-/// Fresh-app test-group selection: all groups except Live (slow ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â
+/// Fresh-app test-group selection: all groups except Live (slow —
 /// minutes in release). Shared by the app default and by project
 /// load when a project stores an empty `test_groups` list.
 const DEFAULT_TEST_SELECTED: [bool; 10] =
@@ -1231,6 +1243,28 @@ struct BlackbirdApp {
     palette: blackbird_ui::workspace::PaletteState,
     /// The action registry (one table: menu, toolbar, palette, shortcuts).
     actions: Vec<blackbird_ui::workspace::ActionDef>,
+    /// Active design system theme (Dark/Light, density, UI zoom scale).
+    design: DesignTheme,
+    /// Viewport backdrop mode (MatchTheme / StudioDark / StudioLight / OutdoorSky).
+    backdrop: BackdropKind,
+    /// Per-frame PBR viewport color grading (exposure, contrast, saturation, tonemap).
+    color_grade: ColorGrade,
+    /// Pending flag: apply `self.design` to egui context on the next frame pass.
+    design_dirty: bool,
+    /// User-toggled docked panel visibility.
+    show_left_panel: bool,
+    show_right_panel: bool,
+    show_bottom_panel: bool,
+    /// Active tab inside the bottom dock.
+    bottom_tab: BottomTab,
+    /// Body selected in the outliner tree.
+    selected_body: Option<String>,
+    /// Filter query for the bottom Console tab.
+    console_filter: String,
+    /// About dialog open flag.
+    about_dialog: bool,
+    /// Transient notice shown in the status bar (message, expires_at).
+    status_notice: Option<(String, Instant)>,
 }
 
 /// State of the Phase-3 acceptance harness (`--phase3-probe <file>`).
@@ -1315,7 +1349,7 @@ struct StartArgs {
     ///
     /// Every shipped view looks *down* at the model: the default elevation is
     /// 24 deg and the half-FOV is 22.5 deg, so the horizon never enters a
-    /// screenshot. That meant no picture could verify the sky at all ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the
+    /// screenshot. That meant no picture could verify the sky at all — the
     /// cloud deck, the below-horizon gradient and the sun's aureole were
     /// unreachable from `--screenshot-out`. An angle is a stated number, so it
     /// is parsed and refused by name rather than nudged.
@@ -1334,6 +1368,14 @@ struct StartArgs {
     /// Open the command palette at start (--open-palette): puts the
     /// fuzzy-search surface in the frame a screenshot captures.
     open_palette: bool,
+    /// Optional theme override (`--theme dark|light`).
+    theme: Option<ThemeKind>,
+    /// Optional UI zoom scale override (`--ui-scale 0.85..=2.0`).
+    ui_scale: Option<f32>,
+    /// Optional density override (`--density compact|comfortable`).
+    density: Option<Density>,
+    /// Optional viewport backdrop override (`--backdrop ...`).
+    backdrop: Option<BackdropKind>,
 }
 
 impl BlackbirdApp {
@@ -1350,12 +1392,10 @@ impl BlackbirdApp {
     }
 
     fn new(cc: &eframe::CreationContext<'_>, start: StartArgs) -> Self {
-        // Design system (Slice 1): bundled fonts + dark tokens + type scale
-        // + compact density. One application point — panels read tokens from
-        // `blackbird_ui::design` instead of inline literals.
+        // Design system: bundled fonts registered once at startup. Theme,
+        // density, and scale are applied below after loading preferences
+        // (with optional CLI overrides).
         cc.egui_ctx.set_fonts(blackbird_ui::design::font_definitions());
-        let design = blackbird_ui::design::DesignTheme::default();
-        design.apply(&cc.egui_ctx);
         let StartArgs {
             screenshot_out,
             run_path,
@@ -1370,6 +1410,10 @@ impl BlackbirdApp {
             screenshot_size,
             start_workspace,
             open_palette,
+            theme: cli_theme,
+            ui_scale: cli_scale,
+            density: cli_density,
+            backdrop: cli_backdrop,
         } = start;
         let extensions_probe = extensions_probe.map(|log| {
             // Start a clean log: appending to a previous run's lines would
@@ -1436,6 +1480,26 @@ impl BlackbirdApp {
             .map(|r| tier_banner(&r))
             .unwrap_or_else(|e| format!("Tier: cpu_fallback - probe failed ({e})"));
         let (preferences, prefs_warning) = Preferences::load();
+        let mut design = DesignTheme::from_prefs(
+            &preferences.theme,
+            &preferences.density,
+            preferences.ui_scale,
+        );
+        if let Some(k) = cli_theme {
+            design.kind = k;
+        }
+        if let Some(d) = cli_density {
+            design.density = d;
+        }
+        if let Some(s) = cli_scale {
+            design.scale = s.clamp(
+                blackbird_ui::design::UI_SCALE_MIN,
+                blackbird_ui::design::UI_SCALE_MAX,
+            );
+        }
+        design.apply(&cc.egui_ctx);
+        let backdrop = cli_backdrop
+            .unwrap_or_else(|| BackdropKind::from_pref(&preferences.viewport_backdrop));
         let colormap = colormap_from_project_str(&preferences.default_colormap)
             .unwrap_or(ColorMap::Viridis);
         // The startup live mode follows the preferences default
@@ -1505,7 +1569,7 @@ impl BlackbirdApp {
             project_dialog: None,
             preferences: preferences.clone(),
             settings_dialog: false,
-            settings_draft: preferences,
+            settings_draft: preferences.clone(),
             materials_dialog: false,
             materials_dir_text: "materials".to_string(),
             materials: Vec::new(),
@@ -1542,7 +1606,7 @@ impl BlackbirdApp {
             workbench_dialog: false,
             workbench_state: blackbird_ui::workbench::WorkbenchState::default(),
             tests_tab: TestsTab::What,
-            // All groups selected except Live (slow ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â minutes in release).
+            // All groups selected except Live (slow — minutes in release).
             test_selected: DEFAULT_TEST_SELECTED,
             stop_on_first_failure: false,
             tests_running: false,
@@ -1568,6 +1632,18 @@ impl BlackbirdApp {
             workspace: blackbird_ui::workspace::Workspace::Model,
             palette: blackbird_ui::workspace::PaletteState::default(),
             actions: blackbird_ui::workspace::default_actions(),
+            design,
+            backdrop,
+            color_grade: ColorGrade::default(),
+            design_dirty: false,
+            show_left_panel: preferences.show_left_panel,
+            show_right_panel: preferences.show_right_panel,
+            show_bottom_panel: preferences.show_bottom_panel,
+            bottom_tab: BottomTab::Residuals,
+            selected_body: None,
+            console_filter: String::new(),
+            about_dialog: false,
+            status_notice: None,
         };
         if let Some(warning) = prefs_warning {
             app.logs.push(warning);
@@ -1604,6 +1680,15 @@ impl BlackbirdApp {
         // the palette open, so `--screenshot-out` can prove both surfaces.
         if let Some(w) = start_workspace {
             app.workspace = w;
+            app.show_left_panel = w.show_outliner();
+            app.show_right_panel = w.show_inspector();
+            app.show_bottom_panel = w.show_console();
+            app.bottom_tab = match w {
+                Workspace::Solve => BottomTab::Residuals,
+                Workspace::Results => BottomTab::CpPlot,
+                Workspace::Agent => BottomTab::Agent,
+                _ => BottomTab::Console,
+            };
         }
         if open_palette {
             app.palette.open();
@@ -1932,7 +2017,7 @@ impl BlackbirdApp {
         project.ui_state = self.current_ui_state();
         // The test selection is stored as group names; an empty vec
         // means the fresh-app default (all groups except Live). Only
-        // a selection equal to the default is stored as empty ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â any
+        // a selection equal to the default is stored as empty — any
         // other selection is stored explicitly, so "all groups
         // selected" (Live on) survives a save/load round-trip instead
         // of silently dropping Live on load.
@@ -2001,7 +2086,14 @@ impl BlackbirdApp {
         // 560 px wide with auto-width content: the equipment list rows carried a
         // full sentence of "weakness" text, so the window grew past the screen,
         // the plot ran off the right edge and its bottom fell below the window.
+        let t = self.design.tokens();
         egui::Window::new("Materials")
+            .frame(
+                egui::Frame::window(ui.style())
+                    .fill(t.bg_elevated)
+                    .stroke(egui::Stroke::new(1.0, t.border_strong))
+                    .shadow(t.window_shadow()),
+            )
             .default_width(760.0)
             .default_height(620.0)
             .max_width(980.0)
@@ -2045,7 +2137,7 @@ impl BlackbirdApp {
                                 clicked = Some(rec.name.clone());
                             }
                             ui.label(&rec.category);
-                            ui.label(format!("{:.0} kg/mÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â³", rec.rho_kg_m3));
+                            ui.label(format!("{:.0} kg/m³", rec.rho_kg_m3));
                             ui.label(material_stiffness_line(rec));
                             ui.label(material_strength_line(rec));
                         });
@@ -2070,7 +2162,7 @@ impl BlackbirdApp {
                     ui.heading(&rec.name);
                     ui.label(format!("Category: {}", rec.category));
                     ui.label(format!("Source: {}", rec.source));
-                    ui.label(format!("Density: {:.0} kg/mÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â³", rec.rho_kg_m3));
+                    ui.label(format!("Density: {:.0} kg/m³", rec.rho_kg_m3));
                     ui.label(material_stiffness_line(rec));
                     ui.label(material_strength_line(rec));
                     // The chart goes directly under the two numbers it plots, and
@@ -2151,7 +2243,7 @@ impl BlackbirdApp {
 
     /// Named Selections window (F12): one row per named selection of
     /// the currently loaded scene (the matched scene for an open run,
-    /// else the first-flight demo scene) ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â name, target kind + target
+    /// else the first-flight demo scene) — name, target kind + target
     /// name, resolved status, and any material assignment. Read-only:
     /// editing is via the CLI (`blackbird selection add/remove`).
     fn show_named_selections_window(&mut self, ui: &mut egui::Ui) {
@@ -2161,7 +2253,14 @@ impl BlackbirdApp {
             .map(|matched| &matched.scene)
             .unwrap_or(&self.demo_scene);
         let rows = named_selection_rows(scene);
+        let t = self.design.tokens();
         egui::Window::new("Named Selections")
+            .frame(
+                egui::Frame::window(ui.style())
+                    .fill(t.bg_elevated)
+                    .stroke(egui::Stroke::new(1.0, t.border_strong))
+                    .shadow(t.window_shadow()),
+            )
             // Five labels plus the material on one row: the default window is
             // narrower than that, so the row was clipped mid-word and the
             // resolved/unresolved flag could be cut off entirely.
@@ -2204,7 +2303,7 @@ impl BlackbirdApp {
         });
     }
 
-    /// Tests window (F3): three tabs ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â What to test (one checkbox per
+    /// Tests window (F3): three tabs — What to test (one checkbox per
     /// verify group), How to test (detected tier, run options, the
     /// equivalent CLI command), When to test (Run now only; scheduling
     /// is a later slice). The run happens on a worker thread via mpsc,
@@ -2213,7 +2312,15 @@ impl BlackbirdApp {
     /// the project on save; a plain app restart keeps it only via a
     /// project.
     fn show_tests_window(&mut self, ui: &mut egui::Ui) {
-        egui::Window::new("Tests").show(ui, |ui| {
+        let t = self.design.tokens();
+        egui::Window::new("Tests")
+            .frame(
+                egui::Frame::window(ui.style())
+                    .fill(t.bg_elevated)
+                    .stroke(egui::Stroke::new(1.0, t.border_strong))
+                    .shadow(t.window_shadow()),
+            )
+            .show(ui, |ui| {
             ui.horizontal(|ui| {
                 for (tab, label) in [
                     (TestsTab::What, "What to test"),
@@ -2234,7 +2341,7 @@ impl BlackbirdApp {
                     for (idx, group) in VerifyGroup::all().iter().enumerate() {
                         let mut note = String::new();
                         if *group == VerifyGroup::Live {
-                            note = " (slow ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â minutes in release)".to_string();
+                            note = " (slow — minutes in release)".to_string();
                         } else if *group == VerifyGroup::GpuLbmBench {
                             note = " (skipped on machines without a GPU adapter)".to_string();
                         }
@@ -2290,7 +2397,7 @@ impl BlackbirdApp {
                         TestStatus::Skipped => "SKIPPED",
                     };
                     ui.label(format!(
-                        "  [{}] {} ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â {} ({:.0} ms)",
+                        "  [{}] {} — {} ({:.0} ms)",
                         mark,
                         result.group.name(),
                         result.summary,
@@ -2460,7 +2567,7 @@ impl BlackbirdApp {
 
     /// Project root for a verify test run, resolved before the worker
     /// thread spawns so the groups run from the open project's root
-    /// and find its `cases/` ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â not from the process CWD, which is
+    /// and find its `cases/` — not from the process CWD, which is
     /// wherever the UI happened to be launched from. Chain, in order:
     /// the directory containing the loaded project file (when
     /// `project_path_text` names an existing file), the preferred
@@ -2562,11 +2669,11 @@ impl BlackbirdApp {
         });
     }
 
-    /// Dispatch one registry action (Slice 2). The single execution path:
+    /// Dispatch one registry action. The single execution path:
     /// menu items, toolbar buttons, the command palette and shortcuts all
     /// land here, so no surface can do something another cannot explain.
-    fn dispatch_action(&mut self, id: blackbird_ui::workspace::ActionId) {
-        use blackbird_ui::workspace::ActionId as A;
+    fn dispatch_action(&mut self, id: ActionId) {
+        use ActionId as A;
         match id {
             A::OpenProject => self.project_dialog = Some(ProjectDialogMode::Open),
             A::SaveProject => self.project_dialog = Some(ProjectDialogMode::Save),
@@ -2589,8 +2696,6 @@ impl BlackbirdApp {
                 }
             }
             A::ExtensionsManager => {
-                // The host boots the first time the window opens, so a
-                // user who never opens it never loads a mod.
                 self.extensions.ensure_booted();
                 self.extensions_dialog = true;
             }
@@ -2602,9 +2707,124 @@ impl BlackbirdApp {
             A::FrameModel => self.frame_model(),
             A::ResetLayout => self.reset_layout(),
             A::CommandPalette => self.palette.open(),
-            A::SwitchWorkspace(w) => self.workspace = w,
+            A::SwitchWorkspace(w) => {
+                self.workspace = w;
+                self.show_left_panel = w.show_outliner();
+                self.show_right_panel = w.show_inspector();
+                self.show_bottom_panel = w.show_console();
+                self.bottom_tab = match w {
+                    Workspace::Solve => BottomTab::Residuals,
+                    Workspace::Results => BottomTab::CpPlot,
+                    Workspace::Agent => BottomTab::Agent,
+                    _ => BottomTab::Console,
+                };
+            }
             A::RunDemoSuite => self.start_demo_suite(),
+            A::ToggleTheme => {
+                self.design.kind = self.design.kind.toggle();
+                self.preferences.theme = self.design.kind.as_pref().to_string();
+                self.design_dirty = true;
+                self.set_status_notice(format!("Theme: {}", self.design.kind.label()));
+            }
+            A::SetTheme(kind) => {
+                self.design.kind = kind;
+                self.preferences.theme = kind.as_pref().to_string();
+                self.design_dirty = true;
+                self.set_status_notice(format!("Theme: {}", kind.label()));
+            }
+            A::ZoomIn => {
+                let s = step_ui_scale(self.design.scale, 1);
+                self.design.scale = s;
+                self.preferences.ui_scale = s;
+                self.design_dirty = true;
+                self.set_status_notice(format!("UI scale: {}", format_ui_scale(s)));
+            }
+            A::ZoomOut => {
+                let s = step_ui_scale(self.design.scale, -1);
+                self.design.scale = s;
+                self.preferences.ui_scale = s;
+                self.design_dirty = true;
+                self.set_status_notice(format!("UI scale: {}", format_ui_scale(s)));
+            }
+            A::ZoomReset => {
+                self.design.scale = 1.0;
+                self.preferences.ui_scale = 1.0;
+                self.design_dirty = true;
+                self.set_status_notice("UI scale: 100%".to_string());
+            }
+            A::SetScale(pct) => {
+                let s = (pct as f32 / 100.0).clamp(
+                    blackbird_ui::design::UI_SCALE_MIN,
+                    blackbird_ui::design::UI_SCALE_MAX,
+                );
+                self.design.scale = s;
+                self.preferences.ui_scale = s;
+                self.design_dirty = true;
+                self.set_status_notice(format!("UI scale: {}", format_ui_scale(s)));
+            }
+            A::ToggleDensity => {
+                self.design.density = self.design.density.toggle();
+                self.preferences.density = self.design.density.as_pref().to_string();
+                self.design_dirty = true;
+                self.set_status_notice(format!("Density: {}", self.design.density.label()));
+            }
+            A::ToggleOutliner => {
+                self.show_left_panel = !self.show_left_panel;
+                self.preferences.show_left_panel = self.show_left_panel;
+            }
+            A::ToggleInspector => {
+                self.show_right_panel = !self.show_right_panel;
+                self.preferences.show_right_panel = self.show_right_panel;
+            }
+            A::ToggleConsole => {
+                self.show_bottom_panel = !self.show_bottom_panel;
+                self.preferences.show_bottom_panel = self.show_bottom_panel;
+            }
+            A::SelectBottomTab(tab) => {
+                self.show_bottom_panel = true;
+                self.bottom_tab = tab;
+            }
+            A::SetBackdrop(b) => {
+                self.backdrop = b;
+                self.preferences.viewport_backdrop = b.as_pref().to_string();
+                self.set_status_notice(format!("Backdrop: {}", b.label()));
+            }
+            A::ToggleGrid => self.show_grid = !self.show_grid,
+            A::ToggleWireframe => self.show_wireframe = !self.show_wireframe,
+            A::ToggleFlatShading => self.flat_shading = !self.flat_shading,
+            A::ToggleContour => self.show_contour = !self.show_contour,
+            A::ToggleClip => self.clip_enabled = !self.clip_enabled,
+            A::ToggleStreamlines => {
+                if self.snapshot.flow_note().is_none() {
+                    self.show_streamlines = !self.show_streamlines;
+                }
+            }
+            A::CopyDiagnostics => {
+                self.logs.push(self.diagnostics_summary());
+                self.set_status_notice("Diagnostics copied".to_string());
+            }
+            A::OpenAbout => self.about_dialog = true,
         }
+    }
+
+    fn set_status_notice(&mut self, msg: String) {
+        self.status_notice = Some((msg, Instant::now() + Duration::from_secs(3)));
+    }
+
+    fn diagnostics_summary(&self) -> String {
+        format!(
+            "Blackbird UI | theme={} scale={} density={} backdrop={} workspace={} | {} | frame={:.1}ms render_scale={:.2}x | modded={} ext={}",
+            self.design.kind.label(),
+            format_ui_scale(self.design.scale),
+            self.design.density.label(),
+            self.backdrop.label(),
+            self.workspace.label(),
+            self.tier_banner_text,
+            self.last_frame_ms,
+            self.render_scale,
+            self.extensions.modded(),
+            self.extensions.loaded_count(),
+        )
     }
 
     /// Frame the model in the viewport (the `F` action). One path for the
@@ -2614,87 +2834,161 @@ impl BlackbirdApp {
         self.camera.frame_bounds(lo, hi);
     }
 
-    /// Reset layout: back to the Model workspace with the palette closed.
-    /// Panel sizes are egui-owned (session-scoped); the workspace curates
-    /// which docked panels show, so this is the honest reset we can offer
-    /// headlessly. A fuller persisted-layout reset lands with Slice 3/4.
+    /// Reset layout: back to the Model workspace with default panel visibility,
+    /// scale 100%, compact density, and palette closed.
     fn reset_layout(&mut self) {
-        self.workspace = blackbird_ui::workspace::Workspace::Model;
+        self.workspace = Workspace::Model;
+        self.show_left_panel = true;
+        self.show_right_panel = true;
+        self.show_bottom_panel = false;
         self.palette.close();
-        self.logs.push("Layout reset: Model workspace, palette closed.".to_string());
+        self.color_grade = ColorGrade::default();
+        self.preferences.left_panel_width = 264.0;
+        self.preferences.right_panel_width = 296.0;
+        self.preferences.bottom_panel_height = 220.0;
+        self.logs.push("Layout reset: Model workspace, default panels & color grade.".to_string());
+        self.set_status_notice("Layout reset".to_string());
     }
 
-    /// Command palette window (Slice 2): fuzzy search over the registry,
-    /// ↑/↓ + Enter, click to run, Esc/Ctrl+K closes. Dispatches through
-    /// the one [`Self::dispatch_action`] path.
+    /// Opaque modal Command Palette (`Ctrl+K` / `F3`): full-width rows,
+    /// category labels, right-aligned shortcut keycaps, scrim behind modal.
     fn show_command_palette(&mut self, ui: &mut egui::Ui) {
-        // Search first (cloning ids only; the registry is small).
+        let t = self.design.tokens();
         let query = self.palette.query.clone();
         let hits: Vec<blackbird_ui::workspace::ActionDef> =
             blackbird_ui::workspace::palette_search(&self.actions, &query)
                 .into_iter()
                 .copied()
                 .collect();
-        let mut chosen: Option<blackbird_ui::workspace::ActionId> = None;
+        let mut chosen: Option<ActionId> = None;
         let mut close = false;
-        egui::Window::new("Command Palette")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, -120.0))
-            .show(ui, |ui| {
-                ui.set_min_width(360.0);
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.palette.query)
-                        .hint_text("Type to search actions…")
-                        .desired_width(360.0),
-                );
-                resp.request_focus();
-                // Keyboard navigation while the field has focus.
-                let (down, up, enter, esc) = ui.input(|i| {
-                    (
-                        i.key_pressed(egui::Key::ArrowDown),
-                        i.key_pressed(egui::Key::ArrowUp),
-                        i.key_pressed(egui::Key::Enter),
-                        i.key_pressed(egui::Key::Escape),
-                    )
-                });
-                if down {
-                    self.palette.move_selection(1, hits.len());
-                }
-                if up {
-                    self.palette.move_selection(-1, hits.len());
-                }
-                if esc {
+
+        // Subtle dimming scrim behind the modal so background text recedes.
+        let screen = ui.ctx().content_rect();
+        egui::Area::new(egui::Id::unique("palette_scrim"))
+            .order(egui::Order::Middle)
+            .fade_in(false)
+            .fixed_pos(screen.min)
+            .show(ui.ctx(), |ui| {
+                let (_, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(screen, 0.0, t.modal_scrim);
+                if resp.clicked() {
                     close = true;
                 }
-                if enter {
-                    if let Some(def) = self.palette.highlighted(
-                        &hits.iter().collect::<Vec<_>>(),
-                    ) {
-                        chosen = Some(def.id);
-                        close = true;
-                    }
-                }
-                ui.separator();
-                if hits.is_empty() {
-                    ui.label("No actions match.");
-                }
-                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-                    for (i, def) in hits.iter().enumerate() {
-                        let selected = i == self.palette.selected;
-                        let label = if def.shortcut.is_empty() {
-                            def.label.to_string()
-                        } else {
-                            format!("{}    {}", def.label, def.shortcut)
-                        };
-                        let btn = egui::Button::new(label).selected(selected);
-                        if ui.add(btn).clicked() {
-                            chosen = Some(def.id);
+            });
+
+        egui::Area::new(egui::Id::unique("command_palette_modal"))
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 92.0))
+            .show(ui.ctx(), |ui| {
+                let modal_w = 540.0_f32.min(screen.width() - 32.0).max(300.0);
+                egui::Frame::new()
+                    .fill(t.bg_elevated)
+                    .stroke(egui::Stroke::new(1.0, t.border_strong))
+                    .corner_radius(egui::CornerRadius::same(blackbird_ui::design::Tokens::RADIUS_ELEVATED))
+                    .shadow(t.popup_shadow())
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(modal_w);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(icons::PALETTE)
+                                    .color(t.accent)
+                                    .size(14.0),
+                            );
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.palette.query)
+                                    .hint_text("Search commands, workspaces, theme, scale…")
+                                    .frame(egui::Frame::NONE)
+                                    .desired_width(modal_w - 64.0),
+                            );
+                            resp.request_focus();
+                            ui_kit::keycap(ui, "Esc", &t);
+                        });
+                        let (down, up, enter, esc) = ui.input(|i| {
+                            (
+                                i.key_pressed(egui::Key::ArrowDown),
+                                i.key_pressed(egui::Key::ArrowUp),
+                                i.key_pressed(egui::Key::Enter),
+                                i.key_pressed(egui::Key::Escape),
+                            )
+                        });
+                        if down {
+                            self.palette.move_selection(1, hits.len());
+                        }
+                        if up {
+                            self.palette.move_selection(-1, hits.len());
+                        }
+                        if esc {
                             close = true;
                         }
-                    }
-                });
-                ui.small("Ctrl+K / F3 · Esc closes · ↑↓ Enter runs");
+                        if enter {
+                            if let Some(def) = self
+                                .palette
+                                .highlighted(&hits.iter().collect::<Vec<_>>())
+                            {
+                                chosen = Some(def.id);
+                                close = true;
+                            }
+                        }
+                        ui.add_space(6.0);
+                        ui.painter().hline(
+                            ui.max_rect().x_range(),
+                            ui.cursor().top(),
+                            egui::Stroke::new(1.0, t.border),
+                        );
+                        ui.add_space(6.0);
+                        if hits.is_empty() {
+                            ui.label(
+                                egui::RichText::new("No matching commands.")
+                                    .color(t.text_muted),
+                            );
+                        }
+                        egui::ScrollArea::vertical()
+                            .max_height(320.0)
+                            .show(ui, |ui| {
+                                for (i, def) in hits.iter().enumerate() {
+                                    let selected = i == self.palette.selected;
+                                    let display = format!(
+                                        "{}  {}",
+                                        def.category.label(),
+                                        def.label
+                                    );
+                                    if ui_kit::menu_item_row(
+                                        ui,
+                                        &display,
+                                        def.shortcut,
+                                        None,
+                                        selected,
+                                        &t,
+                                    )
+                                    .clicked()
+                                    {
+                                        chosen = Some(def.id);
+                                        close = true;
+                                    }
+                                }
+                            });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{} commands", hits.len()))
+                                    .small()
+                                    .color(t.text_muted),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new("Enter runs · ↑↓ navigate · Ctrl+K / F3 opens")
+                                            .small()
+                                            .color(t.text_muted),
+                                    );
+                                },
+                            );
+                        });
+                    });
             });
         if close {
             self.palette.close();
@@ -2704,24 +2998,64 @@ impl BlackbirdApp {
         }
     }
 
-    /// Render one registry action as a toolbar/menu button: icon + label,
-    /// shortcut in the tooltip when bound. Returns true when clicked.
-    fn action_button(&self, ui: &mut egui::Ui, def: &blackbird_ui::workspace::ActionDef) -> bool {
-        let text = if def.icon.is_empty() {
-            def.label.to_string()
-        } else {
-            format!("{} {}", def.icon, def.label)
-        };
-        let btn = egui::Button::new(text);
-        let resp = ui.add(btn);
-        let clicked = resp.clicked();
-        let tip = if def.shortcut.is_empty() {
-            def.label.to_string()
-        } else {
-            format!("{} ({})", def.label, def.shortcut)
-        };
-        resp.on_hover_text(tip);
-        clicked
+    fn show_about_window(&mut self, ui: &mut egui::Ui) {
+        let t = self.design.tokens();
+        let mut open = self.about_dialog;
+        egui::Window::new("About Project Blackbird")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .frame(
+                egui::Frame::window(ui.style())
+                    .fill(t.bg_elevated)
+                    .stroke(egui::Stroke::new(1.0, t.border_strong))
+                    .shadow(t.window_shadow()),
+            )
+            .show(ui, |ui| {
+                ui.set_min_width(360.0);
+                ui.heading("Project Blackbird");
+                ui.label(
+                    egui::RichText::new("Open-source aerodynamics, CFD & structural simulator")
+                        .color(t.text_secondary),
+                );
+                ui.add_space(6.0);
+                ui_kit::card(ui, &t, self.design.density, |ui| {
+                    ui.monospace("Organization : Vayu Dynamics");
+                    ui.monospace("Version      : 0.1.0");
+                    ui.monospace("License      : MIT OR Apache-2.0");
+                    ui.monospace(format!(
+                        "Theme / Scale: {} / {} ({})",
+                        self.design.kind.label(),
+                        format_ui_scale(self.design.scale),
+                        self.design.density.label()
+                    ));
+                    ui.monospace(&self.tier_banner_text);
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui_kit::status_badge(
+                        ui,
+                        if self.extensions.modded() {
+                            blackbird_ext_abi::MODDED_MARKER
+                        } else {
+                            "CORE"
+                        },
+                        if self.extensions.modded() {
+                            BadgeTone::Modded
+                        } else {
+                            BadgeTone::Success
+                        },
+                        &t,
+                    );
+                    ui.label(
+                        egui::RichText::new("Headless-first · GUI holds no solver logic")
+                            .small()
+                            .color(t.text_muted),
+                    );
+                });
+            });
+        self.about_dialog = open;
     }
 
     /// The harness (`--mode-probe`). It runs inside the real `ui`
@@ -3898,7 +4232,14 @@ impl BlackbirdApp {
         let summary = live.summary();
         let mut open = true;
         let mut action: Option<&'static str> = None;
+        let t = self.design.tokens();
         egui::Window::new("Rigid Bodies (Live)")
+            .frame(
+                egui::Frame::window(ui.style())
+                    .fill(t.bg_elevated)
+                    .stroke(egui::Stroke::new(1.0, t.border_strong))
+                    .shadow(t.window_shadow()),
+            )
             .open(&mut open)
             .default_pos([1080.0, 70.0])
             .default_width(430.0)
@@ -3959,7 +4300,7 @@ impl BlackbirdApp {
                     ui.separator();
                     for joint in &summary.joints {
                         ui.label(format!(
-                            "joint {} ({}) broken={} force {:.1} N torque {:.1} NÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â·m",
+                            "joint {} ({}) broken={} force {:.1} N torque {:.1} N·m",
                             joint.name, joint.kind, joint.broken, joint.force_n,
                             joint.torque_nm
                         ));
@@ -4158,179 +4499,332 @@ impl eframe::App for BlackbirdApp {
         }
         let ctx = ui.ctx().clone();
 
-        // Slice 2 shortcuts: Ctrl+K / F3 open the command palette. `F`
-        // frames the model (handled with the viewport input below, where
-        // text fields can claim the key first). Palette open is checked
-        // before menus so Esc/Ctrl+K close it from anywhere.
-        {
-            let (open_palette, close_palette) = ui.input(|i| {
-                let open = (i.modifiers.command && i.key_pressed(egui::Key::K))
-                    || i.key_pressed(egui::Key::F3);
-                let close = i.key_pressed(egui::Key::Escape) && self.palette.open;
-                (open, close)
-            });
-            if open_palette {
-                self.palette.open();
-            }
-            if close_palette {
-                self.palette.close();
-            }
+        // Apply any theme / density / UI-scale change requested since last frame.
+        if self.design_dirty {
+            self.design.apply(&ctx);
+            self.design_dirty = false;
         }
 
-        // Top menu bar: Project open/save via a path text field
-        // (no file-picker dependency). Slice 2: the menu items dispatch
-        // the same registry the toolbar and palette use.
-        let mut menu_action: Option<blackbird_ui::workspace::ActionId> = None;
-        egui::Panel::top("menu_bar").show(ui, |ui| {
-            egui::MenuBar::new().ui(ui, |ui| {
-                let act = |ui: &mut egui::Ui, id: blackbird_ui::workspace::ActionId, label: &str| {
-                    if ui.button(label).clicked() {
-                        ui.close();
-                        return Some(id);
+        // Global shortcuts (keyboard-safe: suppressed when typing in a text field,
+        // except palette toggle/escape which work from anywhere).
+        {
+            let wants_kb = ui.ctx().egui_wants_keyboard_input();
+            let mut shortcut_action: Option<ActionId> = None;
+            ui.input(|i| {
+                if (i.modifiers.command && i.key_pressed(egui::Key::K))
+                    || i.key_pressed(egui::Key::F3)
+                {
+                    shortcut_action = Some(ActionId::CommandPalette);
+                } else if i.key_pressed(egui::Key::Escape) && self.palette.open {
+                    self.palette.close();
+                } else if i.modifiers.command
+                    && i.modifiers.shift
+                    && i.key_pressed(egui::Key::T)
+                {
+                    shortcut_action = Some(ActionId::ToggleTheme);
+                } else if i.modifiers.command
+                    && (i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus))
+                {
+                    shortcut_action = Some(ActionId::ZoomIn);
+                } else if i.modifiers.command && i.key_pressed(egui::Key::Minus) {
+                    shortcut_action = Some(ActionId::ZoomOut);
+                } else if i.modifiers.command && i.key_pressed(egui::Key::Num0) {
+                    shortcut_action = Some(ActionId::ZoomReset);
+                } else if i.modifiers.command && i.key_pressed(egui::Key::B) {
+                    shortcut_action = Some(ActionId::ToggleOutliner);
+                } else if i.modifiers.command && i.key_pressed(egui::Key::I) {
+                    shortcut_action = Some(ActionId::ToggleInspector);
+                } else if i.modifiers.command && i.key_pressed(egui::Key::J) {
+                    shortcut_action = Some(ActionId::ToggleConsole);
+                } else if !self.palette.open && !wants_kb {
+                    if i.key_pressed(egui::Key::G) {
+                        shortcut_action = Some(ActionId::ToggleGrid);
+                    } else if i.key_pressed(egui::Key::W) {
+                        shortcut_action = Some(ActionId::ToggleWireframe);
                     }
-                    None
-                };
-                if let Some(a) = act(ui, blackbird_ui::workspace::ActionId::OpenProject, "Open Project...") {
-                    menu_action = Some(a);
-                }
-                if let Some(a) = act(ui, blackbird_ui::workspace::ActionId::SaveProject, "Save Project...") {
-                    menu_action = Some(a);
-                }
-                ui.menu_button("Settings", |ui| {
-                    if ui.button("Preferences...").clicked() {
-                        self.settings_draft = self.preferences.clone();
-                        self.settings_dialog = true;
-                        ui.close();
-                    }
-                });
-                ui.menu_button("Materials", |ui| {
-                    if ui.button("Materials Library...").clicked() {
-                        self.load_materials();
-                        self.materials_dialog = true;
-                        ui.close();
-                    }
-                });
-                ui.menu_button("Selections", |ui| {
-                    if ui.button("Named Selections...").clicked() {
-                        self.selections_dialog = true;
-                        ui.close();
-                    }
-                });
-                ui.menu_button("Tests", |ui| {
-                    if ui.button("Test Selection...").clicked() {
-                        self.tests_dialog = true;
-                        ui.close();
-                    }
-                });
-                ui.menu_button("Workbench", |ui| {
-                    if ui.button("Workbench Studio...").clicked() {
-                        self.workbench_dialog = true;
-                        ui.close();
-                    }
-                });
-                ui.menu_button("Rigid", |ui| {
-                    if ui.button("Rigid Bodies (Live)...").clicked() {
-                        if self.rigid_live.is_none() {
-                            self.start_rigid_live(0);
-                        } else {
-                            self.rigid_dialog = true;
-                        }
-                        ui.close();
-                    }
-                });
-                ui.menu_button("Extensions", |ui| {
-                    if ui.button("Extensions Manager...").clicked() {
-                        // The host boots the first time the window opens, so a
-                        // user who never opens it never loads a mod.
-                        self.extensions.ensure_booted();
-                        self.extensions_dialog = true;
-                        ui.close();
-                    }
-                    ui.separator();
-                    ui.label(if self.extensions.modded() {
-                        "MODDED: an override or wrap is active"
-                    } else {
-                        "No capability is overridden or wrapped"
-                    });
-                    ui.label(format!(
-                        "{} extension(s) loaded",
-                        self.extensions.loaded_count()
-                    ));
-                });
-                ui.menu_button("Versioning", |ui| {
-                    if ui.button("Versioning...").clicked() {
-                        self.versioning.refresh();
-                        self.versioning_dialog = true;
-                        ui.close();
-                    }
-                    ui.separator();
-                    if self.versioning.initialized {
-                        ui.label(format!(
-                            "{} branch(es), {} commit(s) loaded",
-                            self.versioning.branches.len(),
-                            self.versioning.commits.len()
-                        ));
-                    } else {
-                        ui.label("No versioning store at the repository root");
-                    }
-                });
-                ui.menu_button("Remote", |ui| {
-                    if ui.button("Remote Jobs...").clicked() {
-                        self.remote_dialog = true;
-                        ui.close();
-                    }
-                    ui.separator();
-                    ui.label("Bearer token is read from an environment variable");
-                });
-                // Palette entry in the bar itself (same registry).
-                if ui.button(blackbird_ui::design::icons::PALETTE).on_hover_text("Command Palette (Ctrl+K)").clicked() {
-                    menu_action = Some(blackbird_ui::workspace::ActionId::CommandPalette);
                 }
             });
-        });
+            if let Some(a) = shortcut_action {
+                self.dispatch_action(a);
+                if self.design_dirty {
+                    self.design.apply(&ctx);
+                    self.design_dirty = false;
+                }
+                ctx.request_repaint();
+            }
+        }
+        let t = self.design.tokens();
+        let density = self.design.density;
+
+        // Top cascading menu bar (File, Edit, View, Model, Mesh, Solve, Results, Tools, Help).
+        let mut menu_action: Option<ActionId> = None;
+        egui::Panel::top("menu_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(t.bg_chrome)
+                    .inner_margin(egui::Margin::symmetric(8, 3)),
+            )
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.painter().hline(
+                    ui.max_rect().x_range(),
+                    ui.max_rect().bottom(),
+                    egui::Stroke::new(1.0, t.border),
+                );
+                egui::MenuBar::new().ui(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("BLACKBIRD")
+                            .strong()
+                            .size(11.0)
+                            .color(t.accent),
+                    );
+                    ui.add_space(6.0);
+                    let mut item = |ui: &mut egui::Ui, label: &str, shortcut: &str, checked: Option<bool>, id: ActionId| {
+                        if ui_kit::menu_item_row(ui, label, shortcut, checked, false, &t).clicked() {
+                            menu_action = Some(id);
+                            ui.close();
+                        }
+                    };
+                    for cat in ActionCategory::ALL {
+                        ui.menu_button(cat.label(), |ui| {
+                            ui.set_min_width(235.0);
+                            match cat {
+                                ActionCategory::File => {
+                                    item(ui, "Open Project…", "", None, ActionId::OpenProject);
+                                    item(ui, "Save Project…", "", None, ActionId::SaveProject);
+                                    ui.separator();
+                                    item(ui, "Versioning…", "", None, ActionId::Versioning);
+                                    ui.small(if self.versioning.initialized {
+                                        format!("{} branch(es), {} commit(s)", self.versioning.branches.len(), self.versioning.commits.len())
+                                    } else {
+                                        "No versioning store at repo root".to_string()
+                                    });
+                                }
+                                ActionCategory::Edit => {
+                                    item(ui, "Preferences…", "", None, ActionId::Preferences);
+                                    ui.separator();
+                                    item(ui, "Copy Diagnostics", "", None, ActionId::CopyDiagnostics);
+                                }
+                                ActionCategory::View => {
+                                    item(ui, "Command Palette", "Ctrl+K", None, ActionId::CommandPalette);
+                                    item(ui, "Frame Model", "F", None, ActionId::FrameModel);
+                                    ui.separator();
+                                    item(ui, "Dark (Obsidian Pro)", "", Some(self.design.kind == ThemeKind::Dark), ActionId::SetTheme(ThemeKind::Dark));
+                                    item(ui, "Light (Daylight Studio)", "", Some(self.design.kind == ThemeKind::Light), ActionId::SetTheme(ThemeKind::Light));
+                                    item(ui, "Toggle Theme", "Ctrl+Shift+T", None, ActionId::ToggleTheme);
+                                    ui.separator();
+                                    ui.menu_button("UI Scale", |ui| {
+                                        ui.set_min_width(150.0);
+                                        for p in UI_SCALE_PRESETS {
+                                            let pct = (p * 100.0).round() as u16;
+                                            let is_cur = (self.design.scale - p).abs() < 0.01;
+                                            item(ui, &format!("{pct}%"), if pct == 100 { "Ctrl+0" } else { "" }, Some(is_cur), ActionId::SetScale(pct));
+                                        }
+                                    });
+                                    item(ui, "Compact Density", "", Some(self.design.density == Density::Compact), ActionId::ToggleDensity);
+                                    ui.separator();
+                                    ui.menu_button("Viewport Backdrop", |ui| {
+                                        ui.set_min_width(180.0);
+                                        for b in BackdropKind::ALL {
+                                            item(ui, b.label(), "", Some(self.backdrop == b), ActionId::SetBackdrop(b));
+                                        }
+                                    });
+                                    item(ui, "Grid & Axes", "G", Some(self.show_grid), ActionId::ToggleGrid);
+                                    item(ui, "Wireframe", "W", Some(self.show_wireframe), ActionId::ToggleWireframe);
+                                    item(ui, "Flat Shading", "", Some(self.flat_shading), ActionId::ToggleFlatShading);
+                                    item(ui, "Contour / Cp Shading", "", Some(self.show_contour), ActionId::ToggleContour);
+                                    item(ui, "Section Clip", "", Some(self.clip_enabled), ActionId::ToggleClip);
+                                    ui.separator();
+                                    item(ui, "Outliner Panel", "Ctrl+B", Some(self.show_left_panel), ActionId::ToggleOutliner);
+                                    item(ui, "Inspector Panel", "Ctrl+I", Some(self.show_right_panel), ActionId::ToggleInspector);
+                                    item(ui, "Bottom Dock", "Ctrl+J", Some(self.show_bottom_panel), ActionId::ToggleConsole);
+                                    ui.separator();
+                                    item(ui, "Reset Layout", "", None, ActionId::ResetLayout);
+                                }
+                                ActionCategory::Model => {
+                                    item(ui, "Materials Library…", "", None, ActionId::MaterialsLibrary);
+                                    item(ui, "Workbench Studio…", "", None, ActionId::WorkbenchStudio);
+                                }
+                                ActionCategory::Mesh => {
+                                    item(ui, "Named Selections…", "", None, ActionId::NamedSelections);
+                                    item(ui, "Test Selection…", "", None, ActionId::TestSelection);
+                                }
+                                ActionCategory::Solve => {
+                                    item(ui, "Run Demo Suite", "", None, ActionId::RunDemoSuite);
+                                    item(ui, "Rigid Bodies (Live)…", "", None, ActionId::RigidBodies);
+                                    ui.separator();
+                                    item(ui, "Remote Jobs…", "", None, ActionId::RemoteJobs);
+                                }
+                                ActionCategory::Results => {
+                                    item(ui, "Residuals Tab", "", Some(self.show_bottom_panel && self.bottom_tab == BottomTab::Residuals), ActionId::SelectBottomTab(BottomTab::Residuals));
+                                    item(ui, "Cp Plot Tab", "", Some(self.show_bottom_panel && self.bottom_tab == BottomTab::CpPlot), ActionId::SelectBottomTab(BottomTab::CpPlot));
+                                    item(ui, "Console Tab", "", Some(self.show_bottom_panel && self.bottom_tab == BottomTab::Console), ActionId::SelectBottomTab(BottomTab::Console));
+                                    item(ui, "Agent Tab", "", Some(self.show_bottom_panel && self.bottom_tab == BottomTab::Agent), ActionId::SelectBottomTab(BottomTab::Agent));
+                                }
+                                ActionCategory::Tools => {
+                                    item(ui, "Extensions Manager…", "", None, ActionId::ExtensionsManager);
+                                    ui.separator();
+                                    ui.small(if self.extensions.modded() {
+                                        "MODDED: override or wrap active"
+                                    } else {
+                                        "Core capabilities unmodified"
+                                    });
+                                    ui.small(format!("{} extension(s) loaded", self.extensions.loaded_count()));
+                                }
+                                ActionCategory::Help => {
+                                    item(ui, "About Project Blackbird", "", None, ActionId::OpenAbout);
+                                    item(ui, "Copy Diagnostics", "", None, ActionId::CopyDiagnostics);
+                                }
+                            }
+                        });
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.extensions.modded() {
+                            ui_kit::status_badge(ui, blackbird_ext_abi::MODDED_MARKER, BadgeTone::Modded, &t);
+                        }
+                        if ui_kit::ghost_icon_button(ui, icons::PALETTE, self.palette.open, "Command Palette (Ctrl+K)", &t, Density::Compact).clicked() {
+                            menu_action = Some(ActionId::CommandPalette);
+                        }
+                    });
+                });
+            });
         if let Some(a) = menu_action {
             self.dispatch_action(a);
         }
 
-        // Slice 2 workspace tabs + toolbar (Blender-style), docked under
-        // the menu bar. Tabs switch the curated panel set; the toolbar
-        // carries the always-visible actions from the same registry.
-        let mut bar_action: Option<blackbird_ui::workspace::ActionId> = None;
-        egui::Panel::top("workspace_bar").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                for w in blackbird_ui::workspace::Workspace::ALL {
-                    let selected = self.workspace == w;
-                    let btn = egui::Button::new(w.label()).selected(selected);
-                    if ui.add(btn).on_hover_text(w.hint()).clicked() {
-                        self.workspace = w;
+        // Workspace tab bar + quick viewport/appearance controls.
+        let mut bar_action: Option<ActionId> = None;
+        egui::Panel::top("workspace_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(t.bg_panel)
+                    .inner_margin(egui::Margin::symmetric(8, 4)),
+            )
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.painter().hline(
+                    ui.max_rect().x_range(),
+                    ui.max_rect().bottom(),
+                    egui::Stroke::new(1.0, t.border),
+                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    for w in Workspace::ALL {
+                        let active = self.workspace == w;
+                        if ui_kit::segmented_tab(ui, w.label(), active, w.hint(), &t, density).clicked() {
+                            bar_action = Some(ActionId::SwitchWorkspace(w));
+                        }
                     }
-                }
-                ui.separator();
-                for def in self.actions.iter().filter(|d| {
-                    matches!(
-                        d.id,
-                        blackbird_ui::workspace::ActionId::FrameModel
-                            | blackbird_ui::workspace::ActionId::CommandPalette
-                            | blackbird_ui::workspace::ActionId::ResetLayout
-                    )
-                }) {
-                    if self.action_button(ui, def) {
-                        bar_action = Some(def.id);
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    if ui_kit::ghost_icon_button(ui, icons::FRAME, false, "Frame Model (F)", &t, density).clicked() {
+                        bar_action = Some(ActionId::FrameModel);
                     }
-                }
-                ui.separator();
-                ui.small(format!("Workspace: {}", self.workspace.label()));
+                    if ui_kit::ghost_icon_button(ui, icons::WIREFRAME, self.show_wireframe, "Toggle Wireframe (W)", &t, density).clicked() {
+                        bar_action = Some(ActionId::ToggleWireframe);
+                    }
+                    if ui_kit::ghost_icon_button(ui, icons::CONTOUR, self.show_contour, "Toggle Contour / Cp", &t, density).clicked() {
+                        bar_action = Some(ActionId::ToggleContour);
+                    }
+                    if ui_kit::ghost_icon_button(ui, icons::SECTION, self.clip_enabled, "Toggle Section Clip", &t, density).clicked() {
+                        bar_action = Some(ActionId::ToggleClip);
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        // Search / Command Palette CTA
+                        let search_btn = egui::Button::new(
+                            egui::RichText::new(format!("{}  Search  Ctrl+K", icons::PALETTE))
+                                .size(11.0)
+                                .color(t.text_secondary),
+                        )
+                        .fill(t.bg_raised)
+                        .stroke(egui::Stroke::new(1.0, t.border))
+                        .corner_radius(egui::CornerRadius::same(blackbird_ui::design::Tokens::RADIUS_CONTROL))
+                        .min_size(egui::vec2(0.0, density.button_height()));
+                        if ui.add(search_btn).on_hover_text("Open Command Palette (Ctrl+K / F3)").clicked() {
+                            bar_action = Some(ActionId::CommandPalette);
+                        }
+                        ui.separator();
+                        // Panel toggles
+                        if ui_kit::ghost_icon_button(ui, icons::PANEL_RIGHT, self.show_right_panel, "Toggle Inspector (Ctrl+I)", &t, density).clicked() {
+                            bar_action = Some(ActionId::ToggleInspector);
+                        }
+                        if ui_kit::ghost_icon_button(ui, icons::PANEL_BOTTOM, self.show_bottom_panel, "Toggle Bottom Dock (Ctrl+J)", &t, density).clicked() {
+                            bar_action = Some(ActionId::ToggleConsole);
+                        }
+                        if ui_kit::ghost_icon_button(ui, icons::PANEL_LEFT, self.show_left_panel, "Toggle Outliner (Ctrl+B)", &t, density).clicked() {
+                            bar_action = Some(ActionId::ToggleOutliner);
+                        }
+                        ui.separator();
+                        // Density toggle
+                        if ui_kit::ghost_icon_button(
+                            ui,
+                            icons::DENSITY,
+                            self.design.density == Density::Comfortable,
+                            &format!("Density: {} (click to toggle)", self.design.density.label()),
+                            &t,
+                            density,
+                        )
+                        .clicked()
+                        {
+                            bar_action = Some(ActionId::ToggleDensity);
+                        }
+                        // Dark/Light toggle
+                        let theme_glyph = if self.design.kind == ThemeKind::Dark {
+                            icons::SUN
+                        } else {
+                            icons::MOON
+                        };
+                        if ui_kit::ghost_icon_button(
+                            ui,
+                            theme_glyph,
+                            false,
+                            "Toggle Dark / Light Theme (Ctrl+Shift+T)",
+                            &t,
+                            density,
+                        )
+                        .clicked()
+                        {
+                            bar_action = Some(ActionId::ToggleTheme);
+                        }
+                        // UI Scale stepper + dropdown
+                        if ui_kit::ghost_icon_button(ui, icons::PLUS, false, "Zoom UI In (Ctrl+=)", &t, density).clicked() {
+                            bar_action = Some(ActionId::ZoomIn);
+                        }
+                        let cur_scale_label = format_ui_scale(self.design.scale);
+                        egui::ComboBox::from_id_salt("toolbar_ui_scale")
+                            .width(56.0)
+                            .selected_text(egui::RichText::new(cur_scale_label).monospace().size(11.0))
+                            .show_ui(ui, |ui| {
+                                for p in UI_SCALE_PRESETS {
+                                    let pct = (p * 100.0).round() as u16;
+                                    let is_cur = (self.design.scale - p).abs() < 0.01;
+                                    if ui.selectable_label(is_cur, format!("{pct}%")).clicked() {
+                                        bar_action = Some(ActionId::SetScale(pct));
+                                    }
+                                }
+                            });
+                        if ui_kit::ghost_icon_button(ui, icons::MINUS, false, "Zoom UI Out (Ctrl+-)", &t, density).clicked() {
+                            bar_action = Some(ActionId::ZoomOut);
+                        }
+                    });
+                });
             });
-        });
         if let Some(a) = bar_action {
             self.dispatch_action(a);
+            if self.design_dirty {
+                self.design.apply(&ctx);
+                self.design_dirty = false;
+            }
         }
-        // Slice 2 command palette (Ctrl+K / F3): fuzzy search over the
-        // registry, arrow keys + Enter, Esc closes. Owns the keyboard
-        // while open (text field focused); the viewport `F` handler
-        // below stays inert because the palette consumed the frame.
+        // Modal Command Palette (`Ctrl+K` / `F3`).
         if self.palette.open {
             self.show_command_palette(ui);
+        }
+        if self.about_dialog {
+            self.show_about_window(ui);
         }
 
         // The toolbar (`workspace_bar`) click is dispatched just above,
@@ -4343,7 +4837,14 @@ impl eframe::App for BlackbirdApp {
                 ProjectDialogMode::Open => ("Open Project", "Open"),
                 ProjectDialogMode::Save => ("Save Project", "Save"),
             };
-            egui::Window::new(title).show(ui, |ui| {
+            egui::Window::new(title)
+                .frame(
+                    egui::Frame::window(ui.style())
+                        .fill(t.bg_elevated)
+                        .stroke(egui::Stroke::new(1.0, t.border_strong))
+                        .shadow(t.window_shadow()),
+                )
+                .show(ui, |ui| {
                 ui.label("Project file (.blackbird.json):");
                 ui.text_edit_singleline(&mut self.project_path_text);
                 ui.horizontal(|ui| {
@@ -4367,100 +4868,151 @@ impl eframe::App for BlackbirdApp {
             }
         }
 
-        // Settings window: one control per preference field.
+        // Settings window: Appearance (theme, scale, density, backdrop) + solver defaults.
         if self.settings_dialog {
-            egui::Window::new("Preferences").show(ui, |ui| {
-                egui::ComboBox::from_label("Units")
-                    .selected_text(match self.settings_draft.units {
-                        Units::Si => "si",
-                        Units::Imperial => "imperial",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.settings_draft.units, Units::Si, "si");
-                        ui.selectable_value(
-                            &mut self.settings_draft.units,
-                            Units::Imperial,
-                            "imperial",
-                        );
+            egui::Window::new("Preferences")
+                .collapsible(false)
+                .resizable(false)
+                .frame(
+                    egui::Frame::window(ui.style())
+                        .fill(t.bg_elevated)
+                        .stroke(egui::Stroke::new(1.0, t.border_strong))
+                        .shadow(t.window_shadow()),
+                )
+                .show(ui, |ui| {
+                    ui.set_min_width(340.0);
+                    ui_kit::card(ui, &t, density, |ui| {
+                        ui.label(egui::RichText::new("APPEARANCE").small().color(t.text_muted));
+                        egui::ComboBox::from_label("Theme")
+                            .selected_text(ThemeKind::from_pref(&self.settings_draft.theme).label())
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.settings_draft.theme, "dark".to_string(), "Dark (Obsidian Pro)");
+                                ui.selectable_value(&mut self.settings_draft.theme, "light".to_string(), "Light (Daylight Studio)");
+                            });
+                        egui::ComboBox::from_label("UI Scale")
+                            .selected_text(format_ui_scale(self.settings_draft.ui_scale))
+                            .show_ui(ui, |ui| {
+                                for p in UI_SCALE_PRESETS {
+                                    ui.selectable_value(
+                                        &mut self.settings_draft.ui_scale,
+                                        p,
+                                        format_ui_scale(p),
+                                    );
+                                }
+                            });
+                        egui::ComboBox::from_label("Density")
+                            .selected_text(Density::from_pref(&self.settings_draft.density).label())
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.settings_draft.density, "compact".to_string(), "Compact");
+                                ui.selectable_value(&mut self.settings_draft.density, "comfortable".to_string(), "Comfortable");
+                            });
+                        egui::ComboBox::from_label("Viewport Backdrop")
+                            .selected_text(BackdropKind::from_pref(&self.settings_draft.viewport_backdrop).label())
+                            .show_ui(ui, |ui| {
+                                for b in BackdropKind::ALL {
+                                    ui.selectable_value(
+                                        &mut self.settings_draft.viewport_backdrop,
+                                        b.as_pref().to_string(),
+                                        b.label(),
+                                    );
+                                }
+                            });
                     });
-                egui::ComboBox::from_label("Default colormap")
-                    .selected_text(self.settings_draft.default_colormap.clone())
-                    .show_ui(ui, |ui| {
-                        for name in ["viridis", "turbo", "blue_white_red"] {
-                            ui.selectable_value(
-                                &mut self.settings_draft.default_colormap,
-                                name.to_string(),
-                                name,
-                            );
+                    ui.add_space(6.0);
+                    ui_kit::card(ui, &t, density, |ui| {
+                        ui.label(egui::RichText::new("DEFAULTS").small().color(t.text_muted));
+                        egui::ComboBox::from_label("Units")
+                            .selected_text(match self.settings_draft.units {
+                                Units::Si => "si",
+                                Units::Imperial => "imperial",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.settings_draft.units, Units::Si, "si");
+                                ui.selectable_value(&mut self.settings_draft.units, Units::Imperial, "imperial");
+                            });
+                        egui::ComboBox::from_label("Default colormap")
+                            .selected_text(self.settings_draft.default_colormap.clone())
+                            .show_ui(ui, |ui| {
+                                for name in ["viridis", "turbo", "blue_white_red"] {
+                                    ui.selectable_value(
+                                        &mut self.settings_draft.default_colormap,
+                                        name.to_string(),
+                                        name,
+                                    );
+                                }
+                            });
+                        egui::ComboBox::from_label("Default live mode")
+                            .selected_text(self.settings_draft.default_live_mode.clone())
+                            .show_ui(ui, |ui| {
+                                for name in ["poiseuille", "cylinder", "uvlm", "newmark", "none"] {
+                                    ui.selectable_value(
+                                        &mut self.settings_draft.default_live_mode,
+                                        name.to_string(),
+                                        name,
+                                    );
+                                }
+                            });
+                        ui.label("Default project directory (empty = current directory):");
+                        let mut project_dir = self
+                            .settings_draft
+                            .default_project_dir
+                            .clone()
+                            .unwrap_or_default();
+                        if ui.text_edit_singleline(&mut project_dir).changed() {
+                            self.settings_draft.default_project_dir = if project_dir.trim().is_empty() {
+                                None
+                            } else {
+                                Some(project_dir.trim().to_string())
+                            };
                         }
+                        egui::ComboBox::from_label("Log verbosity")
+                            .selected_text(self.settings_draft.log_verbosity.clone())
+                            .show_ui(ui, |ui| {
+                                for name in ["error", "warn", "info", "debug", "trace"] {
+                                    ui.selectable_value(
+                                        &mut self.settings_draft.log_verbosity,
+                                        name.to_string(),
+                                        name,
+                                    );
+                                }
+                            });
                     });
-                egui::ComboBox::from_label("Default live mode")
-                    .selected_text(self.settings_draft.default_live_mode.clone())
-                    .show_ui(ui, |ui| {
-                        for name in ["poiseuille", "cylinder", "uvlm", "newmark", "none"] {
-                            ui.selectable_value(
-                                &mut self.settings_draft.default_live_mode,
-                                name.to_string(),
-                                name,
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui_kit::primary_button(ui, "Save", &t, density).clicked() {
+                            self.preferences = self.settings_draft.clone();
+                            self.design = DesignTheme::from_prefs(
+                                &self.preferences.theme,
+                                &self.preferences.density,
+                                self.preferences.ui_scale,
                             );
-                        }
-                    });
-                ui.label("Default project directory (empty = current directory):");
-                let mut project_dir = self
-                    .settings_draft
-                    .default_project_dir
-                    .clone()
-                    .unwrap_or_default();
-                if ui.text_edit_singleline(&mut project_dir).changed() {
-                    self.settings_draft.default_project_dir = if project_dir.trim().is_empty() {
-                        None
-                    } else {
-                        Some(project_dir.trim().to_string())
-                    };
-                }
-                egui::ComboBox::from_label("Log verbosity")
-                    .selected_text(self.settings_draft.log_verbosity.clone())
-                    .show_ui(ui, |ui| {
-                        for name in ["error", "warn", "info", "debug", "trace"] {
-                            ui.selectable_value(
-                                &mut self.settings_draft.log_verbosity,
-                                name.to_string(),
-                                name,
-                            );
-                        }
-                    });
-                ui.horizontal(|ui| {
-                    if ui.button("Save").clicked() {
-                        self.preferences = self.settings_draft.clone();
-                        match self.preferences.save() {
-                            Ok(()) => {
-                                self.logs.push("Saved preferences.".to_string());
+                            self.design.apply(&ctx);
+                            self.backdrop = BackdropKind::from_pref(&self.preferences.viewport_backdrop);
+                            match self.preferences.save() {
+                                Ok(()) => {
+                                    self.logs.push("Saved preferences.".to_string());
+                                    self.set_status_notice("Preferences saved".to_string());
+                                }
+                                Err(e) => {
+                                    self.logs.push(format!("Could not save preferences: {e}"));
+                                }
                             }
-                            Err(e) => {
-                                self.logs
-                                    .push(format!("Could not save preferences: {e}"));
+                            if let Some(cm) = colormap_from_project_str(&self.preferences.default_colormap) {
+                                self.colormap = cm;
                             }
+                            if let Some(mode) = live_mode_from_project_str(&self.preferences.default_live_mode) {
+                                self.live_mode = mode;
+                            }
+                            self.settings_dialog = false;
                         }
-                        if let Some(cm) =
-                            colormap_from_project_str(&self.preferences.default_colormap)
-                        {
-                            self.colormap = cm;
+                        if ui_kit::secondary_button(ui, "Reset to Defaults", &t, density).clicked() {
+                            self.settings_draft = Preferences::default();
                         }
-                        if let Some(mode) =
-                            live_mode_from_project_str(&self.preferences.default_live_mode)
-                        {
-                            self.live_mode = mode;
+                        if ui_kit::secondary_button(ui, "Cancel", &t, density).clicked() {
+                            self.settings_dialog = false;
                         }
-                        self.settings_dialog = false;
-                    }
-                    if ui.button("Reset to Defaults").clicked() {
-                        self.settings_draft = Preferences::default();
-                    }
-                    if ui.button("Cancel").clicked() {
-                        self.settings_dialog = false;
-                    }
+                    });
                 });
-            });
         }
 
         // Materials library window (F4): built-in materials with
@@ -4527,7 +5079,7 @@ impl eframe::App for BlackbirdApp {
             self.show_rigid_window(ui);
         }
 
-        // Extensions Manager (Mods.md ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§3.5): lifecycle, override stacks,
+        // Extensions Manager (Mods.md §3.5): lifecycle, override stacks,
         // declarative `UiSpec` panels and the 3D overlay host. The window holds
         // no simulation logic; it drives `blackbird-ext-host`'s public API.
         if self.extensions_dialog {
@@ -4681,519 +5233,865 @@ impl eframe::App for BlackbirdApp {
             }
         }
 
-        egui::Panel::left("controls_panel").default_size(285.0).show(ui, |ui| {
-            ui.heading("Blackbird Live & Case");
-            ui.colored_label(egui::Color32::LIGHT_BLUE, &self.tier_banner_text);
-            // `MODDED` (Mods.md ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§3.4): an active `override` or `wrap` means the
-            // numbers on screen did not come from the code the core gates
-            // measured. The badge reads the same registry call the receipt's
-            // `gate_note` is built from, so HUD and receipt cannot disagree.
-            if self.extensions.modded() {
-                ui.colored_label(
-                    blackbird_ui::design::Tokens::DARK.modded,
-                    blackbird_ext_abi::MODDED_MARKER,
+        // 1. Fixed bottom status bar (24px) — always visible so chrome stays grounded.
+        egui::Panel::bottom("status_bar")
+            .exact_size(24.0)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(t.bg_chrome)
+                    .inner_margin(egui::Margin::symmetric(8, 2)),
+            )
+            .show(ui, |ui| {
+                ui.painter().hline(
+                    ui.max_rect().x_range(),
+                    ui.max_rect().top(),
+                    egui::Stroke::new(1.0, t.border),
                 );
-                ui.small(format!(
-                    "{} extension(s) loaded; an override or wrap is active",
-                    self.extensions.loaded_count()
-                ));
-            }
-            ui.horizontal(|ui| {
-                if ui.add_enabled(!self.demo_running, egui::Button::new("Run Demo Suite")).clicked() {
-                    self.start_demo_suite();
-                    ctx.request_repaint();
-                }
-            });
-            if self.demo_running || self.demo_result.is_some() {
-                let frac = (self.demo_completed_solvers as f32 / 6.0).clamp(0.0, 1.0);
-                ui.add(egui::ProgressBar::new(frac).text(&self.demo_status));
-            }
-            if let Some(suite) = &self.demo_result {
-                for s in &suite.solvers {
-                    ui.label(format!(
-                        "  {} | Cl={:.4} Cd={:.5} | gate: {} ({:.1} ms) [{}]",
-                        s.solver,
-                        s.headline.cl,
-                        s.headline.cd,
-                        s.gate,
-                        s.wall_ms,
-                        if s.passed { "ok" } else { "FAIL" }
-                    ));
-                }
-            }
-            ui.separator();
-            ui.label("Live Simulation Mode (restarts from t=0 on change):");
-            let selected_label = match &self.live_mod {
-                Some(m) => m.label.clone(),
-                None => self.live_mode.label().to_string(),
-            };
-            egui::ComboBox::from_id_salt("live_mode_combo")
-                .selected_text(selected_label)
-                .show_ui(ui, |ui| {
-                    // The extension host boots lazily: opening the picker is
-                    // the user asking which mods are available, so the standard
-                    // profile is discovered here. A plain saved-run view never
-                    // boots the host, so it never loads a mod.
-                    if self.extensions_probe.is_none() {
-                        self.extensions.ensure_booted();
-                    }
-                    let mod_choices = self.extensions.live_steppers().to_vec();
-                    for mode in [
-                        LiveSimMode::UvlmWing,
-                        LiveSimMode::CylinderLbm,
-                        LiveSimMode::NewmarkCantilever,
-                        LiveSimMode::Poiseuille,
-                    ] {
-                        let selected = self.live_mod.is_none() && self.live_mode == mode;
-                        if ui.selectable_label(selected, mode.label()).clicked() {
-                            self.live_mode = mode;
-                            self.live_mod = None;
-                        }
-                    }
-                    for choice in mod_choices {
-                        let selected = self
-                            .live_mod
-                            .as_ref()
-                            .map(|m| m.address == choice.address)
-                            .unwrap_or(false);
-                        let label = format!(
-                            "Mod: {} ({})",
-                            choice.ext_id,
-                            choice.address.rsplit(':').next().unwrap_or(&choice.address)
+                let mut status_action: Option<ActionId> = None;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let units_txt = match self.preferences.units {
+                        Units::Si => "SI",
+                        Units::Imperial => "IMP",
+                    };
+                    ui_kit::status_badge(ui, units_txt, BadgeTone::Neutral, &t);
+                    if self.extensions.modded() {
+                        ui_kit::status_badge(
+                            ui,
+                            blackbird_ext_abi::MODDED_MARKER,
+                            BadgeTone::Modded,
+                            &t,
                         );
-                        if ui.selectable_label(selected, &label).clicked() {
-                            self.live_mod = Some(LiveModMode {
-                                address: choice.address.clone(),
-                                label,
-                            });
-                        }
                     }
-                });
-            if let Some(start_running) = self.reconcile_live_selection(self.live_handle.is_some()) {
-                self.spawn_live_selection(start_running);
-                ctx.request_repaint();
-            }
-            // Live controls act only with no saved run open. With a
-            // run open, start refuses with a log line (see
-            // `spawn_live_mode`) and no solver handle exists, so the
-            // pause and slider controls stay hidden.
-            ui.horizontal(|ui| {
-                if self.live_handle.is_none() {
-                    let resp = ui.button("Start Live");
-                    if self.mode_probe.is_some() {
-                        self.probe_rects.start_live = Some(resp.rect);
-                    }
-                    if resp.clicked() {
-                        self.spawn_live_selection(true);
-                        ctx.request_repaint();
-                    }
-                }
-                if let Some(h) = &self.live_handle {
-                    if ui.button(if self.live_running { "Pause" } else { "Run" }).clicked() {
-                        self.live_running = !self.live_running;
-                        let _ = h.send(if self.live_running { LiveCommand::Run } else { LiveCommand::Pause });
-                        ctx.request_repaint();
-                    }
-                    if ui.button("Step").clicked() {
-                        self.live_running = false;
-                        let _ = h.send(LiveCommand::StepOnce);
-                        ctx.request_repaint();
-                    }
-                    if ui.button("Reset (t=0)").clicked() {
-                        self.spawn_live_selection(self.live_running);
-                        ctx.request_repaint();
-                    }
-                }
-            });
-            if let Some(h) = &self.live_handle {
-                let mut spd = self.live_speed;
-                if ui.add(egui::Slider::new(&mut spd, 0.1..=4.0).text("Speed x")).changed() {
-                    self.live_speed = spd;
-                    let _ = h.send(LiveCommand::SetSpeed(spd));
-                }
-                if self.live_mod.is_some() {
-                    // An additive mod stepper declares no parameter schema;
-                    // the forwarded AoA is the one generic live parameter a
-                    // mod can act on in `apply_parameter_update`. A mod that
-                    // overrides a builtin slot uses that builtin mode's own
-                    // sliders below (its update reaches the mod).
-                    let mut aoa = self.live_aoa_deg;
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut aoa, -6.0..=14.0)
-                                .text("mod AoA (deg, forwarded)"),
-                        )
-                        .changed()
-                    {
-                        self.live_aoa_deg = aoa;
-                        let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::AoA(aoa)));
-                    }
-                } else {
-                    match self.live_mode {
-                        LiveSimMode::Poiseuille => {
-                            let mut fx = self.live_body_fx;
-                            if ui.add(egui::Slider::new(&mut fx, 1e-6..=5e-5).logarithmic(true).text("body_fx")).changed() {
-                                self.live_body_fx = fx;
-                                let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::BodyForceX(fx)));
-                            }
-                        }
-                        LiveSimMode::CylinderLbm => {
-                            let mut u = self.live_inlet_u;
-                            if ui.add(egui::Slider::new(&mut u, 0.02..=0.09).text("inlet_u (lbm)")).changed() {
-                                self.live_inlet_u = u;
-                                let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::InletSpeed(u)));
-                            }
-                        }
-                        LiveSimMode::UvlmWing => {
-                            let mut aoa = self.live_aoa_deg;
-                            if ui.add(egui::Slider::new(&mut aoa, -6.0..=14.0).text("AoA (deg)")).changed() {
-                                self.live_aoa_deg = aoa;
-                                let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::AoA(aoa)));
-                            }
-                            let mut gust = self.live_gust_amp;
-                            if ui.add(egui::Slider::new(&mut gust, 0.0..=3.0).text("Gust (m/s)")).changed() {
-                                self.live_gust_amp = gust;
-                                let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::GustAmplitude(gust)));
-                            }
-                        }
-                        LiveSimMode::NewmarkCantilever => {
-                            let mut p = self.live_tip_load_n;
-                            if ui.add(egui::Slider::new(&mut p, -3000.0..=3000.0).text("Tip Load (N)")).changed() {
-                                self.live_tip_load_n = p;
-                                let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::TipLoad(p)));
-                            }
-                        }
-                    }
-                }
-                if let Some(f) = &self.live_latest_frame {
-                    ui.colored_label(egui::Color32::LIGHT_GREEN, &f.fidelity_label);
-                    let dt_ms = self.live_dt_s * 1000.0;
-                    let rt_ratio = dt_ms / f.wall_time_ms.max(1e-4); // floor: a zero wall time means the sample was not timed; the readout says so
-                    let rt_tag = if rt_ratio >= 1.0 { "real-time" } else { "slow-motion" };
-                    ui.label(format!(
-                        "Step {} | sim_t = {:.3} s | wall = {:.2} ms ({:.2}x {rt_tag})",
-                        f.step_index, f.sim_time_s, f.wall_time_ms, rt_ratio
-                    ));
-                    if !f.bc_log.is_empty() {
-                        ui.label(format!("BC changes: {}", f.bc_log.len()));
-                    }
-                }
-                if !self.live_monitors.is_empty() {
-                    let pts: Vec<(f64, f64)> = self
-                        .live_monitors
-                        .iter()
-                        .map(|m| (m.sim_time_s, m.primary_metric))
-                        .collect();
-                    blackbird_ui::styled_plot::styled_line_plot(
-                        ui,
-                        "live_monitor_plot",
-                        "primary metric",
-                        &pts,
-                        "sim time (s)",
-                        "primary metric",
-                        &blackbird_ui::styled_plot::StyledPlotConfig { height: 105.0, ..Default::default() },
-                    );
-                    ui.label("Live trace (primary metric vs sim time). No reference ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â live values are not gated.");
-                }
-            }
-            ui.separator();
-            // Case tree: scene, solver, results. Units on every field.
-            ui.label("Scene");
-            match &self.run {
-                Some(run) => {
-                    for line in scene_lines(run, self.matched_scene.as_ref().map(|m| &m.scene)) {
-                        ui.label(line);
-                    }
-                    if self.geometry_is_demo {
-                        ui.label("  3D geometry is not part of this run.");
-                    }
-                    ui.label(format!("  Run file: {}", run.source));
-                }
-                None => {
-                    let op = &self.demo_scene.operating_point;
-                    ui.label(format!("  {} (solver {})", self.demo_scene.case_name, self.demo_scene.solver.name()));
-                    ui.label(format!("  Alpha {:.2} deg | Re {:.2} | Mach {:.2} | n_crit {:.1}", op.angle_of_attack_deg, op.reynolds_number, op.mach, op.n_crit));
-                    ui.label("  Run file: none open");
-                }
-            }
-            ui.separator();
-            ui.label("Open a saved run");
-            ui.horizontal(|ui| {
-                let resp = ui.text_edit_singleline(&mut self.run_path_text);
-                if self.mode_probe.is_some() {
-                    self.probe_rects.path_field = Some(resp.rect);
-                }
-                let open_resp = ui.button("Open Run");
-                if self.mode_probe.is_some() {
-                    self.probe_rects.open_run = Some(open_resp.rect);
-                }
-                if open_resp.clicked() {
-                    let p = PathBuf::from(self.run_path_text.trim());
-                    if !p.as_os_str().is_empty() {
-                        self.open_run_file(&p);
-                    }
-                }
-            });
-            ui.label("Saved by: blackbird run case.json > run.json");
-            ui.separator();
-            ui.label("Results (saved receipt)");
-            if let Some(r) = self.shown_receipt() {
-                let h = &r.headline_coefficients;
-                // The verify airfoil gates: Cl within 3%, Cd within 10%.
-                // Near zero lift (|ref Cl| <= 0.15) the verify gate uses
-                // absolute Cl error <= 0.03 instead of the relative test,
-                // and the gate label says so rather than claiming 3%.
-                let (ref_cl, ref_cd, source) = match self.run_xfoil_ref {
-                    Some((cl, cd, s)) => (Some(cl), Some(cd), Some(s)),
-                    None => (None, None, None),
-                };
-                let mut cl_value = MeasuredValue::new("Cl", h.cl);
-                if let Some(ref_cl) = ref_cl {
-                    cl_value.reference = Some(ref_cl);
-                    cl_value.reference_source = source;
-                    if ref_cl.abs() > 0.15 {
-                        cl_value.gate = Some("Cl within 3%");
-                        cl_value.passed = rel_err(h.cl, ref_cl).map(|e| e <= 0.03);
+                    let solver_txt = if self.live_running {
+                        "LIVE"
+                    } else if self.demo_running {
+                        "SOLVING"
                     } else {
-                        cl_value.gate = Some("Cl abs err <= 0.03");
-                        cl_value.passed = Some((h.cl - ref_cl).abs() <= 0.03);
-                    }
-                }
-                let mut cd_value = MeasuredValue::new("Cd", h.cd);
-                cd_value.decimals = 5;
-                if let Some(ref_cd) = ref_cd {
-                    cd_value.reference = Some(ref_cd);
-                    cd_value.reference_source = source;
-                    cd_value.gate = Some("Cd within 10%");
-                    cd_value.passed = rel_err(h.cd, ref_cd).map(|e| e <= 0.10);
-                }
-                // Cm has no reference in the stored XFoil tables, so it
-                // always says "no stored reference".
-                let cm_value = MeasuredValue::new("Cm", h.cm);
-                ui.label(format!("  {}", cl_value.line()));
-                ui.label(format!("  {}", cd_value.line()));
-                ui.label(format!("  {}", cm_value.line()));
-                ui.label(format!("  Attached: {}", h.attached_flow));
-                ui.label(format!("  Status: {}", r.status));
-            } else {
-                ui.label("  No run open. Open a saved run to see its receipt.");
-            }
-            ui.separator();
-            ui.label("View");
-            if let Some(note) = self.snapshot.assembly_note() {
-                ui.label(egui::RichText::new(note).small());
-            }
-            if let Some(note) = self.snapshot.terrain_note() {
-                ui.label(egui::RichText::new(note).small());
-            }
-            ui.checkbox(&mut self.show_grid, "Ground grid & axes");
-            // With no solved field these two toggles have nothing to show. They
-            // are disabled rather than left looking live, and the reason is
-            // printed under them.
-            let has_flow = self.snapshot.flow_note().is_none();
-            ui.add_enabled_ui(has_flow, |ui| {
-                ui.checkbox(&mut self.show_streamlines, "Streamlines / Wake / Vectors");
-                ui.checkbox(&mut self.show_slice, "Mid-span slice");
-            });
-            if let Some(note) = self.snapshot.flow_note() {
-                ui.label(
-                    egui::RichText::new(note)
-                        .small()
-                        .color(blackbird_ui::design::Tokens::DARK.warning),
-                );
-            }
-            ui.checkbox(&mut self.show_wireframe, "Wireframe");
-            // Both budgets report themselves. The wireframe note used to be the
-            // only one, and it is gated on the wireframe toggle, so a surface cut
-            // by the display budget said nothing at all when the wireframe was
-            // off ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â and its own total was the already-cut surface count.
-            if let Some(note) = self.snapshot.surface_note() {
-                ui.label(
-                    egui::RichText::new(note)
-                        .small()
-                        .color(blackbird_ui::design::Tokens::DARK.warning),
-                );
-            }
-            if self.show_wireframe {
-                if let Some(note) = self.snapshot.wireframe_note() {
-                    // A truncated wireframe must say so: edges silently missing
-                    // make a coarse mesh look clean.
+                        "IDLE"
+                    };
+                    let solver_tone = if self.live_running || self.demo_running {
+                        BadgeTone::Accent
+                    } else {
+                        BadgeTone::Neutral
+                    };
+                    ui_kit::status_badge(ui, solver_txt, solver_tone, &t);
+                    let body_txt = if let Some(sel) = &self.selected_body {
+                        format!("Sel: {sel}")
+                    } else {
+                        format!("Bodies: {}", self.snapshot.bodies.len().max(1))
+                    };
                     ui.label(
-                        egui::RichText::new(note)
+                        egui::RichText::new(body_txt)
                             .small()
-                            .color(blackbird_ui::design::Tokens::DARK.warning),
+                            .color(t.text_secondary),
                     );
-                }
-            }
-            ui.checkbox(&mut self.flat_shading, "Flat shading");
-            ui.checkbox(&mut self.clip_enabled, "Section clip (z > z_clip)");
-            if self.clip_enabled {
-                // The clip range spans the drawn model (assembly
-                // included), not a fixed 5 m window the wing alone
-                // already overflowed.
-                let z_range = self.snapshot.bbox_min.z..=self.snapshot.bbox_max.z.max(0.1);
-                ui.add(egui::Slider::new(&mut self.clip_z, z_range).text("z_clip (m)"));
-            }
-            // Structural deflection is drawn at true scale unless the viewer
-            // asks otherwise; the label under the ramp states the factor.
-            ui.add(
-                egui::Slider::new(&mut self.displacement_exaggeration, 1.0..=500.0)
-                    .logarithmic(true)
-                    .text("Deflection exaggeration (x)"),
-            );
-            // One sun, one sky. The direction is a real azimuth/elevation pair
-            // rather than a vector literal, and the shadow frustum is fitted to
-            // the model in `viewport.rs`, so moving the light is instant.
-            ui.collapsing("Lighting", |ui| {
-                ui.add(
-                    egui::Slider::new(&mut self.lighting.sun_azimuth_deg, 0.0..=360.0)
-                        .text("sun azimuth (deg)"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.lighting.sun_elevation_deg, -10.0..=90.0)
-                        .text("sun elevation (deg)"),
-                );
-                ui.add(egui::Slider::new(&mut self.lighting.sun_intensity, 0.0..=12.0).text("sun"));
-                ui.add(
-                    egui::Slider::new(&mut self.lighting.env_intensity, 0.0..=3.0).text("sky"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.lighting.shadow_strength, 0.0..=1.0)
-                        .text("shadow"),
-                );
-                ui.checkbox(&mut self.lighting.pbr_enabled, "Material shading (PBR)");
-            });
-            // Copied out so the selector can mutate `self.colormap` while
-            // the manager's registry stays untouched.
-            let mod_maps = self.extensions.color_maps().to_vec();
-            egui::ComboBox::from_id_salt("colormap_combo")
-                .selected_text(self.colormap.name())
-                .show_ui(ui, |ui| {
-                    for cm in [ColorMap::Viridis, ColorMap::Turbo, ColorMap::BlueWhiteRed] {
-                        let cm_name = cm.name();
-                        ui.selectable_value(&mut self.colormap, cm, cm_name);
-                    }
-                    for m in &mod_maps {
-                        let selected = self.colormap.mod_source()
-                            == Some((m.ext_id.as_str(), m.name.as_str()));
-                        let label = format!("{} (mod {})", m.name, m.ext_id);
-                        if ui.selectable_label(selected, label).clicked() {
-                            match ColorMap::from_mod_lut(&m.ext_id, &m.name, &m.rows) {
-                                Ok(cm) => {
-                                    self.logs.push(format!(
-                                        "colormap `{}` from mod `{}` selected",
-                                        m.name, m.ext_id
-                                    ));
-                                    self.colormap = cm;
-                                }
-                                Err(e) => self.logs.push(format!("colormap refused: {e}")),
-                            }
-                        }
-                    }
-                });
-            colour_bar(ui, &self.colormap, &self.scalar_range);
-            ui.checkbox(&mut self.show_contour, "Pressure contour (saved Cp)");
-            if ui.button("Frame Model (F)").clicked() {
-                let (lo, hi) = self.snapshot.framing_bounds();
-                self.camera.frame_bounds(lo, hi);
-            }
-            ui.label(format!("Frame: {:.1} ms (scale {:.2}x)", self.last_frame_ms, self.render_scale));
-            if let Some(hit) = &self.hover_hit {
-                ui.separator();
-                ui.label(pick_readout(hit));
-            }
-        });
-
-        // Slice 2: the bottom panel is workspace-curated. Solve is the
-        // console/residuals surface; hiding it in Model/Mesh/Setup/Results
-        // hands the viewport the height (Blender workspace behaviour).
-        // The panel content itself is unchanged and Slice 3 splits it.
-        if self.workspace.show_console() {
-        egui::Panel::bottom("results_panel").default_size(260.0).show(ui, |ui| {
-            ui.columns(2, |cols| {
-                cols[0].heading("Saved run: Cp");
-                if self.show_contour {
-                    match &self.run {
-                        Some(run) if !run.cp_surface.is_empty() => {
-                            // Panel Cp is stored in Selig order, so one
-                            // polyline through it draws a hairpin. Split at
-                            // the leading edge and draw the two surfaces.
-                            let (upper, lower, split) =
-                                blackbird_ui::run_file::split_cp_surfaces(&run.cp_surface);
-                            let mut series = Vec::new();
-                            if split {
-                                series.push(blackbird_ui::styled_plot::StyledSeries::solid(
-                                    "upper surface",
-                                    upper,
-                                    blackbird_ui::styled_plot::STYLED_LINE,
-                                ));
-                                series.push(blackbird_ui::styled_plot::StyledSeries::solid(
-                                    "lower surface",
-                                    lower,
-                                    blackbird_ui::styled_plot::STYLED_SECOND,
-                                ));
-                            } else {
-                                series.push(blackbird_ui::styled_plot::StyledSeries::solid(
-                                    "Cp",
-                                    upper,
-                                    blackbird_ui::styled_plot::STYLED_LINE,
-                                ));
-                            }
-                            let mut cfg =
-                                blackbird_ui::styled_plot::StyledPlotConfig {
-                                    height: 210.0,
-                                    show_peak: false,
-                                    ..Default::default()
-                                };
-                            cfg.include_zero_y = false;
-                            blackbird_ui::styled_plot::styled_multi_line_plot(
-                                &mut cols[0],
-                                "cp_plot",
-                                &series,
-                                "x/c from the leading edge (m)",
-                                "Cp (-)",
-                                &cfg,
+                    if let Some((msg, exp)) = &self.status_notice {
+                        if Instant::now() < *exp {
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new(msg)
+                                    .small()
+                                    .color(t.accent),
                             );
-                            // No Cp reference curve exists in any stored
-                            // table (they hold Cl/Cd points only), so no
-                            // reference curve is drawn here; Cl/Cd are
-                            // checked against XFoil in Results.
-                            cols[0].label(if split {
-                                format!(
-                                    "Cp from saved run ({} points, upper and lower surface). No stored Cp reference curve exists ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â Cl/Cd are checked against XFoil in Results.",
-                                    run.cp_surface.len()
-                                )
-                            } else {
-                                format!(
-                                    "Cp from saved run ({} points; the two halves are indistinguishable, so one line is drawn). No stored Cp reference curve exists ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â Cl/Cd are checked against XFoil in Results.",
-                                    run.cp_surface.len()
-                                )
-                            });
-                        }
-                        Some(_) => {
-                            cols[0].label("No saved surface data in this run (panel runs only).");
-                        }
-                        None => {
-                            cols[0].label("No run open. Open a saved run to see its Cp plot.");
+                        } else {
+                            self.status_notice = None;
                         }
                     }
-                } else {
-                    cols[0].label("Contour view is off.");
-                }
-                cols[1].heading("Run receipt & Logs");
-                egui::ScrollArea::vertical().max_height(135.0).show(&mut cols[1], |ui| {
-                    if let Some(run) = &self.run {
-                        for line in case_tree_lines(run) {
-                            ui.label(line);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Copy Diag")
+                                        .small()
+                                        .color(t.text_secondary),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("Log & copy session diagnostics summary")
+                            .clicked()
+                        {
+                            status_action = Some(ActionId::CopyDiagnostics);
                         }
                         ui.separator();
-                    }
-                    for line in self.logs.iter().rev().take(12) {
-                        ui.label(line);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(self.design.kind.label())
+                                        .small()
+                                        .color(t.text_secondary),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("Click to toggle Dark / Light theme (Ctrl+Shift+T)")
+                            .clicked()
+                        {
+                            status_action = Some(ActionId::ToggleTheme);
+                        }
+                        ui.label(
+                            egui::RichText::new(format_ui_scale(self.design.scale))
+                                .monospace()
+                                .size(10.5)
+                                .color(t.text_secondary),
+                        );
+                        ui.separator();
+                        let fps = if self.last_frame_ms > 0.01 {
+                            (1000.0 / self.last_frame_ms).min(999.0)
+                        } else {
+                            0.0
+                        };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{:.1} ms ({:.0} fps) · {:.2}x",
+                                self.last_frame_ms, fps, self.render_scale
+                            ))
+                            .monospace()
+                            .size(10.5)
+                            .color(t.text_muted),
+                        );
+                    });
+                });
+                if let Some(a) = status_action {
+                    self.dispatch_action(a);
+                }
+            });
+
+        // 2. Resizable Left Outliner Panel (Ctrl+B): model tree, live controls, case/run.
+        if self.show_left_panel {
+            egui::Panel::left("outliner_panel")
+                .resizable(true)
+                .min_size(180.0)
+                .max_size(460.0)
+                .default_size(self.preferences.left_panel_width.clamp(180.0, 460.0))
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(t.bg_panel)
+                        .inner_margin(egui::Margin::symmetric(8, 8)),
+                )
+                .show(ui, |ui| {
+                    ui.painter().vline(
+                        ui.max_rect().right(),
+                        ui.max_rect().y_range(),
+                        egui::Stroke::new(1.0, t.border),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("OUTLINER")
+                                .strong()
+                                .size(10.5)
+                                .color(t.text_muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui_kit::ghost_icon_button(
+                                ui,
+                                icons::CLOSE,
+                                false,
+                                "Hide Outliner (Ctrl+B)",
+                                &t,
+                                Density::Compact,
+                            )
+                            .clicked()
+                            {
+                                self.show_left_panel = false;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("outliner_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            // Model Tree Card (real DisplaySnapshot::bodies)
+                            ui_kit::collapsible_card(ui, "card_model_tree", "Model Tree", true, &t, density, |ui| {
+                                if self.snapshot.bodies.is_empty() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new(icons::BODY).color(t.accent).size(11.0));
+                                        ui.label(egui::RichText::new("Wing Section (display)").size(12.0).color(t.text_primary));
+                                    });
+                                } else {
+                                    for body in &self.snapshot.bodies {
+                                        let is_sel = self.selected_body.as_deref() == Some(body.name.as_str());
+                                        let row_resp = ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(icons::EYE)
+                                                    .color(if is_sel { t.accent } else { t.text_muted })
+                                                    .size(11.0),
+                                            );
+                                            let btn = egui::Button::new(
+                                                egui::RichText::new(&body.name)
+                                                    .color(if is_sel { t.text_primary } else { t.text_secondary })
+                                                    .size(12.0),
+                                            )
+                                            .fill(if is_sel { t.accent_soft } else { egui::Color32::TRANSPARENT })
+                                            .stroke(if is_sel {
+                                                egui::Stroke::new(1.0, t.accent)
+                                            } else {
+                                                egui::Stroke::NONE
+                                            })
+                                            .corner_radius(egui::CornerRadius::same(blackbird_ui::design::Tokens::RADIUS_CONTROL));
+                                            ui.add(btn)
+                                        }).inner;
+                                        if row_resp.clicked() {
+                                            self.selected_body = Some(body.name.clone());
+                                        }
+                                    }
+                                }
+                                ui.add_space(2.0);
+                                ui.label(
+                                    egui::RichText::new(&self.tier_banner_text)
+                                        .small()
+                                        .color(t.text_secondary),
+                                );
+                                if self.extensions.modded() {
+                                    ui.add_space(2.0);
+                                    ui_kit::status_badge(
+                                        ui,
+                                        blackbird_ext_abi::MODDED_MARKER,
+                                        BadgeTone::Modded,
+                                        &t,
+                                    );
+                                    ui.small(format!(
+                                        "{} extension(s) active",
+                                        self.extensions.loaded_count()
+                                    ));
+                                }
+                            });
+                            ui.add_space(6.0);
+
+                            // Live Simulation Card
+                            ui_kit::collapsible_card(ui, "card_live_sim", "Live Simulation", true, &t, density, |ui| {
+                                let selected_label = match &self.live_mod {
+                                    Some(m) => m.label.clone(),
+                                    None => self.live_mode.label().to_string(),
+                                };
+                                egui::ComboBox::from_id_salt("live_mode_combo")
+                                    .width((ui.available_width() - 4.0).max(120.0))
+                                    .selected_text(selected_label)
+                                    .show_ui(ui, |ui| {
+                                        if self.extensions_probe.is_none() {
+                                            self.extensions.ensure_booted();
+                                        }
+                                        let mod_choices = self.extensions.live_steppers().to_vec();
+                                        for mode in [
+                                            LiveSimMode::UvlmWing,
+                                            LiveSimMode::CylinderLbm,
+                                            LiveSimMode::NewmarkCantilever,
+                                            LiveSimMode::Poiseuille,
+                                        ] {
+                                            let selected = self.live_mod.is_none() && self.live_mode == mode;
+                                            if ui.selectable_label(selected, mode.label()).clicked() {
+                                                self.live_mode = mode;
+                                                self.live_mod = None;
+                                            }
+                                        }
+                                        for choice in mod_choices {
+                                            let selected = self
+                                                .live_mod
+                                                .as_ref()
+                                                .map(|m| m.address == choice.address)
+                                                .unwrap_or(false);
+                                            let label = format!(
+                                                "Mod: {} ({})",
+                                                choice.ext_id,
+                                                choice.address.rsplit(':').next().unwrap_or(&choice.address)
+                                            );
+                                            if ui.selectable_label(selected, &label).clicked() {
+                                                self.live_mod = Some(LiveModMode {
+                                                    address: choice.address.clone(),
+                                                    label,
+                                                });
+                                            }
+                                        }
+                                    });
+                                if let Some(start_running) = self.reconcile_live_selection(self.live_handle.is_some()) {
+                                    self.spawn_live_selection(start_running);
+                                    ctx.request_repaint();
+                                }
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if self.live_handle.is_none() {
+                                        let resp = ui_kit::primary_button(ui, "Start Live", &t, density);
+                                        if self.mode_probe.is_some() {
+                                            self.probe_rects.start_live = Some(resp.rect);
+                                        }
+                                        if resp.clicked() {
+                                            self.spawn_live_selection(true);
+                                            ctx.request_repaint();
+                                        }
+                                    }
+                                    if let Some(h) = &self.live_handle {
+                                        let toggle_lbl = if self.live_running { "Pause" } else { "Run" };
+                                        let clicked = if self.live_running {
+                                            ui_kit::danger_button(ui, toggle_lbl, &t, density).clicked()
+                                        } else {
+                                            ui_kit::primary_button(ui, toggle_lbl, &t, density).clicked()
+                                        };
+                                        if clicked {
+                                            self.live_running = !self.live_running;
+                                            let _ = h.send(if self.live_running { LiveCommand::Run } else { LiveCommand::Pause });
+                                            ctx.request_repaint();
+                                        }
+                                        if ui_kit::secondary_button(ui, "Step", &t, density).clicked() {
+                                            self.live_running = false;
+                                            let _ = h.send(LiveCommand::StepOnce);
+                                            ctx.request_repaint();
+                                        }
+                                        if ui_kit::secondary_button(ui, "Reset", &t, density).clicked() {
+                                            self.spawn_live_selection(self.live_running);
+                                            ctx.request_repaint();
+                                        }
+                                    }
+                                });
+                                if let Some(h) = &self.live_handle {
+                                    ui.add_space(4.0);
+                                    let mut spd = self.live_speed;
+                                    if ui_kit::property_slider(ui, "Speed", &mut spd, 0.1..=4.0, "x", &t).changed() {
+                                        self.live_speed = spd;
+                                        let _ = h.send(LiveCommand::SetSpeed(spd));
+                                    }
+                                    if self.live_mod.is_some() {
+                                        let mut aoa = self.live_aoa_deg;
+                                        if ui_kit::property_slider(ui, "Mod AoA", &mut aoa, -6.0..=14.0, "°", &t).changed() {
+                                            self.live_aoa_deg = aoa;
+                                            let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::AoA(aoa)));
+                                        }
+                                    } else {
+                                        match self.live_mode {
+                                            LiveSimMode::Poiseuille => {
+                                                let mut fx = self.live_body_fx;
+                                                if ui.add(egui::Slider::new(&mut fx, 1e-6..=5e-5).logarithmic(true).text("body_fx")).changed() {
+                                                    self.live_body_fx = fx;
+                                                    let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::BodyForceX(fx)));
+                                                }
+                                            }
+                                            LiveSimMode::CylinderLbm => {
+                                                let mut u = self.live_inlet_u;
+                                                if ui_kit::property_slider(ui, "Inlet U (lbm)", &mut u, 0.02..=0.09, "", &t).changed() {
+                                                    self.live_inlet_u = u;
+                                                    let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::InletSpeed(u)));
+                                                }
+                                            }
+                                            LiveSimMode::UvlmWing => {
+                                                let mut aoa = self.live_aoa_deg;
+                                                if ui_kit::property_slider(ui, "AoA", &mut aoa, -6.0..=14.0, "°", &t).changed() {
+                                                    self.live_aoa_deg = aoa;
+                                                    let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::AoA(aoa)));
+                                                }
+                                                let mut gust = self.live_gust_amp;
+                                                if ui_kit::property_slider(ui, "Gust", &mut gust, 0.0..=3.0, " m/s", &t).changed() {
+                                                    self.live_gust_amp = gust;
+                                                    let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::GustAmplitude(gust)));
+                                                }
+                                            }
+                                            LiveSimMode::NewmarkCantilever => {
+                                                let mut p = self.live_tip_load_n;
+                                                if ui_kit::property_slider(ui, "Tip Load", &mut p, -3000.0..=3000.0, " N", &t).changed() {
+                                                    self.live_tip_load_n = p;
+                                                    let _ = h.send(LiveCommand::UpdateParam(ParameterUpdate::TipLoad(p)));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(f) = &self.live_latest_frame {
+                                        let dt_ms = self.live_dt_s * 1000.0;
+                                        let rt_ratio = dt_ms / f.wall_time_ms.max(1e-4);
+                                        let rt_tag = if rt_ratio >= 1.0 { "real-time" } else { "slow-mo" };
+                                        ui.add_space(3.0);
+                                        ui.label(egui::RichText::new(&f.fidelity_label).small().color(t.success));
+                                        ui.monospace(format!(
+                                            "step {} | t={:.3}s | {:.1}ms ({:.2}x {rt_tag})",
+                                            f.step_index, f.sim_time_s, f.wall_time_ms, rt_ratio
+                                        ));
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+
+                            // Case & Run Card
+                            ui_kit::collapsible_card(ui, "card_case_run", "Case & Saved Run", true, &t, density, |ui| {
+                                match &self.run {
+                                    Some(run) => {
+                                        for line in scene_lines(run, self.matched_scene.as_ref().map(|m| &m.scene)) {
+                                            ui.label(egui::RichText::new(line).small().color(t.text_secondary));
+                                        }
+                                        if self.geometry_is_demo {
+                                            ui.label(egui::RichText::new("3D geometry is not part of this run.").small().color(t.warning));
+                                        }
+                                        ui.monospace(format!("Run: {}", run.source));
+                                    }
+                                    None => {
+                                        let op = &self.demo_scene.operating_point;
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} ({})",
+                                                self.demo_scene.case_name,
+                                                self.demo_scene.solver.name()
+                                            ))
+                                            .strong()
+                                            .color(t.text_primary)
+                                            .size(12.0),
+                                        );
+                                        ui.monospace(format!(
+                                            "AoA {:.2} deg | Re {:.2e} | M {:.2}",
+                                            op.angle_of_attack_deg, op.reynolds_number, op.mach
+                                        ));
+                                        ui.small("No saved run open");
+                                    }
+                                }
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let field_w = (ui.available_width() - 78.0).max(80.0);
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut self.run_path_text)
+                                            .hint_text("path/to/run.json")
+                                            .desired_width(field_w),
+                                    );
+                                    if self.mode_probe.is_some() {
+                                        self.probe_rects.path_field = Some(resp.rect);
+                                    }
+                                    let open_resp = ui_kit::secondary_button(ui, "Open Run", &t, density);
+                                    if self.mode_probe.is_some() {
+                                        self.probe_rects.open_run = Some(open_resp.rect);
+                                    }
+                                    if open_resp.clicked() {
+                                        let p = PathBuf::from(self.run_path_text.trim());
+                                        if !p.as_os_str().is_empty() {
+                                            self.open_run_file(&p);
+                                        }
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if ui.add_enabled(!self.demo_running, egui::Button::new("Run Demo Suite").fill(t.bg_raised)).clicked() {
+                                        self.start_demo_suite();
+                                        ctx.request_repaint();
+                                    }
+                                });
+                                if self.demo_running || self.demo_result.is_some() {
+                                    let frac = (self.demo_completed_solvers as f32 / 6.0).clamp(0.0, 1.0);
+                                    ui.add(egui::ProgressBar::new(frac).text(&self.demo_status));
+                                }
+                            });
+                        });
+                });
+        }
+
+        // 3. Resizable Right Inspector Panel (Ctrl+I): Selection, Results, Display, Color Map, Color Grading.
+        if self.show_right_panel {
+            egui::Panel::right("inspector_panel")
+                .resizable(true)
+                .min_size(220.0)
+                .max_size(480.0)
+                .default_size(self.preferences.right_panel_width.clamp(220.0, 480.0))
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(t.bg_panel)
+                        .inner_margin(egui::Margin::symmetric(8, 8)),
+                )
+                .show(ui, |ui| {
+                    ui.painter().vline(
+                        ui.max_rect().left(),
+                        ui.max_rect().y_range(),
+                        egui::Stroke::new(1.0, t.border),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("INSPECTOR")
+                                .strong()
+                                .size(10.5)
+                                .color(t.text_muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui_kit::ghost_icon_button(
+                                ui,
+                                icons::CLOSE,
+                                false,
+                                "Hide Inspector (Ctrl+I)",
+                                &t,
+                                Density::Compact,
+                            )
+                            .clicked()
+                            {
+                                self.show_right_panel = false;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("inspector_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            // Results & Gates Card
+                            ui_kit::collapsible_card(ui, "card_results_gates", "Results & Gates", true, &t, density, |ui| {
+                                if let Some(r) = self.shown_receipt() {
+                                    let h = &r.headline_coefficients;
+                                    let (ref_cl, ref_cd, source) = match self.run_xfoil_ref {
+                                        Some((cl, cd, s)) => (Some(cl), Some(cd), Some(s)),
+                                        None => (None, None, None),
+                                    };
+                                    let mut cl_value = MeasuredValue::new("Cl", h.cl);
+                                    if let Some(ref_cl) = ref_cl {
+                                        cl_value.reference = Some(ref_cl);
+                                        cl_value.reference_source = source;
+                                        if ref_cl.abs() > 0.15 {
+                                            cl_value.gate = Some("Cl within 3%");
+                                            cl_value.passed = rel_err(h.cl, ref_cl).map(|e| e <= 0.03);
+                                        } else {
+                                            cl_value.gate = Some("Cl abs err <= 0.03");
+                                            cl_value.passed = Some((h.cl - ref_cl).abs() <= 0.03);
+                                        }
+                                    }
+                                    let mut cd_value = MeasuredValue::new("Cd", h.cd);
+                                    cd_value.decimals = 5;
+                                    if let Some(ref_cd) = ref_cd {
+                                        cd_value.reference = Some(ref_cd);
+                                        cd_value.reference_source = source;
+                                        cd_value.gate = Some("Cd within 10%");
+                                        cd_value.passed = rel_err(h.cd, ref_cd).map(|e| e <= 0.10);
+                                    }
+                                    let cm_value = MeasuredValue::new("Cm", h.cm);
+                                    ui.monospace(cl_value.line());
+                                    ui.monospace(cd_value.line());
+                                    ui.monospace(cm_value.line());
+                                    ui.horizontal(|ui| {
+                                        let tone = match (cl_value.passed, cd_value.passed) {
+                                            (Some(true), Some(true)) => BadgeTone::Success,
+                                            (Some(false), _) | (_, Some(false)) => BadgeTone::Error,
+                                            _ => BadgeTone::Neutral,
+                                        };
+                                        let lbl = match tone {
+                                            BadgeTone::Success => "GATE PASS",
+                                            BadgeTone::Error => "GATE FAIL",
+                                            _ => "NO REF",
+                                        };
+                                        ui_kit::status_badge(ui, lbl, tone, &t);
+                                        ui.small(format!("Attached: {}", h.attached_flow));
+                                    });
+                                } else {
+                                    ui.small("No run open. Open a saved run to inspect its receipt.");
+                                }
+                            });
+                            ui.add_space(6.0);
+
+                            // Selection / Probe Card
+                            if let Some(hit) = &self.hover_hit {
+                                ui_kit::collapsible_card(ui, "card_probe", "Hover Probe", true, &t, density, |ui| {
+                                    ui.monospace(pick_readout(hit));
+                                });
+                                ui.add_space(6.0);
+                            } else if let Some(sel) = &self.selected_body {
+                                if let Some(body) = self.snapshot.bodies.iter().find(|b| &b.name == sel) {
+                                    ui_kit::collapsible_card(ui, "card_selection", "Selection", true, &t, density, |ui| {
+                                        ui.label(egui::RichText::new(&body.name).strong().size(12.0));
+                                        if let Some(mat) = &body.material {
+                                            ui.small(format!("Material: {mat}"));
+                                        }
+                                        let sz = body.bbox_max - body.bbox_min;
+                                        ui.monospace(format!("Span: {:.2} × {:.2} × {:.2} m", sz.x, sz.y, sz.z));
+                                    });
+                                    ui.add_space(6.0);
+                                }
+                            }
+
+                            // Display & Rendering Card
+                            ui_kit::collapsible_card(ui, "card_display", "Display & Rendering", true, &t, density, |ui| {
+                                egui::ComboBox::from_label("Backdrop")
+                                    .selected_text(self.backdrop.label())
+                                    .show_ui(ui, |ui| {
+                                        for b in BackdropKind::ALL {
+                                            if ui.selectable_value(&mut self.backdrop, b, b.label()).clicked() {
+                                                self.preferences.viewport_backdrop = b.as_pref().to_string();
+                                            }
+                                        }
+                                    });
+                                ui.checkbox(&mut self.show_grid, "Ground grid & axes (G)");
+                                let has_flow = self.snapshot.flow_note().is_none();
+                                ui.add_enabled_ui(has_flow, |ui| {
+                                    ui.checkbox(&mut self.show_streamlines, "Streamlines / Wake");
+                                    ui.checkbox(&mut self.show_slice, "Mid-span slice");
+                                });
+                                if let Some(note) = self.snapshot.flow_note() {
+                                    ui.label(egui::RichText::new(note).small().color(t.warning));
+                                }
+                                ui.checkbox(&mut self.show_wireframe, "Wireframe (W)");
+                                ui.checkbox(&mut self.flat_shading, "Flat shading");
+                                ui.checkbox(&mut self.clip_enabled, "Section clip (z > z_clip)");
+                                if self.clip_enabled {
+                                    let z_range = self.snapshot.bbox_min.z..=self.snapshot.bbox_max.z.max(0.1);
+                                    ui_kit::property_slider(ui, "Clip Z", &mut self.clip_z, z_range, " m", &t);
+                                }
+                                ui.add_space(2.0);
+                                let mut exag = self.displacement_exaggeration;
+                                if ui_kit::property_slider(ui, "Deflection Exaggeration", &mut exag, 1.0..=500.0, "×", &t).changed() {
+                                    self.displacement_exaggeration = exag;
+                                }
+                                if let Some(note) = self.snapshot.surface_note() {
+                                    ui.label(egui::RichText::new(note).small().color(t.warning));
+                                }
+                                if self.show_wireframe {
+                                    if let Some(note) = self.snapshot.wireframe_note() {
+                                        ui.label(egui::RichText::new(note).small().color(t.warning));
+                                    }
+                                }
+                                ui.add_space(4.0);
+                                if ui_kit::secondary_button(ui, "Frame Model (F)", &t, density).clicked() {
+                                    self.frame_model();
+                                }
+                            });
+                            ui.add_space(6.0);
+
+                            // Color Map & Legend Card
+                            ui_kit::collapsible_card(ui, "card_colormap", "Color Map & Legend", true, &t, density, |ui| {
+                                let mod_maps = self.extensions.color_maps().to_vec();
+                                egui::ComboBox::from_id_salt("colormap_combo")
+                                    .width((ui.available_width() - 4.0).max(120.0))
+                                    .selected_text(self.colormap.name())
+                                    .show_ui(ui, |ui| {
+                                        for cm in [ColorMap::Viridis, ColorMap::Turbo, ColorMap::BlueWhiteRed] {
+                                            let cm_name = cm.name();
+                                            ui.selectable_value(&mut self.colormap, cm, cm_name);
+                                        }
+                                        for m in &mod_maps {
+                                            let selected = self.colormap.mod_source()
+                                                == Some((m.ext_id.as_str(), m.name.as_str()));
+                                            let label = format!("{} (mod {})", m.name, m.ext_id);
+                                            if ui.selectable_label(selected, label).clicked() {
+                                                match ColorMap::from_mod_lut(&m.ext_id, &m.name, &m.rows) {
+                                                    Ok(cm) => {
+                                                        self.logs.push(format!("colormap `{}` from mod `{}` selected", m.name, m.ext_id));
+                                                        self.colormap = cm;
+                                                    }
+                                                    Err(e) => self.logs.push(format!("colormap refused: {e}")),
+                                                }
+                                            }
+                                        }
+                                    });
+                                ui.add_space(4.0);
+                                colour_bar(ui, &self.colormap, &self.scalar_range);
+                                ui.checkbox(&mut self.show_contour, "Pressure contour (saved Cp)");
+                            });
+                            ui.add_space(6.0);
+
+                            // Lighting & Color Grading Card
+                            ui_kit::collapsible_card(ui, "card_grading", "Lighting & Color Grading", false, &t, density, |ui| {
+                                egui::ComboBox::from_label("Tone Map")
+                                    .selected_text(self.color_grade.tonemap.label())
+                                    .show_ui(ui, |ui| {
+                                        for m in TonemapMode::ALL {
+                                            ui.selectable_value(&mut self.color_grade.tonemap, m, m.label());
+                                        }
+                                    });
+                                ui_kit::property_slider(ui, "Exposure", &mut self.color_grade.exposure_ev, -2.5..=2.5, " EV", &t);
+                                ui_kit::property_slider(ui, "Contrast", &mut self.color_grade.contrast, 0.7..=1.4, "", &t);
+                                ui_kit::property_slider(ui, "Saturation", &mut self.color_grade.saturation, 0.0..=1.6, "", &t);
+                                ui.separator();
+                                ui_kit::property_slider(ui, "Sun Azimuth", &mut self.lighting.sun_azimuth_deg, 0.0..=360.0, "°", &t);
+                                ui_kit::property_slider(ui, "Sun Elevation", &mut self.lighting.sun_elevation_deg, -10.0..=90.0, "°", &t);
+                                ui_kit::property_slider(ui, "Sun Intensity", &mut self.lighting.sun_intensity, 0.0..=12.0, "", &t);
+                                ui_kit::property_slider(ui, "Sky Ambient", &mut self.lighting.env_intensity, 0.0..=3.0, "", &t);
+                                ui_kit::property_slider(ui, "Shadow Strength", &mut self.lighting.shadow_strength, 0.0..=1.0, "", &t);
+                                ui.checkbox(&mut self.lighting.pbr_enabled, "Material shading (PBR)");
+                                if ui_kit::secondary_button(ui, "Reset Color Grade", &t, density).clicked() {
+                                    self.color_grade = ColorGrade::default();
+                                }
+                            });
+                        });
+                });
+        }
+
+        // 4. Resizable Bottom Dock (Ctrl+J): tabbed Residuals / Cp Plot / Console / Agent.
+        if self.show_bottom_panel {
+            egui::Panel::bottom("bottom_dock")
+                .resizable(true)
+                .min_size(120.0)
+                .max_size(480.0)
+                .default_size(self.preferences.bottom_panel_height.clamp(120.0, 480.0))
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(t.bg_panel)
+                        .inner_margin(egui::Margin::symmetric(8, 6)),
+                )
+                .show(ui, |ui| {
+                    ui.painter().hline(
+                        ui.max_rect().x_range(),
+                        ui.max_rect().top(),
+                        egui::Stroke::new(1.0, t.border),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        for tab in BottomTab::ALL {
+                            if ui_kit::segmented_tab(
+                                ui,
+                                tab.label(),
+                                self.bottom_tab == tab,
+                                tab.label(),
+                                &t,
+                                Density::Compact,
+                            )
+                            .clicked()
+                            {
+                                self.bottom_tab = tab;
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui_kit::ghost_icon_button(
+                                ui,
+                                icons::CLOSE,
+                                false,
+                                "Hide Bottom Dock (Ctrl+J)",
+                                &t,
+                                Density::Compact,
+                            )
+                            .clicked()
+                            {
+                                self.show_bottom_panel = false;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let dock_h = (ui.available_height() - 6.0).max(90.0);
+                    match self.bottom_tab {
+                        BottomTab::Residuals => {
+                            if !self.live_monitors.is_empty() {
+                                let pts: Vec<(f64, f64)> = self
+                                    .live_monitors
+                                    .iter()
+                                    .map(|m| (m.sim_time_s, m.primary_metric))
+                                    .collect();
+                                blackbird_ui::styled_plot::styled_line_plot(
+                                    ui,
+                                    "dock_live_residuals",
+                                    "primary metric",
+                                    &pts,
+                                    "sim time (s)",
+                                    "metric",
+                                    &blackbird_ui::styled_plot::StyledPlotConfig {
+                                        height: (dock_h - 24.0).max(80.0),
+                                        ..Default::default()
+                                    },
+                                );
+                            } else if let Some(suite) = &self.demo_result {
+                                egui::ScrollArea::vertical().max_height(dock_h).show(ui, |ui| {
+                                    for s in &suite.solvers {
+                                        ui.monospace(format!(
+                                            "{:<14} | Cl={:.4}  Cd={:.5} | {:<18} | {:>6.1} ms [{}]",
+                                            s.solver,
+                                            s.headline.cl,
+                                            s.headline.cd,
+                                            s.gate,
+                                            s.wall_ms,
+                                            if s.passed { "PASS" } else { "FAIL" }
+                                        ));
+                                    }
+                                });
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("No active residual stream. Start Live Simulation or run the Demo Suite.")
+                                        .color(t.text_muted),
+                                );
+                            }
+                        }
+                        BottomTab::CpPlot => {
+                            if self.show_contour {
+                                match &self.run {
+                                    Some(run) if !run.cp_surface.is_empty() => {
+                                        let palette = blackbird_ui::styled_plot::PlotPalette::from_tokens(&t);
+                                        let (upper, lower, split) =
+                                            blackbird_ui::run_file::split_cp_surfaces(&run.cp_surface);
+                                        let mut series = Vec::new();
+                                        if split {
+                                            series.push(blackbird_ui::styled_plot::StyledSeries::solid(
+                                                "upper surface",
+                                                upper,
+                                                palette.primary,
+                                            ));
+                                            series.push(blackbird_ui::styled_plot::StyledSeries::solid(
+                                                "lower surface",
+                                                lower,
+                                                palette.secondary,
+                                            ));
+                                        } else {
+                                            series.push(blackbird_ui::styled_plot::StyledSeries::solid(
+                                                "Cp",
+                                                upper,
+                                                palette.primary,
+                                            ));
+                                        }
+                                        let cfg = blackbird_ui::styled_plot::StyledPlotConfig {
+                                            height: (dock_h - 32.0).max(80.0),
+                                            show_peak: false,
+                                            include_zero_y: false,
+                                            ..Default::default()
+                                        };
+                                        blackbird_ui::styled_plot::styled_multi_line_plot(
+                                            ui,
+                                            "cp_plot",
+                                            &series,
+                                            "x/c from the leading edge (m)",
+                                            "Cp (-)",
+                                            &cfg,
+                                        );
+                                    }
+                                    Some(_) => {
+                                        ui.label(egui::RichText::new("No saved surface Cp data in this run (panel runs only).").color(t.text_muted));
+                                    }
+                                    None => {
+                                        ui.label(egui::RichText::new("No run open. Open a saved run to plot its Cp curve.").color(t.text_muted));
+                                    }
+                                }
+                            } else {
+                                ui.label(egui::RichText::new("Contour view is off.").color(t.text_muted));
+                            }
+                        }
+                        BottomTab::Console => {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.console_filter)
+                                        .hint_text("Filter log lines…")
+                                        .desired_width(220.0),
+                                );
+                                if ui_kit::secondary_button(ui, "Clear Filter", &t, Density::Compact).clicked() {
+                                    self.console_filter.clear();
+                                }
+                            });
+                            let filt = self.console_filter.trim().to_ascii_lowercase();
+                            egui::ScrollArea::vertical().max_height((dock_h - 28.0).max(60.0)).show(ui, |ui| {
+                                if let Some(run) = &self.run {
+                                    for line in case_tree_lines(run) {
+                                        if filt.is_empty() || line.to_ascii_lowercase().contains(&filt) {
+                                            ui.monospace(egui::RichText::new(line).color(t.text_secondary));
+                                        }
+                                    }
+                                    ui.separator();
+                                }
+                                for line in self.logs.iter().rev() {
+                                    if filt.is_empty() || line.to_ascii_lowercase().contains(&filt) {
+                                        ui.monospace(egui::RichText::new(line).color(t.text_primary));
+                                    }
+                                }
+                            });
+                        }
+                        BottomTab::Agent => {
+                            ui.label(
+                                egui::RichText::new("Agent Session & Tool Bus")
+                                    .strong()
+                                    .color(t.text_primary),
+                            );
+                            ui.label(
+                                egui::RichText::new("Headless MCP (`blackbird-mcp`) and Rune scripts (`blackbird run script.rn`) share the same scene & receipt contract.")
+                                    .small()
+                                    .color(t.text_secondary),
+                            );
+                            ui.add_space(4.0);
+                            ui.monospace(self.diagnostics_summary());
+                        }
                     }
                 });
-            });
-        });
         }
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -5272,6 +6170,9 @@ impl eframe::App for BlackbirdApp {
                     flat_shading: self.flat_shading,
                     clip_z: self.clip_enabled.then_some(self.clip_z),
                     viewport_px: vp_px,
+                    color_grade: self.color_grade,
+                    backdrop: self.backdrop,
+                    theme_is_light: self.design.kind == ThemeKind::Light,
                 },
             );
             ui.painter().add(cb);
@@ -5280,6 +6181,7 @@ impl eframe::App for BlackbirdApp {
             // top-right corner of the viewport. Stateless given the
             // camera; drawn even with no run open.
             egui::Area::new(egui::Id::unique("orientation_gizmo"))
+                .fade_in(false)
                 .fixed_pos(gizmo_rect.min)
                 .show(&ctx, |ui| {
                     let (grect, gresp) = ui.allocate_exact_size(
@@ -5288,7 +6190,13 @@ impl eframe::App for BlackbirdApp {
                     );
                     let painter = ui.painter();
                     let centre = grect.center();
-                    painter.rect_filled(grect, 6.0, egui::Color32::from_black_alpha(90));
+                    painter.rect(
+                        grect,
+                        egui::CornerRadius::same(blackbird_ui::design::Tokens::RADIUS_CARD),
+                        t.bg_elevated.gamma_multiply(0.92),
+                        egui::Stroke::new(1.0, t.border_strong),
+                        egui::StrokeKind::Inside,
+                    );
 
                     // Cube: project the 8 corners through the camera basis.
                     let eye_dir =
@@ -5326,9 +6234,9 @@ impl eframe::App for BlackbirdApp {
                         let mid = 0.5 * (corners[a] + corners[b]);
                         let far_side = mid.dot(eye_dir) < 0.0;
                         let color = if far_side {
-                            egui::Color32::DARK_GRAY
+                            t.border
                         } else {
-                            egui::Color32::GRAY
+                            t.text_muted
                         };
                         painter.line_segment(
                             [projected[a], projected[b]],
@@ -5502,7 +6410,7 @@ fn crc32(data: &[u8]) -> u32 {
 ///
 /// Both dimensions must be positive integers; anything else is refused
 /// by name with an exit code 2, because a capture at a guessed size is
-/// not the capture the caller asked for. A square size is allowed ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the
+/// not the capture the caller asked for. A square size is allowed — the
 /// non-uniformity of a gate's size is the gate's choice, not this
 /// parser's to police.
 fn parse_screenshot_size(text: &str) -> (u32, u32) {
@@ -5613,7 +6521,7 @@ fn main() -> eframe::Result<()> {
     // `320x200` and get a 320x200 picture. A size that cannot be read as
     // two positive integers cannot be a capture size, and silently
     // starting at the default window would produce a picture nobody
-    // asked for ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â refuse by name, like the camera angles above.
+    // asked for — refuse by name, like the camera angles above.
     let mut screenshot_size: Option<(u32, u32)> = None;
     if let Some(pos) = args.iter().position(|a| a == "--screenshot-size") {
         let Some(text) = args.get(pos + 1) else {
@@ -5625,7 +6533,7 @@ fn main() -> eframe::Result<()> {
 
     // The two verification paths cannot both run. `--screenshot-out` closes the
     // app at frame 4; the probe does not start until frame 20, so it never
-    // wrote a line and the run still exited 0 ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â a harness that silently does
+    // wrote a line and the run still exited 0 — a harness that silently does
     // nothing is worse than one that is missing. It writes its own pictures
     // (`ui_live.png`, `ui_after-live.png`) and a `probe.done` marker.
     if mode_probe.is_some() && screenshot_out.is_some() {
@@ -5687,16 +6595,28 @@ fn main() -> eframe::Result<()> {
         }
     }
     let open_palette = args.iter().any(|a| a == "--open-palette");
+    let cli_theme = args.iter().position(|a| a == "--theme").and_then(|pos| {
+        args.get(pos + 1).map(|v| ThemeKind::from_pref(v))
+    });
+    let cli_density = args.iter().position(|a| a == "--density").and_then(|pos| {
+        args.get(pos + 1).map(|v| Density::from_pref(v))
+    });
+    let cli_scale = args.iter().position(|a| a == "--ui-scale").and_then(|pos| {
+        args.get(pos + 1).and_then(|v| v.parse::<f32>().ok())
+    });
+    let cli_backdrop = args.iter().position(|a| a == "--backdrop").and_then(|pos| {
+        args.get(pos + 1).map(|v| BackdropKind::from_pref(v))
+    });
 
     let inner = screenshot_size
         .map(|(w, h)| [w as f32, h as f32])
-        .unwrap_or([1000.0, 650.0]);
+        .unwrap_or([1280.0, 760.0]);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size(inner),
         ..Default::default()
     };
     eframe::run_native(
-        "Project Blackbird ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â 3D Aerodynamics Viewport",
+        "Project Blackbird — 3D Aerodynamics Viewport",
         options,
         Box::new(move |cc| {
             Ok(Box::new(BlackbirdApp::new(
@@ -5715,6 +6635,10 @@ fn main() -> eframe::Result<()> {
                     screenshot_size,
                     start_workspace,
                     open_palette,
+                    theme: cli_theme,
+                    ui_scale: cli_scale,
+                    density: cli_density,
+                    backdrop: cli_backdrop,
                 },
             )))
         }),
@@ -6010,7 +6934,7 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         workbench_dialog: false,
         workbench_state: blackbird_ui::workbench::WorkbenchState::default(),
         tests_tab: TestsTab::What,
-        // All groups selected except Live (slow ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â minutes in release).
+        // All groups selected except Live (slow — minutes in release).
         test_selected: [true, true, true, true, false, true, true, true, true, true],
         stop_on_first_failure: false,
         tests_running: false,
@@ -6034,6 +6958,18 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         workspace: blackbird_ui::workspace::Workspace::Model,
         palette: blackbird_ui::workspace::PaletteState::default(),
         actions: blackbird_ui::workspace::default_actions(),
+        design: DesignTheme::default(),
+        backdrop: BackdropKind::MatchTheme,
+        color_grade: ColorGrade::default(),
+        design_dirty: false,
+        show_left_panel: true,
+        show_right_panel: true,
+        show_bottom_panel: false,
+        bottom_tab: BottomTab::Residuals,
+        selected_body: None,
+        console_filter: String::new(),
+        about_dialog: false,
+        status_notice: None,
     };
     if let Some(path) = &run_path {
         app.open_run_file(path);
@@ -6185,8 +7121,8 @@ fn xfoil_reference_lookup_returns_none_without_match() {
 }
 
 /// F3 nit (b): a project load with an empty stored `test_groups` list
-/// applies exactly the fresh-app default ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â all groups except Live
-/// (index 4, slow in release) ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â so loading a project can never
+/// applies exactly the fresh-app default — all groups except Live
+/// (index 4, slow in release) — so loading a project can never
 /// silently re-enable Live. Both paths share `DEFAULT_TEST_SELECTED`.
 #[test]
 fn empty_test_groups_apply_fresh_app_default_live_off() {
@@ -6216,7 +7152,7 @@ fn empty_test_groups_apply_fresh_app_default_live_off() {
 
 /// F3 nit (b) save side: only a selection equal to the fresh-app
 /// default is stored as an empty `test_groups`; any other selection
-/// ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â in particular all ten groups with Live on ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â is stored
+/// — in particular all ten groups with Live on — is stored
 /// explicitly, so a save/load round-trip preserves it.
 #[test]
 fn test_groups_save_load_round_trip_preserves_selection() {
@@ -6576,7 +7512,7 @@ mod aircraft_geometry_tests {
     fn the_display_resolution_follows_the_span_not_the_solver_panel_count() {
         // The trainer solves nine VLM panels across 10 m. Those panels are a
         // solver count, and drawing them as the display's span segments gave
-        // nine 1.11 m strips ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the faceted wing. The display now targets a
+        // nine 1.11 m strips — the faceted wing. The display now targets a
         // segment length instead, so two wings with very different panel
         // counts come out equally smooth and the same size comes out the same.
         let make = |stations: usize, span_m: f64| {
@@ -6654,8 +7590,8 @@ mod aircraft_geometry_tests {
     #[test]
     fn project_save_load_round_trip_through_the_app() {
         // F1 at the UI layer: core `Project` has its own tests, but
-        // `open_project_file` / `save_project_file` ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â the methods the
-        // Project menu actually calls ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â had none. The round trip must
+        // `open_project_file` / `save_project_file` — the methods the
+        // Project menu actually calls — had none. The round trip must
         // preserve the scene and the view state, and a missing file
         // must log an actionable error instead of crashing or
         // silently keeping the demo scene.
@@ -6782,7 +7718,7 @@ mod screenshot_size_tests {
     /// stress-strain chart's key is drawn above the axes, so the rows
     /// exist as data before any pixel is taken. This pins that the
     /// chart the materials panel shows on the capture path produces
-    /// non-empty legend labels including the yield and ultimate rows ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â
+    /// non-empty legend labels including the yield and ultimate rows —
     /// the two rows a reader needs to interpret the picture.
     #[test]
     fn capture_chart_carries_legend_text() {
@@ -6948,7 +7884,7 @@ mod live_mod_tests {
     use super::*;
     use blackbird_ui::extensions_manager::ExtensionsManager;
 
-    /// A Rune module that speaks the `live_stepper` protocol (Mods.md ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â§3.4):
+    /// A Rune module that speaks the `live_stepper` protocol (Mods.md §3.4):
     /// `describe` reports `dt_s` 0.01 and an initial state, `step` advances
     /// `x` by `dt_s * (2 + aoa)`, and `apply_parameter_update` stores a new
     /// `aoa` and reports the boundary-condition event.
