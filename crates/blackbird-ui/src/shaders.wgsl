@@ -21,6 +21,11 @@ struct Uniforms {
     // into the direction the eye looked, which is the inverse of exactly the
     // projection the geometry used.
     inv_view_proj: mat4x4<f32>,
+    // Color grading: x = exposure_ev, y = contrast, z = saturation,
+    // w = tonemap_mode (0 = ACES, 1 = Reinhard, 2 = Linear).
+    grade: vec4<f32>,
+    // Backdrop: x = resolved mode (0 = StudioDark, 1 = StudioLight, 2 = OutdoorSky).
+    backdrop: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -304,6 +309,26 @@ fn dissolve_ground(
 /// not hidden assumptions.
 fn sky_env(r: vec3<f32>) -> vec3<f32> {
     let dir = normalize(r);
+    // Studio backdrops keep geometry contrast crisp in Dark and Light UI modes.
+    // The horizon dissolve calls `sky_env(-to_eye)`, so ground rims match seamlessly.
+    if u.backdrop.x < 0.5 {
+        let t_up = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
+        let bottom = vec3<f32>(0.012, 0.016, 0.024);
+        let horizon = vec3<f32>(0.022, 0.030, 0.044);
+        let zenith = vec3<f32>(0.014, 0.020, 0.032);
+        let low = mix(bottom, horizon, smoothstep(0.0, 0.50, t_up));
+        let full = mix(low, zenith, smoothstep(0.50, 1.0, t_up));
+        let glow = pow(max(1.0 - abs(dir.y), 0.0), 8.0) * 0.014;
+        return full + vec3<f32>(glow * 0.75, glow * 0.88, glow * 1.15);
+    }
+    if u.backdrop.x < 1.5 {
+        let t_up = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
+        let bottom = vec3<f32>(0.54, 0.58, 0.65);
+        let horizon = vec3<f32>(0.76, 0.80, 0.86);
+        let zenith = vec3<f32>(0.64, 0.70, 0.80);
+        let low = mix(bottom, horizon, smoothstep(0.0, 0.48, t_up));
+        return mix(low, zenith, smoothstep(0.48, 1.0, t_up));
+    }
     let sun = normalize(u.sun_dir.xyz);
     // Spherical-shell air mass: 1 at the zenith, ~38 at the horizon. The
     // classic 1/(cos + 0.15*cos^0.253) fit is used because it stays finite at
@@ -597,6 +622,33 @@ fn cloud_density(ground_xz: vec2<f32>, spacing_m: f32) -> f32 {
     return clamp(0.75 * detail + 0.40 * base - 0.10, 0.0, 1.0);
 }
 
+fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn grade_linear(hdr: vec3<f32>) -> vec3<f32> {
+    let exposure = exp2(clamp(u.grade.x, -4.0, 4.0));
+    let x = max(hdr * exposure, vec3<f32>(0.0));
+    var mapped: vec3<f32>;
+    if u.grade.w < 0.5 {
+        mapped = aces_filmic(x);
+    } else if u.grade.w < 1.5 {
+        mapped = x / (x + vec3<f32>(0.85));
+    } else {
+        mapped = clamp(x, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let contrast = clamp(u.grade.y, 0.5, 1.6);
+    mapped = clamp((mapped - vec3<f32>(0.5)) * contrast + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
+    let luma = dot(mapped, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let sat = clamp(u.grade.z, 0.0, 1.8);
+    return clamp(mix(vec3<f32>(luma), mapped, sat), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 @fragment
 fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     if u.flags.z > 0.5 && in.world_pos.z > u.flags.w {
@@ -702,7 +754,7 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     let hemi = mix(sky_down, mix(sky_side, sky_up, clamp(nb.y * 0.5 + 0.5, 0.0, 1.0)), 0.5);
     let env_diff = hemi * albedo * (1.0 - metallic) * u.pbr_mode.z;
     col += env_spec + env_diff * 0.55;
-    col = col / (col + vec3<f32>(0.85));
+    col = grade_linear(col);
     // `col` is now display-referred but still *linear*: it must go through the
     // target's transfer function before it is stored. See `srgb_oetf`.
     let shaded = present(col, in.clip_pos.xy);
