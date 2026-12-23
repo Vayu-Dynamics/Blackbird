@@ -30,6 +30,42 @@ fn default_log_verbosity() -> String {
     "info".to_owned()
 }
 
+fn default_theme() -> String {
+    "dark".to_owned()
+}
+
+fn default_ui_scale() -> f32 {
+    1.0
+}
+
+fn default_density() -> String {
+    "compact".to_owned()
+}
+
+fn default_viewport_backdrop() -> String {
+    "match_theme".to_owned()
+}
+
+fn default_left_panel_width() -> f32 {
+    264.0
+}
+
+fn default_right_panel_width() -> f32 {
+    296.0
+}
+
+fn default_bottom_panel_height() -> f32 {
+    220.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_false() -> bool {
+    false
+}
+
 fn nonempty_env_var(name: &str) -> Option<String> {
     match std::env::var(name) {
         Ok(value) if !value.is_empty() => Some(value),
@@ -63,6 +99,26 @@ pub struct Preferences {
     pub default_project_dir: Option<String>,
     #[serde(default = "default_log_verbosity")]
     pub log_verbosity: String,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
+    #[serde(default = "default_density")]
+    pub density: String,
+    #[serde(default = "default_viewport_backdrop")]
+    pub viewport_backdrop: String,
+    #[serde(default = "default_left_panel_width")]
+    pub left_panel_width: f32,
+    #[serde(default = "default_right_panel_width")]
+    pub right_panel_width: f32,
+    #[serde(default = "default_bottom_panel_height")]
+    pub bottom_panel_height: f32,
+    #[serde(default = "default_true")]
+    pub show_left_panel: bool,
+    #[serde(default = "default_true")]
+    pub show_right_panel: bool,
+    #[serde(default = "default_false")]
+    pub show_bottom_panel: bool,
 }
 
 impl Preferences {
@@ -74,6 +130,16 @@ impl Preferences {
             default_live_mode: default_live_mode(),
             default_project_dir: default_project_dir(),
             log_verbosity: default_log_verbosity(),
+            theme: default_theme(),
+            ui_scale: default_ui_scale(),
+            density: default_density(),
+            viewport_backdrop: default_viewport_backdrop(),
+            left_panel_width: default_left_panel_width(),
+            right_panel_width: default_right_panel_width(),
+            bottom_panel_height: default_bottom_panel_height(),
+            show_left_panel: default_true(),
+            show_right_panel: default_true(),
+            show_bottom_panel: default_false(),
         }
     }
 
@@ -208,6 +274,123 @@ impl Preferences {
                     });
                 }
                 self.log_verbosity = value.to_owned();
+                Ok(())
+            }
+            "theme" => {
+                if !matches!(value, "dark" | "light" | "system") {
+                    return Err(PreferencesError::InvalidValue {
+                        key: key.to_owned(),
+                        value: value.to_owned(),
+                    });
+                }
+                self.theme = value.to_owned();
+                Ok(())
+            }
+            "ui_scale" => {
+                let parsed: f32 =
+                    value.parse().map_err(|_| PreferencesError::InvalidValue {
+                        key: key.to_owned(),
+                        value: value.to_owned(),
+                    })?;
+                if !parsed.is_finite() || !(0.85..=2.0).contains(&parsed) {
+                    return Err(PreferencesError::InvalidValue {
+                        key: key.to_owned(),
+                        value: value.to_owned(),
+                    });
+                }
+                self.ui_scale = parsed;
+                Ok(())
+            }
+            "density" => {
+                if !matches!(value, "compact" | "comfortable") {
+                    return Err(PreferencesError::InvalidValue {
+                        key: key.to_owned(),
+                        value: value.to_owned(),
+                    });
+                }
+                self.density = value.to_owned();
+                Ok(())
+            }
+            "viewport_backdrop" => {
+                if !matches!(
+                    value,
+                    "match_theme" | "studio_dark" | "studio_light" | "outdoor_sky"
+                ) {
+                    return Err(PreferencesError::InvalidValue {
+                        key: key.to_owned(),
+                        value: value.to_owned(),
+                    });
+                }
+                self.viewport_backdrop = value.to_owned();
+                Ok(())
+            }
+            "left_panel_width" => {
+                let parsed: f32 =
+                    value.parse().map_err(|_| PreferencesError::InvalidValue {
+                        key: key.to_owned(),
+                        value: value.to_owned(),
+                    })?;
+                if !parsed.is_finite() || !(180.0..=520.0).contains(&parsed) {
+                    return Err(PreferencesError::InvalidValue {
+                        key: key.to_owned(),
+                        value: value.to_owned(),
+                    });
+                }
+                self.left_panel_width = parsed;
+                Ok(())
+            }
+            "right_panel_width" => {
+                let parsed: f32 =
+                    value.parse().map_err(|_| PreferencesError::InvalidValue {
+                        key: key.to_owned(),
+                        value: value.to_owned(),
+                    })?;
+                if !parsed.is_finite() || !(220.0..=540.0).contains(&parsed) {
+                    return Err(PreferencesError::InvalidValue {
+                        key: key.to_owned(),
+                        value: value.to_owned(),
+                    });
+                }
+                self.right_panel_width = parsed;
+                Ok(())
+            }
+            "bottom_panel_height" => {
+                let parsed: f32 =
+                    value.parse().map_err(|_| PreferencesError::InvalidValue {
+                        key: key.to_owned(),
+                        value: value.to_owned(),
+                    })?;
+                if !parsed.is_finite() || !(120.0..=520.0).contains(&parsed) {
+                    return Err(PreferencesError::InvalidValue {
+                        key: key.to_owned(),
+                        value: value.to_owned(),
+                    });
+                }
+                self.bottom_panel_height = parsed;
+                Ok(())
+            }
+            "show_left_panel" => {
+                self.show_left_panel =
+                    value.parse().map_err(|_| PreferencesError::InvalidValue {
+                        key: key.to_owned(),
+                        value: value.to_owned(),
+                    })?;
+                Ok(())
+            }
+            "show_right_panel" => {
+                self.show_right_panel =
+                    value.parse().map_err(|_| PreferencesError::InvalidValue {
+                        key: key.to_owned(),
+                        value: value.to_owned(),
+                    })?;
+                Ok(())
+            }
+            "show_bottom_panel" => {
+                self.show_bottom_panel =
+                    value.parse().map_err(|_| PreferencesError::InvalidValue {
+                        key: key.to_owned(),
+                        value: value.to_owned(),
+                    })?;
                 Ok(())
             }
             _ => Err(PreferencesError::UnknownKey(key.to_owned())),
@@ -353,6 +536,59 @@ mod tests {
         let warning = warning.expect("unparsable preferences should produce a warning");
         assert!(warning.contains(&path.display().to_string()));
         assert!(warning.contains("defaults are used"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_preferences_round_trip_and_validate() {
+        let dir = test_dir("ui_preferences_round_trip_and_validate");
+        let path = dir.join("prefs.json");
+        let mut prefs = Preferences::default();
+        prefs.set("theme", "light").unwrap();
+        prefs.set("ui_scale", "1.25").unwrap();
+        prefs.set("density", "comfortable").unwrap();
+        prefs.set("viewport_backdrop", "outdoor_sky").unwrap();
+        prefs.set("left_panel_width", "310").unwrap();
+        prefs.set("right_panel_width", "340").unwrap();
+        prefs.set("bottom_panel_height", "280").unwrap();
+        prefs.set("show_bottom_panel", "true").unwrap();
+        prefs.save_to(&path).unwrap();
+
+        let (loaded, warn) = Preferences::load_from(&path);
+        assert!(warn.is_none());
+        assert_eq!(loaded.theme, "light");
+        assert_eq!(loaded.ui_scale, 1.25);
+        assert_eq!(loaded.density, "comfortable");
+        assert_eq!(loaded.viewport_backdrop, "outdoor_sky");
+        assert_eq!(loaded.left_panel_width, 310.0);
+        assert_eq!(loaded.right_panel_width, 340.0);
+        assert_eq!(loaded.bottom_panel_height, 280.0);
+        assert!(loaded.show_bottom_panel);
+
+        assert!(prefs.set("ui_scale", "3.0").is_err());
+        assert!(prefs.set("ui_scale", "NaN").is_err());
+        assert!(prefs.set("ui_scale", "0.5").is_err());
+        assert!(prefs.set("theme", "neon").is_err());
+        assert!(prefs.set("density", "tiny").is_err());
+        assert!(prefs.set("viewport_backdrop", "space").is_err());
+
+        // Legacy 5-field JSON loads with new UI defaults intact.
+        let legacy = dir.join("legacy.json");
+        fs::write(
+            &legacy,
+            r#"{"units":"si","default_colormap":"viridis","default_live_mode":"poiseuille","default_project_dir":null,"log_verbosity":"info"}"#,
+        )
+        .unwrap();
+        let (leg, warn) = Preferences::load_from(&legacy);
+        assert!(warn.is_none());
+        assert_eq!(leg.theme, "dark");
+        assert_eq!(leg.ui_scale, 1.0);
+        assert_eq!(leg.density, "compact");
+        assert_eq!(leg.viewport_backdrop, "match_theme");
+        assert!(leg.show_left_panel);
+        assert!(leg.show_right_panel);
+        assert!(!leg.show_bottom_panel);
 
         let _ = fs::remove_dir_all(&dir);
     }
