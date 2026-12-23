@@ -1440,9 +1440,8 @@ pub fn mcp_vehicle_report(
     density: &dyn Fn(&str) -> Option<f64>,
 ) -> Result<Value, String> {
     let (parts, kind_for_report, params_json) = build_vehicle_parts(kind, params)?;
-    let mut report = blackbird_cad::vehicle_report(&parts, density);
-    report.expected_bbox_m = blackbird_cad::vehicles::expected_bbox(&kind_for_report, &params_json).map_err(|e| e.to_string())?;
-    report.bbox_difference_m = blackbird_cad::vehicles::bbox_difference_m(&parts, report.expected_bbox_m);
+    let report = blackbird_cad::vehicle_report_with_kind(&kind_for_report, &params_json, &parts, density)
+        .map_err(|e| e.to_string())?;
     let mut payload = serde_json::to_value(&report).map_err(|e| e.to_string())?;
     payload.as_object_mut().expect("object").insert("kind".to_string(), json!(kind));
     Ok(payload)
@@ -6914,20 +6913,34 @@ mod tests {
         let with = mcp_vehicle_report("drone", json!({}), &|_| Some(2700.0))
             .expect("drone report with density must build");
         let mass = with["total_mass_kg"].as_f64().expect("total_mass_kg");
-        let expected: f64 = with["parts"]
+        // Drone builds now report the shell/component estimate, not the
+        // solid mesh volume mass. The breakdown must sum to the total and
+        // be labelled as an estimate, not weighed hardware.
+        let dm = &with["drone_mass"];
+        let expected = dm["component_breakdown_total_kg"]
+            .as_f64()
+            .expect("component breakdown total");
+        let row_sum: f64 = dm["components"]
             .as_array()
-            .unwrap()
+            .expect("components array")
             .iter()
-            .map(|p| p["volume_m3"].as_f64().unwrap() * 2700.0)
+            .map(|c| c["mass_kg"].as_f64().expect("component mass"))
             .sum();
         eprintln!(
-            "drone density report: total_mass_kg={mass:.9} expected={expected:.9} parts={}",
+            "drone density report: total_mass_kg={mass:.9} breakdown={expected:.9} row_sum={row_sum:.9} parts={}",
             with["parts"].as_array().unwrap().len()
         );
         assert!(mass.is_finite() && mass > 0.0, "mass {mass}");
+        assert!(mass < 3.0, "default drone estimate must be a sane class, got {mass} kg");
+        assert!(dm["complete"].as_bool() == Some(true), "drone mass model complete: {dm}");
+        assert!(dm["label"].as_str().unwrap_or("").contains("not weighed"), "{dm}");
         assert!(
             (mass - expected).abs() <= 1e-9 * expected.max(1.0),
-            "mass {mass} vs summed part volumes x2700 {expected}"
+            "mass {mass} vs component breakdown total {expected}"
+        );
+        assert!(
+            (row_sum - expected).abs() <= 1e-9 * expected.max(1.0),
+            "component rows {row_sum} vs breakdown total {expected}"
         );
         assert!(
             with["missing_density"].as_array().unwrap().is_empty(),

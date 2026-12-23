@@ -52,8 +52,12 @@ pub use vehicles::{
     AirplaneParams, BlueprintCanopy, BlueprintParams, ControlRange, DroneParams, EngineParams,
     FuselageStation, RotorParams, SurfaceStation, VehiclePart, blueprint_expected_bbox,
     build_airplane, build_blueprint_airplane, build_drone, build_rotor_blades, mass_by_material,
-    station_table_wing_area, vehicle_report, write_parts_stl_and_reload, write_vehicle_glb,
-    write_vehicle_output, PartMassRow, VehicleReport, BboxRow,
+    station_table_wing_area, vehicle_report, vehicle_report_with_kind, write_parts_stl_and_reload,
+    write_vehicle_glb, write_vehicle_output, PartMassRow, VehicleReport, BboxRow,
+    BboxGate, DroneMassComponent, DroneMassEstimate, bbox_gate, drone_mass_estimate,
+    DRONE_DEFAULT_SHELL_THICKNESS_M, DRONE_DEFAULT_BATTERY_MASS_KG,
+    DRONE_DEFAULT_FLIGHT_CONTROLLER_MASS_KG, DRONE_DEFAULT_ESC_MASS_KG,
+    DRONE_DEFAULT_MOTOR_MASS_KG, VEHICLE_BBOX_TOLERANCE_M,
 };
 
 #[derive(Debug, Error)]

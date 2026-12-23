@@ -78,6 +78,15 @@ fn need_range(name: &str, v: f64, lo: f64, hi: f64) -> Result<(), crate::CadErro
     Ok(())
 }
 
+fn need_nonneg(name: &str, v: f64) -> Result<(), crate::CadError> {
+    if !v.is_finite() || v < 0.0 {
+        return Err(crate::CadError::InvalidBody(format!(
+            "{name} must be finite and non-negative (got {v})"
+        )));
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------------
 // Transforms. Each one updates the stored centre of mass and the
 // bounding box, and each one is a proper rotation (no mirror), so
@@ -927,6 +936,27 @@ pub struct DroneParams {
     pub rotor_blades: usize,
     #[serde(default = "default_rotor_pitch")]
     pub rotor_pitch_deg: f64,
+    /// Wall thickness assumed for the hollow CFRP body, arms and rotor
+    /// blades. This is a mass-model input; the exported meshes stay closed
+    /// solids. Default 2 mm.
+    #[serde(default = "default_shell_thickness")]
+    pub shell_thickness_m: f64,
+    /// Battery mass estimate in kg. Default 0.180 kg (3S ~2200 mAh LiPo
+    /// class). Estimate only, not weighed hardware.
+    #[serde(default = "default_battery_mass")]
+    pub battery_mass_kg: f64,
+    /// Flight-controller mass estimate in kg. Default 0.012 kg. Estimate
+    /// only, not weighed hardware.
+    #[serde(default = "default_flight_controller_mass")]
+    pub flight_controller_mass_kg: f64,
+    /// One ESC mass estimate in kg (four are fitted). Default 0.012 kg.
+    /// Estimate only, not weighed hardware.
+    #[serde(default = "default_esc_mass")]
+    pub esc_mass_kg: f64,
+    /// One motor mass estimate in kg (four are fitted). Default 0.035 kg.
+    /// Estimate only, not weighed hardware.
+    #[serde(default = "default_motor_mass")]
+    pub motor_mass_kg: f64,
 }
 
 fn default_body_length() -> f64 { 0.30 }
@@ -938,6 +968,34 @@ fn default_motor_height() -> f64 { 0.032 }
 fn default_rotor_chord() -> f64 { 0.022 }
 fn default_rotor_blades() -> usize { 2 }
 fn default_rotor_pitch() -> f64 { 14.0 }
+fn default_shell_thickness() -> f64 { DRONE_DEFAULT_SHELL_THICKNESS_M }
+fn default_battery_mass() -> f64 { DRONE_DEFAULT_BATTERY_MASS_KG }
+fn default_flight_controller_mass() -> f64 { DRONE_DEFAULT_FLIGHT_CONTROLLER_MASS_KG }
+fn default_esc_mass() -> f64 { DRONE_DEFAULT_ESC_MASS_KG }
+fn default_motor_mass() -> f64 { DRONE_DEFAULT_MOTOR_MASS_KG }
+
+/// Default shell wall thickness for the drone mass model (metres).
+/// The exported meshes stay closed solids; this value only sizes the
+/// hollow-shell mass estimate.
+pub const DRONE_DEFAULT_SHELL_THICKNESS_M: f64 = 0.002;
+/// Default battery mass estimate (kg): 3S ~2200 mAh LiPo class.
+pub const DRONE_DEFAULT_BATTERY_MASS_KG: f64 = 0.180;
+/// Default flight-controller mass estimate (kg).
+pub const DRONE_DEFAULT_FLIGHT_CONTROLLER_MASS_KG: f64 = 0.012;
+/// Default single-ESC mass estimate (kg); four are fitted.
+pub const DRONE_DEFAULT_ESC_MASS_KG: f64 = 0.012;
+/// Default single-motor mass estimate (kg); four are fitted.
+pub const DRONE_DEFAULT_MOTOR_MASS_KG: f64 = 0.035;
+/// Typical multirotor all-up mass per metre of overall span/diagonal
+/// (lower bound, kg/m) used by the drone mass sanity check. This is a
+/// broad class check, not a validated weight law.
+pub const DRONE_TYPICAL_MASS_MIN_KG_PER_M: f64 = 0.05;
+/// Typical multirotor all-up mass per metre of overall span/diagonal
+/// (upper bound, kg/m) used by the drone mass sanity check.
+pub const DRONE_TYPICAL_MASS_MAX_KG_PER_M: f64 = 2.5;
+/// Analytic-vs-measured bounding-box tolerance (metres). A difference
+/// past this is reported by name in the build report, never silent.
+pub const VEHICLE_BBOX_TOLERANCE_M: f64 = 0.005;
 
 impl Default for DroneParams {
     fn default() -> Self {
@@ -951,6 +1009,11 @@ impl Default for DroneParams {
             rotor_chord_m: default_rotor_chord(),
             rotor_blades: default_rotor_blades(),
             rotor_pitch_deg: default_rotor_pitch(),
+            shell_thickness_m: default_shell_thickness(),
+            battery_mass_kg: default_battery_mass(),
+            flight_controller_mass_kg: default_flight_controller_mass(),
+            esc_mass_kg: default_esc_mass(),
+            motor_mass_kg: default_motor_mass(),
         }
     }
 }
@@ -1020,6 +1083,11 @@ pub fn build_drone(params: &DroneParams) -> Result<Vec<VehiclePart>, crate::CadE
     need_pos("rotor_radius_m", params.rotor_radius_m)?;
     need_pos("motor_height_m", params.motor_height_m)?;
     need_pos("rotor_chord_m", params.rotor_chord_m)?;
+    need_pos("shell_thickness_m", params.shell_thickness_m)?;
+    need_nonneg("battery_mass_kg", params.battery_mass_kg)?;
+    need_nonneg("flight_controller_mass_kg", params.flight_controller_mass_kg)?;
+    need_nonneg("esc_mass_kg", params.esc_mass_kg)?;
+    need_nonneg("motor_mass_kg", params.motor_mass_kg)?;
 
     let mut parts: Vec<VehiclePart> = Vec::new();
 
@@ -1035,7 +1103,7 @@ pub fn build_drone(params: &DroneParams) -> Result<Vec<VehiclePart>, crate::CadE
         "fuselage",
         "CFRP Unidirectional",
         translated(body, [-0.5 * params.body_length_m, 0.0, 0.0]),
-        &["battery, flight controller and wiring inside the body"],
+        &["battery, flight controller and wiring geometry inside the body (masses are estimates in drone_mass)"],
     ));
 
     // Arm length is the centre-to-motor distance; each arm runs 45 deg, so
@@ -1092,7 +1160,16 @@ pub fn build_drone(params: &DroneParams) -> Result<Vec<VehiclePart>, crate::CadE
             radial_points: ROTOR_SPAN_POINTS,
             chord_points: 14,
         };
-        let rotor = build_rotor_blades_dir(&rparams, clockwise)?;
+        // `build_rotor_blades_dir` adds a half-blade phase offset for the
+        // clockwise direction. Rotate that offset back out so every rotor
+        // keeps the same blade phase (blades along +X), which makes the
+        // frame symmetric and the analytic bbox exact. Spin direction still
+        // alternates through the blade pitch sign.
+        let mut rotor = build_rotor_blades_dir(&rparams, clockwise)?;
+        if clockwise && params.rotor_blades > 0 {
+            let phase_deg = 180.0 / params.rotor_blades as f64;
+            rotor = rotated_z(rotor, -phase_deg);
+        }
         let rotor_z = motor_off[2] + params.motor_height_m * 1.28 + 0.006;
         parts.push(part(
             &format!("rotor_{}", i + 1),
@@ -2213,6 +2290,49 @@ pub struct BboxRow {
     pub size_m: [f64; 3],
 }
 
+/// One row of the drone shell/component mass estimate.
+#[derive(Debug, Clone, Serialize)]
+pub struct DroneMassComponent {
+    pub component: String,
+    pub count: usize,
+    pub unit_mass_kg: f64,
+    pub mass_kg: f64,
+    /// Where the number comes from: shell geometry x thickness x density,
+    /// or a stated default estimate.
+    pub basis: String,
+}
+
+/// Drone-only mass estimate: hollow shell mass plus component estimates.
+/// Every number here is an estimate, not weighed hardware.
+#[derive(Debug, Clone, Serialize)]
+pub struct DroneMassEstimate {
+    pub label: String,
+    pub shell_thickness_m: f64,
+    pub components: Vec<DroneMassComponent>,
+    pub component_breakdown_total_kg: f64,
+    pub total_mass_kg: f64,
+    pub center_of_mass_m: [f64; 3],
+    pub size_reference_m: f64,
+    pub plausible_mass_min_kg: f64,
+    pub plausible_mass_max_kg: f64,
+    pub sanity_warnings: Vec<String>,
+    /// False when a shell part has no material density; in that case the
+    /// component rows still list what is known, and the top-level report
+    /// does not replace its geometry mass with this estimate.
+    pub complete: bool,
+    pub missing_shell_density: Vec<String>,
+    pub note: String,
+}
+
+/// Analytic-vs-measured bounding-box gate result.
+#[derive(Debug, Clone, Serialize)]
+pub struct BboxGate {
+    pub tolerance_m: f64,
+    pub passed: bool,
+    pub failed_axes: Vec<String>,
+    pub message: Option<String>,
+}
+
 /// Full output report for one vehicle build.
 #[derive(Debug, Clone, Serialize)]
 pub struct VehicleReport {
@@ -2228,6 +2348,13 @@ pub struct VehicleReport {
     pub expected_bbox_m: Option<[[f64; 3]; 2]>,
     /// `[measured - expected]` box size per axis, in metres.
     pub bbox_difference_m: Option<[f64; 3]>,
+    /// Analytic-vs-measured bounding-box gate, with the named tolerance.
+    pub bbox_gate: Option<BboxGate>,
+    /// Drone shell/component mass estimate (drone builds only).
+    pub drone_mass: Option<DroneMassEstimate>,
+    /// Named warnings from the build report (for example a failed bbox gate
+    /// or an implausible drone mass class).
+    pub warnings: Vec<String>,
     /// Overall measured extents from the union bounding box of all
     /// parts, in metres. `None` (and named in `metrics_missing`) when
     /// there are no parts.
@@ -2367,6 +2494,9 @@ pub fn vehicle_report(
         stl_reload_watertight: Vec::new(),
         expected_bbox_m: None,
         bbox_difference_m: None,
+        bbox_gate: None,
+        drone_mass: None,
+        warnings: Vec::new(),
         overall_length_m,
         overall_span_m,
         overall_height_m,
@@ -2375,6 +2505,227 @@ pub fn vehicle_report(
         aspect_ratio,
         metrics_missing,
     }
+}
+
+/// Surface area of a closed triangle mesh, in square metres. Sum of
+/// triangle areas; used for the thin-shell drone mass estimate.
+fn mesh_surface_area_m2(mesh: &ValidatedMesh) -> f64 {
+    let v = &mesh.vertices_m;
+    let mut area = 0.0_f64;
+    for t in &mesh.triangles {
+        let (a, b, c) = (v[t[0]], v[t[1]], v[t[2]]);
+        let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let cx = u[1] * w[2] - u[2] * w[1];
+        let cy = u[2] * w[0] - u[0] * w[2];
+        let cz = u[0] * w[1] - u[1] * w[0];
+        area += 0.5 * (cx * cx + cy * cy + cz * cz).sqrt();
+    }
+    area
+}
+
+/// Drone mass estimate: hollow CFRP shell mass (surface area x wall
+/// thickness x material density) for the body, arms and rotors, plus the
+/// stated component mass estimates for battery, flight controller, ESCs
+/// and motors. Every number is an estimate, not weighed hardware.
+///
+/// A shell part with no material density is named in
+/// `missing_shell_density` and sets `complete = false`; its mass is not
+/// guessed.
+pub fn drone_mass_estimate(
+    params: &DroneParams,
+    parts: &[VehiclePart],
+    density: &dyn Fn(&str) -> Option<f64>,
+) -> DroneMassEstimate {
+    let mut shell_acc: BTreeMap<String, (usize, f64)> = BTreeMap::new();
+    let mut missing_shell_density: Vec<String> = Vec::new();
+    let mut complete = true;
+    let mut motor_count = 0usize;
+    let mut motor_mass_sum = 0.0_f64;
+    let mut com_num = [0.0_f64; 3];
+    let mut total_mass = 0.0_f64;
+    // Internal components sit at the body centre of mass (the body part
+    // centroid), so their placement is representative, not a guess of a
+    // detailed layout.
+    let body_center = parts
+        .iter()
+        .find(|p| p.kind == "fuselage")
+        .map(|p| p.mesh.report.center_of_mass_m)
+        .unwrap_or([0.0; 3]);
+    let mut add_mass_at = |mass: f64, pos: [f64; 3]| {
+        total_mass += mass;
+        for k in 0..3 {
+            com_num[k] += mass * pos[k];
+        }
+    };
+    for p in parts {
+        match p.kind.as_str() {
+            "motor" => {
+                motor_count += 1;
+                motor_mass_sum += params.motor_mass_kg;
+                add_mass_at(params.motor_mass_kg, p.mesh.report.center_of_mass_m);
+            }
+            "fuselage" | "arm" | "rotor" => {
+                let rho = density(&p.material).filter(|v| v.is_finite() && *v > 0.0);
+                match rho {
+                    Some(rho) => {
+                        let area = mesh_surface_area_m2(&p.mesh);
+                        let mass = area * params.shell_thickness_m * rho;
+                        let key = match p.kind.as_str() {
+                            "fuselage" => "body_shell",
+                            "arm" => "arm_shells",
+                            _ => "rotor_shells",
+                        };
+                        let e = shell_acc.entry(key.to_string()).or_insert((0, 0.0));
+                        e.0 += 1;
+                        e.1 += mass;
+                        add_mass_at(mass, p.mesh.report.center_of_mass_m);
+                    }
+                    None => {
+                        complete = false;
+                        missing_shell_density.push(format!("{} ({})", p.name, p.material));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut components: Vec<DroneMassComponent> = Vec::new();
+    let shell_basis = format!(
+        "surface area x shell thickness ({:.4} m) x material density (estimate, not weighed hardware)",
+        params.shell_thickness_m
+    );
+    for (name, (count, mass)) in &shell_acc {
+        components.push(DroneMassComponent {
+            component: name.clone(),
+            count: *count,
+            unit_mass_kg: if *count > 0 { mass / *count as f64 } else { 0.0 },
+            mass_kg: *mass,
+            basis: shell_basis.clone(),
+        });
+    }
+    // Internal components, each with a stated default estimate.
+    let battery_mass = params.battery_mass_kg;
+    add_mass_at(battery_mass, body_center);
+    components.push(DroneMassComponent {
+        component: "battery".to_string(),
+        count: 1,
+        unit_mass_kg: battery_mass,
+        mass_kg: battery_mass,
+        basis: "default battery mass estimate (3S ~2200 mAh LiPo class), not weighed hardware"
+            .to_string(),
+    });
+    let fc_mass = params.flight_controller_mass_kg;
+    add_mass_at(fc_mass, body_center);
+    components.push(DroneMassComponent {
+        component: "flight_controller".to_string(),
+        count: 1,
+        unit_mass_kg: fc_mass,
+        mass_kg: fc_mass,
+        basis: "default flight-controller mass estimate, not weighed hardware".to_string(),
+    });
+    let esc_count = parts.iter().filter(|p| p.kind == "motor").count();
+    let esc_total = params.esc_mass_kg * esc_count as f64;
+    add_mass_at(esc_total, body_center);
+    components.push(DroneMassComponent {
+        component: "esc".to_string(),
+        count: esc_count,
+        unit_mass_kg: params.esc_mass_kg,
+        mass_kg: esc_total,
+        basis: "default ESC mass estimate (one per motor), not weighed hardware".to_string(),
+    });
+    components.push(DroneMassComponent {
+        component: "motor".to_string(),
+        count: motor_count,
+        unit_mass_kg: params.motor_mass_kg,
+        mass_kg: motor_mass_sum,
+        basis: "default motor mass estimate (one per motor), not weighed hardware".to_string(),
+    });
+    let breakdown_total: f64 = components.iter().map(|c| c.mass_kg).sum();
+    let com = if total_mass > 0.0 {
+        [com_num[0] / total_mass, com_num[1] / total_mass, com_num[2] / total_mass]
+    } else {
+        [0.0; 3]
+    };
+    // Size class reference from the measured union span/length.
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in parts {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p.mesh.report.bbox_min_m[k]);
+            hi[k] = hi[k].max(p.mesh.report.bbox_max_m[k]);
+        }
+    }
+    let size_reference = if lo[0].is_finite() {
+        (hi[0] - lo[0]).max(hi[1] - lo[1])
+    } else {
+        0.0
+    };
+    let plausible_min = DRONE_TYPICAL_MASS_MIN_KG_PER_M * size_reference;
+    let plausible_max = DRONE_TYPICAL_MASS_MAX_KG_PER_M * size_reference;
+    let mut sanity_warnings = Vec::new();
+    if total_mass > 0.0
+        && size_reference > 0.0
+        && (total_mass < plausible_min || total_mass > plausible_max)
+    {
+        sanity_warnings.push(format!(
+            "mass_implausible_for_size: estimated {:.3} kg is outside the plausible \
+             {:.3}..{:.3} kg class for a {:.3} m drone (estimate, not weighed hardware)",
+            total_mass, plausible_min, plausible_max, size_reference
+        ));
+    }
+    DroneMassEstimate {
+        label: "estimate, not weighed hardware".to_string(),
+        shell_thickness_m: params.shell_thickness_m,
+        components,
+        component_breakdown_total_kg: breakdown_total,
+        total_mass_kg: total_mass,
+        center_of_mass_m: com,
+        size_reference_m: size_reference,
+        plausible_mass_min_kg: plausible_min,
+        plausible_mass_max_kg: plausible_max,
+        sanity_warnings,
+        complete,
+        missing_shell_density,
+        note: "Shell mass is mesh surface area x wall thickness x material density; internal \
+               component masses are stated defaults. This is an estimate, not weighed hardware."
+            .to_string(),
+    }
+}
+
+/// Full report for a vehicle kind: geometry report, drone shell/component
+/// mass estimate when `kind == "drone"`, analytic bbox comparison and the
+/// named bbox tolerance gate.
+pub fn vehicle_report_with_kind(
+    kind: &str,
+    params_json: &serde_json::Value,
+    parts: &[VehiclePart],
+    density: &dyn Fn(&str) -> Option<f64>,
+) -> Result<VehicleReport, crate::CadError> {
+    let mut report = vehicle_report(parts, density);
+    if kind == "drone" {
+        let params: DroneParams = serde_json::from_value(params_json.clone()).map_err(|e| {
+            crate::CadError::InvalidBody(format!(
+                "the drone mass model needs a complete drone parameter block: {e}"
+            ))
+        })?;
+        let est = drone_mass_estimate(&params, parts, density);
+        if est.complete {
+            report.total_mass_kg = est.total_mass_kg;
+            report.centre_of_mass_m = est.center_of_mass_m;
+            report.warnings.extend(est.sanity_warnings.iter().cloned());
+        }
+        report.drone_mass = Some(est);
+    }
+    report.expected_bbox_m = expected_bbox(kind, params_json)?;
+    report.bbox_difference_m = bbox_difference_m(parts, report.expected_bbox_m);
+    report.bbox_gate = bbox_gate(parts, report.expected_bbox_m, VEHICLE_BBOX_TOLERANCE_M);
+    if let Some(g) = &report.bbox_gate {
+        if let Some(msg) = &g.message {
+            report.warnings.push(msg.clone());
+        }
+    }
+    Ok(report)
 }
 
 // ------------------------------------------------------------------
@@ -2644,11 +2995,10 @@ pub fn write_parts_stl_and_reload(
 /// measured-vs-expected difference in the build report.
 ///
 /// This is deliberately built only from the input parameters, so it is an
-/// independent check of the builder. For the drone it is the prop-disc
-/// envelope: a part sticking out of it is misplaced or oversized. Where the
-/// envelope cannot be reached (a blade phase that does not point along an
-/// axis) the measured box is smaller and the difference is negative, which
-/// is why the check is an upper bound and not an equality.
+/// independent check of the builder. For the drone every rotor has the same
+/// blade phase (blades along X), so the analytic box is exact per axis; the
+/// report compares it against the measured union box through the named
+/// `VEHICLE_BBOX_TOLERANCE_M` gate (`bbox_gate`).
 ///
 /// A known kind with a missing parameter used to return `None`, which the
 /// report wrote as `expected_bbox_m: null`: the envelope check silently
@@ -2706,25 +3056,42 @@ pub fn expected_bbox(
             Ok(blueprint_expected_bbox(&bp))
         }
         "drone" => {
-            // The prop disc, not the blade phase, sets the envelope: a rotor
-            // of radius R centred `arm` out on the diagonal fills
-            // [-arm-R, +arm+R] on both axes for some blade phase. Individual
-            // blades only touch that envelope on the axes they point along, so
-            // the measured box may be smaller and can never be larger.
+            // Every rotor is built with the same blade phase (blades along
+            // the X axis), so the analytic box is exact per axis. Along X the
+            // blade tips reach `arm + rotor_radius`; across the span the
+            // widest rotor feature is either the hub radius or the pitched
+            // blade chord projected onto Y. Heights come from the body radius
+            // at the bottom and the rotor hub/spinner top.
             let arm = require("arm_span_m")? * std::f64::consts::FRAC_PI_4.cos();
-            let reach = arm + require("rotor_radius_m")?;
+            let rotor_r = require("rotor_radius_m")?;
             let body_l = require("body_length_m")?;
             let body_r = require("body_radius_m")?;
             let motor_h = require("motor_height_m")?;
             let rotor_chord = require("rotor_chord_m")?;
+            let pitch_deg = optional("rotor_pitch_deg", default_rotor_pitch())?;
+            let motor_r = require("motor_radius_m")?;
+            // Hub radius is the builder's 1.4 x motor radius.
+            let hub_r = 1.4 * motor_r;
+            // Pitch rotates the blade chord about the span axis; the trailing
+            // edge projects `chord * cos(pitch)` away from the blade axis.
+            let chord_y = rotor_chord * pitch_deg.to_radians().cos().abs();
+            // Each arm is a yawed panel whose chord extends one side of its
+            // radial line; its corner reaches `2 * motor_radius * cos(45)`
+            // further across the span.
+            let arm_chord_y = 2.0 * motor_r * std::f64::consts::FRAC_PI_4.cos();
+            let y_reach = arm + hub_r.max(chord_y).max(arm_chord_y);
+            let x_reach = arm + rotor_r;
+            let half_x = x_reach.max(0.5 * body_l);
             // Rotor disc plane: motor mount 4 mm up, then the motor height
             // scaled as the builder places it, plus a hub gap.
             let rotor_z = 0.004 + motor_h * 1.28 + 0.006;
-            let half_x = reach.max(0.5 * body_l);
+            // The hub/spinner half length is half a chord; the body bottom
+            // sits at -body_radius. Take the wider extremes of the two.
+            let z_min = (-body_r).min(rotor_z - 0.5 * rotor_chord);
+            let z_max = (rotor_z + 0.5 * rotor_chord).max(body_r);
             Ok(Some([
-                [-half_x, -reach, -body_r],
-                // A blade at pitch stays inside half a chord of the disc plane.
-                [half_x, reach, rotor_z + 0.5 * rotor_chord],
+                [-half_x, -y_reach, z_min],
+                [half_x, y_reach, z_max],
             ]))
         }
         "airplane" => {
@@ -2801,6 +3168,46 @@ pub fn bbox_difference_m(
     Some(d)
 }
 
+/// Named bounding-box gate: compares the measured union box against the
+/// analytic expected box per axis. Returns `None` when there is no expected
+/// box (unknown kind) or no parts to measure. Any axis past `tolerance_m`
+/// sets `passed = false`, lists the failed axes and carries a message whose
+/// code is `bbox_out_of_tolerance`.
+pub fn bbox_gate(
+    parts: &[VehiclePart],
+    expected: Option<[[f64; 3]; 2]>,
+    tolerance_m: f64,
+) -> Option<BboxGate> {
+    let diff = bbox_difference_m(parts, expected)?;
+    let axes = ["x", "y", "z"];
+    let mut failed_axes = Vec::new();
+    let mut details = Vec::new();
+    for (k, d) in diff.iter().enumerate() {
+        if d.abs() > tolerance_m {
+            failed_axes.push(axes[k].to_string());
+            details.push(format!("{}={:+.4} m", axes[k], d));
+        }
+    }
+    let passed = failed_axes.is_empty();
+    let message = if passed {
+        None
+    } else {
+        Some(format!(
+            "bbox_out_of_tolerance: measured-minus-expected box differs by {} beyond the \
+             {:.4} m tolerance on axis {}",
+            details.join(", "),
+            tolerance_m,
+            failed_axes.join(", ")
+        ))
+    };
+    Some(BboxGate {
+        tolerance_m,
+        passed,
+        failed_axes,
+        message,
+    })
+}
+
 /// Three-view drawing (front/top/side, metres, with dimensions and a
 /// 1 m scale bar) of the built parts, from their actual meshes.
 pub fn vehicle_drawing_svg(parts: &[VehiclePart]) -> String {
@@ -2827,10 +3234,8 @@ pub fn write_vehicle_output(
     })?;
     let reload = write_parts_stl_and_reload(out_dir, parts)?;
     write_vehicle_glb(&out_dir.join("model.glb"), parts, appearance)?;
-    let mut report = vehicle_report(parts, density);
+    let mut report = vehicle_report_with_kind(kind, params_json, parts, density)?;
     report.stl_reload_watertight = reload;
-    report.expected_bbox_m = expected_bbox(kind, params_json)?;
-    report.bbox_difference_m = bbox_difference_m(parts, report.expected_bbox_m);
     let json = serde_json::to_string_pretty(&report)
         .map_err(|e| crate::CadError::InvalidBody(format!("report json: {e}")))?;
     std::fs::write(out_dir.join("mass_report.json"), json).map_err(|source| crate::CadError::Io {
@@ -3089,6 +3494,167 @@ mod tests {
                 rotor.name
             );
         }
+    }
+
+    fn drone_density(name: &str) -> Option<f64> {
+        match name {
+            "CFRP Unidirectional" => Some(1580.0),
+            "Al 6061-T6" => Some(2700.0),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn drone_mass_model_is_sane_and_breakdown_sums_to_total() {
+        let params = DroneParams::default();
+        let parts = build_drone(&params).unwrap();
+        let json = serde_json::to_value(&params).unwrap();
+        let report = vehicle_report_with_kind("drone", &json, &parts, &drone_density)
+            .expect("drone report");
+        let est = report.drone_mass.as_ref().expect("drone mass estimate");
+        assert!(est.complete, "default drone estimate must be complete");
+        assert!(
+            est.label.contains("estimate") && est.label.contains("not weighed"),
+            "label must say estimate, not weighed hardware: {}",
+            est.label
+        );
+        // Sane small-drone class, well under the old 3.587 kg solid CFRP body.
+        assert!(
+            est.total_mass_kg > 0.2 && est.total_mass_kg < 2.0,
+            "default drone mass estimate {:.3} kg is not a sane class",
+            est.total_mass_kg
+        );
+        assert!(
+            (report.total_mass_kg - est.total_mass_kg).abs() < 1e-12,
+            "top-level mass {:.6} must equal the estimate total {:.6}",
+            report.total_mass_kg,
+            est.total_mass_kg
+        );
+        let row_sum: f64 = est.components.iter().map(|c| c.mass_kg).sum();
+        assert!(
+            (row_sum - est.total_mass_kg).abs() < 1e-12,
+            "component breakdown {row_sum:.9} must sum to total {:.9}",
+            est.total_mass_kg
+        );
+        assert!(
+            (row_sum - est.component_breakdown_total_kg).abs() < 1e-12,
+            "breakdown field must match rows"
+        );
+        for need in [
+            "body_shell", "arm_shells", "rotor_shells", "battery",
+            "flight_controller", "esc", "motor",
+        ] {
+            assert!(
+                est.components.iter().any(|c| c.component == need),
+                "missing component row {need}"
+            );
+        }
+        // Default estimate must not raise a class warning.
+        assert!(
+            est.sanity_warnings.is_empty() && report.warnings.is_empty(),
+            "unexpected warnings: {:?} / {:?}",
+            est.sanity_warnings,
+            report.warnings
+        );
+        // CG stays inside the body and centered (plausible quadrotor balance).
+        let com = report.centre_of_mass_m;
+        assert!(
+            com[0].abs() < 0.05 && com[1].abs() < 0.01 && com[2].abs() < 0.10,
+            "drone CG {com:?} is not plausible"
+        );
+    }
+
+    #[test]
+    fn thinner_drone_shell_is_lighter_and_implausible_mass_warns() {
+        let parts = build_drone(&DroneParams::default()).unwrap();
+        let thick = DroneParams::default();
+        let thin = DroneParams {
+            shell_thickness_m: 0.001,
+            ..DroneParams::default()
+        };
+        let m_thick = drone_mass_estimate(&thick, &parts, &drone_density);
+        let m_thin = drone_mass_estimate(&thin, &parts, &drone_density);
+        assert!(
+            m_thin.total_mass_kg < m_thick.total_mass_kg,
+            "thinner shell must be lighter: thin {:.6} vs thick {:.6}",
+            m_thin.total_mass_kg,
+            m_thick.total_mass_kg
+        );
+        assert!(
+            m_thin.components.iter().all(|c| c.mass_kg.is_finite()),
+            "component masses finite"
+        );
+        // An absurd battery mass must raise the named size-class warning.
+        let heavy = DroneParams {
+            battery_mass_kg: 10.0,
+            ..DroneParams::default()
+        };
+        let m_heavy = drone_mass_estimate(&heavy, &parts, &drone_density);
+        assert!(
+            m_heavy
+                .sanity_warnings
+                .iter()
+                .any(|w| w.contains("mass_implausible_for_size")),
+            "heavy estimate must warn by name: {:?}",
+            m_heavy.sanity_warnings
+        );
+        // Bad mass-model inputs are refused by field name.
+        let bad = DroneParams {
+            shell_thickness_m: 0.0,
+            ..DroneParams::default()
+        };
+        let err = build_drone(&bad).expect_err("zero shell thickness refused").to_string();
+        assert!(err.contains("shell_thickness_m"), "{err}");
+        let bad = DroneParams {
+            battery_mass_kg: -1.0,
+            ..DroneParams::default()
+        };
+        let err = build_drone(&bad).expect_err("negative battery mass refused").to_string();
+        assert!(err.contains("battery_mass_kg"), "{err}");
+    }
+
+    #[test]
+    fn drone_bbox_gate_passes_default_and_fails_wrong_expectation_by_name() {
+        let params = DroneParams::default();
+        let parts = build_drone(&params).unwrap();
+        let json = serde_json::to_value(&params).unwrap();
+        let report = vehicle_report_with_kind("drone", &json, &parts, &drone_density)
+            .expect("drone report");
+        let gate = report.bbox_gate.as_ref().expect("bbox gate");
+        assert!(gate.passed, "default bbox gate must pass: {gate:?}");
+        assert!(gate.message.is_none());
+        let diff = report.bbox_difference_m.expect("difference");
+        for (axis, d) in diff.iter().enumerate() {
+            assert!(
+                d.abs() <= VEHICLE_BBOX_TOLERANCE_M,
+                "default drone axis {axis} diff {d:.6} m exceeds tolerance"
+            );
+        }
+        // Rotor phasing fix must make the bbox symmetric about both axes.
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for p in &parts {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p.mesh.report.bbox_min_m[k]);
+                hi[k] = hi[k].max(p.mesh.report.bbox_max_m[k]);
+            }
+        }
+        assert!((hi[0] + lo[0]).abs() < 1e-9, "x asymmetric: {lo:?} {hi:?}");
+        assert!((hi[1] + lo[1]).abs() < 1e-9, "y asymmetric: {lo:?} {hi:?}");
+
+        // A deliberately wrong expectation must fail the gate by name.
+        let expected = report.expected_bbox_m.expect("expected box");
+        let mut wrong = expected;
+        wrong[1][1] += 0.20;
+        let gate = bbox_gate(&parts, Some(wrong), VEHICLE_BBOX_TOLERANCE_M)
+            .expect("gate result");
+        assert!(!gate.passed, "wrong expectation must fail: {gate:?}");
+        assert_eq!(gate.failed_axes, vec!["y".to_string()]);
+        let msg = gate.message.expect("message");
+        assert!(msg.contains("bbox_out_of_tolerance"), "{msg}");
+        assert!(msg.contains("y"), "message must name the axis: {msg}");
+        assert!(msg.contains("0.2000"), "message must carry the difference: {msg}");
+        // Unknown expectation gives no gate, not a fake pass.
+        assert!(bbox_gate(&parts, None, VEHICLE_BBOX_TOLERANCE_M).is_none());
     }
 
     #[test]
@@ -3381,8 +3947,8 @@ mod tests {
         let diff = bbox_difference_m(&parts, Some(expected)).expect("difference");
         for (axis, d) in diff.iter().enumerate() {
             assert!(
-                *d <= 1e-9,
-                "drone axis {axis} sticks {d:.4} m out of the prop-disc envelope \
+                d.abs() <= VEHICLE_BBOX_TOLERANCE_M,
+                "drone axis {axis} differs {d:.4} m from the analytic box \
                  (expected {expected:?})"
             );
         }

@@ -1712,7 +1712,19 @@ fn vehicle_and_scenario_build_real_outputs_and_name_bad_inputs() {
         ),
         "vehicle drone",
     );
-    assert!(report["total_mass_kg"].as_f64().unwrap() > 0.0, "{report}");
+    let mass = report["total_mass_kg"].as_f64().unwrap();
+    assert!(mass > 0.0, "{report}");
+    // Drone mass model: estimate, breakdown sums to total, sane class.
+    assert!(mass < 2.0, "default drone mass estimate must be sane: {mass}");
+    let dm = &report["drone_mass"];
+    assert_eq!(dm["complete"], true, "{report}");
+    assert!(dm["label"].as_str().unwrap_or("").contains("not weighed"), "{report}");
+    let breakdown = dm["component_breakdown_total_kg"].as_f64().unwrap();
+    assert!((mass - breakdown).abs() < 1e-9, "{report}");
+    // Bbox gate must pass for the default drone and be reported by name.
+    assert_eq!(report["bbox_gate"]["passed"], true, "{report}");
+    assert!(report["bbox_gate"]["message"].is_null(), "{report}");
+    assert!(report["warnings"].as_array().unwrap().is_empty(), "{report}");
     assert!(!report["parts"].as_array().unwrap().is_empty(), "{report}");
     assert!(out_dir.join("model.glb").exists(), "GLB written");
     assert!(out_dir.join("mass_report.json").exists(), "mass report written");
