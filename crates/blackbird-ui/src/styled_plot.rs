@@ -42,6 +42,56 @@ pub const STYLED_ELASTIC: egui::Color32 = egui::Color32::from_rgb(150, 162, 178)
 /// The falling branch past the ultimate stress.
 pub const STYLED_NECKING: egui::Color32 = egui::Color32::from_rgb(255, 140, 60);
 
+/// Theme-aware plot palette so charts stay crisp in both Dark and Light modes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlotPalette {
+    pub primary: egui::Color32,
+    pub secondary: egui::Color32,
+    pub peak: egui::Color32,
+    pub reference: egui::Color32,
+    pub elastic: egui::Color32,
+    pub necking: egui::Color32,
+    pub grid: egui::Color32,
+    pub axis_text: egui::Color32,
+}
+
+impl PlotPalette {
+    pub fn from_tokens(t: &crate::design::Tokens) -> Self {
+        let is_dark = t.bg_panel.r() < 128;
+        if is_dark {
+            Self {
+                primary: STYLED_LINE,
+                secondary: STYLED_SECOND,
+                peak: STYLED_PEAK,
+                reference: STYLED_REF,
+                elastic: STYLED_ELASTIC,
+                necking: STYLED_NECKING,
+                grid: egui::Color32::from_rgb(48, 56, 70),
+                axis_text: t.text_secondary,
+            }
+        } else {
+            Self {
+                primary: egui::Color32::from_rgb(11, 102, 214),
+                secondary: egui::Color32::from_rgb(186, 51, 118),
+                peak: egui::Color32::from_rgb(196, 104, 0),
+                reference: egui::Color32::from_rgb(198, 40, 57),
+                elastic: egui::Color32::from_rgb(92, 104, 120),
+                necking: egui::Color32::from_rgb(196, 92, 16),
+                grid: egui::Color32::from_rgb(214, 220, 229),
+                axis_text: t.text_secondary,
+            }
+        }
+    }
+
+    pub fn active(ctx: &egui::Context) -> Self {
+        let kind = match ctx.theme() {
+            egui::Theme::Dark => crate::design::ThemeKind::Dark,
+            egui::Theme::Light => crate::design::ThemeKind::Light,
+        };
+        Self::from_tokens(&crate::design::Tokens::for_kind(kind))
+    }
+}
+
 /// Grid density band, in points (pixels). Wider than the library default
 /// (8..300) so a 240 px chart keeps its gridlines legible.
 pub const PLOT_GRID_POINTS_MIN: f32 = 16.0;
@@ -491,20 +541,21 @@ pub fn styled_line_plot(
     } else {
         None
     };
+    let palette = PlotPalette::active(ui.ctx());
     let radius = 4.0 * ui.ctx().pixels_per_point();
     base_plot(id, x_label, y_label, cfg).show(ui, |plot_ui| {
-        plot_ui.line(Line::new(series_name, pts).color(STYLED_LINE).width(2.0));
+        plot_ui.line(Line::new(series_name, pts).color(palette.primary).width(2.0));
         if let Some(p) = peak_xy {
             // An empty name keeps the marker out of the legend.
             plot_ui.points(
                 Points::new("", PlotPoints::from(vec![[p.0, p.1]]))
-                    .color(STYLED_PEAK)
+                    .color(palette.peak)
                     .radius(radius),
             );
-            plot_ui.vline(VLine::new("", p.0).color(STYLED_PEAK.linear_multiply(0.5)));
+            plot_ui.vline(VLine::new("", p.0).color(palette.peak.linear_multiply(0.5)));
         }
         if let Some(ry) = cfg.reference_y {
-            plot_ui.hline(HLine::new(cfg.reference_label, ry).color(STYLED_REF));
+            plot_ui.hline(HLine::new(cfg.reference_label, ry).color(palette.reference));
         }
     });
     let mut readout = format!("{series_name}: {} pts", points.len());
@@ -1068,13 +1119,14 @@ pub fn sn_curve_plot(
     local.show_peak = false;
     local.include_zero_y = false;
     let (pts, dropped) = log_points(sn, true, true);
+    let palette = PlotPalette::active(ui.ctx());
     legend_key(
         ui,
-        &[StyledLegendRow::new("S-N curve (log-log)", STYLED_LINE, false)],
+        &[StyledLegendRow::new("S-N curve (log-log)", palette.primary, false)],
     );
     let plot_points: PlotPoints = pts.iter().copied().map(|p| [p.0, p.1]).collect();
     base_plot(id, "cycles to failure N", "stress amplitude", &local).show(ui, |plot_ui| {
-        plot_ui.line(Line::new("S-N", plot_points).color(STYLED_LINE).width(2.0));
+        plot_ui.line(Line::new("S-N", plot_points).color(palette.primary).width(2.0));
     });
     let readout = sn_chart_readout(sn, dropped);
     ui.label(&readout);
