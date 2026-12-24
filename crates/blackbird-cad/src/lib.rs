@@ -37,6 +37,7 @@ use tracing::info;
 pub mod assembly;
 pub mod assembly_document;
 pub mod document;
+pub mod document_kernel;
 pub mod exchange;
 pub mod feature_tree;
 pub mod gltf;
@@ -51,9 +52,10 @@ pub mod step_brep;
 pub mod vehicles;
 pub use inspect_render::{inspect_mesh, render_mesh_png, MeshInspection, RenderOptions};
 pub use kernel::{
-    BooleanOp, ExternalKernel, ExternalKernelConfig, GeometryKernel, GeometryOperation,
-    GeometryRequest, GeometryResponse, KernelCapabilities, KernelError, KernelHealth, KernelInfo,
-    KernelProbe, MeasuredProperties, MockKernel, OutputSpec, PROTOCOL_ID, RequestLimits,
+    discover_external_kernel, BooleanOp, ExternalDriver, ExternalKernel, ExternalKernelConfig,
+    GeometryKernel, GeometryOperation, GeometryRequest, GeometryResponse, KernelCapabilities,
+    KernelEdge, KernelError, KernelFace, KernelHealth, KernelInfo, KernelProbe, KernelTopology,
+    MeasuredProperties, MockKernel, OutputSpec, PROTOCOL_ID, RequestLimits,
 };
 pub use assembly::{AircraftBuildReport, AircraftComponentReport, build_aircraft};
 pub use step::{write_step_ap214, write_step_ap214_parts};
