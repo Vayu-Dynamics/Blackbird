@@ -144,6 +144,24 @@ fn pick_readout(hit: &PickHit) -> String {
     }
 }
 
+/// Label for the live-mode real-time ratio. A zero or negative wall time
+/// means the frame timer never measured a step; say "unmeasured" instead of
+/// flooring the divisor (the old `max(1e-4)` printed a fake ratio for an
+/// unmeasured frame).
+fn live_frame_rate_label(dt_ms: f64, wall_time_ms: f64) -> String {
+    if wall_time_ms > 0.0 {
+        let rt_ratio = dt_ms / wall_time_ms;
+        let rt_tag = if rt_ratio >= 1.0 {
+            "real-time"
+        } else {
+            "slow-mo"
+        };
+        format!("{rt_ratio:.2}x {rt_tag}")
+    } else {
+        "unmeasured".to_string()
+    }
+}
+
 /// Project colormap string for a UI `ColorMap`; `None` for a mod LUT, because
 /// a project file names only the three built-in ramps.
 fn colormap_to_project_str(colormap: &ColorMap) -> Option<&'static str> {
@@ -5891,13 +5909,7 @@ impl eframe::App for BlackbirdApp {
                                         // A zero/negative wall time means the frame
                                         // timer never measured a step; say so
                                         // instead of flooring the divisor.
-                                        let rt_label = if f.wall_time_ms > 0.0 {
-                                            let rt_ratio = dt_ms / f.wall_time_ms;
-                                            let rt_tag = if rt_ratio >= 1.0 { "real-time" } else { "slow-mo" };
-                                            format!("{rt_ratio:.2}x {rt_tag}")
-                                        } else {
-                                            "unmeasured".to_string()
-                                        };
+                                        let rt_label = live_frame_rate_label(dt_ms, f.wall_time_ms);
                                         ui.add_space(3.0);
                                         ui.label(egui::RichText::new(&f.fidelity_label).small().color(t.success));
                                         ui.monospace(format!(
@@ -8716,5 +8728,22 @@ pub fn main() {
         assert!(app.live_handle.is_some());
         app.stop_live_mode();
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod live_frame_rate_label_tests {
+    use super::live_frame_rate_label;
+
+    #[test]
+    fn an_unmeasured_frame_is_labelled_not_floored_into_a_fake_ratio() {
+        assert_eq!(live_frame_rate_label(10.0, 0.0), "unmeasured");
+        assert_eq!(live_frame_rate_label(10.0, -1.0), "unmeasured");
+    }
+
+    #[test]
+    fn a_measured_frame_reports_real_time_or_slow_mo() {
+        assert_eq!(live_frame_rate_label(10.0, 5.0), "2.00x real-time");
+        assert_eq!(live_frame_rate_label(10.0, 20.0), "0.50x slow-mo");
     }
 }

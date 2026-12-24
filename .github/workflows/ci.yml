@@ -185,6 +185,69 @@ jobs:
             package.json
           if-no-files-found: error
 
+  summary:
+    # Aggregate release gate: one job that fails when any required leg is
+    # not `success`. `mod-lifecycle` is intentionally not a dependency (it
+    # is gated to schedule/dispatch/label/[mods]). It also runs two cheap
+    # policy checks that guard the rules in AGENTS.md:
+    #   1. no do-not-take crate may appear in Cargo.lock;
+    #   2. no `todo!()` / `unimplemented!()` macro in workspace crates.
+    # Formatting (`cargo fmt --check`) is NOT gated: the workspace is not
+    # rustfmt-clean (180 files at 2026-12-24) and a mass reformat would
+    # collide with concurrent feature work; see docs/CI_PIPELINE.md.
+    name: release gate summary
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [tests, clippy, verify, package]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Policy checks (do-not-take crates, no todo/unimplemented macros)
+        shell: bash
+        run: |
+          set -euo pipefail
+          forbidden='pravash|oxiphysics|lbm-rs|bevy-sph|fvx|deep_causality_cfd|nsbu-solver|occt-sys|opencascade-rs|fornjot|voxelize-rs|hdf5|ocl|vulkano|rust-gpu|gpgpu|rust-cuda|cust'
+          if grep -nE "^name = \"($forbidden)\"$" Cargo.lock; then
+            echo "::error title=do-not-take crate::a banned crate is present in Cargo.lock"
+            exit 1
+          fi
+          if grep -rnE "(^|[^a-zA-Z_])todo!\(|(^|[^a-zA-Z_])unimplemented!\(" crates --include='*.rs'; then
+            echo "::error title=todo/unimplemented macro::a workspace crate contains an unfinished macro"
+            exit 1
+          fi
+          echo "policy checks ok: no banned crates in Cargo.lock; no todo!/unimplemented! in crates/"
+      - name: Decide release gate
+        shell: bash
+        env:
+          TESTS: ${{ needs.tests.result }}
+          CLIPPY: ${{ needs.clippy.result }}
+          VERIFY: ${{ needs.verify.result }}
+          PACKAGE: ${{ needs.package.result }}
+        run: |
+          set -u
+          status=0
+          {
+            echo "## Blackbird CI release gate"
+            echo ""
+            echo "| Leg | Result |"
+            echo "|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for pair in "tests:$TESTS" "clippy:$CLIPPY" "verify:$VERIFY" "package:$PACKAGE"; do
+            name="${pair%%:*}"
+            result="${pair#*:}"
+            echo "| $name | $result |" >> "$GITHUB_STEP_SUMMARY"
+            echo "$name: $result"
+            if [ "$result" != "success" ]; then
+              echo "::error title=release gate::$name finished '$result'"
+              status=1
+            fi
+          done
+          {
+            echo ""
+            echo "Policy checks: passed in the previous step."
+            echo "Formatting: not gated (see docs/CI_PIPELINE.md)."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
   mod-lifecycle:
     # The archived Windows DLL fixture and the user-built native/wasm
     # round-trips need cargo and the wasm32-wasip1 target and are the
