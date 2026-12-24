@@ -225,7 +225,7 @@ pub fn build_postprocess_view(
     let (nodal_averaged_von_mises_pa, averaging_note) = match averaging {
         AveragingPolicy::Elemental => (
             None,
-            "elemental values only; element values are not extrapolated to nodes".to_string(),
+            "elemental values only; nodal averaging is off and element values are not extrapolated to nodes".to_string(),
         ),
         AveragingPolicy::NodalAveraged => {
             let mut sums = BTreeMap::<usize, (f64, usize)>::new();
