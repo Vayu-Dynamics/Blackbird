@@ -39,6 +39,7 @@ egui_plot = "0.39.0"
 glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 # Parses and validates `src/shaders.wgsl` in a unit test. The renderer only
