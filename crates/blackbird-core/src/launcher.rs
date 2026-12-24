@@ -4,7 +4,7 @@
 //! Single source of truth shared by UI, CLI, MCP and daemon: a
 //! [`LauncherSelection`] (persisted as `launcher.json`) names a profile and
 //! the enabled module ids from the static [`MODULE_REGISTRY`], which mirrors
-//! `docs/MODULE_MAP.md` (78 modules: 53 DONE / 16 PARTIAL / 9 MISSING; the
+//! `docs/MODULE_MAP.md` (78 modules: 56 DONE / 13 PARTIAL / 9 MISSING; the
 //! S2/S3/S4 red gates stay red here too). Dependency closure auto-enables
 //! prerequisites *with a stated reason*; unknown ids are refused by name.
 //!
@@ -93,7 +93,7 @@ use ModuleStatus::{Done, Missing, Partial};
 pub static MODULE_REGISTRY: &[LauncherModule] = &[
     m("A1", "Parametric bodies: wing, fuselage, nacelle, rocket", Done, "blackbird-cad", None),
     m("A2", "Mesh import STL / PLY / OBJ / 3MF", Done, "blackbird-cad", None),
-    m("A3", "glTF 2.0 / GLB import", Partial, "blackbird-cad", None),
+    m("A3", "glTF 2.0 / GLB import", Done, "blackbird-cad", None),
     m("A4", "STEP import (external converter)", Partial, "blackbird-cad", None),
     m("A5", "B-rep editing: fillet/chamfer/shell/boolean (external freecadcmd)", Partial, "blackbird-cad", None),
     m("A6", "Mesh repair (dedupe, degenerate, winding, hole fill)", Done, "blackbird-cad", None),
@@ -115,7 +115,7 @@ pub static MODULE_REGISTRY: &[LauncherModule] = &[
     m("C2", "NeuralFoil-style second-opinion cross-check", Done, "blackbird-solvers", None),
     m("C3", "3D horseshoe VLM (ground effect, sweep, dihedral, sideslip, spanwise gust)", Done, "blackbird-solvers", None),
     m("C4", "AVL `.avl` geometry import", Partial, "blackbird-solvers", None),
-    m("C5", "Viscous/compressible VLM (Karman–Tsien, Mach limit 0.88)", Partial, "blackbird-solvers", None),
+    m("C5", "Viscous/compressible VLM (Karman–Tsien, Mach limit 0.88)", Done, "blackbird-solvers", None),
     m("C6", "Propeller BEMT (hover + axial) + actuator-disk propwash", Done, "blackbird-solvers", None),
     m("C7", "Unsteady pitch + Leishman–Beddoes dynamic stall", Done, "blackbird-solvers", None),
     m("C8", "Dryden / von Kármán gust + wind shear", Done, "blackbird-core", None),
@@ -153,7 +153,7 @@ pub static MODULE_REGISTRY: &[LauncherModule] = &[
     m("F1", "Design studies (sweep / Latin hypercube on wing planform)", Done, "blackbird-core", None),
     m("F2", "NSGA-II + LHS + RBF surrogate", Done, "blackbird-opt", None),
     m("F3", "Adjoint / gradient-based shape optimisation", Missing, "—", None),
-    m("F4", "Parametric variation beyond wing planform", Partial, "blackbird-core", None),
+    m("F4", "Parametric variation beyond wing planform", Done, "blackbird-core", None),
     m("G1", "CLI JSON interface (~40 subcommands)", Done, "blackbird-cli", None),
     m("G2", "Rune scripting sandbox (budgets, `script check/fmt`, 8 modules)", Done, "blackbird-script", None),
     m("G3", "MCP server (stdio + HTTP JSON-RPC)", Done, "blackbird-mcp", None),
@@ -665,8 +665,8 @@ mod tests {
     fn registry_mirrors_module_map_counts() {
         assert_eq!(MODULE_REGISTRY.len(), 78);
         let count = |s: ModuleStatus| MODULE_REGISTRY.iter().filter(|m| m.status == s).count();
-        assert_eq!(count(ModuleStatus::Done), 53);
-        assert_eq!(count(ModuleStatus::Partial), 16);
+        assert_eq!(count(ModuleStatus::Done), 56);
+        assert_eq!(count(ModuleStatus::Partial), 13);
         assert_eq!(count(ModuleStatus::Missing), 9);
         // Red gates stay red and partial.
         for id in ["C10", "C11"] {

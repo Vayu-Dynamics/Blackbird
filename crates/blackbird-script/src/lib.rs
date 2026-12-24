@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 
 pub use design_study::{
     load_design_study_file, run_design_study, run_design_study_file, run_design_study_with_hook,
-    StudyError, StudyReport, StudySample,
+    ComponentBuiltGeometry, StudyError, StudyReport, StudySample,
 };
 pub use host::{ScriptConfig, ScriptError, ScriptHostState};
 

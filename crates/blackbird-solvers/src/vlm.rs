@@ -60,8 +60,23 @@ const VLM_GROUND_LIFT_FACTOR: f64 = 0.85;
 /// Named so the reader knows it is a guard and not a physics floor.
 const VLM_CDI_MIN: f64 = 0.0;
 
-/// Lower bound on the Lock-Korn drag-divergence Mach number.
-const VLM_M_DD_MIN: f64 = 0.65;
+/// Largest lift coefficient the Karman-Tsien factor is evaluated with, the
+/// same bound `panel_2d` uses (`KT_CL_BOUND` there): past about 1.5 the
+/// section is compressibility-limited and the correction stops being a
+/// small perturbation. Only the multiplier is bounded, never the reported
+/// lift itself. The bound also keeps the factor amplifying: with
+/// `c = 0.5 * min(|cl0|, 1.5) <= 0.75` the KT denominator
+/// `beta + (1 - beta) * c` stays below 1 for every Mach in the band.
+const VLM_KT_CL_BOUND: f64 = 1.5;
+
+/// Korn technology factor for a conventional (non-supercritical) section:
+/// `M_dd = kappa - t/c - 0.1 * cl`. Supercritical sections use 0.95; this
+/// solver does not know the section family, so it states the conventional
+/// value rather than claiming the supercritical benefit.
+const KORN_KAPPA_CONVENTIONAL: f64 = 0.87;
+
+/// Korn lift term: each 0.1 of design lift costs 0.01 of `M_dd`.
+const KORN_CL_COEFF: f64 = 0.10;
 
 /// Lock-Korn wave-drag coefficient (the `20 (M - M_dd)^4` fit).
 const LOCK_KORN_WAVE_COEFF: f64 = 20.0;
@@ -1195,8 +1210,7 @@ pub fn solve_vlm_viscous_wing(
     // the pressure-to-force relation does. Solve it incompressibly and apply
     // the Karman-Tsien correction once, below. Calling `solve_vlm_wing` at the
     // caller's Mach applied Prandtl-Glauert inside it *and* the KT factor here,
-    // so a Mach 0.5 request was compressibility-corrected twice: 23.9% lift
-    // rise instead of the 7.2% the single KT factor gives.
+    // so a Mach 0.5 request was compressibility-corrected twice.
     let incompressible = VlmWingConfig {
         mach: 0.0,
         ..*cfg
@@ -1204,25 +1218,57 @@ pub fn solve_vlm_viscous_wing(
     let inviscid = solve_vlm_wing(&incompressible)?;
     let mach = cfg.mach;
     let beta = (1.0 - mach * mach).sqrt();
-    // Karman-Tsien compressibility correction factor on lift
-    let cl_comp = inviscid.cl / (beta + 0.5 * mach * mach / (1.0 + beta));
+    // Karman-Tsien correction on the lift coefficient, in the coefficient
+    // form `panel_2d` uses: KT proper rescales a pressure coefficient,
+    // `Cp = Cp0 / (beta + M^2/(1+beta) * Cp0/2)`; applied to lift the
+    // `Cp0/2` term becomes `|cl0|/2` (bounded, see `VLM_KT_CL_BOUND`).
+    // This used to omit the `|cl0|` factor entirely, which silently
+    // evaluated the correction as if every wing flew at `|cl0| = 1`:
+    // at Mach 0.5 and the default wing's `cl0 ~ 0.39` that gave a 7.2%
+    // lift rise instead of the 12.1% the stated formula gives, and a
+    // wing at `cl0 = 0.1` and one at `cl0 = 1.4` got the same factor.
+    // The factor is 1 at Mach 0, grows monotonically with Mach, and
+    // stays below the Prandtl-Glauert factor `1/beta` (the denominator
+    // `beta + (1-beta) * 0.5*min(|cl0|,1.5)` lies between `beta` and 1).
+    let kt_cl = inviscid.cl.abs().min(VLM_KT_CL_BOUND);
+    let cl_comp = inviscid.cl / (beta + 0.5 * mach * mach / (1.0 + beta) * kt_cl);
 
-    // Strip-theory profile drag integrated across spanwise sections
+    // Strip-theory profile drag integrated across spanwise sections.
+    // A section coefficient becomes a wing coefficient through the area
+    // it acts on, so the strips are weighted by their chord (equal span
+    // strips: weight proportional to `c(y)`), not averaged equally:
+    // the unweighted mean let a tapered wing's tip strips, which carry
+    // little area, count as much as the root. The section lift in the
+    // parabolic term is the incompressible strip lift, as built; the
+    // induced drag in `cd_total` is likewise the incompressible
+    // Trefftz value, so the Mach dependence of the drag side is the
+    // wave term below, stated rather than hidden.
     let re = reynolds;
     let cf_turb = 0.074 / re.powf(0.2);
     let tc = thickness_ratio;
     let form_factor = 1.0 + 2.0 * tc + 60.0 * tc.powi(4);
     let cd0_section = 2.0 * cf_turb * form_factor;
 
-    let mut cd_prof_sum = 0.0_f64;
-    // `cfg.n_span >= 2` is guaranteed by `validate`, so this is never empty.
-    let n_span = inviscid.spanwise_cl.len();
-    for &cl_s in &inviscid.spanwise_cl {
-        cd_prof_sum += cd0_section + 0.008 * cl_s * cl_s;
+    let half_span = 0.5 * cfg.span_m;
+    let mut cd_prof_weighted = 0.0_f64;
+    let mut chord_weight = 0.0_f64;
+    // `cfg.n_span >= 2` is guaranteed by `validate`, so this is never empty,
+    // and every chord is positive, so the weight sum cannot vanish.
+    for (&cl_s, &y) in inviscid.spanwise_cl.iter().zip(inviscid.spanwise_y.iter()) {
+        let chord = cfg.root_chord_m + (cfg.tip_chord_m - cfg.root_chord_m) * (y.abs() / half_span);
+        cd_prof_weighted += chord * (cd0_section + 0.008 * cl_s * cl_s);
+        chord_weight += chord;
     }
-    let cd_profile = cd_prof_sum / (n_span as f64);
+    let cd_profile = cd_prof_weighted / chord_weight;
 
-    let m_dd = (0.87 - 0.5 * tc - 0.10 * cl_comp.abs()).max(VLM_M_DD_MIN);
+    // Korn drag-divergence Mach, conventional section. This used to read
+    // `0.87 - 0.5*t/c - 0.1*cl` floored at 0.65: the published relation
+    // carries the full `t/c`, so a 12% section's `M_dd` was overstated
+    // by 0.06 and its wave drag at Mach 0.8 understated by more than an
+    // order of magnitude, and the floor silently raised `M_dd` again
+    // for thick or highly loaded wings. No floor now: the formula's
+    // answer is the answer, and the Mach band above is refused by name.
+    let m_dd = KORN_KAPPA_CONVENTIONAL - tc - KORN_CL_COEFF * cl_comp.abs();
     let cd_wave = if mach > m_dd {
         LOCK_KORN_WAVE_COEFF * (mach - m_dd).powi(4)
     } else {
@@ -1589,7 +1635,11 @@ mod tests {
         .expect("Mach 0.5 solve");
 
         let beta = (1.0 - m * m).sqrt();
-        let kt = 1.0 / (beta + 0.5 * m * m / (1.0 + beta));
+        // Coefficient form of Karman-Tsien, as `panel_2d` states it: the
+        // `Cp0/2` term is `|cl0|/2`, bounded at 1.5. Omitting `|cl0|`
+        // (the old factor) evaluated every wing as if `|cl0| = 1`.
+        let kt_cl = base.inviscid.cl.abs().min(1.5);
+        let kt = 1.0 / (beta + 0.5 * m * m / (1.0 + beta) * kt_cl);
         let ratio = at_m.cl_compressible / base.cl_compressible;
         assert!(
             (ratio - kt).abs() < 1e-9,
@@ -1604,6 +1654,8 @@ mod tests {
             base.inviscid.cl
         );
     }
+
+
 
     #[test]
     fn vlm_s5_compressibility_and_viscous_drag() {
@@ -1628,6 +1680,235 @@ mod tests {
         assert!(m05.cl_compressible > base.cl_compressible * 1.05);
         assert!(base.cd_profile > 0.004 && base.cd_total > base.inviscid.cdi);
         assert!(base.lift_to_drag > 10.0 && base.lift_to_drag < 40.0);
+    }
+
+    /// C5 stored-reference gate for the viscous/compressible VLM.
+    ///
+    /// The stored rows are for the default wing (span 6 m, chord 1 m,
+    /// 24x4 panels, alpha 5 deg) at Re 3e6, t/c 0.12. They were computed
+    /// independently of this code path (a separate arithmetic evaluation
+    /// of the stated formulas) from the incompressible lattice outputs
+    /// `cl0 = 0.376900780141`, `cdi = 0.007354979741` and the spanwise
+    /// strip lift, using: Karman-Tsien coefficient form
+    /// `cl = cl0 / (beta + 0.5*M^2/(1+beta)*min(|cl0|, 1.5))`, strip
+    /// profile drag `2*(0.074/Re^0.2)*(1 + 2*t/c + 60*(t/c)^4) +
+    /// 0.008*<cl_strip^2>` (chord-weighted), Korn
+    /// `M_dd = 0.87 - t/c - 0.1*|cl|`, Lock `cd_wave = 20*(M-M_dd)^4`
+    /// above `M_dd`. A change to the lattice or to any of those formulas
+    /// must move this table deliberately, with the reason stated.
+    #[test]
+    fn viscous_vlm_matches_the_stored_c5_reference() {
+        // (mach, cl_compressible, cd_profile, cd_wave, cd_total)
+        let stored = [
+            (0.0, 0.376900780141, 0.010565169249, 0.0, 0.017920148990),
+            (0.5, 0.422879177734, 0.010565169249, 0.0, 0.017920148990),
+            (0.8, 0.558057231586, 0.010565169249, 0.002506493802, 0.020426642792),
+            (0.88, 0.656718705780, 0.010565169249, 0.029318623928, 0.047238772917),
+        ];
+        for (mach, cl, cd_profile, cd_wave, cd_total) in stored {
+            let r = solve_vlm_viscous_wing(
+                &VlmWingConfig {
+                    mach,
+                    ..Default::default()
+                },
+                3.0e6,
+                0.12,
+            )
+            .unwrap();
+            for (name, got, want) in [
+                ("cl_compressible", r.cl_compressible, cl),
+                ("cd_profile", r.cd_profile, cd_profile),
+                ("cd_wave", r.cd_wave, cd_wave),
+                ("cd_total", r.cd_total, cd_total),
+            ] {
+                assert!(
+                    (got - want).abs() < 2e-9,
+                    "Mach {mach} {name}: got {got:.12}, stored reference {want:.12}"
+                );
+            }
+        }
+    }
+
+    /// The Karman-Tsien factor's analytic limits: identity at Mach 0,
+    /// monotonic amplification across the whole band, and bounded above
+    /// by the Prandtl-Glauert factor `1/beta` (KT's denominator
+    /// `beta + (1-beta)*0.5*min(|cl0|,1.5)` lies between `beta` and 1).
+    /// A factor above PG would mean compressibility was applied twice
+    /// or with the wrong sign on the `|cl0|` term.
+    #[test]
+    fn karman_tsien_factor_is_monotonic_and_below_prandtl_glauert() {
+        let mut prev_factor = 1.0_f64;
+        for step in 0..=11 {
+            let mach = 0.08 * step as f64;
+            let r = solve_vlm_viscous_wing(
+                &VlmWingConfig {
+                    mach,
+                    ..Default::default()
+                },
+                3.0e6,
+                0.12,
+            )
+            .unwrap();
+            let factor = r.cl_compressible / r.inviscid.cl;
+            let beta = (1.0 - mach * mach).sqrt();
+            if mach == 0.0 {
+                assert_eq!(factor, 1.0, "Mach 0 must be the identity");
+                assert_eq!(r.cl_compressible, r.inviscid.cl);
+            } else {
+                assert!(
+                    factor > prev_factor,
+                    "factor must grow with Mach: {factor} at {mach} after {prev_factor}"
+                );
+                assert!(
+                    factor < 1.0 / beta,
+                    "KT factor {factor} at Mach {mach} must stay below PG {}",
+                    1.0 / beta
+                );
+            }
+            prev_factor = factor;
+        }
+        // Negative incidence mirrors positive: the KT term uses |cl0|,
+        // so the factor, profile drag and wave drag are even in alpha
+        // and only the lift sign flips.
+        let pos = solve_vlm_viscous_wing(
+            &VlmWingConfig {
+                mach: 0.8,
+                ..Default::default()
+            },
+            3.0e6,
+            0.12,
+        )
+        .unwrap();
+        let neg = solve_vlm_viscous_wing(
+            &VlmWingConfig {
+                mach: 0.8,
+                alpha_deg: -5.0,
+                ..Default::default()
+            },
+            3.0e6,
+            0.12,
+        )
+        .unwrap();
+        assert!((neg.cl_compressible + pos.cl_compressible).abs() < 1e-12);
+        assert!((neg.cd_profile - pos.cd_profile).abs() < 1e-12);
+        assert!((neg.cd_wave - pos.cd_wave).abs() < 1e-12);
+    }
+
+    /// The Mach band ends at 0.88 by name: 0.88 itself solves, anything
+    /// above is refused with the limit in the message, never clamped
+    /// down to a Mach the caller did not ask for.
+    #[test]
+    fn viscous_vlm_refuses_mach_above_0_88_by_name() {
+        solve_vlm_viscous_wing(
+            &VlmWingConfig {
+                mach: VLM_KORN_MACH_LIMIT,
+                ..Default::default()
+            },
+            3.0e6,
+            0.12,
+        )
+        .expect("Mach 0.88 is the stated limit and must solve");
+        for mach in [0.880_001, 0.89, 0.95, 1.2] {
+            let err = solve_vlm_viscous_wing(
+                &VlmWingConfig {
+                    mach,
+                    ..Default::default()
+                },
+                3.0e6,
+                0.12,
+            )
+            .expect_err("above the Lock-Korn band must be refused");
+            let msg = err.to_string();
+            assert!(msg.contains("Mach"), "{msg}");
+            assert!(msg.contains("0.88"), "{msg}");
+        }
+    }
+
+    /// Viscous and wave increments against references that need no
+    /// lattice output at all: at alpha 0 the strip lift is zero, so
+    /// `cd_profile` is exactly the Hoerner/flat-plate section value and
+    /// Korn's `M_dd` is exactly `0.87 - t/c`. Stored numbers computed
+    /// from those formulas alone:
+    /// `2*(0.074/(3e6)^0.2)*(1 + 0.24 + 60*0.12^4) = 0.009388472722`.
+    #[test]
+    fn viscous_and_wave_increments_match_the_analytic_reference() {
+        let flat = |mach: f64, re: f64, tc: f64| {
+            solve_vlm_viscous_wing(
+                &VlmWingConfig {
+                    mach,
+                    alpha_deg: 0.0,
+                    ..Default::default()
+                },
+                re,
+                tc,
+            )
+            .unwrap()
+        };
+        let r = flat(0.0, 3.0e6, 0.12);
+        assert!(
+            (r.cd_profile - 0.009388472722).abs() < 2e-12,
+            "alpha-0 cd_profile {} vs analytic 0.009388472722",
+            r.cd_profile
+        );
+        assert_eq!(r.cl_compressible, 0.0);
+        assert_eq!(r.cd_wave, 0.0);
+        // Flat-plate skin friction scales as Re^-0.2: dropping Re from
+        // 3e6 to 1e6 multiplies the section drag by 3^0.2.
+        let low_re = flat(0.0, 1.0e6, 0.12);
+        let ratio = low_re.cd_profile / r.cd_profile;
+        assert!(
+            (ratio - 3.0_f64.powf(0.2)).abs() < 1e-12,
+            "Re scaling {ratio} vs 3^0.2"
+        );
+        // Korn at alpha 0, t/c 0.12: M_dd = 0.75 exactly, so Lock wave
+        // drag is 20*(0.8-0.75)^4 = 0.000125 at Mach 0.8 and zero at 0.7.
+        assert_eq!(flat(0.7, 3.0e6, 0.12).cd_wave, 0.0);
+        let wave = flat(0.8, 3.0e6, 0.12).cd_wave;
+        assert!((wave - 0.000125).abs() < 1e-15, "cd_wave {wave}");
+        // A thick section diverges earlier: t/c 0.25 gives M_dd = 0.62
+        // and 20*(0.7-0.62)^4 = 0.0008192 at Mach 0.7. The old
+        // `0.87 - 0.5*t/c` floored at 0.65 reported zero here.
+        let thick_wave = flat(0.7, 3.0e6, 0.25).cd_wave;
+        assert!(
+            (thick_wave - 0.0008192).abs() < 1e-15,
+            "thick-section cd_wave {thick_wave}"
+        );
+    }
+
+    /// Strip profile drag is an area integral: on a tapered wing the
+    /// strips count by their chord, not equally. Recomputed here from
+    /// the reported strip lift and the planform, independently of the
+    /// solver's accumulation, and checked to differ from the unweighted
+    /// mean the old code reported.
+    #[test]
+    fn strip_profile_drag_is_chord_weighted_on_a_tapered_wing() {
+        let cfg = VlmWingConfig {
+            root_chord_m: 2.0,
+            tip_chord_m: 0.5,
+            ..Default::default()
+        };
+        let r = solve_vlm_viscous_wing(&cfg, 3.0e6, 0.12).unwrap();
+        let cd0 = 2.0 * (0.074 / 3.0e6_f64.powf(0.2)) * (1.0 + 2.0 * 0.12 + 60.0 * 0.12_f64.powi(4));
+        let half_span = 0.5 * cfg.span_m;
+        let (mut weighted, mut weights, mut unweighted) = (0.0, 0.0, 0.0);
+        for (&cl_s, &y) in r.inviscid.spanwise_cl.iter().zip(r.inviscid.spanwise_y.iter()) {
+            let chord =
+                cfg.root_chord_m + (cfg.tip_chord_m - cfg.root_chord_m) * (y.abs() / half_span);
+            weighted += chord * (cd0 + 0.008 * cl_s * cl_s);
+            weights += chord;
+            unweighted += cd0 + 0.008 * cl_s * cl_s;
+        }
+        let expected = weighted / weights;
+        let unweighted = unweighted / r.inviscid.spanwise_cl.len() as f64;
+        assert!(
+            (r.cd_profile - expected).abs() < 1e-12,
+            "cd_profile {} vs chord-weighted reference {expected}",
+            r.cd_profile
+        );
+        assert!(
+            (expected - unweighted).abs() > 1e-5,
+            "the gate must distinguish weighting: {expected} vs unweighted {unweighted}"
+        );
     }
 
     /// The stations a scene's angles produce are the geometry the display draws.

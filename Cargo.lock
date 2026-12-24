@@ -548,6 +548,7 @@ dependencies = [
 name = "blackbird-script"
 version = "0.1.0"
 dependencies = [
+ "blackbird-cad",
  "blackbird-core",
  "blackbird-daemon",
  "blackbird-data",

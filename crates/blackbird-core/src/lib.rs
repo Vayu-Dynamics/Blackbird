@@ -32,10 +32,11 @@ pub use aircraft::{
     WingDerivedGeometry,
 };
 pub use design_study::{
-    design_parameter_value, set_design_parameter, validate_sample_geometry, validate_study,
-    DesignField, DesignIssue, DesignSampling, DesignStudy, DesignStudyError, DesignVariable,
-    DESIGN_OUTPUT_KEYS, DESIGN_STUDY_SCHEMA_VERSION, MAX_DESIGN_SAMPLES, MAX_SWEEP_LEVELS,
-    WING_DESIGN_FIELDS,
+    design_fields_for, design_parameter_value, set_design_parameter, validate_sample_geometry,
+    validate_study, DesignField, DesignIssue, DesignSampling, DesignStudy, DesignStudyError,
+    DesignVariable, DESIGN_OUTPUT_KEYS, DESIGN_STUDY_SCHEMA_VERSION, DRONE_DESIGN_FIELDS,
+    FUSELAGE_DESIGN_FIELDS, MAX_DESIGN_SAMPLES, MAX_SWEEP_LEVELS, NACELLE_DESIGN_FIELDS,
+    ROCKET_DESIGN_FIELDS, WING_DESIGN_FIELDS,
 };
 
 pub use airfoil::{Airfoil, CstAirfoil};

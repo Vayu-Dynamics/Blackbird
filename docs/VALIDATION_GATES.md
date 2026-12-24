@@ -4571,6 +4571,28 @@ receipts, and the one-scene-one-run contract are unchanged.
   study, optimisation loops (studies sample and record; they do not
   search), and surrogate/DoE uncertainty calibration.
 
+## F4 parametric variation beyond wing planform (2026-12-24)
+
+Design variables may now target fuselage, nacelle, rocket and drone
+fields (`FUSELAGE_DESIGN_FIELDS` / `NACELLE_DESIGN_FIELDS` /
+`ROCKET_DESIGN_FIELDS` / `DRONE_DESIGN_FIELDS` in
+`blackbird-core::design_study`), with named domain and cross-field
+refusals at validation (bounds extremes) and per sample. The runner
+(`blackbird-script::design_study`) builds each varied non-wing
+component with its CAD builder per sample and records
+`component_geometry` (built volume, bounding box, centre of mass;
+drone also the declared component-mass estimate, shell mass excluded
+for want of a stated density) with `solver_consumed: false`: the VLM
+coefficients remain the wing-only answer, interference not modelled.
+Gates: `non_wing_study_changes_built_geometry_and_declared_mass`
+(fuselage volume/extent, rocket extent = length, drone bbox and
+declared-mass delta move; cl honestly unchanged),
+`non_wing_variables_validate_and_write_through_the_one_mutation_path`,
+`non_wing_bounds_outside_domain_or_cross_field_rules_are_refused_by_name`.
+Engine/tailplane/fin/winglet/canopy/control-surface/landing-gear/rotor
+components have no CAD assembly builder and stay refused by name
+(`design_field_not_consumed`).
+
 ## 3D models integration gates (WS1 + P1, 2026-12-22)
 
 - `blackbird-ui --lib` `mesh_field::tests::the_trainer_assembly_draws_every_component_as_a_named_body`: every trainer component is a `DisplayBody` with finite bbox/colour/PBR, non-empty pick ranges, `pick_body` maps each vertex to its body; engine Ti-6Al-4V appearance and neutral nacelle fallback resolve from `materials/`.
@@ -4583,7 +4605,8 @@ receipts, and the one-scene-one-run contract are unchanged.
 
 ## 3D models integration gates — P2 partial (draft, 2026-12-22 evening)
 
-- lackbird-cad gltf::tests::glb_round_trip_reads_geometry_and_material: a hand-built binary GLB (tetrahedron, 4 triangles) parses through parse_gltf_with_materials; GltfMaterial carries ase_color[3] = 0.5, metallic = 0.1, oughness = 0.3, lpha_mode = "BLEND".
+- lackbird-cad gltf::tests::glb_round_trip_reads_geometry_and_material: a hand-built binary GLB (tetrahedron, 4 triangles) parses through parse_gltf_with_materials; GltfMaterial carries ase_color[3] = 0.5, metallic = 0.1, 
+oughness = 0.3, lpha_mode = "BLEND".
 - lackbird-cad gltf::tests::gltf_without_mesh_geometry_is_refused: a GLB with no mesh geometry fails with 
 o mesh geometry.
 - lackbird-cad --lib: 101 passed; cargo clippy -p blackbird-cad --all-targets --locked -- -D warnings clean; lackbird-cli --test scene_hashes 2 passed.

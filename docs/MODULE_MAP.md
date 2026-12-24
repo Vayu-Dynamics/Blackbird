@@ -21,9 +21,9 @@
 _Counts computed from the table below (rows = modules; see §4 for the command)._
 
 - **Modules total**: 78
-- **DONE**: 53  ·  **PARTIAL**: 16  ·  **MISSING**: 9
-- **Strict breadth (DONE / total)**: 67.9% (53 / 78)
-- **Weighted breadth (DONE=1, PARTIAL=0.5, MISSING=0)**: 78.2% (61 / 78)
+- **DONE**: 56  ·  **PARTIAL**: 13  ·  **MISSING**: 9
+- **Strict breadth (DONE / total)**: 71.8% (56 / 78)
+- **Weighted breadth (DONE=1, PARTIAL=0.5, MISSING=0)**: 80.1% (62.5 / 78) — crossed 80% on 2026-12-24 (A3 glTF import, C5 viscous VLM, F4 parametric beyond wing)
 - **Verified accuracy gates currently red**: S2 Ladson RANS drag
   (+45.6 counts vs 5 at 112,640 cells; ~17 h to close), S3 RANS grid study
   (14.86% → 10.80% vs < 3%), S4 GPU-LBM cylinder drag (finest Cd 1.0954,
@@ -41,7 +41,7 @@ breadth works today"); the strict number is the honest "done" count.
 |---|---|---|---|---|
 | A1 | Parametric bodies: wing, fuselage, nacelle, rocket | DONE | `blackbird-cad` | C4 gate tests (watertight, revalidated STL); `cad build`. F8 wing slice: `WingAirfoilSpec` NACA 4-digit / UIUC `.dat` / CST via `blackbird-core::airfoil`, linear root/tip incidence, outward winding at source (`normals_auto_flipped = false`); gates `a_naca2412_wing_is_watertight_outward_and_has_sane_volume`, `naca2412_camber_shows_in_bounds_and_centre_of_mass`, `twist_raises_the_tip_leading_edge`, `bad_wing_airfoil_specs_are_refused_by_name`, `uiuc_dat_and_cst_wing_sections_build_watertight_wings`; CLI `cad build wing --airfoil/--airfoil-file/--root-incidence-deg/--tip-incidence-deg` (`cad_build_wing_applies_airfoil_and_incidence_flags`). F1 rocket slice: `RocketParams` + `build_rocket` (conical/tangent-ogive nose, body tube, 3–4 trapezoidal fins, annular motor-mount tube, exact X length `length_m`, outward winding at source, positive signed volume); `barrowman_cp` + `rocket_static_margin` give a **Barrowman estimate (not validated aero; S2/S3/S4 unchanged)** CP and static margin for stated CG position/mass; gates `a_rocket_body_is_watertight_outward_and_matches_analytic_volume`, `a_rocket_ogive_nose_is_watertight_outward_and_full_between_cone_and_cylinder`, `rocket_fin_count_variants_are_watertight_and_add_one_fin_volume`, `rocket_barrowman_cp_is_behind_cg_with_static_margin_in_1_to_2_calibers`, `rocket_invalid_parameters_are_refused_by_field_name`; CLI `cad build rocket --params <json> [--cg-x M --mass KG]` (`cad_build_rocket_applies_geometry_and_barrowman_stability`). Built + tested; no external reference volume beyond the cone/cylinder analytic shells and numeric tangent-ogive integral, and the CP is an engineering estimate only |
 | A2 | Mesh import STL / PLY / OBJ / 3MF | DONE | `blackbird-cad` | unit-cube gate per format (PLY ascii+binary, OBJ quad/negative, 3MF stored+deflate); `cad validate --units` |
-| A3 | glTF 2.0 / GLB import | PARTIAL | `blackbird-cad` (`gltf.rs`) | P2 **draft**: 2 unit tests green; mixed-airfoil lofting, hinge deflection, canopy split, hierarchical GLB not built |
+| A3 | glTF 2.0 / GLB import | DONE | `blackbird-cad` (`gltf.rs`) | Hierarchical import: nested node tree with TRS/`matrix` transforms composed, multiple meshes/primitives merged, indexed (u8/u16/u32) + non-indexed, TRIANGLES/STRIP/FAN, interleaved `byteStride`, normalized + sparse accessors, text `.gltf` (data-URI + sibling `.bin`), mirroring winding swap; skins/animations/morph targets/point-line modes/Draco/meshopt/GPU-instancing/unsupported required extensions refused by name, textures/cameras named in report warnings. Gates (10 `gltf::` tests): `hierarchical_glb_nested_transforms_two_meshes_match_analytic` (nested TRS+matrix, two meshes, analytic positions/bounds/volume 5/12), `vehicle_glb_export_reimports_with_matching_bounds` (drone + airplane GLB export re-import: counts/bounds/volume match), `unsupported_features_are_refused_by_name`, strip/fan/sparse/normalized/mirror/text-gltf tests. Mixed-airfoil lofting, hinge deflection and canopy split are parametric-CAD features outside import scope and are not claimed here |
 | A4 | STEP import (external converter) | PARTIAL | `blackbird-cad` (`step_brep.rs`) | 10 unit tests; `cad import-step`; external `freecadcmd`/`gmsh` not on this host → not run-proven |
 | A5 | B-rep editing: fillet/chamfer/shell/boolean (external freecadcmd) | PARTIAL | `blackbird-cad` (`step_brep.rs`) | script generation + parameter validation tested; external tool run unproven |
 | A6 | Mesh repair (dedupe, degenerate, winding, hole fill) | DONE | `blackbird-cad` | C3 gate tests; each repair reported; `cad validate --repair[--all]` |
@@ -73,7 +73,7 @@ breadth works today"); the strict number is the honest "done" count.
 | C2 | NeuralFoil-style second-opinion cross-check | DONE | `blackbird-solvers::neuralfoil` | surrogate (not MIT MLP weights), flags dCl > 0.12 / dCd > 35%; labelled |
 | C3 | 3D horseshoe VLM (ground effect, sweep, dihedral, sideslip, spanwise gust) | DONE | `blackbird-solvers::vlm` | verify `scene` group (`vlm` induced drag vs lifting line 5%); sweep convergence test; gust roll test; `vlm --params wing.json` derives planform/twist stations from CAD wing params (F9 seam; airfoil camber/thickness not used, approximation labelled in output) |
 | C4 | AVL `.avl` geometry import | PARTIAL | `blackbird-solvers::avl` | first surface parsed/solved; control surfaces/sweep/dihedral warned; AVL-numbers comparison deferred |
-| C5 | Viscous/compressible VLM (Karman–Tsien, Mach limit 0.88) | PARTIAL | `blackbird-solvers::vlm` | `cfd vlm-viscous`; incompressible lattice + KT once; no stored reference gate |
+| C5 | Viscous/compressible VLM (Karman–Tsien, Mach limit 0.88) | DONE | `blackbird-solvers::vlm` | `cfd vlm-viscous` + MCP `cfd.vlm_viscous`; incompressible lattice + KT once (coefficient form with `min(\|cl0\|,1.5)`, as `panel_2d`); chord-weighted strip profile drag (Hoerner + flat-plate Cf); Korn `M_dd = 0.87 - t/c - 0.1\|cl\|` (conventional section) + Lock wave drag; stored-reference gate `viscous_vlm_matches_the_stored_c5_reference` (Mach 0/0.5/0.8/0.88 rows computed independently from the stated formulas) + KT monotonic/below-PG, Mach>0.88 refusal-by-name, analytic alpha-0 viscous/wave and tapered chord-weighting gates. Limits stated: induced drag and strip lift stay incompressible, KT is the coefficient form not pointwise Cp integration, no shock model — DONE is built+gated, not ANSYS parity |
 | C6 | Propeller BEMT (hover + axial) + actuator-disk propwash | DONE | `blackbird-solvers::propulsion` | verify `scene` group (slipstream vs actuator disk 5%); hover figure of merit measured |
 | C7 | Unsteady pitch + Leishman–Beddoes dynamic stall | DONE | `blackbird-solvers::unsteady` | verify `scene` group (peak Cl vs published 1.95 within 12%) |
 | C8 | Dryden / von Kármán gust + wind shear | DONE | `blackbird-core::wind` | `Result` APIs; VLM per-station gust; `unsteady` Dryden filter; crate tests |
@@ -126,7 +126,7 @@ breadth works today"); the strict number is the honest "done" count.
 | F1 | Design studies (sweep / Latin hypercube on wing planform) | DONE | `blackbird-core::design_study` | `study validate/run`; MCP `design.study`; `MAX_DESIGN_SAMPLES = 4096` |
 | F2 | NSGA-II + LHS + RBF surrogate | DONE | `blackbird-opt` | `opt doe-nsga2`; crate tests |
 | F3 | Adjoint / gradient-based shape optimisation | MISSING | — | — |
-| F4 | Parametric variation beyond wing planform | PARTIAL | `blackbird-core::design_study` | design variables write only VLM wing fields today |
+| F4 | Parametric variation beyond wing planform | DONE | `blackbird-core::design_study`, `blackbird-script::design_study` | design variables also target fuselage / nacelle / rocket / drone fields (named domain + cross-field refusals); runner builds each varied non-wing component per sample and records built volume/bbox (+ drone declared component-mass estimate) beside the wing-only VLM coefficients, `solver_consumed: false` — interference not modelled; gates `non_wing_study_changes_built_geometry_and_declared_mass`, `non_wing_variables_validate_and_write_through_the_one_mutation_path` |
 
 ### G. Platform, workflow & UX
 
@@ -150,9 +150,9 @@ breadth works today"); the strict number is the honest "done" count.
 
 ## 3. What the 80%-by-June-2027 set is
 
-Today the weighted score is **78.2%** (53 DONE, 16 PARTIAL, 9 MISSING out of
-78). **≥ 80% weighted** needs 62.4 / 78, i.e. about **3 of the 16 PARTIAL
-rows reaching DONE** (each PARTIAL→DONE is +0.64%). With the weighted score
+Today the weighted score is **80.1%** (56 DONE, 13 PARTIAL, 9 MISSING out of
+78), crossing the **≥ 80% weighted** line on 2026-12-24 via A3, C5 and F4
+(each PARTIAL→DONE is +0.64%). With the weighted score
 as the planning measure, the shortest honest path to **≥ 80% weighted**
 (while keeping fixed-wing + drone/mechatronics learning as the priority)
 is the following named set — in this order:

@@ -9,10 +9,15 @@
 //! 2. builds the sample plan (baseline + one-variable-at-a-time sweep, or a
 //!    Latin hypercube via `blackbird_opt::latin_hypercube_sample`, seeded);
 //! 3. for each sample clones the base scene, applies the variable values
-//!    through `set_design_parameter` (the single mutation path onto
-//!    `ComponentParams::Wing`, the geometry CAD, the VLM and the view all
-//!    read), records the concrete scene's canonical hash and the derived wing
-//!    geometry;
+//!    through `set_design_parameter` (the single mutation path onto the
+//!    component params CAD, the VLM and the view all read), records the
+//!    concrete scene's canonical hash and the derived wing geometry, and
+//!    builds every varied non-wing component (fuselage / nacelle / rocket
+//!    / drone) with its CAD builder, recording the built volume, bounding
+//!    box and — for a drone — the declared component-mass estimate. The
+//!    VLM coefficients remain the wing-only answer (interference is not
+//!    modelled); the built geometry is what a non-wing variable moves,
+//!    and each entry says so (`solver_consumed: false`);
 //! 4. checks the sampled wing against the named geometry constraints and
 //!    preflights the concrete scene — an invalid sample is recorded as
 //!    `refused` with its blocker codes, never solved and never dropped;
@@ -26,6 +31,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use blackbird_core::aircraft::{AircraftAssembly, ComponentParams, RocketNoseShape};
 use blackbird_core::design_study::{
     set_design_parameter, validate_sample_geometry, validate_study, DesignIssue, DesignSampling,
     DesignStudy, DesignVariable, DESIGN_OUTPUT_KEYS, DESIGN_STUDY_SCHEMA_VERSION,
@@ -71,6 +77,11 @@ pub struct StudySample {
     /// Derived geometry of the sampled first wing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub derived_geometry: Option<WingDerivedGeometry>,
+    /// Built geometry of each varied non-wing component (F4): the CAD
+    /// builder's measured volume / bounding box for this sample's
+    /// parameters. Empty when the study varies only the wing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub component_geometry: Vec<ComponentBuiltGeometry>,
     /// Requested outputs read from the solved results JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outputs: Option<BTreeMap<String, serde_json::Value>>,
@@ -106,6 +117,254 @@ pub struct StudyReport {
     pub samples: Vec<StudySample>,
     /// SHA-256 of the serialized `samples` array (the report's own identity).
     pub samples_hash: String,
+}
+
+/// One non-wing component built from a sample's parameters (F4).
+///
+/// The numbers are measured from the CAD builder's validated mesh for
+/// this sample, not copied from the parameters: varying the component
+/// moves them, which is the output a non-wing design variable exists
+/// to move. `solver_consumed` is always `false` today — the VLM does
+/// not model fuselage/nacelle/rocket/drone interference, so these
+/// numbers sit beside the wing-only coefficients, never inside them.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ComponentBuiltGeometry {
+    /// Component name in the assembly.
+    pub component: String,
+    /// Component kind: "fuselage", "nacelle", "rocket" or "drone".
+    pub kind: String,
+    /// Built mesh volume, m^3 (sum over parts for a drone).
+    pub volume_m3: f64,
+    /// Built mesh bounding box, metres, builder local frame.
+    pub bbox_min_m: [f64; 3],
+    pub bbox_max_m: [f64; 3],
+    /// Bounding-box extents, metres.
+    pub bbox_size_m: [f64; 3],
+    /// Volume-weighted centre of mass of the built mesh, metres.
+    pub center_of_mass_m: [f64; 3],
+    /// Built triangle count (sum over parts for a drone).
+    pub triangle_count: usize,
+    /// Drone only: declared component-mass estimate summed from the
+    /// parameters (battery + flight controller + 4 ESC + 4 motor), kg.
+    /// Estimate, not weighed hardware; shell mass needs a material
+    /// density this runner does not invent, so it is not included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_component_mass_kg: Option<f64>,
+    /// Whether the solver consumed this component. Always false today.
+    pub solver_consumed: bool,
+    /// Why this entry exists and what it does not claim.
+    pub note: String,
+}
+
+fn built_geometry_note(kind: &str) -> String {
+    format!(
+        "built with the {kind} CAD builder from this sample's parameters; \\
+         the VLM coefficients are the wing-only answer and do not include \\
+         {kind} interference (not modelled)"
+    )
+}
+
+/// Builds every distinct non-wing component the study varies, from the
+/// sample assembly's concrete parameters. A builder refusal is a named
+/// `DesignIssue`, so the sample is recorded refused, never solved with
+/// geometry that did not build.
+fn build_component_geometry(
+    study: &DesignStudy,
+    assembly: &AircraftAssembly,
+) -> Result<Vec<ComponentBuiltGeometry>, DesignIssue> {
+    let mut targets: Vec<&str> = Vec::new();
+    for var in &study.variables {
+        if !targets.contains(&var.component.as_str()) {
+            targets.push(&var.component);
+        }
+    }
+    let mut out = Vec::new();
+    for name in targets {
+        let Some(comp) = assembly.components.iter().find(|c| c.name == name) else {
+            continue;
+        };
+        let fail = |e: blackbird_cad::CadError| DesignIssue {
+            code: "design_geometry_build_failed".to_string(),
+            message: format!("component '{name}' did not build from this sample's parameters: {e}"),
+        };
+        let entry = match &comp.params {
+            ComponentParams::Wing { .. } => continue,
+            ComponentParams::Fuselage {
+                length_m,
+                max_radius_m,
+                axial_stations,
+                radial_points,
+            } => {
+                let mesh = blackbird_cad::build_fuselage(&blackbird_cad::FuselageParams {
+                    length_m: *length_m,
+                    max_radius_m: *max_radius_m,
+                    axial_stations: *axial_stations,
+                    radial_points: *radial_points,
+                })
+                .map_err(fail)?;
+                mesh_entry(name, "fuselage", &mesh.report, None)
+            }
+            ComponentParams::Nacelle {
+                length_m,
+                outer_radius_m,
+                inner_radius_m,
+                axial_stations,
+                radial_points,
+                ..
+            } => {
+                let mesh = blackbird_cad::build_nacelle(&blackbird_cad::NacelleParams {
+                    length_m: *length_m,
+                    outer_radius_m: *outer_radius_m,
+                    inner_radius_m: *inner_radius_m,
+                    axial_stations: *axial_stations,
+                    radial_points: *radial_points,
+                })
+                .map_err(fail)?;
+                mesh_entry(name, "nacelle", &mesh.report, None)
+            }
+            ComponentParams::Rocket {
+                length_m,
+                body_diameter_m,
+                nose_shape,
+                nose_length_m,
+                nose_stations,
+                body_axial_stations,
+                radial_points,
+                fin_count,
+                fin_root_chord_m,
+                fin_tip_chord_m,
+                fin_span_m,
+                fin_thickness_m,
+                motor_mount_length_m,
+                motor_mount_outer_diameter_m,
+                motor_mount_inner_diameter_m,
+                ..
+            } => {
+                let mesh = blackbird_cad::build_rocket(&blackbird_cad::RocketParams {
+                    length_m: *length_m,
+                    body_diameter_m: *body_diameter_m,
+                    nose_shape: match nose_shape {
+                        RocketNoseShape::Conical => blackbird_cad::NoseShape::Conical,
+                        RocketNoseShape::Ogive => blackbird_cad::NoseShape::Ogive,
+                    },
+                    nose_length_m: *nose_length_m,
+                    nose_stations: *nose_stations,
+                    body_axial_stations: *body_axial_stations,
+                    radial_points: *radial_points,
+                    fin_count: *fin_count,
+                    fin_root_chord_m: *fin_root_chord_m,
+                    fin_tip_chord_m: *fin_tip_chord_m,
+                    fin_span_m: *fin_span_m,
+                    fin_thickness_m: *fin_thickness_m,
+                    motor_mount_length_m: *motor_mount_length_m,
+                    motor_mount_outer_diameter_m: *motor_mount_outer_diameter_m,
+                    motor_mount_inner_diameter_m: *motor_mount_inner_diameter_m,
+                })
+                .map_err(fail)?;
+                mesh_entry(name, "rocket", &mesh.report, None)
+            }
+            ComponentParams::Drone {
+                body_length_m,
+                body_radius_m,
+                arm_span_m,
+                motor_radius_m,
+                rotor_radius_m,
+                motor_height_m,
+                rotor_chord_m,
+                rotor_blades,
+                rotor_pitch_deg,
+                shell_thickness_m,
+                battery_mass_kg,
+                flight_controller_mass_kg,
+                esc_mass_kg,
+                motor_mass_kg,
+                ..
+            } => {
+                let params = blackbird_cad::DroneParams {
+                    body_length_m: *body_length_m,
+                    body_radius_m: *body_radius_m,
+                    arm_span_m: *arm_span_m,
+                    motor_radius_m: *motor_radius_m,
+                    rotor_radius_m: *rotor_radius_m,
+                    motor_height_m: *motor_height_m,
+                    rotor_chord_m: *rotor_chord_m,
+                    rotor_blades: *rotor_blades,
+                    rotor_pitch_deg: *rotor_pitch_deg,
+                    shell_thickness_m: *shell_thickness_m,
+                    battery_mass_kg: *battery_mass_kg,
+                    flight_controller_mass_kg: *flight_controller_mass_kg,
+                    esc_mass_kg: *esc_mass_kg,
+                    motor_mass_kg: *motor_mass_kg,
+                };
+                let parts = blackbird_cad::build_drone(&params).map_err(fail)?;
+                let mut volume = 0.0;
+                let mut triangles = 0usize;
+                let mut lo = [f64::INFINITY; 3];
+                let mut hi = [f64::NEG_INFINITY; 3];
+                let mut com_num = [0.0; 3];
+                for part in &parts {
+                    let r = &part.mesh.report;
+                    volume += r.volume_m3;
+                    triangles += r.triangle_count;
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(r.bbox_min_m[k]);
+                        hi[k] = hi[k].max(r.bbox_max_m[k]);
+                        com_num[k] += r.volume_m3 * r.center_of_mass_m[k];
+                    }
+                }
+                let declared = battery_mass_kg
+                    + flight_controller_mass_kg
+                    + 4.0 * esc_mass_kg
+                    + 4.0 * motor_mass_kg;
+                ComponentBuiltGeometry {
+                    component: name.to_string(),
+                    kind: "drone".to_string(),
+                    volume_m3: volume,
+                    bbox_min_m: lo,
+                    bbox_max_m: hi,
+                    bbox_size_m: [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]],
+                    center_of_mass_m: [
+                        com_num[0] / volume,
+                        com_num[1] / volume,
+                        com_num[2] / volume,
+                    ],
+                    triangle_count: triangles,
+                    declared_component_mass_kg: Some(declared),
+                    solver_consumed: false,
+                    note: built_geometry_note("drone"),
+                }
+            }
+            // validate_study refuses these kinds before any sample.
+            _ => continue,
+        };
+        out.push(entry);
+    }
+    Ok(out)
+}
+
+fn mesh_entry(
+    name: &str,
+    kind: &str,
+    report: &blackbird_cad::CadValidationReport,
+    declared_component_mass_kg: Option<f64>,
+) -> ComponentBuiltGeometry {
+    ComponentBuiltGeometry {
+        component: name.to_string(),
+        kind: kind.to_string(),
+        volume_m3: report.volume_m3,
+        bbox_min_m: report.bbox_min_m,
+        bbox_max_m: report.bbox_max_m,
+        bbox_size_m: [
+            report.bbox_max_m[0] - report.bbox_min_m[0],
+            report.bbox_max_m[1] - report.bbox_min_m[1],
+            report.bbox_max_m[2] - report.bbox_min_m[2],
+        ],
+        center_of_mass_m: report.center_of_mass_m,
+        triangle_count: report.triangle_count,
+        declared_component_mass_kg,
+        solver_consumed: false,
+        note: built_geometry_note(kind),
+    }
 }
 
 fn joined_issues(issues: &[DesignIssue]) -> String {
@@ -244,6 +503,7 @@ pub fn run_design_study_with_hook(
             status: "refused".to_string(),
             scene_hash,
             derived_geometry,
+            component_geometry: Vec::new(),
             outputs: None,
             results_hash: None,
             receipt: None,
@@ -264,6 +524,23 @@ pub fn run_design_study_with_hook(
             sample.blockers = geometry_issues;
             samples.push(sample);
             continue;
+        }
+        // F4: build the varied non-wing components from this sample's
+        // parameters; a component that does not build refuses the
+        // sample by name instead of solving beside stale geometry.
+        match scene
+            .aircraft
+            .as_ref()
+            .map(|a| build_component_geometry(study, a))
+            .transpose()
+        {
+            Ok(Some(geometry)) => sample.component_geometry = geometry,
+            Ok(None) => {}
+            Err(issue) => {
+                sample.blockers.push(issue);
+                samples.push(sample);
+                continue;
+            }
         }
         let preflight = blackbird_core::preflight::preflight(&scene);
         if !preflight.ok {
@@ -520,6 +797,152 @@ mod tests {
             .samples
             .iter()
             .all(|s| s.receipt.is_some() && s.results_hash.is_some()));
+    }
+
+    /// F4 gate: a study varying fuselage, rocket and drone parameters
+    /// changes the built geometry / declared mass recorded per sample —
+    /// measured from the CAD builders' meshes, not just stored values —
+    /// while the wing-only coefficients honestly stay put.
+    #[test]
+    fn non_wing_study_changes_built_geometry_and_declared_mass() {
+        let raw = r#"{
+            "schema_version": "0.1.0",
+            "case_name": "f4_gate_fixture",
+            "operating_point": {"angle_of_attack_deg": 5.0, "reynolds_number": 1000000.0},
+            "solver": {"kind": "vlm"},
+            "aircraft": {
+                "name": "trainer_plus",
+                "components": [
+                    {"name": "main_wing", "kind": "wing", "params": {"kind": "wing",
+                        "span_m": 10.0, "root_chord_m": 1.5, "tip_chord_m": 1.0,
+                        "thickness_ratio": 0.12, "span_stations": 9, "chord_points": 24}},
+                    {"name": "fuselage", "kind": "fuselage", "params": {"kind": "fuselage",
+                        "length_m": 6.0, "max_radius_m": 0.8,
+                        "axial_stations": 13, "radial_points": 24}},
+                    {"name": "rocket", "kind": "rocket", "params": {"kind": "rocket"}},
+                    {"name": "drone", "kind": "drone", "params": {"kind": "drone"}}
+                ]
+            }
+        }"#;
+        let scene = CaseScene::from_json_str(raw).unwrap();
+        let var = |name: &str,
+                   component: &str,
+                   field: &str,
+                   unit: &str,
+                   bounds: [f64; 2],
+                   baseline: f64| DesignVariable {
+            name: name.to_string(),
+            component: component.to_string(),
+            field: field.to_string(),
+            unit: unit.to_string(),
+            bounds,
+            baseline,
+        };
+        let study = DesignStudy {
+            schema_version: DESIGN_STUDY_SCHEMA_VERSION.to_string(),
+            name: "f4_non_wing".to_string(),
+            base_scene: "scene.json".to_string(),
+            variables: vec![
+                var("fuse_len", "fuselage", "length_m", "m", [6.0, 9.0], 6.0),
+                var("rocket_len", "rocket", "length_m", "m", [1.0, 1.4], 1.0),
+                var("arm", "drone", "arm_span_m", "m", [0.34, 0.5], 0.34),
+                var(
+                    "battery",
+                    "drone",
+                    "battery_mass_kg",
+                    "kg",
+                    [0.18, 0.36],
+                    0.18,
+                ),
+            ],
+            sampling: DesignSampling::Sweep { levels: 2 },
+            seed: 0,
+            outputs: vec!["cl".to_string()],
+            solver: None,
+            operating_point: None,
+        };
+        let rep = run_design_study(&study, &scene, &project_root()).unwrap();
+        assert_eq!(
+            rep.solved_count,
+            rep.sample_count,
+            "{:?}",
+            rep.samples
+                .iter()
+                .map(|s| (&s.label, &s.status, &s.blockers))
+                .collect::<Vec<_>>()
+        );
+        let geom = |label: &str, component: &str| {
+            rep.samples
+                .iter()
+                .find(|s| s.label == label)
+                .unwrap()
+                .component_geometry
+                .iter()
+                .find(|g| g.component == component)
+                .unwrap()
+                .clone()
+        };
+        // Fuselage 6 m -> 9 m: built volume and axial extent grow.
+        let f0 = geom("sweep:fuse_len:0", "fuselage");
+        let f1 = geom("sweep:fuse_len:1", "fuselage");
+        assert!(
+            f1.volume_m3 > f0.volume_m3 * 1.3,
+            "{} vs {}",
+            f1.volume_m3,
+            f0.volume_m3
+        );
+        assert!(
+            f1.bbox_size_m[0] > f0.bbox_size_m[0] + 2.0,
+            "{:?} vs {:?}",
+            f1.bbox_size_m,
+            f0.bbox_size_m
+        );
+        assert!(!f1.solver_consumed);
+        // Rocket length is the built mesh's axial extent.
+        let r0 = geom("sweep:rocket_len:0", "rocket");
+        let r1 = geom("sweep:rocket_len:1", "rocket");
+        assert!(
+            (r0.bbox_size_m[0] - 1.0).abs() < 1e-9,
+            "{:?}",
+            r0.bbox_size_m
+        );
+        assert!(
+            (r1.bbox_size_m[0] - 1.4).abs() < 1e-9,
+            "{:?}",
+            r1.bbox_size_m
+        );
+        assert!(r1.volume_m3 > r0.volume_m3);
+        // Drone arm span widens the built bounding box.
+        let d0 = geom("sweep:arm:0", "drone");
+        let d1 = geom("sweep:arm:1", "drone");
+        assert!(
+            d1.bbox_size_m[1] > d0.bbox_size_m[1] + 0.2,
+            "{:?} vs {:?}",
+            d1.bbox_size_m,
+            d0.bbox_size_m
+        );
+        assert!(d1.volume_m3 > d0.volume_m3);
+        // Battery mass moves the declared component-mass output by
+        // exactly the battery delta, geometry unchanged.
+        let b0 = geom("sweep:battery:0", "drone");
+        let b1 = geom("sweep:battery:1", "drone");
+        let dm = b1.declared_component_mass_kg.unwrap() - b0.declared_component_mass_kg.unwrap();
+        assert!((dm - 0.18).abs() < 1e-12, "declared mass delta {dm}");
+        assert_eq!(b0.volume_m3, b1.volume_m3);
+        // Honest limit, asserted: wing-only cl does not move when only
+        // non-wing parameters vary.
+        let cl = |label: &str| {
+            rep.samples
+                .iter()
+                .find(|s| s.label == label)
+                .unwrap()
+                .outputs
+                .as_ref()
+                .unwrap()["cl"]
+                .as_f64()
+                .unwrap()
+        };
+        assert_eq!(cl("sweep:fuse_len:0"), cl("sweep:fuse_len:1"));
     }
 
     #[test]

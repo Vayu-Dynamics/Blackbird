@@ -37,11 +37,17 @@
 //! one-scene-one-run contract. The base scene keeps its hash; every sample's
 //! scene hash is the hash of the concrete scene that was solved.
 //!
-//! Honest limit of this slice: only the first wing's planform fields that the
-//! VLM station lattice consumes are design fields (`WING_DESIGN_FIELDS`).
-//! Fuselage, nacelle, engine and propeller numbers are not consumed by the VLM,
-//! so a variable naming one is refused with `design_field_not_consumed` rather
-//! than solving a study whose geometry never reached the solver.
+//! Beyond the wing (F4): fuselage, nacelle, rocket and drone fields are
+//! design fields too (`FUSELAGE_DESIGN_FIELDS` and friends). Those numbers
+//! are not consumed by the VLM — interference is not modelled and the
+//! coefficients stay the wing-only answer, which preflight already names —
+//! so the study runner builds each varied non-wing component with its CAD
+//! builder per sample and records the built volume / bounding box (and, for
+//! a drone, the declared component-mass estimate) beside the coefficients.
+//! A non-wing variable therefore changes a measured output of the sample,
+//! never just a stored number. Component kinds with no CAD builder in the
+//! assembly path (engine, tailplane, fin, winglet, canopy, control surface,
+//! landing gear, rotor) are refused with `design_field_not_consumed`.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -180,9 +186,129 @@ pub const WING_DESIGN_FIELDS: &[DesignField] = &[
     },
 ];
 
-/// Look up a design field by name.
+/// Look up a wing design field by name.
 pub fn design_field(name: &str) -> Option<&'static DesignField> {
     WING_DESIGN_FIELDS.iter().find(|f| f.name == name)
+}
+
+/// A positive length field: the CAD builders require finite and positive;
+/// the study cap mirrors `MAX_WING_DIMENSION_M` so a built volume stays
+/// finite instead of overflowing to a null in the report.
+const fn positive_m(name: &'static str) -> DesignField {
+    DesignField {
+        name,
+        unit: "m",
+        min: 0.0,
+        max: MAX_WING_DIMENSION_M,
+        min_inclusive: false,
+        max_inclusive: true,
+        domain_note: "must be finite and positive (the CAD builder's domain), \
+                      at most MAX_WING_DIMENSION_M = 1e6 m so the built volume \
+                      stays finite",
+    }
+}
+
+/// A non-negative declared-mass field (drone component estimates, kg).
+const fn non_negative_kg(name: &'static str) -> DesignField {
+    DesignField {
+        name,
+        unit: "kg",
+        min: 0.0,
+        max: 1.0e12,
+        min_inclusive: true,
+        max_inclusive: true,
+        domain_note: "declared component mass estimate must be finite and \
+                      non-negative (assembly validation), at most 1e12 kg",
+    }
+}
+
+/// Fuselage fields a design variable may set (`build_fuselage` inputs).
+pub const FUSELAGE_DESIGN_FIELDS: &[DesignField] =
+    &[positive_m("length_m"), positive_m("max_radius_m")];
+
+/// Nacelle fields a design variable may set (`build_nacelle` inputs;
+/// `inner_radius_m < outer_radius_m` is a cross-field constraint checked
+/// per sample and at the bounds).
+pub const NACELLE_DESIGN_FIELDS: &[DesignField] = &[
+    positive_m("length_m"),
+    positive_m("outer_radius_m"),
+    positive_m("inner_radius_m"),
+];
+
+/// Rocket fields a design variable may set (`build_rocket` inputs; the
+/// cross-field domains — nose shorter than the body, fin tip no wider
+/// than the root, fin/motor-mount inside the body tube — are assembly
+/// validation's, checked per sample and at the bounds).
+pub const ROCKET_DESIGN_FIELDS: &[DesignField] = &[
+    positive_m("length_m"),
+    positive_m("body_diameter_m"),
+    positive_m("nose_length_m"),
+    positive_m("fin_root_chord_m"),
+    positive_m("fin_tip_chord_m"),
+    positive_m("fin_span_m"),
+    positive_m("fin_thickness_m"),
+    positive_m("motor_mount_length_m"),
+    positive_m("motor_mount_outer_diameter_m"),
+    positive_m("motor_mount_inner_diameter_m"),
+];
+
+/// Drone fields a design variable may set (`build_drone` inputs plus the
+/// declared component-mass estimates the runner sums into the sample's
+/// mass output; `rotor_pitch_deg` is assembly validation's `(0, 90)`).
+pub const DRONE_DESIGN_FIELDS: &[DesignField] = &[
+    positive_m("body_length_m"),
+    positive_m("body_radius_m"),
+    positive_m("arm_span_m"),
+    positive_m("motor_radius_m"),
+    positive_m("rotor_radius_m"),
+    positive_m("motor_height_m"),
+    positive_m("rotor_chord_m"),
+    positive_m("shell_thickness_m"),
+    DesignField {
+        name: "rotor_pitch_deg",
+        unit: "deg",
+        min: 0.0,
+        max: 90.0,
+        min_inclusive: false,
+        max_inclusive: false,
+        domain_note: "rotor pitch must lie in (0, 90) deg (assembly validation)",
+    },
+    non_negative_kg("battery_mass_kg"),
+    non_negative_kg("flight_controller_mass_kg"),
+    non_negative_kg("esc_mass_kg"),
+    non_negative_kg("motor_mass_kg"),
+];
+
+/// The design fields for one component's params; empty for kinds no
+/// design variable may target (no CAD builder in the assembly path).
+pub fn design_fields_for(params: &ComponentParams) -> &'static [DesignField] {
+    match params {
+        ComponentParams::Wing { .. } => WING_DESIGN_FIELDS,
+        ComponentParams::Fuselage { .. } => FUSELAGE_DESIGN_FIELDS,
+        ComponentParams::Nacelle { .. } => NACELLE_DESIGN_FIELDS,
+        ComponentParams::Rocket { .. } => ROCKET_DESIGN_FIELDS,
+        ComponentParams::Drone { .. } => DRONE_DESIGN_FIELDS,
+        _ => &[],
+    }
+}
+
+/// Component-kind name for refusal messages.
+fn params_kind_name(params: &ComponentParams) -> &'static str {
+    match params {
+        ComponentParams::Wing { .. } => "wing",
+        ComponentParams::Fuselage { .. } => "fuselage",
+        ComponentParams::Nacelle { .. } => "nacelle",
+        ComponentParams::Engine { .. } => "engine",
+        ComponentParams::Tailplane { .. } => "tailplane",
+        ComponentParams::Fin { .. } => "fin",
+        ComponentParams::Winglet { .. } => "winglet",
+        ComponentParams::Canopy { .. } => "canopy",
+        ComponentParams::ControlSurface { .. } => "control_surface",
+        ComponentParams::LandingGear { .. } => "landing_gear",
+        ComponentParams::Rotor { .. } => "rotor",
+        ComponentParams::Rocket { .. } => "rocket",
+        ComponentParams::Drone { .. } => "drone",
+    }
 }
 
 /// The outputs a study requests when its document does not list any.
@@ -216,9 +342,9 @@ fn default_design_outputs() -> Vec<String> {
 pub struct DesignVariable {
     /// Unique variable name used as the key in a sample's `parameters` map.
     pub name: String,
-    /// Owning component in the base scene's `aircraft` assembly (a wing).
+    /// Owning component in the base scene's `aircraft` assembly.
     pub component: String,
-    /// Wing field this variable sets, one of [`WING_DESIGN_FIELDS`].
+    /// Field this variable sets, one of [`design_fields_for`] the component.
     pub field: String,
     /// Unit of the variable; must match the field's own unit.
     pub unit: String,
@@ -272,7 +398,7 @@ pub struct DesignStudy {
     pub name: String,
     /// Path to the base scene, resolved relative to the study file's directory.
     pub base_scene: String,
-    /// Geometry variables, all targeting wing components of the base scene.
+    /// Geometry variables targeting components of the base scene.
     pub variables: Vec<DesignVariable>,
     /// Sampling plan.
     pub sampling: DesignSampling,
@@ -315,66 +441,140 @@ fn issue(code: &str, message: impl Into<String>) -> DesignIssue {
     }
 }
 
-/// Reads one wing field from an assembly component.
+/// The mutable slot for `field` on `params`, when it is a design field
+/// of that component kind. One match is the whole field authority: the
+/// registries above name the fields, this names where they live.
+fn parameter_slot<'a>(params: &'a mut ComponentParams, field: &str) -> Option<&'a mut f64> {
+    match params {
+        ComponentParams::Wing {
+            span_m,
+            root_chord_m,
+            tip_chord_m,
+            thickness_ratio,
+            sweep_deg,
+            dihedral_deg,
+            ..
+        } => match field {
+            "span_m" => Some(span_m),
+            "root_chord_m" => Some(root_chord_m),
+            "tip_chord_m" => Some(tip_chord_m),
+            "sweep_deg" => Some(sweep_deg),
+            "dihedral_deg" => Some(dihedral_deg),
+            "thickness_ratio" => Some(thickness_ratio),
+            _ => None,
+        },
+        ComponentParams::Fuselage {
+            length_m,
+            max_radius_m,
+            ..
+        } => match field {
+            "length_m" => Some(length_m),
+            "max_radius_m" => Some(max_radius_m),
+            _ => None,
+        },
+        ComponentParams::Nacelle {
+            length_m,
+            outer_radius_m,
+            inner_radius_m,
+            ..
+        } => match field {
+            "length_m" => Some(length_m),
+            "outer_radius_m" => Some(outer_radius_m),
+            "inner_radius_m" => Some(inner_radius_m),
+            _ => None,
+        },
+        ComponentParams::Rocket {
+            length_m,
+            body_diameter_m,
+            nose_length_m,
+            fin_root_chord_m,
+            fin_tip_chord_m,
+            fin_span_m,
+            fin_thickness_m,
+            motor_mount_length_m,
+            motor_mount_outer_diameter_m,
+            motor_mount_inner_diameter_m,
+            ..
+        } => match field {
+            "length_m" => Some(length_m),
+            "body_diameter_m" => Some(body_diameter_m),
+            "nose_length_m" => Some(nose_length_m),
+            "fin_root_chord_m" => Some(fin_root_chord_m),
+            "fin_tip_chord_m" => Some(fin_tip_chord_m),
+            "fin_span_m" => Some(fin_span_m),
+            "fin_thickness_m" => Some(fin_thickness_m),
+            "motor_mount_length_m" => Some(motor_mount_length_m),
+            "motor_mount_outer_diameter_m" => Some(motor_mount_outer_diameter_m),
+            "motor_mount_inner_diameter_m" => Some(motor_mount_inner_diameter_m),
+            _ => None,
+        },
+        ComponentParams::Drone {
+            body_length_m,
+            body_radius_m,
+            arm_span_m,
+            motor_radius_m,
+            rotor_radius_m,
+            motor_height_m,
+            rotor_chord_m,
+            shell_thickness_m,
+            rotor_pitch_deg,
+            battery_mass_kg,
+            flight_controller_mass_kg,
+            esc_mass_kg,
+            motor_mass_kg,
+            ..
+        } => match field {
+            "body_length_m" => Some(body_length_m),
+            "body_radius_m" => Some(body_radius_m),
+            "arm_span_m" => Some(arm_span_m),
+            "motor_radius_m" => Some(motor_radius_m),
+            "rotor_radius_m" => Some(rotor_radius_m),
+            "motor_height_m" => Some(motor_height_m),
+            "rotor_chord_m" => Some(rotor_chord_m),
+            "shell_thickness_m" => Some(shell_thickness_m),
+            "rotor_pitch_deg" => Some(rotor_pitch_deg),
+            "battery_mass_kg" => Some(battery_mass_kg),
+            "flight_controller_mass_kg" => Some(flight_controller_mass_kg),
+            "esc_mass_kg" => Some(esc_mass_kg),
+            "motor_mass_kg" => Some(motor_mass_kg),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Reads one design field from an assembly component.
 ///
-/// `None` when there is no such component, it is not a wing, or the field is not
-/// one of [`WING_DESIGN_FIELDS`].
+/// `None` when there is no such component or the field is not a design
+/// field of that component's kind ([`design_fields_for`]).
 pub fn design_parameter_value(
     assembly: &AircraftAssembly,
     component: &str,
     field: &str,
 ) -> Option<f64> {
     let comp = assembly.components.iter().find(|c| c.name == component)?;
-    let ComponentParams::Wing {
-        span_m,
-        root_chord_m,
-        tip_chord_m,
-        thickness_ratio,
-        sweep_deg,
-        dihedral_deg,
-        ..
-    } = &comp.params
-    else {
-        return None;
-    };
-    match field {
-        "span_m" => Some(*span_m),
-        "root_chord_m" => Some(*root_chord_m),
-        "tip_chord_m" => Some(*tip_chord_m),
-        "sweep_deg" => Some(*sweep_deg),
-        "dihedral_deg" => Some(*dihedral_deg),
-        "thickness_ratio" => Some(*thickness_ratio),
-        _ => None,
-    }
+    // Read through the same slot match the writer uses, on a clone of
+    // the params, so read and write can never name different fields.
+    let mut params = comp.params.clone();
+    parameter_slot(&mut params, field).copied()
 }
 
-/// Writes one wing field on an assembly component — the single mutation path
-/// a design study (or any other parameter sweep) applies geometry through.
+/// Writes one design field on an assembly component — the single
+/// mutation path a design study (or any other parameter sweep) applies
+/// geometry through, for wing, fuselage, nacelle, rocket and drone
+/// components alike.
 ///
-/// Refuses an unknown component, a non-wing component, an unknown field and a
-/// non-finite value by name; it does not decide domain validity (that is
-/// [`validate_sample_geometry`] and preflight's job, and a refusal there names
-/// the sample's parameter values).
+/// Refuses an unknown component, a component kind with no design fields,
+/// an unknown field for that kind and a non-finite value by name; it
+/// does not decide domain validity (that is
+/// [`validate_sample_geometry`] and preflight's job, and a refusal there
+/// names the sample's parameter values).
 pub fn set_design_parameter(
     assembly: &mut AircraftAssembly,
     component: &str,
     field: &str,
     value: f64,
 ) -> Result<(), DesignIssue> {
-    if design_field(field).is_none() {
-        return Err(issue(
-            "design_unknown_field",
-            format!(
-                "field '{field}' is not a design field; the VLM geometry authority \
-                 consumes only {}",
-                WING_DESIGN_FIELDS
-                    .iter()
-                    .map(|f| f.name)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        ));
-    }
     if !value.is_finite() {
         return Err(issue(
             "design_non_finite_value",
@@ -398,44 +598,43 @@ pub fn set_design_parameter(
                 ),
             )
         })?;
-    let ComponentParams::Wing {
-        span_m,
-        root_chord_m,
-        tip_chord_m,
-        thickness_ratio,
-        sweep_deg,
-        dihedral_deg,
-        ..
-    } = &mut comp.params
-    else {
+    let fields = design_fields_for(&comp.params);
+    if fields.is_empty() {
         return Err(issue(
             "design_field_not_consumed",
             format!(
-                "component '{component}' is not a wing component; only wing planform \
-                 fields ({}) are consumed by the VLM solve, so a parameter on another \
-                 component would not change any coefficient",
-                WING_DESIGN_FIELDS
-                    .iter()
-                    .map(|f| f.name)
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                "component '{component}' is a {} component, which has no design \
+                 fields: only wing, fuselage, nacelle, rocket and drone \
+                 components are built from design parameters (the CAD \
+                 assembly path builds no {} body), so a parameter on it \
+                 would change no built geometry",
+                params_kind_name(&comp.params),
+                params_kind_name(&comp.params)
             ),
         ));
-    };
-    match field {
-        "span_m" => *span_m = value,
-        "root_chord_m" => *root_chord_m = value,
-        "tip_chord_m" => *tip_chord_m = value,
-        "sweep_deg" => *sweep_deg = value,
-        "dihedral_deg" => *dihedral_deg = value,
-        "thickness_ratio" => *thickness_ratio = value,
-        _ => unreachable!("field was checked against WING_DESIGN_FIELDS above"),
     }
-    Ok(())
+    match parameter_slot(&mut comp.params, field) {
+        Some(slot) => {
+            *slot = value;
+            Ok(())
+        }
+        None => Err(issue(
+            "design_unknown_field",
+            format!(
+                "field '{field}' is not a design field of {} component \
+                 '{component}'; its design fields are {}",
+                params_kind_name(&comp.params),
+                fields.iter().map(|f| f.name).collect::<Vec<_>>().join(", ")
+            ),
+        )),
+    }
 }
 
-/// Checks the first wing of a concrete assembly against the named geometry
-/// constraints.
+/// Checks a concrete assembly against the named geometry constraints:
+/// the first wing's planform, every design field's domain on fuselage /
+/// nacelle / rocket / drone components, the nacelle inner<outer rule and
+/// assembly validation's cross-field domains (rocket nose/fin/motor-mount
+/// inside the body tube, drone rotor hub, ...).
 ///
 /// This is the per-sample check the runner calls after applying parameters and
 /// before solving: a wing that is not a finite positive planform, whose tip
@@ -506,6 +705,62 @@ pub fn validate_sample_geometry(assembly: &AircraftAssembly) -> Vec<DesignIssue>
             ),
         ));
     }
+    // Non-wing design fields: domain per field, plus the cross-field
+    // rules the CAD builders enforce. Assembly validation carries the
+    // rocket/drone cross-field domains; the nacelle inner<outer rule is
+    // preflight's and the builder's, repeated here so a sample is
+    // refused by name before either runs.
+    for comp in &assembly.components {
+        if matches!(comp.params, ComponentParams::Wing { .. }) {
+            continue;
+        }
+        for def in design_fields_for(&comp.params) {
+            if let Some(value) = design_parameter_value(assembly, &comp.name, def.name) {
+                if !def.contains(value) {
+                    issues.push(issue(
+                        "design_bad_geometry",
+                        format!(
+                            "{} '{}' {} is {value}: {}. Set the variable bounds so \
+                             every sampled value stays inside the domain",
+                            params_kind_name(&comp.params),
+                            comp.name,
+                            def.name,
+                            def.domain_note
+                        ),
+                    ));
+                }
+            }
+        }
+        if let ComponentParams::Nacelle {
+            outer_radius_m,
+            inner_radius_m,
+            ..
+        } = &comp.params
+        {
+            if inner_radius_m >= outer_radius_m {
+                issues.push(issue(
+                    "design_bad_geometry",
+                    format!(
+                        "nacelle '{}' inner_radius_m {inner_radius_m} must be smaller \
+                         than outer_radius_m {outer_radius_m}: the CAD nacelle is a \
+                         closed ring with a real wall; constrain the variables so \
+                         inner_radius_m < outer_radius_m at every sample",
+                        comp.name
+                    ),
+                ));
+            }
+        }
+    }
+    if let Err(e) = assembly.validate() {
+        issues.push(issue(
+            "design_bad_geometry",
+            format!(
+                "assembly '{}' fails component validation: {e}; constrain the \
+                 variable bounds so every sampled component stays buildable",
+                assembly.name
+            ),
+        ));
+    }
     issues
 }
 
@@ -539,9 +794,10 @@ pub fn validate_study(study: &DesignStudy, base_scene: &CaseScene) -> Vec<Design
         issues.push(issue(
             "design_solver_not_consumed",
             format!(
-                "the study resolves to the '{}' solver; design-study geometry parameters \
-                 reach the VLM station lattice only (solver.kind = vlm), so a study over \
-                 '{}' would solve a batch whose parameters never reached the solver",
+                "the study resolves to the '{}' solver; a design study solves through \
+                 the VLM station lattice (solver.kind = vlm) and records built \
+                 geometry for its non-wing variables, so a study over '{}' would \
+                 solve a batch whose wing parameters never reached the solver",
                 effective.name(),
                 effective.name()
             ),
@@ -617,51 +873,56 @@ pub fn validate_study(study: &DesignStudy, base_scene: &CaseScene) -> Vec<Design
             ));
             continue;
         };
-        let Some(def) = design_field(&var.field) else {
-            issues.push(issue(
-                "design_unknown_field",
-                format!(
-                    "variable '{}' sets field '{}': only wing planform fields are design \
-                     fields ({})",
-                    var.name,
-                    var.field,
-                    WING_DESIGN_FIELDS
-                        .iter()
-                        .map(|f| f.name)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            ));
-            continue;
-        };
-        if !matches!(comp.params, ComponentParams::Wing { .. }) {
+        let fields = design_fields_for(&comp.params);
+        if fields.is_empty() {
             issues.push(issue(
                 "design_field_not_consumed",
                 format!(
-                    "variable '{}' sets {} on component '{}' which is not a wing; only the \
-                     first wing's planform fields are consumed by the VLM solve",
-                    var.name, def.name, var.component
+                    "variable '{}' targets component '{}', a {} component with no \
+                     design fields: only wing, fuselage, nacelle, rocket and drone \
+                     components are built from design parameters, so this variable \
+                     would change no built geometry",
+                    var.name,
+                    var.component,
+                    params_kind_name(&comp.params)
                 ),
             ));
             continue;
         }
+        let Some(def) = fields.iter().find(|f| f.name == var.field) else {
+            issues.push(issue(
+                "design_unknown_field",
+                format!(
+                    "variable '{}' sets field '{}' on {} component '{}': its design \
+                     fields are ({})",
+                    var.name,
+                    var.field,
+                    params_kind_name(&comp.params),
+                    var.component,
+                    fields.iter().map(|f| f.name).collect::<Vec<_>>().join(", ")
+                ),
+            ));
+            continue;
+        };
         // The VLM station lattice solves `assembly.first_wing()` only (the
         // solver and `wing_derived_geometry` both read the first wing), so a
         // variable on a later wing would validate and never change a
         // coefficient. Refuse it by name rather than solving a batch whose
         // parameter never reached the lattice.
-        if let Some(first) = aircraft.first_wing() {
-            if first.name != var.component {
-                issues.push(issue(
-                    "design_field_not_consumed",
-                    format!(
-                        "variable '{}' sets {} on component '{}' but the VLM solve reads \
+        if matches!(comp.params, ComponentParams::Wing { .. }) {
+            if let Some(first) = aircraft.first_wing() {
+                if first.name != var.component {
+                    issues.push(issue(
+                        "design_field_not_consumed",
+                        format!(
+                            "variable '{}' sets {} on component '{}' but the VLM solve reads \
                          the first wing component ('{}') only; retarget the variable to \
                          '{}' or drop it",
-                        var.name, def.name, var.component, first.name, first.name
-                    ),
-                ));
-                continue;
+                            var.name, def.name, var.component, first.name, first.name
+                        ),
+                    ));
+                    continue;
+                }
             }
         }
         if var.unit != def.unit {
@@ -761,6 +1022,35 @@ pub fn validate_study(study: &DesignStudy, base_scene: &CaseScene) -> Vec<Design
                         actual_root(aircraft, &var.component)
                     ),
                 ));
+            }
+        }
+        // Cross-field constraint fixed for the whole study (nacelle
+        // inner<outer, rocket nose/fin/motor-mount inside the tube,
+        // drone rotor hub): try this variable at both bounds on the
+        // base assembly and refuse by name if either extreme is not
+        // buildable. Combinations of several variables can still fail
+        // per sample; the runner records those samples refused.
+        if !matches!(comp.params, ComponentParams::Wing { .. })
+            && var.bounds.iter().all(|b| b.is_finite())
+            && var.bounds[1] > var.bounds[0]
+        {
+            let mut seen_messages: Vec<String> = Vec::new();
+            for extreme in var.bounds {
+                let mut trial = aircraft.clone();
+                if set_design_parameter(&mut trial, &var.component, def.name, extreme).is_ok() {
+                    for iss in validate_sample_geometry(&trial) {
+                        if !seen_messages.contains(&iss.message) {
+                            seen_messages.push(iss.message.clone());
+                            issues.push(issue(
+                                "design_bad_geometry",
+                                format!(
+                                    "variable '{}' bound {extreme} is not buildable: {}",
+                                    var.name, iss.message
+                                ),
+                            ));
+                        }
+                    }
+                }
             }
         }
     }
@@ -1091,6 +1381,182 @@ mod tests {
         let issues = validate_sample_geometry(&bad);
         assert!(
             issues.iter().any(|i| i.code == "design_degenerate_wing"),
+            "{issues:?}"
+        );
+    }
+
+    fn multi_component_scene() -> CaseScene {
+        let raw = r#"{
+            "schema_version": "0.1.0",
+            "case_name": "f4_fixture",
+            "operating_point": {"angle_of_attack_deg": 5.0, "reynolds_number": 1000000.0},
+            "solver": {"kind": "vlm"},
+            "aircraft": {
+                "name": "trainer_plus",
+                "components": [
+                    {"name": "main_wing", "kind": "wing", "params": {"kind": "wing",
+                        "span_m": 10.0, "root_chord_m": 1.5, "tip_chord_m": 1.0,
+                        "thickness_ratio": 0.12, "span_stations": 9, "chord_points": 24}},
+                    {"name": "fuselage", "kind": "fuselage", "params": {"kind": "fuselage",
+                        "length_m": 6.0, "max_radius_m": 0.8,
+                        "axial_stations": 13, "radial_points": 24}},
+                    {"name": "nacelle", "kind": "nacelle", "params": {"kind": "nacelle",
+                        "length_m": 2.0, "outer_radius_m": 0.6, "inner_radius_m": 0.45,
+                        "axial_stations": 6, "radial_points": 24}},
+                    {"name": "rocket", "kind": "rocket", "params": {"kind": "rocket"}},
+                    {"name": "drone", "kind": "drone", "params": {"kind": "drone"}}
+                ]
+            }
+        }"#;
+        CaseScene::from_json_str(raw).unwrap()
+    }
+
+    fn var(
+        name: &str,
+        component: &str,
+        field: &str,
+        unit: &str,
+        bounds: [f64; 2],
+        baseline: f64,
+    ) -> DesignVariable {
+        DesignVariable {
+            name: name.to_string(),
+            component: component.to_string(),
+            field: field.to_string(),
+            unit: unit.to_string(),
+            bounds,
+            baseline,
+        }
+    }
+
+    #[test]
+    fn non_wing_variables_validate_and_write_through_the_one_mutation_path() {
+        let scene = multi_component_scene();
+        let mut study = base_study();
+        study.variables = vec![
+            var("fuse_len", "fuselage", "length_m", "m", [5.0, 8.0], 6.0),
+            var("fuse_r", "fuselage", "max_radius_m", "m", [0.6, 1.0], 0.8),
+            var(
+                "nac_inner",
+                "nacelle",
+                "inner_radius_m",
+                "m",
+                [0.3, 0.55],
+                0.45,
+            ),
+            var("rocket_len", "rocket", "length_m", "m", [0.9, 1.4], 1.0),
+            var(
+                "rocket_dia",
+                "rocket",
+                "body_diameter_m",
+                "m",
+                [0.09, 0.12],
+                0.1,
+            ),
+            var("arm", "drone", "arm_span_m", "m", [0.3, 0.5], 0.34),
+            var(
+                "battery",
+                "drone",
+                "battery_mass_kg",
+                "kg",
+                [0.1, 0.4],
+                0.18,
+            ),
+        ];
+        let issues = validate_study(&study, &scene);
+        assert!(issues.is_empty(), "{issues:?}");
+
+        let mut assembly = scene.aircraft.clone().unwrap();
+        for (component, field, value) in [
+            ("fuselage", "length_m", 7.5),
+            ("nacelle", "outer_radius_m", 0.7),
+            ("rocket", "fin_span_m", 0.1),
+            ("drone", "motor_radius_m", 0.02),
+            ("drone", "battery_mass_kg", 0.3),
+        ] {
+            set_design_parameter(&mut assembly, component, field, value).unwrap();
+            assert_eq!(
+                design_parameter_value(&assembly, component, field),
+                Some(value)
+            );
+        }
+        // Unknown field for the kind, and a wing field on a fuselage.
+        let err = set_design_parameter(&mut assembly, "fuselage", "span_m", 1.0).unwrap_err();
+        assert_eq!(err.code, "design_unknown_field");
+        assert!(err.message.contains("length_m"), "{}", err.message);
+        assert_eq!(
+            design_parameter_value(&assembly, "fuselage", "span_m"),
+            None
+        );
+    }
+
+    #[test]
+    fn non_wing_bounds_outside_domain_or_cross_field_rules_are_refused_by_name() {
+        let scene = multi_component_scene();
+        let mut study = base_study();
+        // Inner radius bound reaching past the fixed outer radius.
+        study.variables = vec![var(
+            "nac_inner",
+            "nacelle",
+            "inner_radius_m",
+            "m",
+            [0.3, 0.65],
+            0.45,
+        )];
+        let issues = validate_study(&study, &scene);
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.code == "design_bad_geometry" && i.message.contains("inner_radius_m")),
+            "{issues:?}"
+        );
+        // Rocket length bound shorter than the fixed nose length.
+        study.variables = vec![var(
+            "rocket_len",
+            "rocket",
+            "length_m",
+            "m",
+            [0.15, 1.4],
+            1.0,
+        )];
+        let issues = validate_study(&study, &scene);
+        assert!(
+            issues.iter().any(|i| i.code == "design_bad_geometry"),
+            "{issues:?}"
+        );
+        // Negative fuselage length bound: outside the builder domain.
+        study.variables = vec![var(
+            "fuse_len",
+            "fuselage",
+            "length_m",
+            "m",
+            [-1.0, 8.0],
+            6.0,
+        )];
+        let issues = validate_study(&study, &scene);
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.code == "design_bound_outside_domain"),
+            "{issues:?}"
+        );
+        // Unknown field on a drone names the drone fields.
+        study.variables = vec![var("x", "drone", "span_m", "m", [0.3, 0.5], 0.34)];
+        let issues = validate_study(&study, &scene);
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.code == "design_unknown_field" && i.message.contains("arm_span_m")),
+            "{issues:?}"
+        );
+        // Per-sample: a nacelle written past its wall is refused.
+        let mut assembly = scene.aircraft.clone().unwrap();
+        set_design_parameter(&mut assembly, "nacelle", "inner_radius_m", 0.7).unwrap();
+        let issues = validate_sample_geometry(&assembly);
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.code == "design_bad_geometry" && i.message.contains("inner_radius_m")),
             "{issues:?}"
         );
     }
