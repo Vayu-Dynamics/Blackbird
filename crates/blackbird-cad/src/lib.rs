@@ -35,15 +35,26 @@ use thiserror::Error;
 use tracing::info;
 
 pub mod assembly;
+pub mod assembly_document;
+pub mod document;
+pub mod exchange;
 pub mod feature_tree;
 pub mod gltf;
 pub mod inspect_render;
+pub mod kernel;
 pub mod mates;
+pub mod mesh_pipeline;
 pub mod sketch;
+pub mod sketch_advanced;
 pub mod step;
 pub mod step_brep;
 pub mod vehicles;
 pub use inspect_render::{inspect_mesh, render_mesh_png, MeshInspection, RenderOptions};
+pub use kernel::{
+    BooleanOp, ExternalKernel, ExternalKernelConfig, GeometryKernel, GeometryOperation,
+    GeometryRequest, GeometryResponse, KernelCapabilities, KernelError, KernelHealth, KernelInfo,
+    KernelProbe, MeasuredProperties, MockKernel, OutputSpec, PROTOCOL_ID, RequestLimits,
+};
 pub use assembly::{AircraftBuildReport, AircraftComponentReport, build_aircraft};
 pub use step::{write_step_ap214, write_step_ap214_parts};
 pub use step_brep::{
