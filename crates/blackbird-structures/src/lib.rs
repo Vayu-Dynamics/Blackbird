@@ -7,6 +7,7 @@ pub mod assemble;
 pub mod buckling;
 pub mod composites;
 pub mod constitutive;
+pub mod convergence;
 pub mod dof_estimator;
 pub mod dynamics;
 pub mod element;
@@ -35,6 +36,10 @@ pub use material::{
     list_materials, load_material,
 };
 pub use constitutive::{CurveBranch, StressStrainCurve, StressStrainPoint};
+pub use convergence::{
+    ConvergenceError, ConvergenceReport, ConvergenceSample, ConvergenceStatus,
+    assess_convergence,
+};
 pub use dof_estimator::{
     DofEstimate, DofEstimateError, DofEstimateRequest, estimate_structural_dofs,
     require_dof_budget,
