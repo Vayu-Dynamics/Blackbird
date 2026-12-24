@@ -4,6 +4,7 @@
 //! - Phase 0: Canonical verification suite (`verify`)
 
 pub mod acoustics;
+pub mod benchmark;
 pub mod aircraft;
 pub mod avl;
 pub mod cht;
