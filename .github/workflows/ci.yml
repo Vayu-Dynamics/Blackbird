@@ -136,8 +136,10 @@ jobs:
         with:
           key: package
           cache-targets: true
-      - name: Build release CLI
-        run: cargo build --release --locked -p blackbird-cli --bin blackbird
+      - name: Build release CLI and GUI
+        run: |
+          cargo build --release --locked -p blackbird-cli --bin blackbird
+          cargo build --release --locked -p blackbird-ui --bin blackbird-ui
       - name: Package (Linux)
         if: runner.os == 'Linux'
         shell: bash
@@ -155,6 +157,13 @@ jobs:
         run: |
           set -euo pipefail
           stage=dist/blackbird-alpha-linux-x64
+          test -x "$stage/blackbird"
+          test -x "$stage/blackbird-ui"
+          ui_ver="$("$stage/blackbird-ui" --version)"
+          echo "$ui_ver" | grep -q '^blackbird-ui '
+          echo "gui ok: $ui_ver"
+          test -f "$stage/blackbird.desktop"
+          test -f "$stage/launch-gui.sh"
           out="$("$stage/blackbird" run "$stage/examples/first_flight_naca0012.json")"
           echo "$out" | python3 -c 'import json,sys; j=json.load(sys.stdin); assert j["receipt"]["status"]=="completed" and j["receipt"]["solver"]=="panel_2d", j["receipt"]; print("first_flight ok cl=", j["receipt"]["headline_coefficients"]["cl"])'
           out2="$("$stage/blackbird" run "$stage/examples/wing_vlm_re1e6.json")"
@@ -165,6 +174,11 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $stage = "dist/blackbird-alpha-win-x64"
+          if (-not (Test-Path "$stage/blackbird-ui.exe")) { throw "blackbird-ui.exe missing from stage" }
+          $uiVer = (& "$stage/blackbird-ui.exe" --version) -join " "
+          if ($LASTEXITCODE -ne 0 -or $uiVer -notmatch '^blackbird-ui ') { throw "gui --version failed: $uiVer" }
+          "gui ok: $uiVer"
+          if (-not (Test-Path "$stage/launch-gui.cmd")) { throw "launch-gui.cmd missing from stage" }
           $out = & "$stage/blackbird.exe" run "$stage/examples/first_flight_naca0012.json" | Out-String
           if ($LASTEXITCODE -ne 0) { throw "first_flight exited $LASTEXITCODE" }
           $j = $out | ConvertFrom-Json

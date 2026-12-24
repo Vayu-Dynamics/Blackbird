@@ -25,9 +25,15 @@ example scenes.
   binary at `target/release/blackbird`; `scripts/package-alpha.sh` makes
   the same tarball.
 
-The bundle contains: `blackbird(.exe)`, `QUICKSTART.md` (this file),
-`README.md`, `VERSION.json`, `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`,
-and two example scenes in `examples/`.
+The bundle contains: `blackbird(.exe)`, `blackbird-ui(.exe)` (the optional
+desktop GUI), `QUICKSTART.md` (this file), `README.md`, `VERSION.json`,
+`LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`, and two example scenes in
+`examples/`. Windows also has `launch-gui.cmd`; Linux has `launch-gui.sh`,
+`blackbird.desktop` and `blackbird.svg`.
+
+If the bundle was built CLI-only (`-SkipUi` / `BLACKBIRD_SKIP_UI=1`),
+`VERSION.json` says `"ui_included": false` and the GUI binary and launcher
+are absent; `blackbird-ui` can still be built from source.
 
 ## 2. Run one simulation (about 2 minutes)
 
@@ -73,6 +79,29 @@ Optional health check (takes a few minutes):
 .\blackbird.exe verify --group canonical,airfoil,scene
 ```
 
+### Optional desktop GUI
+
+The GUI opens the same scenes and runs no simulation logic of its own.
+It needs a display and a GPU adapter (wgpu/Vulkan/DX12); on a headless
+machine use the CLI.
+
+```powershell
+.\blackbird-ui.exe --version
+.\blackbird-ui.exe --scene examples\first_flight_naca0012.json
+# or: .\launch-gui.cmd
+```
+
+```bash
+./blackbird-ui --version
+./blackbird-ui --scene examples/first_flight_naca0012.json
+# or: ./launch-gui.sh
+```
+
+On Linux, `blackbird.desktop` can be copied to
+`~/.local/share/applications/` and `blackbird.svg` to
+`~/.local/share/icons/` for a menu entry; keep the bundle folder together
+so the desktop entry can find `blackbird-ui` beside it.
+
 ## 3. What the numbers mean (honest status)
 
 | Area | State |
@@ -84,7 +113,7 @@ Optional health check (takes a few minutes):
 | CPU LBM Poiseuille, GPU benchmark | Verification / benchmark only, not a body-flow solver |
 | Structures FEA, modal, thermal, buckling, fatigue, fracture, rigid bodies, terrain/contact | Built; crate and `verify` gates |
 | Electromagnetics, circuits, optimisation, design studies | Built as library / `struct` / `opt` / `multiphysics` / `study` commands |
-| GUI | Optional, built from source (`blackbird-ui`); not in the CLI bundle |
+| GUI | Optional desktop app (`blackbird-ui`), included in the alpha bundle with `launch-gui` scripts + Linux `.desktop`; built and tested headlessly in CI, not interactively verified in CI |
 
 The full honest breadth map (78 modules, DONE/PARTIAL/MISSING counts,
 and which gates are red) is `docs/MODULE_MAP.md` in the repository. Never

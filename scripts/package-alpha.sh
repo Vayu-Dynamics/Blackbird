@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
-# Package the Linux alpha tarball: blackbird CLI exe + quickstart + README +
-# example scenes + licence files, staged under $OUT_DIR/blackbird-alpha-linux-x64
-# and archived to $OUT_DIR/blackbird-alpha-<version>-linux-x64.tar.gz.
+# Package the Linux alpha tarball: blackbird CLI exe + optional blackbird-ui
+# GUI exe + quickstart + README + example scenes + licence files, staged under
+# $OUT_DIR/blackbird-alpha-linux-x64 and archived to
+# $OUT_DIR/blackbird-alpha-<version>-linux-x64.tar.gz.
+#
 # Usage: scripts/package-alpha.sh [path-to-blackbird] [out-dir]
+# Env:   BLACKBIRD_UI=<path-to-blackbird-ui>  (default target/release/blackbird-ui)
+#        BLACKBIRD_SKIP_UI=1                  (CLI-only bundle)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 EXE="${1:-target/release/blackbird}"
 OUT_DIR="${2:-dist}"
+UI_EXE="${BLACKBIRD_UI:-target/release/blackbird-ui}"
+SKIP_UI="${BLACKBIRD_SKIP_UI:-0}"
 cd "$ROOT"
 
 VERSION="${BLACKBIRD_VERSION:-}"
@@ -27,6 +33,22 @@ EXE_ABS="$(cd "$(dirname "$EXE")" && pwd)/$(basename "$EXE")"
 VER_OUT="$("$EXE_ABS" --version)"
 SHA="$(sha256sum "$EXE_ABS" | awk '{print $1}')"
 
+INCLUDE_UI=1
+UI_ABS=""
+UI_VER_OUT=""
+UI_SHA=""
+if [ "$SKIP_UI" = "1" ]; then
+  INCLUDE_UI=0
+else
+  if [ ! -f "$UI_EXE" ]; then
+    echo "GUI executable not found: $UI_EXE (build first: cargo build --release --locked -p blackbird-ui --bin blackbird-ui; or set BLACKBIRD_SKIP_UI=1 for a CLI-only bundle)" >&2
+    exit 1
+  fi
+  UI_ABS="$(cd "$(dirname "$UI_EXE")" && pwd)/$(basename "$UI_EXE")"
+  UI_VER_OUT="$("$UI_ABS" --version)"
+  UI_SHA="$(sha256sum "$UI_ABS" | awk '{print $1}')"
+fi
+
 STAGE_NAME="blackbird-alpha-linux-x64"
 STAGE="$OUT_DIR/$STAGE_NAME"
 rm -rf "$STAGE"
@@ -42,6 +64,43 @@ for f in LICENSE-MIT LICENSE-APACHE NOTICE; do
 done
 
 EXE_BYTES="$(wc -c < "$STAGE/blackbird" | tr -d ' ')"
+if [ "$INCLUDE_UI" = "1" ]; then
+  cp "$UI_ABS" "$STAGE/blackbird-ui"
+  chmod +x "$STAGE/blackbird-ui"
+  UI_BYTES="$(wc -c < "$STAGE/blackbird-ui" | tr -d ' ')"
+  cat > "$STAGE/launch-gui.sh" <<'LAUNCH'
+#!/usr/bin/env bash
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec "$DIR/blackbird-ui" "$@"
+LAUNCH
+  chmod +x "$STAGE/launch-gui.sh"
+  cat > "$STAGE/blackbird.desktop" <<'DESKTOP'
+[Desktop Entry]
+Type=Application
+Name=Blackbird
+Comment=Aerodynamics and fluid-dynamics simulator
+Exec=sh -c 'cd "$(dirname "%k")" && exec ./blackbird-ui %F'
+Icon=blackbird
+Terminal=false
+Categories=Science;Engineering;
+DESKTOP
+  cat > "$STAGE/blackbird.svg" <<'SVG'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="12" fill="#1f2937"/>
+  <path d="M8 40 C22 26 42 22 56 24 C44 30 34 34 26 44 Z" fill="#38bdf8"/>
+  <circle cx="46" cy="20" r="4" fill="#fbbf24"/>
+</svg>
+SVG
+fi
+
+UI_FIELDS=""
+if [ "$INCLUDE_UI" = "1" ]; then
+  UI_FIELDS=",
+  \"ui_version_output\": \"$UI_VER_OUT\",
+  \"ui_exe_sha256\": \"$UI_SHA\",
+  \"ui_exe_bytes\": $UI_BYTES"
+fi
+
 cat > "$STAGE/VERSION.json" <<EOF
 {
   "package": "$STAGE_NAME",
@@ -49,7 +108,8 @@ cat > "$STAGE/VERSION.json" <<EOF
   "version_output": "$VER_OUT",
   "exe_sha256": "$SHA",
   "exe_bytes": $EXE_BYTES,
-  "platform": "linux-x64"
+  "platform": "linux-x64",
+  "ui_included": $([ "$INCLUDE_UI" = "1" ] && echo true || echo false)$UI_FIELDS
 }
 EOF
 
@@ -64,5 +124,7 @@ echo "  \"tar\": \"$ROOT/$TAR\","
 echo "  \"tar_bytes\": $TAR_BYTES,"
 echo "  \"tar_sha256\": \"$TAR_SHA\","
 echo "  \"exe_sha256\": \"$SHA\","
-echo "  \"version\": \"$VER_OUT\""
+echo "  \"version\": \"$VER_OUT\","
+echo "  \"ui_included\": $([ "$INCLUDE_UI" = "1" ] && echo true || echo false),"
+echo "  \"ui_version\": \"$UI_VER_OUT\""
 echo "}"

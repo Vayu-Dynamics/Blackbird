@@ -6817,6 +6817,26 @@ fn parse_screenshot_size(text: &str) -> (u32, u32) {
 }
 
 fn main() -> eframe::Result<()> {
+    // Headless informational flags: a packaged GUI binary must be able to
+    // report its version and usage without opening a window, so package
+    // scripts and CI smoke checks can verify the staged binary.
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.iter().any(|a| a == "--version" || a == "-V") {
+        println!("blackbird-ui {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if argv.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "blackbird-ui {} - Blackbird desktop GUI\n\
+             \n\
+             Usage: blackbird-ui [--scene <scene.json>] [--run <run.json>] [flags]\n\
+             \n\
+             The GUI is optional; the `blackbird` CLI runs headless.\n\
+             See docs/UI_DESIGN.md for the full flag list.",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(());
+    }
     let mut screenshot_out = None;
     let mut run_path = None;
     let mut scene_path = None;
