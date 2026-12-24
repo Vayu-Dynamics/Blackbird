@@ -19,8 +19,12 @@
 - `CadDocument::recompute()` is still a pure-Rust preview mesh evaluator.
   Exact geometry comes only from `recompute_exact()` through the external
   worker. Callers must choose the exact path for engineering work.
-- Only polygon sketch profiles reach the kernel as wires. Arcs, circles,
-  ellipses and splines are not yet converted to exact wires for extrusion.
+- Exact sketch wires support closed profiles of lines and circular arcs, and a
+  single full circle (`ExtrudeWire` / `PocketWireAt`, protocol `extrude_wire` /
+  `pocket_wire`). Ellipses and splines are not yet converted to exact wires.
+  The pure-Rust preview evaluator refuses curved wires as design-only; they run
+  only through `recompute_exact`. The FreeCAD driver declares the two new
+  capabilities false.
 - `revolve`, `loft`, `sweep`, `groove`, `slot`, `rib`, `draft`, and
   `sphere`/`cone`/`torus`/`wedge` have no `bb-geom/1` operation and are
   refused by name in `recompute_exact`.
