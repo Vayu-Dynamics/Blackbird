@@ -1,0 +1,748 @@
+//! Exact CAD document recomputation through the geometry kernel worker, plus
+//! the persisted engineering configuration (material, mesh, supports, loads
+//! and result reference).
+//!
+//! The pure-Rust [`CadDocument::recompute`] evaluator is a preview mesh. This
+//! module is the authority for exact geometry: every active feature runs as a
+//! `bb-geom/1` request against an external OCCT/FreeCAD worker, outputs are
+//! validated (solid count, validity flag, volume, STEP existence), and a
+//! failed feature stops the recompute with a named error. The document is not
+//! mutated, so the last valid shape stays intact and the caller can recover.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use blackbird_core::cancel::CancelToken;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::document::{
+    resolve_topological_names, CadDocument, CadFeature, CadOperation, DocumentError,
+    EvaluatedShape, NameResolution, TopologyFace,
+};
+use crate::kernel::{
+    BooleanOp, GeometryKernel, GeometryOperation, GeometryRequest, KernelError, KernelFace,
+    KernelTopology, OutputSpec, TessellationOptions,
+};
+
+pub const ENGINEERING_SCHEMA_VERSION: &str = "bb-engineering/1";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MeshSettings {
+    pub global_size_m: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_size_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_size_m: Option<f64>,
+    #[serde(default = "default_element_family")]
+    pub element_family: String,
+}
+
+fn default_element_family() -> String {
+    "tet4".to_string()
+}
+
+impl MeshSettings {
+    pub fn validate(&self) -> Result<(), DocumentError> {
+        if !self.global_size_m.is_finite() || self.global_size_m <= 0.0 {
+            return Err(engineering_err(
+                "mesh.global_size_m",
+                format!("must be finite and positive, got {}", self.global_size_m),
+            ));
+        }
+        for (name, value) in [("min_size_m", self.min_size_m), ("max_size_m", self.max_size_m)] {
+            if let Some(v) = value {
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(engineering_err(
+                        &format!("mesh.{name}"),
+                        format!("must be finite and positive, got {v}"),
+                    ));
+                }
+            }
+        }
+        if let (Some(min), Some(max)) = (self.min_size_m, self.max_size_m) {
+            if min > max {
+                return Err(engineering_err(
+                    "mesh.min_size_m",
+                    format!("min_size_m {min} is larger than max_size_m {max}"),
+                ));
+            }
+        }
+        if self.element_family != "tet4" {
+            return Err(engineering_err(
+                "mesh.element_family",
+                format!(
+                    "'{}' is not a supported volume element family; only 'tet4' is supported",
+                    self.element_family
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn default_force_direction() -> [f64; 3] {
+    [0.0, 0.0, -1.0]
+}
+
+/// Boundary conditions attached to persistent CAD face names. The workflow
+/// resolves each name to the mapped mesh node set; an unresolved name is an
+/// error, never an arbitrary node.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct StructuralSetup {
+    #[serde(default)]
+    pub fixed_face_names: Vec<String>,
+    #[serde(default)]
+    pub force_face_name: Option<String>,
+    #[serde(default = "default_force_direction")]
+    pub force_direction: [f64; 3],
+    #[serde(default)]
+    pub force_magnitude_n: f64,
+}
+
+impl StructuralSetup {
+    pub fn validate(&self) -> Result<(), DocumentError> {
+        if self.fixed_face_names.iter().any(|n| n.trim().is_empty()) {
+            return Err(engineering_err(
+                "structural.fixed_face_names",
+                "face names must not be empty".into(),
+            ));
+        }
+        if self.force_face_name.is_some() {
+            if !self.force_magnitude_n.is_finite() || self.force_magnitude_n <= 0.0 {
+                return Err(engineering_err(
+                    "structural.force_magnitude_n",
+                    format!(
+                        "a force load needs finite positive magnitude, got {}",
+                        self.force_magnitude_n
+                    ),
+                ));
+            }
+            let n = self.force_direction.iter().map(|v| v * v).sum::<f64>().sqrt();
+            if !n.is_finite() || n <= 0.0 || self.force_direction.iter().any(|v| !v.is_finite()) {
+                return Err(engineering_err(
+                    "structural.force_direction",
+                    "direction must be a finite non-zero vector".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reference to the last structural result stored beside the document.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AnalysisRecord {
+    pub run_id: String,
+    pub solver: String,
+    pub material: String,
+    pub mesh_size_m: f64,
+    pub node_count: usize,
+    pub element_count: usize,
+    pub max_displacement_m: f64,
+    pub max_von_mises_pa: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_safety_factor_yield: Option<f64>,
+    pub reaction_sum_n: [f64; 3],
+    pub applied_load_sum_n: [f64; 3],
+    pub results_hash: String,
+    /// Path to the full result JSON relative to the document file, when saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub results_path: Option<String>,
+}
+
+/// Engineering configuration attached to the CAD document.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EngineeringModel {
+    pub schema_version: String,
+    /// Material name in `materials/` (for example `Al 7075-T6`).
+    pub material: Option<String>,
+    pub mesh: Option<MeshSettings>,
+    pub structural: Option<StructuralSetup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_analysis: Option<AnalysisRecord>,
+}
+
+impl EngineeringModel {
+    pub fn validate(&self) -> Result<(), DocumentError> {
+        if self.schema_version != ENGINEERING_SCHEMA_VERSION {
+            return Err(DocumentError::InvalidParameter {
+                name: "engineering.schema_version".into(),
+                message: format!(
+                    "unsupported engineering schema '{}' (expected '{ENGINEERING_SCHEMA_VERSION}')",
+                    self.schema_version
+                ),
+            });
+        }
+        if let Some(material) = &self.material {
+            if material.trim().is_empty() {
+                return Err(engineering_err("engineering.material", "must not be empty".into()));
+            }
+        }
+        if let Some(mesh) = &self.mesh {
+            mesh.validate()?;
+        }
+        if let Some(structural) = &self.structural {
+            structural.validate()?;
+        }
+        if let Some(record) = &self.last_analysis {
+            for (field, value) in [
+                ("max_displacement_m", record.max_displacement_m),
+                ("max_von_mises_pa", record.max_von_mises_pa),
+            ] {
+                if !value.is_finite() || value < 0.0 {
+                    return Err(engineering_err(
+                        &format!("last_analysis.{field}"),
+                        format!("must be finite and non-negative, got {value}"),
+                    ));
+                }
+            }
+            if record.mesh_size_m <= 0.0 || !record.mesh_size_m.is_finite() {
+                return Err(engineering_err(
+                    "last_analysis.mesh_size_m",
+                    format!("must be finite and positive, got {}", record.mesh_size_m),
+                ));
+            }
+            if let Some(sf) = record.min_safety_factor_yield {
+                if !sf.is_finite() || sf < 0.0 {
+                    return Err(engineering_err(
+                        "last_analysis.min_safety_factor_yield",
+                        format!("must be finite and non-negative, got {sf}"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn engineering_err(field: &str, message: String) -> DocumentError {
+    DocumentError::InvalidParameter {
+        name: field.into(),
+        message,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExactFeatureStatus {
+    pub feature_id: String,
+    pub feature_name: String,
+    pub operation: String,
+    /// `evaluated`, `suppressed`, `rolled_back` or `datum`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_operation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_path: Option<String>,
+}
+
+/// Result of an exact recomputation. The STEP file and tessellated surface
+/// are derived from the kernel worker, never from the preview evaluator.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExactRecomputeReport {
+    pub part_id: String,
+    pub statuses: Vec<ExactFeatureStatus>,
+    pub active_feature_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<EvaluatedShape>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology: Option<KernelTopology>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_hash: Option<String>,
+    /// Persistent-name resolution against the final kernel topology.
+    #[serde(default)]
+    pub names: Vec<NameResolution>,
+    pub backend: String,
+}
+
+fn feature_status(
+    feature: &CadFeature,
+    state: &str,
+    detail: Option<String>,
+    kernel_operation: Option<String>,
+    step_path: Option<String>,
+) -> ExactFeatureStatus {
+    ExactFeatureStatus {
+        feature_id: feature.id.clone(),
+        feature_name: feature.name.clone(),
+        operation: feature.op.kind_name().to_string(),
+        status: state.to_string(),
+        detail,
+        kernel_operation,
+        step_path,
+    }
+}
+
+impl CadDocument {
+    /// Returns the exact-kernel faces as document topological faces for
+    /// persistent-name matching.
+    pub fn kernel_faces_as_topology(topology: &KernelTopology) -> Vec<TopologyFace> {
+        topology
+            .faces
+            .iter()
+            .map(|face| TopologyFace {
+                rebuild_id: format!("F{}", face.kernel_id),
+                known_name: None,
+                area_m2: face.area_m2,
+                centroid_m: face.centroid_m,
+                normal: face.normal,
+                adjacent_faces: face.adjacent_face_ids.len(),
+                feature_id: None,
+            })
+            .collect()
+    }
+
+    /// Recomputes one part through the exact geometry kernel.
+    ///
+    /// `out_dir` holds the generated STEP, tessellation and per-feature
+    /// outputs; it must be a directory the caller keeps for as long as the
+    /// STEP path is referenced. The document is read-only here: a kernel
+    /// error returns before any document mutation, so the previous valid
+    /// document and its last STEP stay usable.
+    #[allow(clippy::needless_late_init)] // every supported match arm assigns `op` before it is read
+    pub fn recompute_exact(
+        &self,
+        part_id: &str,
+        kernel: &dyn GeometryKernel,
+        out_dir: &Path,
+        cancel: &CancelToken,
+    ) -> Result<ExactRecomputeReport, DocumentError> {
+        let part = self.part(part_id)?;
+        part.validate()?;
+        let limit = part.active_limit()?;
+        std::fs::create_dir_all(out_dir).map_err(|e| DocumentError::Evaluation {
+            feature: "workspace".into(),
+            message: format!("could not create '{}': {e}", out_dir.display()),
+        })?;
+
+        let info = kernel.info();
+        let probe = kernel.probe(cancel).map_err(|e| exact_err("probe", &e))?;
+        let caps = &probe.capabilities;
+
+        let mut statuses: Vec<ExactFeatureStatus> = Vec::new();
+        let mut active = 0usize;
+        let mut current_step: Option<PathBuf> = None;
+        let mut current_topology: Option<KernelTopology> = None;
+        let mut feature_steps: BTreeMap<String, PathBuf> = BTreeMap::new();
+
+        for (index, feature) in part.features.iter().enumerate() {
+            let op_name = feature.op.kind_name();
+            if index >= limit {
+                statuses.push(feature_status(feature, "rolled_back", None, None, None));
+                continue;
+            }
+            if feature.suppressed {
+                statuses.push(feature_status(feature, "suppressed", None, None, None));
+                continue;
+            }
+            if matches!(
+                feature.op,
+                CadOperation::DatumPlane { .. }
+                    | CadOperation::DatumAxis { .. }
+                    | CadOperation::DatumPoint { .. }
+            ) {
+                statuses.push(feature_status(feature, "datum", None, None, None));
+                continue;
+            }
+            match &feature.op {
+                CadOperation::SurfaceExtrude { .. }
+                | CadOperation::SurfaceRevolve { .. }
+                | CadOperation::SurfaceSweep { .. }
+                | CadOperation::SurfaceLoft { .. } => {
+                    return Err(DocumentError::UnsupportedFeature {
+                        feature: feature.id.clone(),
+                        op: op_name.to_string(),
+                        status: "design-only".into(),
+                        detail: "surface operations are not implemented by the exact kernel".into(),
+                    });
+                }
+                _ => {}
+            }
+
+            let step_path = out_dir.join(format!("{}-{}.step", feature.id, op_name));
+            let mut request_id = format!("{}-{}-{}", part.id, feature.id, index);
+            let op: Option<GeometryOperation>;
+
+            match &feature.op {
+                CadOperation::Box { width_m, height_m, depth_m } => {
+                    op = Some(GeometryOperation::MakeBox {
+                        width_m: *width_m,
+                        height_m: *height_m,
+                        depth_m: *depth_m,
+                    });
+                }
+                CadOperation::Cylinder { radius_m, height_m } => {
+                    op = Some(GeometryOperation::MakeCylinder {
+                        radius_m: *radius_m,
+                        height_m: *height_m,
+                    });
+                }
+                CadOperation::Extrude { polygon_xy, depth_m, symmetric } => {
+                    op = Some(GeometryOperation::ExtrudeProfile {
+                        profile_xy_m: polygon_xy.clone(),
+                        depth_m: *depth_m,
+                        symmetric: *symmetric,
+                    });
+                }
+                CadOperation::PocketAt { polygon_xy, depth_m, through_all } => {
+                    let base = require_current(&current_step, feature, "pocket")?;
+                    op = Some(GeometryOperation::Pocket {
+                        base_step: path_string(base),
+                        profile_xy_m: polygon_xy.clone(),
+                        depth_m: *depth_m,
+                        through_all: *through_all,
+                    });
+                }
+                CadOperation::HoleAt { center_xy_m, diameter_m, depth_m, through_all } => {
+                    let base = require_current(&current_step, feature, "hole")?;
+                    op = Some(GeometryOperation::Hole {
+                        base_step: path_string(base),
+                        center_xy_m: *center_xy_m,
+                        diameter_m: *diameter_m,
+                        depth_m: *depth_m,
+                        through_all: *through_all,
+                    });
+                }
+                CadOperation::Boolean { mode, tool_feature } => {
+                    // Base is the first dependency that is not the tool feature
+                    // (or the current solid when no base dependency is named).
+                    let base_dep = feature
+                        .dependencies
+                        .iter()
+                        .find(|d| *d != tool_feature)
+                        .and_then(|d| feature_steps.get(d).cloned());
+                    let base: PathBuf = match base_dep {
+                        Some(path) => path,
+                        None => require_current(&current_step, feature, "boolean")?.clone(),
+                    };
+                    let tool_path = feature_steps.get(tool_feature).cloned().ok_or_else(|| {
+                        DocumentError::Evaluation {
+                            feature: feature.id.clone(),
+                            message: format!(
+                                "boolean tool feature '{tool_feature}' has no exact solid; it must be an earlier active primitive/extrude feature"
+                            ),
+                        }
+                    })?;
+                    let mode = match mode.as_str() {
+                        "union" => BooleanOp::Union,
+                        "cut" => BooleanOp::Cut,
+                        "intersect" => BooleanOp::Intersect,
+                        other => {
+                            return Err(DocumentError::InvalidFeatureParameter {
+                                feature: feature.id.clone(),
+                                field: "mode".into(),
+                                message: format!("unknown boolean mode '{other}'"),
+                            })
+                        }
+                    };
+                    op = Some(GeometryOperation::Boolean {
+                        mode,
+                        base_step: path_string(&base),
+                        tool_step: path_string(&tool_path),
+                    });
+                }
+                CadOperation::Fillet { radius_m, .. } => {
+                    let base = require_current(&current_step, feature, "fillet")?;
+                    op = Some(GeometryOperation::Fillet {
+                        input_step: path_string(base),
+                        radius_m: *radius_m,
+                        edge_ids: None,
+                    });
+                }
+                CadOperation::Chamfer { distance_m } => {
+                    let base = require_current(&current_step, feature, "chamfer")?;
+                    op = Some(GeometryOperation::Chamfer {
+                        input_step: path_string(base),
+                        distance_m: *distance_m,
+                        edge_ids: None,
+                    });
+                }
+                CadOperation::Shell { thickness_m } => {
+                    let base = require_current(&current_step, feature, "shell")?;
+                    op = Some(GeometryOperation::Shell {
+                        input_step: path_string(base),
+                        thickness_m: *thickness_m,
+                        opening_face_ids: None,
+                    });
+                }
+                CadOperation::Transform { translate_m, rotate_deg, scale } => {
+                    let base = require_current(&current_step, feature, "transform")?;
+                    op = Some(GeometryOperation::TransformSolid {
+                        input_step: path_string(base),
+                        translate_m: *translate_m,
+                        rotate_deg: *rotate_deg,
+                        scale: *scale,
+                    });
+                }
+                CadOperation::Mirror { axis } => {
+                    let base = require_current(&current_step, feature, "mirror")?;
+                    let plane = match axis.as_str() {
+                        "xy" | "z" => "xy",
+                        "xz" | "y" => "xz",
+                        "yz" | "x" => "yz",
+                        other => {
+                            return Err(DocumentError::InvalidFeatureParameter {
+                                feature: feature.id.clone(),
+                                field: "axis".into(),
+                                message: format!(
+                                    "mirror axis '{other}' is not one of x, y, z, xy, xz, yz"
+                                ),
+                            })
+                        }
+                    };
+                    op = Some(GeometryOperation::MirrorSolid {
+                        input_step: path_string(base),
+                        plane: plane.to_string(),
+                    });
+                }
+                CadOperation::LinearPattern { count, spacing_x_m } => {
+                    let base = require_current(&current_step, feature, "linear pattern")?;
+                    op = Some(GeometryOperation::LinearPatternSolid {
+                        input_step: path_string(base),
+                        count: *count,
+                        spacing_m: [*spacing_x_m, 0.0, 0.0],
+                    });
+                }
+                other => {
+                    return Err(DocumentError::UnsupportedFeature {
+                        feature: feature.id.clone(),
+                        op: op_name.to_string(),
+                        status: "design-only".into(),
+                        detail: format!(
+                            "exact kernel has no bb-geom/1 operation for '{}'; use Box, Cylinder, Extrude, PocketAt, HoleAt, Boolean, Fillet, Chamfer, Shell, Transform, Mirror or LinearPattern",
+                            other.kind_name()
+                        ),
+                    });
+                }
+            }
+
+            let kernel_op = op.expect("every supported branch sets an operation");
+            let op_name_kernel = kernel_op.name().to_string();
+            if !caps.supports_operation(&kernel_op) {
+                return Err(DocumentError::Evaluation {
+                    feature: feature.id.clone(),
+                    message: format!(
+                        "geometry backend '{}' does not support operation '{op_name_kernel}' needed by feature '{}'",
+                        info.backend, feature.id
+                    ),
+                });
+            }
+            let mut request = GeometryRequest::new(std::mem::take(&mut request_id), kernel_op);
+            request.output = OutputSpec {
+                step_path: Some(path_string(&step_path)),
+                stl_path: None,
+            };
+            let response = kernel.execute(&request, cancel).map_err(|e| exact_err(&feature.id, &e))?;
+            response.validate_for(&request).map_err(|e| exact_err(&feature.id, &e))?;
+            let topology = response.topology.clone().ok_or_else(|| DocumentError::Evaluation {
+                feature: feature.id.clone(),
+                message: format!(
+                    "backend '{}' returned no boundary topology for '{op_name_kernel}'; solid validity and persistent naming cannot be verified",
+                    info.backend
+                ),
+            })?;
+            if !topology.valid {
+                return Err(DocumentError::Evaluation {
+                    feature: feature.id.clone(),
+                    message: format!(
+                        "kernel reported an invalid solid after '{op_name_kernel}' (solid_count={})",
+                        topology.solid_count
+                    ),
+                });
+            }
+            if topology.solid_count == 0 {
+                return Err(DocumentError::Evaluation {
+                    feature: feature.id.clone(),
+                    message: format!(
+                        "kernel operation '{op_name_kernel}' produced no solid (empty result refused)"
+                    ),
+                });
+            }
+            if !(topology.volume_m3.is_finite() && topology.volume_m3 > 0.0) {
+                return Err(DocumentError::Evaluation {
+                    feature: feature.id.clone(),
+                    message: format!(
+                        "kernel operation '{op_name_kernel}' reported non-positive volume {}",
+                        topology.volume_m3
+                    ),
+                });
+            }
+            if !step_path.exists() {
+                return Err(DocumentError::Evaluation {
+                    feature: feature.id.clone(),
+                    message: format!(
+                        "kernel reported success for '{op_name_kernel}' but STEP '{}' does not exist",
+                        step_path.display()
+                    ),
+                });
+            }
+            feature_steps.insert(feature.id.clone(), step_path.clone());
+            current_step = Some(step_path.clone());
+            current_topology = Some(topology);
+            statuses.push(feature_status(
+                feature,
+                "evaluated",
+                None,
+                Some(op_name_kernel),
+                Some(path_string(&step_path)),
+            ));
+            active += 1;
+        }
+
+        let (Some(step_path), Some(topology)) = (current_step, current_topology) else {
+            return Err(DocumentError::NoGeometry(part.id.clone()));
+        };
+
+        // Tessellate the final exact solid into a validated display/preview surface.
+        let stl_path = out_dir.join(format!("{}-surface.stl", part.id));
+        let mut tess_request = GeometryRequest::new(
+            format!("{}-tessellate", part.id),
+            GeometryOperation::Tessellate {
+                input_step: path_string(&step_path),
+            },
+        );
+        tess_request.output = OutputSpec {
+            step_path: None,
+            stl_path: Some(path_string(&stl_path)),
+        };
+        tess_request.tessellation = Some(TessellationOptions {
+            linear_deflection_m: 0.0005,
+            angular_deflection_rad: 0.25,
+        });
+        let tess_response = kernel
+            .execute(&tess_request, cancel)
+            .map_err(|e| exact_err("tessellate", &e))?;
+        tess_response
+            .validate_for(&tess_request)
+            .map_err(|e| exact_err("tessellate", &e))?;
+        if !stl_path.exists() {
+            return Err(DocumentError::Evaluation {
+                feature: "tessellate".into(),
+                message: format!(
+                    "kernel reported success but STL '{}' does not exist",
+                    stl_path.display()
+                ),
+            });
+        }
+        let validated = crate::load_and_validate_mesh(&stl_path, crate::CadUnits::Meters)
+            .map_err(|e| DocumentError::Evaluation {
+                feature: "tessellate".into(),
+                message: format!("kernel tessellation failed mesh validation: {e}"),
+            })?;
+        // Solid validity is the kernel topology report above. The STL is a
+        // derived display tessellation; STL text precision can leave open
+        // seams on curved (filleted/cylindrical) faces, which is reported in
+        // `closed` and in the evaluator note rather than hidden or promoted
+        // to solid invalidity.
+        let tessellation_note = if validated.report.watertight {
+            String::new()
+        } else {
+            format!(
+                "; display tessellation not watertight ({} boundary edges, {} non-manifold edges; exact solid topology is valid)",
+                validated.report.boundary_edges, validated.report.non_manifold_edges
+            )
+        };
+        let shape = EvaluatedShape {
+            positions_m: validated.vertices_m,
+            triangles: validated.triangles,
+            closed: validated.report.watertight,
+            evaluator: format!(
+                "{} exact solid tessellation ({} back end); STEP {}{}",
+                info.backend,
+                probe
+                    .health
+                    .backend_version
+                    .clone()
+                    .unwrap_or_else(|| "version not reported".into()),
+                step_path.display(),
+                tessellation_note
+            ),
+        };
+
+        let mut hasher = Sha256::new();
+        hasher.update(std::fs::read(&step_path).unwrap_or_default());
+        for p in &shape.positions_m {
+            for v in p {
+                hasher.update(v.to_bits().to_le_bytes());
+            }
+        }
+        for t in &shape.triangles {
+            for v in t {
+                hasher.update((*v as u64).to_le_bytes());
+            }
+        }
+        let body_hash = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+
+        let topo_faces = Self::kernel_faces_as_topology(&topology);
+        let names = resolve_topological_names(&self.topological_names, &topo_faces);
+
+        Ok(ExactRecomputeReport {
+            part_id: part.id.clone(),
+            statuses,
+            active_feature_count: active,
+            shape: Some(shape),
+            topology: Some(topology),
+            step_path: Some(path_string(&step_path)),
+            body_hash: Some(body_hash),
+            names,
+            backend: info.backend,
+        })
+    }
+
+    /// Anchors a persistent name to the exact-kernel face closest to the
+    /// given kernel face id from a report. Returns an error when that id is
+    /// not present in the topology; never anchors by face-list position.
+    pub fn anchor_exact_face_by_id(
+        &mut self,
+        name: &str,
+        topology: &KernelTopology,
+        kernel_face_id: usize,
+        feature_id: Option<String>,
+    ) -> Result<(), DocumentError> {
+        let face: &KernelFace = topology
+            .faces
+            .iter()
+            .find(|f| f.kernel_id == kernel_face_id)
+            .ok_or_else(|| DocumentError::TopologyNameLost {
+                name: name.to_string(),
+                reason: format!("kernel face id {kernel_face_id} is not in the topology"),
+            })?;
+        self.anchor_kernel_face(name, face, feature_id)
+    }
+}
+
+fn require_current<'a>(
+    current: &'a Option<PathBuf>,
+    feature: &CadFeature,
+    operation: &str,
+) -> Result<&'a PathBuf, DocumentError> {
+    current.as_ref().ok_or_else(|| DocumentError::Evaluation {
+        feature: feature.id.clone(),
+        message: format!(
+            "'{operation}' requires an earlier active solid feature; the document has no current solid"
+        ),
+    })
+}
+
+fn path_string(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn exact_err(feature: &str, error: &KernelError) -> DocumentError {
+    DocumentError::Evaluation {
+        feature: feature.to_string(),
+        message: format!("exact geometry kernel: {error}"),
+    }
+}
