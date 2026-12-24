@@ -151,6 +151,224 @@ pub struct BracketModel {
     pub part_id: String,
 }
 
+/// Validated parametric dimensions for the L-shaped mechanical mounting
+/// bracket (SI metres). Built from an actual closed 2D L-profile extrusion
+/// plus mounting-hole features, never a hard-coded triangle mesh.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LBracketParams {
+    pub base_length_m: f64,
+    pub base_width_m: f64,
+    pub base_thickness_m: f64,
+    pub wall_height_m: f64,
+    pub wall_thickness_m: f64,
+    pub hole_diameter_m: f64,
+    pub hole_count: usize,
+    pub edge_clearance_m: f64,
+    pub material: String,
+    pub mesh_size_m: f64,
+    pub load_magnitude_n: f64,
+}
+
+impl Default for LBracketParams {
+    fn default() -> Self {
+        Self {
+            base_length_m: 0.080,
+            base_width_m: 0.040,
+            base_thickness_m: 0.010,
+            wall_height_m: 0.050,
+            wall_thickness_m: 0.010,
+            hole_diameter_m: 0.008,
+            hole_count: 2,
+            edge_clearance_m: 0.008,
+            material: "Al 7075-T6".into(),
+            mesh_size_m: 0.004,
+            load_magnitude_n: 150.0,
+        }
+    }
+}
+
+impl LBracketParams {
+    pub fn validate(&self) -> Result<(), WorkflowError> {
+        for (name, val) in [
+            ("base_length_m", self.base_length_m),
+            ("base_width_m", self.base_width_m),
+            ("base_thickness_m", self.base_thickness_m),
+            ("wall_height_m", self.wall_height_m),
+            ("wall_thickness_m", self.wall_thickness_m),
+            ("hole_diameter_m", self.hole_diameter_m),
+            ("edge_clearance_m", self.edge_clearance_m),
+            ("mesh_size_m", self.mesh_size_m),
+            ("load_magnitude_n", self.load_magnitude_n),
+        ] {
+            if !val.is_finite() || val <= 0.0 {
+                return Err(WorkflowError::MissingConfig(match name {
+                    "base_length_m" => "positive finite base_length_m",
+                    "base_width_m" => "positive finite base_width_m",
+                    "base_thickness_m" => "positive finite base_thickness_m",
+                    "wall_height_m" => "positive finite wall_height_m",
+                    "wall_thickness_m" => "positive finite wall_thickness_m",
+                    "hole_diameter_m" => "positive finite hole_diameter_m",
+                    "edge_clearance_m" => "positive finite edge_clearance_m",
+                    "mesh_size_m" => "positive finite mesh_size_m",
+                    _ => "positive finite load_magnitude_n",
+                }));
+            }
+        }
+        if self.wall_thickness_m >= self.base_length_m {
+            return Err(WorkflowError::MissingConfig(
+                "wall_thickness_m strictly smaller than base_length_m",
+            ));
+        }
+        if self.wall_height_m <= self.base_thickness_m {
+            return Err(WorkflowError::MissingConfig(
+                "wall_height_m strictly larger than base_thickness_m",
+            ));
+        }
+        if self.hole_count == 0 {
+            return Err(WorkflowError::MissingConfig("at least one mounting hole"));
+        }
+        let avail_span = self.base_width_m - 2.0 * self.edge_clearance_m;
+        if avail_span < self.hole_diameter_m {
+            return Err(WorkflowError::MissingConfig(
+                "base_width_m wide enough for edge_clearance_m and hole_diameter_m",
+            ));
+        }
+        if self.material.trim().is_empty() {
+            return Err(WorkflowError::MissingConfig("non-empty material name"));
+        }
+        Ok(())
+    }
+
+    /// Closed 6-vertex L-section polygon in the XY plane (SI metres).
+    pub fn profile_xy(&self) -> Vec<[f64; 2]> {
+        vec![
+            [0.0, 0.0],
+            [self.base_length_m, 0.0],
+            [self.base_length_m, self.base_thickness_m],
+            [self.wall_thickness_m, self.base_thickness_m],
+            [self.wall_thickness_m, self.wall_height_m],
+            [0.0, self.wall_height_m],
+        ]
+    }
+}
+
+/// Builds the parametric L-bracket [`CadDocument`] without invoking an external
+/// kernel (useful for headless editing, UI previews, and persistence tests).
+pub fn build_l_bracket_document_preview(
+    params: &LBracketParams,
+) -> Result<BracketModel, WorkflowError> {
+    params.validate()?;
+    let mut doc = CadDocument::new("l-bracket-parametric");
+    let part = doc.add_part("LBracket");
+    let base = doc.add_feature(
+        &part,
+        "LProfileExtrude",
+        CadOperation::Extrude {
+            polygon_xy: params.profile_xy(),
+            depth_m: params.base_width_m,
+            symmetric: false,
+        },
+        vec![],
+    )?;
+
+    let usable_x = params.base_length_m - params.wall_thickness_m;
+    let hole_x = params.wall_thickness_m + usable_x * 0.5;
+    for i in 0..params.hole_count {
+        let y = if params.hole_count == 1 {
+            params.base_width_m * 0.5
+        } else {
+            let step = (params.base_width_m - 2.0 * params.edge_clearance_m)
+                / (params.hole_count as f64 - 1.0);
+            params.edge_clearance_m + step * i as f64
+        };
+        doc.add_feature(
+            &part,
+            &format!("MountingHole_{}", i + 1),
+            CadOperation::HoleAt {
+                center_xy_m: [hole_x, y],
+                diameter_m: params.hole_diameter_m,
+                depth_m: params.base_thickness_m,
+                through_all: true,
+            },
+            vec![base.clone()],
+        )?;
+    }
+
+    doc.set_engineering_model(EngineeringModel {
+        schema_version: ENGINEERING_SCHEMA_VERSION.into(),
+        material: Some(params.material.clone()),
+        mesh: Some(MeshSettings {
+            global_size_m: params.mesh_size_m,
+            min_size_m: Some(params.mesh_size_m * 0.5),
+            max_size_m: Some(params.mesh_size_m * 1.5),
+            element_family: "tet4".into(),
+        }),
+        structural: Some(StructuralSetup {
+            fixed_face_names: vec!["FixedSupport_01".into()],
+            force_face_name: Some("LoadFace_01".into()),
+            force_direction: [0.0, -1.0, 0.0],
+            force_magnitude_n: params.load_magnitude_n,
+        }),
+        last_analysis: None,
+    })?;
+    Ok(BracketModel {
+        document: doc,
+        part_id: part,
+    })
+}
+
+/// Builds the parametric L-bracket and anchors `FixedSupport_01` (outer wall
+/// face `x = 0`) and `LoadFace_01` (distal base face `x = base_length_m`)
+/// against real exact-kernel topology.
+pub fn build_l_bracket_document(
+    params: &LBracketParams,
+    kernel: &dyn GeometryKernel,
+    cad_dir: &Path,
+    cancel: &CancelToken,
+) -> Result<BracketModel, WorkflowError> {
+    let mut model = build_l_bracket_document_preview(params)?;
+    let first = model
+        .document
+        .recompute_exact(&model.part_id, kernel, &cad_dir.join("lbracket-init"), cancel)?;
+    let topology = first
+        .topology
+        .as_ref()
+        .ok_or(WorkflowError::MissingConfig("kernel topology for L-bracket"))?;
+    let base_feature_id = model
+        .document
+        .parts
+        .first()
+        .and_then(|p| p.features.first())
+        .map(|f| f.id.clone())
+        .ok_or(WorkflowError::MissingConfig("base L-profile feature"))?;
+    let fixed_face = topology
+        .faces
+        .iter()
+        .find(|f| f.centroid_m[0].abs() < 1e-6)
+        .map(|f| f.kernel_id)
+        .ok_or(WorkflowError::MissingConfig("FixedSupport_01 face at x = 0"))?;
+    let load_face = topology
+        .faces
+        .iter()
+        .find(|f| (f.centroid_m[0] - params.base_length_m).abs() < 1e-6)
+        .map(|f| f.kernel_id)
+        .ok_or(WorkflowError::MissingConfig("LoadFace_01 face at x = base_length_m"))?;
+    model.document.anchor_exact_face_by_id(
+        "FixedSupport_01",
+        topology,
+        fixed_face,
+        Some(base_feature_id.clone()),
+    )?;
+    model.document.anchor_exact_face_by_id(
+        "LoadFace_01",
+        topology,
+        load_face,
+        Some(base_feature_id),
+    )?;
+    Ok(model)
+}
+
 /// Builds the standard bracket document: an 80 x 40 x 10 mm plate with one
 /// 10 mm through hole, persistent end faces anchored from a first exact
 /// recompute, and the aluminium / 4 mm mesh / 120 N setup stored in the
@@ -565,4 +783,50 @@ pub fn run_structural_workflow(
         failure,
         results_path,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn l_bracket_params_validate_and_match_example_json() {
+        let p = LBracketParams::default();
+        p.validate().unwrap();
+        assert_eq!(p.profile_xy().len(), 6);
+
+        let mut bad = p.clone();
+        bad.wall_thickness_m = bad.base_length_m;
+        assert!(bad.validate().is_err());
+
+        bad = p.clone();
+        bad.wall_height_m = bad.base_thickness_m;
+        assert!(bad.validate().is_err());
+
+        bad = p.clone();
+        bad.hole_count = 0;
+        assert!(bad.validate().is_err());
+
+        let raw = include_str!("../../../examples/structural/l_bracket/l_bracket_params.json");
+        let parsed: LBracketParams = serde_json::from_str(raw).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed, p);
+    }
+
+    #[test]
+    fn l_bracket_document_preview_builds_features_and_persists() {
+        let model = build_l_bracket_document_preview(&LBracketParams::default()).unwrap();
+        let part = model.document.parts.first().unwrap();
+        assert_eq!(part.features.len(), 3); // 1 L-profile extrude + 2 mounting holes
+        let eng = model.document.engineering.as_ref().unwrap();
+        assert_eq!(eng.material.as_deref(), Some("Al 7075-T6"));
+        let st = eng.structural.as_ref().unwrap();
+        assert_eq!(st.fixed_face_names, vec!["FixedSupport_01".to_string()]);
+        assert_eq!(st.force_face_name.as_deref(), Some("LoadFace_01"));
+
+        let json = serde_json::to_string_pretty(&model.document).unwrap();
+        let reloaded = CadDocument::load_json(&json).unwrap();
+        assert_eq!(reloaded.parts[0].features.len(), 3);
+        assert_eq!(reloaded.engineering, model.document.engineering);
+    }
 }
