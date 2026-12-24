@@ -29,7 +29,7 @@ Legend used below:
 | `CadDocument::recompute_exact()` (new) | 1 (run-proven) | Runs every feature through `bb-geom/1`, validates solid count/validity/volume/STEP, tessellates, hashes, resolves names |
 | Persistent topological naming | 2 -> 1 for exact path | Geometry-anchored name store existed but was not fed by the kernel; exact recompute now resolves stored names against kernel faces and reports `Lost`/`Ambiguous` |
 | Feature graph / dirty propagation / rollback | 3 | Stable ids, validation, suppression, rollback, undo/redo exist; recompute is whole-part (no downstream-only invalidation); failed exact op returns error and document stays unchanged |
-| Sketcher profile -> exact solid | 3 | Polygon extrude reaches the kernel; arcs/circles/splines do not (no profile wire with curves) |
+| Sketcher profile -> exact solid | 3 -> 1 for lines/arcs/circles | Polygon extrude plus closed wire profiles of lines and circular arcs / single circles reach the kernel (`extrude_wire`, `pocket_wire`); ellipses and splines are not supported |
 | Boolean union/cut/intersect | 2 -> 1 | Was refused as design-only in `recompute`; exact path executes them and unit/integration tests check volumes |
 | Fillet / chamfer / shell | 3 -> 1 for fillet/chamfer | Exact driver runs them; no face/edge selection UI yet (all-edges default or explicit kernel edge ids in protocol) |
 | Mirror / transform / pattern | 2 -> 1 for exact path | Transform was preview-only; mirror/pattern refused. Exact path executes transform/mirror/linear pattern |
