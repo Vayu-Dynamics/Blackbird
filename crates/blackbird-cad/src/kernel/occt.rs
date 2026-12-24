@@ -28,7 +28,9 @@ pub fn occt_capabilities() -> KernelCapabilities {
         tessellation: true,
         measurement: true,
         extrude_profile: true,
+        extrude_wire: true,
         pocket: true,
+        pocket_wire: true,
         hole: true,
         transform: true,
         mirror: true,
@@ -77,7 +79,9 @@ try:
     from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakePrism
     from OCP.BRepBuilderAPI import (
         BRepBuilderAPI_MakePolygon, BRepBuilderAPI_MakeFace, BRepBuilderAPI_Transform,
+        BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeWire,
     )
+    from OCP.GC import GC_MakeArcOfCircle, GC_MakeCircle
     from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse, BRepAlgoAPI_Cut, BRepAlgoAPI_Common
     from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet, BRepFilletAPI_MakeChamfer
     from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeThickSolid
@@ -176,6 +180,66 @@ def profile_wire(profile, z):
 
 def prism(profile, depth, z0, direction):
     face = BRepBuilderAPI_MakeFace(profile_wire(profile, z0)).Face()
+    vec = gp_Vec(0.0, 0.0, direction * depth)
+    shape = BRepPrimAPI_MakePrism(face, vec).Shape()
+    return shape
+
+
+def arc_point(center, radius, angle_deg, z):
+    a = math.radians(float(angle_deg))
+    return gp_Pnt(
+        float(center[0]) + radius * math.cos(a),
+        float(center[1]) + radius * math.sin(a),
+        z,
+    )
+
+
+def wire_from_segments(segments, z):
+    mw = BRepBuilderAPI_MakeWire()
+    for seg in segments:
+        kind = seg.get('kind')
+        if kind == 'line':
+            start = seg['start']
+            end = seg['end']
+            edge_builder = BRepBuilderAPI_MakeEdge(
+                gp_Pnt(float(start[0]), float(start[1]), z),
+                gp_Pnt(float(end[0]), float(end[1]), z),
+            )
+        elif kind == 'arc':
+            center = seg['center']
+            radius = float(seg['radius_m'])
+            a0 = float(seg['start_deg'])
+            a1 = float(seg['end_deg'])
+            sweep = (a1 - a0) % 360.0
+            if sweep <= 1e-9 or sweep >= 360.0 - 1e-9:
+                raise ValueError('arc segment sweep must be strictly between 0 and 360 degrees')
+            p0 = arc_point(center, radius, a0, z)
+            pm = arc_point(center, radius, a0 + 0.5 * sweep, z)
+            p1 = arc_point(center, radius, a1, z)
+            curve = GC_MakeArcOfCircle(p0, pm, p1).Value()
+            edge_builder = BRepBuilderAPI_MakeEdge(curve)
+        elif kind == 'circle':
+            center = seg['center']
+            radius = float(seg['radius_m'])
+            if radius <= 0.0:
+                raise ValueError('circle radius_m must be positive')
+            axis = gp_Ax2(gp_Pnt(float(center[0]), float(center[1]), z), gp_Dir(0.0, 0.0, 1.0))
+            circle = GC_MakeCircle(axis, radius).Value()
+            edge_builder = BRepBuilderAPI_MakeEdge(circle)
+        else:
+            raise ValueError("unknown wire segment kind '%s'" % kind)
+        if not edge_builder.IsDone():
+            raise RuntimeError('wire edge construction failed for segment %r' % (seg,))
+        mw.Add(edge_builder.Edge())
+        if not mw.IsDone():
+            raise RuntimeError('wire segments do not connect into one wire (segment %r)' % (seg,))
+    if not mw.IsDone():
+        raise RuntimeError('wire did not form a closed wire')
+    return mw.Wire()
+
+
+def segments_prism(segments, depth, z0, direction):
+    face = BRepBuilderAPI_MakeFace(wire_from_segments(segments, z0)).Face()
     vec = gp_Vec(0.0, 0.0, direction * depth)
     shape = BRepPrimAPI_MakePrism(face, vec).Shape()
     return shape
@@ -376,7 +440,9 @@ def capabilities():
         'tessellation': True,
         'measurement': True,
         'extrude_profile': True,
+        'extrude_wire': True,
         'pocket': True,
+        'pocket_wire': True,
         'hole': True,
         'transform': True,
         'mirror': True,
@@ -446,7 +512,13 @@ def run(req):
             shape = BRepAlgoAPI_Common(base, tool).Shape()
         else:
             raise ValueError("unknown boolean mode '%s'" % mode)
-    elif name == 'pocket' or name == 'hole':
+    elif name == 'extrude_wire':
+        depth = positive(op, 'depth_m')
+        if op.get('symmetric'):
+            shape = segments_prism(op['segments'], depth, -0.5 * depth, 1.0)
+        else:
+            shape = segments_prism(op['segments'], depth, 0.0, 1.0)
+    elif name == 'pocket' or name == 'pocket_wire' or name == 'hole':
         base = read_step(op['base_step'])
         bmin, bmax = bbox(base)
         ztop = bmax[2]
@@ -459,6 +531,8 @@ def run(req):
             clearance = min(1e-4, 1e-3 * depth)
         if name == 'pocket':
             tool = prism(op['profile_xy_m'], depth + clearance, ztop + clearance, -1.0)
+        elif name == 'pocket_wire':
+            tool = segments_prism(op['segments'], depth + clearance, ztop + clearance, -1.0)
         else:
             diameter = positive(op, 'diameter_m')
             cx, cy = op['center_xy_m']
