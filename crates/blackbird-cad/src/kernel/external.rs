@@ -17,6 +17,7 @@ use blackbird_core::cancel::CancelToken;
 
 use super::error::KernelError;
 use super::freecad::{freecad_capabilities, freecad_driver_script, freecad_program};
+use super::occt::{occt_driver_script, OCCT_BACKEND};
 use super::protocol::{
     GeometryOperation, GeometryRequest, GeometryResponse, KernelCapabilities, PROTOCOL_ID,
 };
@@ -32,6 +33,15 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Default probe timeout (capability/health round trip).
 pub const DEFAULT_PROBE_TIMEOUT_MS: u64 = 30_000;
 
+/// Which driver script the runner writes for the external worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalDriver {
+    /// `freecadcmd` driver (Part module operations).
+    FreeCad,
+    /// Python driver using the OpenCASCADE `OCP` bindings (`cadquery-ocp`).
+    OcctPython,
+}
+
 /// Configuration for [`ExternalKernel`].
 #[derive(Debug, Clone)]
 pub struct ExternalKernelConfig {
@@ -39,6 +49,8 @@ pub struct ExternalKernelConfig {
     pub backend: String,
     /// Worker executable (`freecadcmd` by default, or an override).
     pub program: String,
+    /// Driver script family written for each request.
+    pub driver: ExternalDriver,
     /// Arguments passed before the generated driver script path.
     pub extra_args: Vec<String>,
     /// Timeout used by [`GeometryKernel::probe`].
@@ -52,6 +64,20 @@ impl ExternalKernelConfig {
         Self {
             backend: EXTERNAL_BACKEND.to_string(),
             program: freecad_program(),
+            driver: ExternalDriver::FreeCad,
+            extra_args: Vec::new(),
+            probe_timeout_ms: DEFAULT_PROBE_TIMEOUT_MS,
+        }
+    }
+
+    /// Python interpreter with the OpenCASCADE `OCP` bindings installed.
+    /// The generated driver script performs exact OCCT operations in a child
+    /// process; nothing is linked into Blackbird.
+    pub fn occt_python(program: impl Into<String>) -> Self {
+        Self {
+            backend: OCCT_BACKEND.to_string(),
+            program: program.into(),
+            driver: ExternalDriver::OcctPython,
             extra_args: Vec::new(),
             probe_timeout_ms: DEFAULT_PROBE_TIMEOUT_MS,
         }
@@ -63,6 +89,7 @@ impl ExternalKernelConfig {
         Self {
             backend: EXTERNAL_BACKEND.to_string(),
             program: program.into(),
+            driver: ExternalDriver::FreeCad,
             extra_args: Vec::new(),
             probe_timeout_ms: DEFAULT_PROBE_TIMEOUT_MS,
         }
@@ -115,13 +142,20 @@ impl ExternalKernel {
     }
 
     fn unavailable(&self, detail: String) -> KernelError {
-        KernelError::Unavailable {
-            backend: self.config.backend.clone(),
-            detail,
-            remedy: format!(
+        let remedy = match self.config.driver {
+            ExternalDriver::FreeCad => format!(
                 "install FreeCAD and add '{}' to PATH, or set BLACKBIRD_FREECAD_CMD to the freecadcmd executable",
                 self.config.executable_label()
             ),
+            ExternalDriver::OcctPython => format!(
+                "install Python with cadquery-ocp (OCP) and point BLACKBIRD_PYTHON at that interpreter; program was '{}'",
+                self.config.executable_label()
+            ),
+        };
+        KernelError::Unavailable {
+            backend: self.config.backend.clone(),
+            detail,
+            remedy,
         }
     }
 
@@ -181,7 +215,10 @@ impl ExternalKernel {
 
         let request_abs = absolute_string(&request_path)?;
         let response_abs = absolute_string(&response_path)?;
-        let driver = freecad_driver_script(&request_abs, &response_abs);
+        let driver = match self.config.driver {
+            ExternalDriver::FreeCad => freecad_driver_script(&request_abs, &response_abs),
+            ExternalDriver::OcctPython => occt_driver_script(&request_abs, &response_abs),
+        };
         std::fs::write(&driver_path, driver).map_err(|e| {
             KernelError::Io(format!(
                 "could not write driver '{}': {e}",
@@ -374,6 +411,60 @@ impl GeometryKernel for ExternalKernel {
 /// is the authority; this helper is for docs and UI before a probe.
 pub fn declared_freecad_capabilities() -> KernelCapabilities {
     freecad_capabilities()
+}
+
+fn program_available(program: &str, args: &[&str]) -> bool {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command.status().map(|s| s.success()).unwrap_or(false)
+}
+
+/// Resolves the first available exact-geometry worker on this host.
+///
+/// Order: an explicit `BLACKBIRD_FREECAD_CMD`, `freecadcmd` on PATH, then a
+/// Python interpreter with the OCCT `OCP` bindings (`BLACKBIRD_PYTHON`, the
+/// project-local `.tools/venv`, or `python` on PATH). Returns `None` when no
+/// backend is available; callers must report that, never substitute a mesh.
+pub fn discover_external_kernel() -> Option<ExternalKernel> {
+    let freecad_env = std::env::var("BLACKBIRD_FREECAD_CMD")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    if let Some(program) = freecad_env {
+        if program_available(&program, &["--version"]) {
+            return Some(ExternalKernel::new(ExternalKernelConfig::freecad()));
+        }
+    } else if program_available("freecadcmd", &["--version"]) {
+        return Some(ExternalKernel::new(ExternalKernelConfig::freecad()));
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(py) = std::env::var("BLACKBIRD_PYTHON") {
+        if !py.trim().is_empty() {
+            candidates.push(py);
+        }
+    }
+    let venv_bin = if cfg!(windows) {
+        ".tools/venv/Scripts/python.exe"
+    } else {
+        ".tools/venv/bin/python"
+    };
+    candidates.push(venv_bin.to_string());
+    candidates.push("python".to_string());
+    for program in candidates {
+        if program_available(&program, &["-c", "import OCP"]) {
+            return Some(ExternalKernel::new(ExternalKernelConfig::occt_python(program)));
+        }
+    }
+    None
 }
 
 fn output_paths(request: &GeometryRequest) -> [Option<&Path>; 2] {
@@ -808,6 +899,7 @@ mod tests {
             output_tessellation: None,
             tessellation_triangles: None,
             measured: None,
+            topology: None,
             error: None,
         };
         response.validate_for(&request).unwrap();
