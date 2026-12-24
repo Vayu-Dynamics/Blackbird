@@ -18,6 +18,7 @@ pub mod fracture;
 pub mod material;
 pub mod material_v2;
 pub mod mesh;
+pub mod mesh_study;
 pub mod nonlinear;
 pub mod optimize;
 pub mod particles;
@@ -70,7 +71,12 @@ pub use volmesh::{generate_volume_mesh, generate_volume_mesh_from_file};
 pub use step_mesh::{
     generate_volume_mesh_from_step, map_cad_faces_to_surface_groups, FaceMeshBinding, StepVolumeMesh,
 };
+pub use mesh_study::{
+    compute_richardson, evaluate_mesh_study_samples, run_mesh_study, MeshStudyConfig,
+    MeshStudyError, MeshStudyLevelResult, MeshStudyReport, RichardsonEstimate, MESH_STUDY_SCHEMA,
+};
 pub use workflow::{
-    build_bracket_document, run_structural_workflow, BracketModel, WorkflowError, WorkflowReport,
+    build_bracket_document, build_l_bracket_document, build_l_bracket_document_preview,
+    run_structural_workflow, BracketModel, LBracketParams, WorkflowError, WorkflowReport,
     WorkflowResults, WORKFLOW_RESULTS_SCHEMA,
 };
