@@ -28,7 +28,8 @@ pub mod wind;
 pub use cancel::CancelToken;
 pub use aircraft::{
     AircraftAssembly, AircraftComponent, AircraftError, ComponentKind, ComponentParams,
-    EngineKind, JetNumbers, NacelleNumbers, PropellerNumbers, WingDerivedGeometry,
+    EngineKind, JetNumbers, NacelleNumbers, PropellerNumbers, RocketNoseShape,
+    WingDerivedGeometry,
 };
 pub use design_study::{
     design_parameter_value, set_design_parameter, validate_sample_geometry, validate_study,

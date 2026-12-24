@@ -1,6 +1,7 @@
 use crate::{
-    build_fuselage, build_nacelle, build_wing, loft, validate_generated, write_stl, CadError,
-    EndCap, FuselageParams, NacelleParams, ValidatedMesh, WingParams,
+    build_drone_mesh, build_fuselage, build_nacelle, build_rocket, build_wing, loft,
+    validate_generated, write_stl, CadError, DroneParams, EndCap, FuselageParams, NacelleParams,
+    RocketParams, ValidatedMesh, WingParams,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -142,6 +143,13 @@ struct EngineParams {
 fn params_without_kind(component: &ComponentInput) -> Result<serde_json::Value, CadError> {
     let mut params = component.params.clone();
     if let Some(obj) = params.as_object_mut() {
+        // Rocket/drone scene components carry placement beside the CAD
+        // numbers; the CAD param structs refuse unknown fields, so the
+        // placement is consumed here (and reported via `position_m`).
+        if matches!(component.kind.as_str(), "rocket" | "drone") {
+            obj.remove("position");
+            obj.remove("rotation_euler_deg");
+        }
         if let Some(tag) = obj.remove("kind") {
             if tag.as_str() != Some(component.kind.as_str()) {
                 return Err(CadError::InvalidBody(format!(
@@ -152,6 +160,29 @@ fn params_without_kind(component: &ComponentInput) -> Result<serde_json::Value, 
         }
     }
     Ok(params)
+}
+
+/// Declared placement of a rocket/drone component, when stated.
+/// A non-finite or malformed placement is refused by name.
+fn vehicle_position(component: &ComponentInput) -> Result<Option<[f64; 3]>, CadError> {
+    match component.params.get("position") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => {
+            let pos: [f64; 3] = serde_json::from_value(v.clone()).map_err(|e| {
+                CadError::InvalidBody(format!(
+                    "component '{}': bad position: {e}",
+                    component.name
+                ))
+            })?;
+            if !pos.iter().all(|c| c.is_finite()) {
+                return Err(CadError::InvalidBody(format!(
+                    "component '{}': position {pos:?} must be finite",
+                    component.name
+                )));
+            }
+            Ok(Some(pos))
+        }
+    }
 }
 
 /// Actuator-disk parameters recorded for the validation hash.
@@ -621,9 +652,49 @@ pub fn build_aircraft(
                     }
                 }
             }
+            "rocket" => {
+                let params: RocketParams =
+                    serde_json::from_value(params_without_kind(&component)?).map_err(|e| {
+                        CadError::InvalidBody(format!(
+                            "component '{}': bad rocket parameters: {}",
+                            component.name, e
+                        ))
+                    })?;
+                declared_position = vehicle_position(&component)?;
+                built = build_rocket(&params).map_err(|e| {
+                    CadError::InvalidBody(format!("component '{}': {}", component.name, e))
+                })?;
+                mesh_note = Some(
+                    "local frame: nose tip at x = 0, axis along +x to the aft end; \
+                     position_m, when present, is the nose-tip point in aircraft coords"
+                        .to_string(),
+                );
+                representation = "body".to_string();
+            }
+            "drone" => {
+                let params: DroneParams =
+                    serde_json::from_value(params_without_kind(&component)?).map_err(|e| {
+                        CadError::InvalidBody(format!(
+                            "component '{}': bad drone parameters: {}",
+                            component.name, e
+                        ))
+                    })?;
+                declared_position = vehicle_position(&component)?;
+                built = build_drone_mesh(&params).map_err(|e| {
+                    CadError::InvalidBody(format!("component '{}': {}", component.name, e))
+                })?;
+                mesh_note = Some(
+                    "merged vehicle parts (body, 4 arms, 4 motors, 4 rotors), each a closed \
+                     shell; local frame centred on the body, rotors up (+z); position_m, \
+                     when present, is the body centre in aircraft coords. Per-part \
+                     materials/mass: vehicle build/report"
+                        .to_string(),
+                );
+                representation = "body".to_string();
+            }
             other => {
                 return Err(CadError::InvalidBody(format!(
-                    "component '{}': unknown kind '{}'; use wing, fuselage, nacelle, or engine",
+                    "component '{}': unknown kind '{}'; use wing, fuselage, nacelle, engine, rocket, or drone",
                     component.name, other
                 )));
             }
@@ -908,6 +979,37 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("wing"), "error was: {}", message);
         assert!(message.contains("duplicate"), "error was: {}", message);
+    }
+
+    #[test]
+    fn build_aircraft_builds_rocket_and_drone_scene_components() {
+        let dir = temp_dir("vehicles");
+        let assembly = json!({
+            "name": "vehicles",
+            "components": [
+                { "name": "rocket", "kind": "rocket",
+                  "params": { "kind": "rocket", "length_m": 1.2,
+                              "position": [0.0, -2.0, 0.0] } },
+                { "name": "drone", "kind": "drone",
+                  "params": { "kind": "drone", "arm_span_m": 0.5,
+                              "position": [0.0, 2.0, 0.5] } }
+            ]
+        });
+        let report = build_aircraft(&assembly, &dir).unwrap();
+        assert_eq!(report.components.len(), 2);
+        for (comp, pos) in report.components.iter().zip([[0.0, -2.0, 0.0], [0.0, 2.0, 0.5]]) {
+            assert!(comp.volume_m3 > 0.0, "{} volume", comp.name);
+            assert_eq!(comp.position_m, Some(pos));
+            let validation: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(dir.join(&comp.validation_file)).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(validation["watertight"], json!(true), "{}", comp.name);
+        }
+        let bad = json!({ "name": "x", "components": [
+            { "name": "drone", "kind": "drone", "params": { "arm_span_m": -1.0 } } ] });
+        let err = build_aircraft(&bad, &temp_dir("vehicles_bad")).unwrap_err();
+        assert!(err.to_string().contains("arm_span_m"), "{err}");
     }
 
     #[test]

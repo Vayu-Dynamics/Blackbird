@@ -1182,6 +1182,23 @@ pub fn build_drone(params: &DroneParams) -> Result<Vec<VehiclePart>, crate::CadE
     Ok(parts)
 }
 
+/// Build the whole drone as ONE validated mesh (parts merged, each part
+/// keeps its own closed shell; overlapping arm roots stay overlapping,
+/// exactly as in the per-part build). This is the single-body form a
+/// scene component / STL / render oracle consumes; `build_drone` remains
+/// the per-part form with materials and mass rows.
+pub fn build_drone_mesh(params: &DroneParams) -> Result<ValidatedMesh, crate::CadError> {
+    let parts = build_drone(params)?;
+    let mut raw = RawMesh::default();
+    for part in &parts {
+        let base = raw.vertices.len();
+        raw.vertices.extend_from_slice(&part.mesh.vertices_m);
+        raw.triangles
+            .extend(part.mesh.triangles.iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
+    }
+    validate_generated("drone", params, raw)
+}
+
 // ------------------------------------------------------------------
 // Airplane
 // ------------------------------------------------------------------

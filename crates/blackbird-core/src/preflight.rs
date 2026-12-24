@@ -2482,6 +2482,28 @@ fn check_aircraft_component_numbers(
                 }
                 positive(blockers, &component.name, "chord_m", *chord_m);
             }
+            // Full rocket/drone domains live in AircraftAssembly::validate
+            // (mirroring the CAD builders); preflight names the headline
+            // dimensions so a bad vehicle blocks before any solve, and the
+            // not-modelled warning below states no solver consumes them.
+            ComponentParams::Rocket { length_m, body_diameter_m, nose_length_m, fin_count, radial_points, .. } => {
+                positive(blockers, &component.name, "length_m", *length_m);
+                positive(blockers, &component.name, "body_diameter_m", *body_diameter_m);
+                positive(blockers, &component.name, "nose_length_m", *nose_length_m);
+                if *fin_count != 3 && *fin_count != 4 {
+                    bad(blockers, &component.name, format!("fin_count is {fin_count}, must be 3 or 4"));
+                }
+                bounded(blockers, &component.name, "radial_points", *radial_points);
+            }
+            ComponentParams::Drone { body_length_m, arm_span_m, rotor_radius_m, rotor_blades, .. } => {
+                positive(blockers, &component.name, "body_length_m", *body_length_m);
+                positive(blockers, &component.name, "arm_span_m", *arm_span_m);
+                positive(blockers, &component.name, "rotor_radius_m", *rotor_radius_m);
+                if *rotor_blades == 0 {
+                    bad(blockers, &component.name, "rotor_blades is 0".to_string());
+                }
+                bounded(blockers, &component.name, "rotor_blades", *rotor_blades);
+            }
         }
     }
     // Only the first wing is solved; extra wings were silently dropped.
@@ -2931,6 +2953,8 @@ fn preflight_core(scene: &CaseScene) -> PreflightReport {
             ComponentKind::ControlSurface => "control_surface",
             ComponentKind::LandingGear => "landing_gear",
             ComponentKind::Rotor => "rotor",
+            ComponentKind::Rocket => "rocket",
+            ComponentKind::Drone => "drone",
         };
         match &scene.solver {
             SolverChoice::Vlm { .. } | SolverChoice::Propwash { .. } => {

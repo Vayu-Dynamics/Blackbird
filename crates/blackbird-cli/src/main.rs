@@ -1248,10 +1248,10 @@ enum CadCommands {
         #[arg(long)]
         repair_all: bool,
     },
-    /// Build a parametric body (wing, fuselage, nacelle, or rocket) from
+    /// Build a parametric body (wing, fuselage, nacelle, rocket, or drone) from
     /// numbers, validate it, and write STL plus a validation report
     Build {
-        /// Body kind: wing, fuselage, nacelle, or rocket
+        /// Body kind: wing, fuselage, nacelle, rocket, or drone (merged vehicle parts)
         kind: String,
         /// Output STL path
         out_file: PathBuf,
@@ -4404,7 +4404,11 @@ fn cmd_cad_build(req: CadBuildRequest<'_>) -> Result<()> {
             "rocket",
             read_params(serde_json::to_value(RocketParams::default())?)?,
         ),
-        other => anyhow::bail!("unknown body kind '{other}'; use wing, fuselage, nacelle, or rocket"),
+        "drone" => (
+            "drone",
+            read_params(serde_json::to_value(blackbird_cad::DroneParams::default())?)?,
+        ),
+        other => anyhow::bail!("unknown body kind '{other}'; use wing, fuselage, nacelle, rocket, or drone"),
     };
     let built = build_and_write_body(label, &value, out_file)
         .map_err(|e| anyhow::anyhow!("building {label} body: {e}"))?;

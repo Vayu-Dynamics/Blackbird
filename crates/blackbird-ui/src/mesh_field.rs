@@ -1411,6 +1411,8 @@ fn actuator_disk_mesh(radius_m: f32, centre: Vec3) -> BodyMesh {
 const FUSELAGE_COLOUR: [f32; 4] = [0.60, 0.64, 0.68, 1.0];
 const NACELLE_COLOUR: [f32; 4] = [0.44, 0.48, 0.53, 1.0];
 const DISK_COLOUR: [f32; 4] = [0.10, 0.10, 0.11, 1.0];
+const ROCKET_COLOUR: [f32; 4] = [0.72, 0.30, 0.22, 1.0];
+const DRONE_COLOUR: [f32; 4] = [0.20, 0.42, 0.55, 1.0];
 /// Lit material path (unlit data flag 0): these bodies carry no field.
 const BODY_PBR: [f32; 4] = [0.25, 0.50, 0.0, 0.0];
 
@@ -1612,6 +1614,64 @@ fn landing_gear_mesh(
         tri.push([a0, b1, a1]);
     }
     (p, tri)
+}
+
+/// Core rocket component numbers -> CAD builder numbers (field names
+/// mirror exactly; this is the one conversion, used by the viewport).
+pub fn rocket_cad_params(params: &ComponentParams) -> Option<blackbird_cad::RocketParams> {
+    let ComponentParams::Rocket {
+        length_m, body_diameter_m, nose_shape, nose_length_m, nose_stations,
+        body_axial_stations, radial_points, fin_count, fin_root_chord_m,
+        fin_tip_chord_m, fin_span_m, fin_thickness_m, motor_mount_length_m,
+        motor_mount_outer_diameter_m, motor_mount_inner_diameter_m, ..
+    } = params else { return None };
+    Some(blackbird_cad::RocketParams {
+        length_m: *length_m,
+        body_diameter_m: *body_diameter_m,
+        nose_shape: match nose_shape {
+            blackbird_core::aircraft::RocketNoseShape::Conical => blackbird_cad::NoseShape::Conical,
+            blackbird_core::aircraft::RocketNoseShape::Ogive => blackbird_cad::NoseShape::Ogive,
+        },
+        nose_length_m: *nose_length_m,
+        nose_stations: *nose_stations,
+        body_axial_stations: *body_axial_stations,
+        radial_points: *radial_points,
+        fin_count: *fin_count,
+        fin_root_chord_m: *fin_root_chord_m,
+        fin_tip_chord_m: *fin_tip_chord_m,
+        fin_span_m: *fin_span_m,
+        fin_thickness_m: *fin_thickness_m,
+        motor_mount_length_m: *motor_mount_length_m,
+        motor_mount_outer_diameter_m: *motor_mount_outer_diameter_m,
+        motor_mount_inner_diameter_m: *motor_mount_inner_diameter_m,
+    })
+}
+
+/// Core drone component numbers -> CAD builder numbers (field names
+/// mirror exactly; this is the one conversion, used by the viewport).
+pub fn drone_cad_params(params: &ComponentParams) -> Option<blackbird_cad::DroneParams> {
+    let ComponentParams::Drone {
+        body_length_m, body_radius_m, arm_span_m, motor_radius_m, rotor_radius_m,
+        motor_height_m, rotor_chord_m, rotor_blades, rotor_pitch_deg,
+        shell_thickness_m, battery_mass_kg, flight_controller_mass_kg, esc_mass_kg,
+        motor_mass_kg, ..
+    } = params else { return None };
+    Some(blackbird_cad::DroneParams {
+        body_length_m: *body_length_m,
+        body_radius_m: *body_radius_m,
+        arm_span_m: *arm_span_m,
+        motor_radius_m: *motor_radius_m,
+        rotor_radius_m: *rotor_radius_m,
+        motor_height_m: *motor_height_m,
+        rotor_chord_m: *rotor_chord_m,
+        rotor_blades: *rotor_blades,
+        rotor_pitch_deg: *rotor_pitch_deg,
+        shell_thickness_m: *shell_thickness_m,
+        battery_mass_kg: *battery_mass_kg,
+        flight_controller_mass_kg: *flight_controller_mass_kg,
+        esc_mass_kg: *esc_mass_kg,
+        motor_mass_kg: *motor_mass_kg,
+    })
 }
 
 /// Build the non-wing bodies of an assembly, placed in display
@@ -2325,6 +2385,97 @@ fn assembly_bodies(
                                 component.params.rotation_euler_deg(),
                             ),
                             color: DISK_COLOUR,
+                            pbr: BODY_PBR,
+                            colors: None,
+                            cp: None,
+                        });
+                    }
+                    Err(e) => skipped.push(format!("{} skipped ({e})", component.name)),
+                }
+            }
+            ComponentParams::Rocket { .. } => {
+                let params = rocket_cad_params(&component.params)
+                    .expect("rocket params convert");
+                match blackbird_cad::build_rocket(&params) {
+                    Ok(mesh) => {
+                        // CAD frame: nose tip x=0, aft +x. Aircraft frame:
+                        // nose tip at the declared position, body aft
+                        // (-x_fwd); (x,y,z)->(-x,z,y) is a rotation, so
+                        // outward winding survives.
+                        let local: Vec<[f64; 3]> = mesh
+                            .vertices_m
+                            .iter()
+                            .map(|v| [-v[0], v[2], v[1]])
+                            .collect();
+                        let (position, placement, placement_note) =
+                            match component.params.declared_position() {
+                                Some(p) => (p, PlacementSource::Declared, None),
+                                None => (
+                                    [0.0, -2.0, 0.0],
+                                    PlacementSource::DerivedDefault,
+                                    Some(format!(
+                                        "{} is a derived default beside the wing (nose tip \
+                                         2 m to port of the quarter-chord; no declared position)",
+                                        component.name
+                                    )),
+                                ),
+                            };
+                        pending.push(PendingBody {
+                            name: component.name.clone(),
+                            kind: component.kind,
+                            material: component.material.clone(),
+                            placement,
+                            placement_note,
+                            mesh: place_aircraft_mesh(
+                                &local,
+                                &mesh.triangles,
+                                root_chord_m,
+                                position,
+                                component.params.rotation_euler_deg(),
+                            ),
+                            color: ROCKET_COLOUR,
+                            pbr: BODY_PBR,
+                            colors: None,
+                            cp: None,
+                        });
+                    }
+                    Err(e) => skipped.push(format!("{} skipped ({e})", component.name)),
+                }
+            }
+            ComponentParams::Drone { .. } => {
+                let params = drone_cad_params(&component.params)
+                    .expect("drone params convert");
+                match blackbird_cad::build_drone_mesh(&params) {
+                    Ok(mesh) => {
+                        // CAD drone frame is already aircraft frame:
+                        // x forward, y span, z up, body centred.
+                        let (position, placement, placement_note) =
+                            match component.params.declared_position() {
+                                Some(p) => (p, PlacementSource::Declared, None),
+                                None => (
+                                    [0.0, 2.0, 0.5],
+                                    PlacementSource::DerivedDefault,
+                                    Some(format!(
+                                        "{} is a derived default beside the wing (body centre \
+                                         2 m to starboard, 0.5 m up; no declared position)",
+                                        component.name
+                                    )),
+                                ),
+                            };
+                        pending.push(PendingBody {
+                            name: component.name.clone(),
+                            kind: component.kind,
+                            material: component.material.clone(),
+                            placement,
+                            placement_note,
+                            mesh: place_aircraft_mesh(
+                                &mesh.vertices_m,
+                                &mesh.triangles,
+                                root_chord_m,
+                                position,
+                                component.params.rotation_euler_deg(),
+                            ),
+                            color: DRONE_COLOUR,
                             pbr: BODY_PBR,
                             colors: None,
                             cp: None,
@@ -6262,6 +6413,60 @@ mod tests {
         let fus_vertex = &snap.mesh_vertices[fus.vertex_range.start];
         assert_eq!(fus_vertex.color, [0.75, 0.76, 0.74, 1.0]);
         assert_eq!(fus_vertex.pbr[3], 0.0, "body must take the lit path");
+    }
+
+    /// Rocket/drone are first-class scene bodies: outliner identity,
+    /// declared placement, real CAD geometry, and a parameter change
+    /// rebuilds a bigger mesh.
+    #[test]
+    fn rocket_and_drone_are_scene_bodies_with_real_geometry() {
+        let mut assembly = trainer_assembly();
+        let vehicles: AircraftAssembly = serde_json::from_str(
+            r#"{"name":"v","components":[
+              {"name":"rocket","kind":"rocket","params":{"kind":"rocket",
+                "length_m":1.2,"position":[0.0,-3.5,0.0]}},
+              {"name":"drone","kind":"drone","params":{"kind":"drone",
+                "position":[0.0,3.5,0.5]}}
+            ]}"#,
+        )
+        .unwrap();
+        assembly.components.extend(vehicles.components);
+        assembly.validate().unwrap();
+        let snap = trainer_snapshot(&assembly);
+        let rocket = body(&snap, "rocket");
+        assert_eq!(rocket.kind, ComponentKind::Rocket);
+        assert_eq!(rocket.placement, PlacementSource::Declared);
+        let rx = rocket.bbox_max.x - rocket.bbox_min.x;
+        assert!((rx - 1.2).abs() < 0.02, "rocket x extent {rx}");
+        let drone = body(&snap, "drone");
+        assert_eq!(drone.kind, ComponentKind::Drone);
+        let dz = drone.bbox_max.z - drone.bbox_min.z;
+        assert!(dz > 0.5 && dz < 1.2, "drone span extent {dz}");
+        for comp in &assembly.components {
+            if let Some(p) = rocket_cad_params(&comp.params) {
+                let m = blackbird_cad::build_rocket(&p).unwrap();
+                assert!(m.report.watertight && m.report.volume_m3 > 0.0);
+            }
+            if let Some(p) = drone_cad_params(&comp.params) {
+                let m = blackbird_cad::build_drone_mesh(&p).unwrap();
+                assert!(m.report.watertight && m.report.volume_m3 > 0.0);
+                let mass = blackbird_cad::drone_mass_estimate(
+                    &p,
+                    &blackbird_cad::build_drone(&p).unwrap(),
+                    &|_| Some(1600.0),
+                );
+                assert!(mass.total_mass_kg > 0.1 && mass.total_mass_kg < 5.0,
+                    "drone mass estimate {}", mass.total_mass_kg);
+            }
+        }
+        for comp in &mut assembly.components {
+            if let ComponentParams::Drone { arm_span_m, .. } = &mut comp.params {
+                *arm_span_m = 0.6;
+            }
+        }
+        let snap2 = trainer_snapshot(&assembly);
+        let dz2 = body(&snap2, "drone").bbox_max.z - body(&snap2, "drone").bbox_min.z;
+        assert!(dz2 > dz + 0.2, "arm edit must widen drone: {dz} -> {dz2}");
     }
 
     /// Engine `position` semantics, pinned at the trainer numbers:

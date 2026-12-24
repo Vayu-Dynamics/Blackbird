@@ -179,6 +179,8 @@ pub enum ActionId {
     SwitchWorkspace(Workspace),
     /// Run the demo suite.
     RunDemoSuite,
+    /// Solve the current scene through `run_scene` (slice F).
+    SolveCurrentScene,
     /// Theme & scale actions.
     ToggleTheme,
     SetTheme(ThemeKind),
@@ -276,6 +278,7 @@ pub fn default_actions() -> Vec<ActionDef> {
         ActionDef { id: ActionId::NamedSelections, label: "Named Selections…", category: ActionCategory::Mesh, icon: "", shortcut: "", workspace: Some(Workspace::Mesh) },
         ActionDef { id: ActionId::TestSelection, label: "Test Selection…", category: ActionCategory::Mesh, icon: "", shortcut: "", workspace: None },
         // Solve
+        ActionDef { id: ActionId::SolveCurrentScene, label: "Solve Current Scene", category: ActionCategory::Solve, icon: icons::RUN, shortcut: "", workspace: Some(Workspace::Solve) },
         ActionDef { id: ActionId::RunDemoSuite, label: "Run Demo Suite", category: ActionCategory::Solve, icon: icons::RUN, shortcut: "", workspace: Some(Workspace::Solve) },
         ActionDef { id: ActionId::RigidBodies, label: "Rigid Bodies (Live)…", category: ActionCategory::Solve, icon: "", shortcut: "", workspace: Some(Workspace::Solve) },
         ActionDef { id: ActionId::RemoteJobs, label: "Remote Jobs…", category: ActionCategory::Solve, icon: "", shortcut: "", workspace: None },
@@ -431,6 +434,7 @@ mod tests {
             ActionId::ToggleTheme, ActionId::ZoomIn, ActionId::ZoomOut, ActionId::ZoomReset,
             ActionId::ToggleDensity, ActionId::ToggleOutliner, ActionId::ToggleInspector,
             ActionId::ToggleConsole, ActionId::CopyDiagnostics, ActionId::OpenAbout,
+            ActionId::SolveCurrentScene,
         ] {
             assert!(a.iter().any(|d| d.id == id), "{id:?} missing from registry");
         }
@@ -497,6 +501,19 @@ mod tests {
     }
 
     #[test]
+    fn solve_current_scene_is_registered_for_palette_and_menu() {
+        let a = default_actions();
+        let def = a
+            .iter()
+            .find(|d| d.id == ActionId::SolveCurrentScene)
+            .expect("solve action registered");
+        assert_eq!(def.category, ActionCategory::Solve);
+        assert!(palette_search(&a, "solve current")
+            .iter()
+            .any(|d| d.id == ActionId::SolveCurrentScene));
+    }
+
+    #[test]
     fn duplicate_ids_are_refused_by_construction() {
         let a = default_actions();
         let mut seen = std::collections::HashSet::new();
@@ -506,3 +523,4 @@ mod tests {
         }
     }
 }
+

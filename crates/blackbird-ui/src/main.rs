@@ -6,7 +6,10 @@
 //! panel and (when the run saved surface pressure) in the 3D view.
 //! With no run file it shows the first-flight scene (NACA 0012,
 //! alpha 4 deg) as a display mesh only. The UI holds no solver
-//! logic: it never calls a solver and never makes a receipt.
+//! logic of its own: Solve Current Scene calls the shared
+//! `blackbird_solvers::run_scene` seam (preflight + receipt, the
+//! same path as `blackbird run`) on a worker thread and shows the
+//! receipt it returns; a refused scene shows the named refusal.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1268,6 +1271,19 @@ struct BlackbirdApp {
     about_dialog: bool,
     /// Transient notice shown in the status bar (message, expires_at).
     status_notice: Option<(String, Instant)>,
+    /// Text queued for the system clipboard (CopyDiagnostics); drained
+    /// in `ui()` where the egui context is available.
+    pending_clipboard: Option<String>,
+    /// Solve-current-scene worker channel (same pattern as the demo
+    /// suite: a RANS/LBM scene must not freeze the frame loop).
+    solve_rx: Option<std::sync::mpsc::Receiver<Result<blackbird_ui::solve_panel::SolveOutcome, String>>>,
+    solve_running: bool,
+    /// Last solve status/refusal line, shown in Residuals + Agent tabs.
+    solve_status: String,
+    /// Last finished solve of the current scene, if any this session.
+    last_solve: Option<blackbird_ui::solve_panel::SolveOutcome>,
+    /// Every dispatched registry action, for the Agent tab.
+    action_log: blackbird_ui::solve_panel::ActionLog,
 }
 
 /// State of the Phase-3 acceptance harness (`--phase3-probe <file>`).
@@ -1652,6 +1668,12 @@ impl BlackbirdApp {
             console_filter: String::new(),
             about_dialog: false,
             status_notice: None,
+            pending_clipboard: None,
+            solve_rx: None,
+            solve_running: false,
+            solve_status: String::new(),
+            last_solve: None,
+            action_log: blackbird_ui::solve_panel::ActionLog::new(),
         };
         if let Some(warning) = prefs_warning {
             app.logs.push(warning);
@@ -1748,6 +1770,8 @@ impl BlackbirdApp {
         self.run = None;
         self.matched_scene = None;
         self.run_xfoil_ref = None;
+        self.last_solve = None;
+        self.solve_status.clear();
         self.demo_scene = scene.clone();
         let (light, cloud_note) = lighting_from_scene(&scene);
         self.lighting = light;
@@ -1880,6 +1904,218 @@ impl BlackbirdApp {
             path.display(),
             scene.solver.name()
         ));
+    }
+
+    /// Rebuild the display snapshot from `demo_scene` after an inspector
+    /// edit. Camera stays put (editing must not yank the view); any open
+    /// run receipt is cleared because it no longer describes this
+    /// geometry — keeping it would quote coefficients for a wing that
+    /// no longer exists.
+    fn rebuild_snapshot_after_edit(&mut self) {
+        if self.last_solve.take().is_some() {
+            self.solve_status =
+                "Geometry edited after the last solve; solve again for current numbers."
+                    .to_string();
+        }
+        self.rebuild_snapshot_from_current_scene(
+            &[],
+            0.0,
+            Some(
+                "Geometry was edited in the inspector and has not been solved; \
+                 streamlines need a run of the edited scene."
+                    .to_string(),
+            ),
+        );
+        if self.run.is_some() {
+            self.run = None;
+            self.matched_scene = None;
+            self.run_xfoil_ref = None;
+            self.logs.push(
+                "Inspector edit: previous run receipt cleared (geometry changed).".to_string(),
+            );
+        }
+    }
+
+    /// Rebuild the display snapshot from `demo_scene` (the current
+    /// scene), optionally carrying a solve's Cp surface and headline
+    /// `cl` (the schematic flow seed). `flow_note` drops the schematic
+    /// flow with that explanation when there is no solved `cl` to seed
+    /// it — a uniform stream through a lifting wing would be a lie.
+    fn rebuild_snapshot_from_current_scene(
+        &mut self,
+        cp_pairs: &[(f64, f64)],
+        cl: f64,
+        flow_note: Option<String>,
+    ) {
+        let scene = self.demo_scene.clone();
+        let base_dir = self
+            .matched_scene
+            .as_ref()
+            .map(|m| m.base_dir.clone())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let (foil, foil_note) = match resolve_airfoil(&scene, &base_dir) {
+            Ok(f) => (f, None),
+            Err(e) => match blackbird_core::Airfoil::naca4("0012", 65) {
+                Ok(f) => (f, Some(format!(
+                    "Scene rebuild: scene names no airfoil section ({e}); drawn section is NACA 0012."
+                ))),
+                Err(e) => {
+                    self.logs.push(format!("Scene rebuild failed: {e}"));
+                    return;
+                }
+            },
+        };
+        self.snapshot_version += 1;
+        let alpha = scene.operating_point.angle_of_attack_deg;
+        let (wing, planform_note) = display_wing(&scene, self.colormap.clone());
+        let (terrain, terrain_note) = scene_terrain(&scene);
+        let (snap, range) = build_display_snapshot_with_assembly(
+            self.snapshot_version,
+            &foil,
+            cp_pairs,
+            alpha,
+            cl,
+            wing,
+            SceneDisplay {
+                terrain: terrain.as_ref(),
+                assembly: scene.aircraft.as_ref(),
+                flight_height_m: scene.flight_height_agl_m(),
+                show_actuator_disks: false,
+            },
+        );
+        let mut snap = snap;
+        if let Some(note) = &flow_note {
+            snap.drop_schematic_flow(note);
+        }
+        let assembly_note = snap.assembly_note().map(str::to_string);
+        self.adopt_snapshot(Arc::new(snap));
+        self.scalar_range = range;
+        self.geometry_is_demo = false;
+        for note in planform_note.into_iter().chain(terrain_note).chain(foil_note).chain(assembly_note) {
+            self.logs.push(note);
+        }
+    }
+
+    /// The scene Solve Current Scene runs, and the folder its relative
+    /// paths resolve against. With a run open that is the case matched
+    /// to the receipt (the geometry on screen); if that case was never
+    /// found, solving the unrelated built-in scene under the run's name
+    /// would be a silent substitution, so it refuses by name instead.
+    fn current_scene_for_solve(&self) -> Result<(CaseScene, PathBuf), String> {
+        if self.run.is_some() {
+            return match &self.matched_scene {
+                Some(m) => Ok((m.scene.clone(), m.base_dir.clone())),
+                None => Err(
+                    "Solve refused: run_open_scene_not_found — a saved run is open but the                      case behind its receipt was not found, so there is no current scene to                      solve. Open the scene file (or edit in the inspector) first."
+                        .to_string(),
+                ),
+            };
+        }
+        let base_dir = self
+            .scene_path
+            .as_ref()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."));
+        Ok((self.demo_scene.clone(), base_dir))
+    }
+
+    /// Solve Current Scene: run the current scene's own solver through
+    /// `blackbird_solvers::run_scene` on a worker thread (the demo-suite
+    /// pattern), so a long RANS/LBM scene cannot freeze the frame loop.
+    /// The outcome lands in `poll_solve`.
+    fn start_solve_current_scene(&mut self) {
+        if self.solve_running {
+            let msg = "Solve refused: solve_already_running — wait for the current solve."
+                .to_string();
+            self.solve_status = msg.clone();
+            self.logs.push(msg.clone());
+            self.set_status_notice(msg);
+            return;
+        }
+        let (scene, base_dir) = match self.current_scene_for_solve() {
+            Ok(pair) => pair,
+            Err(msg) => {
+                self.solve_status = msg.clone();
+                self.logs.push(msg.clone());
+                self.set_status_notice(msg);
+                self.show_bottom_panel = true;
+                self.bottom_tab = BottomTab::Residuals;
+                return;
+            }
+        };
+        self.solve_status = format!(
+            "Solving '{}' ({})…",
+            scene.case_name,
+            scene.solver.name()
+        );
+        self.logs.push(self.solve_status.clone());
+        self.show_bottom_panel = true;
+        self.bottom_tab = BottomTab::Residuals;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.solve_rx = Some(rx);
+        self.solve_running = true;
+        std::thread::spawn(move || {
+            let res = blackbird_ui::solve_panel::solve_current_scene(&scene, &base_dir);
+            let _ = tx.send(res);
+        });
+    }
+
+    /// Drain the solve worker channel (called every frame; also the
+    /// headless test's way to finish a dispatched solve). On success the
+    /// receipt becomes the open run — Results & Gates, the Cp plot and
+    /// the contour all read it — and the viewport rebuilds from the
+    /// solved scene with its Cp/cl. On refusal only the status/log
+    /// change: the previous receipt, if any, stays labelled as itself.
+    fn poll_solve(&mut self) {
+        let Some(rx) = &self.solve_rx else { return };
+        let Ok(res) = rx.try_recv() else { return };
+        self.solve_rx = None;
+        self.solve_running = false;
+        match res {
+            Ok(outcome) => {
+                let lines = outcome.headline_lines();
+                for line in &lines {
+                    self.logs.push(line.clone());
+                }
+                self.solve_status = lines.join(" | ");
+                self.set_status_notice(lines[0].clone());
+                self.action_log.record("Solve finished", lines[0].clone());
+                self.demo_scene = outcome.scene.clone();
+                self.matched_scene = Some(MatchedScene {
+                    scene: outcome.scene.clone(),
+                    base_dir: outcome.base_dir.clone(),
+                });
+                self.run_xfoil_ref =
+                    xfoil_reference_for_run(&outcome.run, self.matched_scene.as_ref()).map(
+                        |(ref_cl, ref_cd, source)| {
+                            (
+                                ref_cl,
+                                ref_cd,
+                                Box::leak(source.into_boxed_str()) as &'static str,
+                            )
+                        },
+                    );
+                let cp_pairs: Vec<(f64, f64)> =
+                    outcome.run.cp_surface.iter().map(|p| (p.x, p.cp)).collect();
+                let cl = outcome.run.receipt.headline_coefficients.cl;
+                let solver = outcome.run.receipt.solver.clone();
+                self.run = Some(outcome.run.clone());
+                self.last_solve = Some(outcome);
+                let flow_note = (cl == 0.0).then(|| {
+                    format!(
+                        "Solver {solver} reported cl = 0, so there is no bound-vortex \
+                         strength to seed streamlines with; the schematic flow is off."
+                    )
+                });
+                self.rebuild_snapshot_from_current_scene(&cp_pairs, cl, flow_note);
+            }
+            Err(msg) => {
+                self.solve_status = msg.clone();
+                self.logs.push(msg.clone());
+                self.set_status_notice(msg.clone());
+                self.action_log.record("Solve refused", msg);
+            }
+        }
     }
 
     /// Opens a saved run file. On success the case tree, receipt,
@@ -2531,7 +2767,14 @@ impl BlackbirdApp {
                 "This run saved no surface pressure data (panel runs only).".to_string(),
             );
         }
+        // The matched case is the geometry on screen, so it is also the
+        // current scene the inspector edits and Solve Current Scene runs.
+        if let Some(m) = &matched {
+            self.demo_scene = m.scene.clone();
+        }
         self.matched_scene = matched;
+        self.last_solve = None;
+        self.solve_status.clear();
         // Stored XFoil reference for the receipt panel, looked up once
         // here (not per frame): the file read happens at run-open only.
         self.run_xfoil_ref = xfoil_reference_for_run(&run, self.matched_scene.as_ref()).map(
@@ -2685,6 +2928,16 @@ impl BlackbirdApp {
     /// land here, so no surface can do something another cannot explain.
     fn dispatch_action(&mut self, id: ActionId) {
         use ActionId as A;
+        // The Agent tab's action log: every dispatched action, from
+        // whichever surface (menu, toolbar, palette, shortcut, panel
+        // button), recorded under its registry label.
+        let label = self
+            .actions
+            .iter()
+            .find(|d| d.id == id)
+            .map(|d| d.label.to_string())
+            .unwrap_or_else(|| format!("{id:?}"));
+        self.action_log.record(label, "");
         match id {
             A::OpenProject => self.project_dialog = Some(ProjectDialogMode::Open),
             A::SaveProject => self.project_dialog = Some(ProjectDialogMode::Save),
@@ -2732,6 +2985,7 @@ impl BlackbirdApp {
                 };
             }
             A::RunDemoSuite => self.start_demo_suite(),
+            A::SolveCurrentScene => self.start_solve_current_scene(),
             A::ToggleTheme => {
                 self.design.kind = self.design.kind.toggle();
                 self.preferences.theme = self.design.kind.as_pref().to_string();
@@ -2809,11 +3063,17 @@ impl BlackbirdApp {
             A::ToggleStreamlines => {
                 if self.snapshot.flow_note().is_none() {
                     self.show_streamlines = !self.show_streamlines;
+                } else if let Some(note) = self.snapshot.flow_note() {
+                    let note = note.to_string();
+                    self.set_status_notice(format!("Streamlines unavailable: {note}"));
+                    self.logs.push(format!("Streamlines unavailable: {note}"));
                 }
             }
             A::CopyDiagnostics => {
-                self.logs.push(self.diagnostics_summary());
-                self.set_status_notice("Diagnostics copied".to_string());
+                let summary = self.diagnostics_summary();
+                self.logs.push(summary.clone());
+                self.pending_clipboard = Some(summary);
+                self.set_status_notice("Diagnostics copied to clipboard".to_string());
             }
             A::OpenAbout => self.about_dialog = true,
         }
@@ -2854,6 +3114,11 @@ impl BlackbirdApp {
         self.show_right_panel = true;
         self.show_bottom_panel = false;
         self.palette.close();
+        self.design.scale = 1.0;
+        self.preferences.ui_scale = 1.0;
+        self.design.density = blackbird_ui::design::Density::Compact;
+        self.preferences.density = self.design.density.as_pref().to_string();
+        self.design_dirty = true;
         self.color_grade = ColorGrade::default();
         self.preferences.left_panel_width = 264.0;
         self.preferences.right_panel_width = 296.0;
@@ -4510,6 +4775,9 @@ impl eframe::App for BlackbirdApp {
             ui.ctx().request_repaint_after(Duration::from_millis(WEATHER_FRAME_MS));
         }
         let ctx = ui.ctx().clone();
+        if let Some(text) = self.pending_clipboard.take() {
+            ctx.copy_text(text);
+        }
 
         // Apply any theme / density / UI-scale change requested since last frame.
         if self.design_dirty {
@@ -4662,6 +4930,7 @@ impl eframe::App for BlackbirdApp {
                                     item(ui, "Test Selection…", "", None, ActionId::TestSelection);
                                 }
                                 ActionCategory::Solve => {
+                                    item(ui, "Solve Current Scene", "", None, ActionId::SolveCurrentScene);
                                     item(ui, "Run Demo Suite", "", None, ActionId::RunDemoSuite);
                                     item(ui, "Rigid Bodies (Live)…", "", None, ActionId::RigidBodies);
                                     ui.separator();
@@ -5163,6 +5432,11 @@ impl eframe::App for BlackbirdApp {
             if self.live_running {
                 ctx.request_repaint();
             }
+        }
+
+        self.poll_solve();
+        if self.solve_running {
+            ctx.request_repaint();
         }
 
         if let Some(rx) = &self.demo_rx {
@@ -5690,11 +5964,18 @@ impl eframe::App for BlackbirdApp {
                                 });
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
+                                    if ui.add_enabled(!self.solve_running, egui::Button::new(if self.solve_running { "Solving…" } else { "Solve Current Scene" }).fill(t.bg_raised)).clicked() {
+                                        self.dispatch_action(ActionId::SolveCurrentScene);
+                                        ctx.request_repaint();
+                                    }
                                     if ui.add_enabled(!self.demo_running, egui::Button::new("Run Demo Suite").fill(t.bg_raised)).clicked() {
                                         self.start_demo_suite();
                                         ctx.request_repaint();
                                     }
                                 });
+                                if !self.solve_status.is_empty() {
+                                    ui.label(egui::RichText::new(&self.solve_status).small().color(t.text_secondary));
+                                }
                                 if self.demo_running || self.demo_result.is_some() {
                                     let frac = (self.demo_completed_solvers as f32 / 6.0).clamp(0.0, 1.0);
                                     ui.add(egui::ProgressBar::new(frac).text(&self.demo_status));
@@ -5797,7 +6078,13 @@ impl eframe::App for BlackbirdApp {
                                         ui.small(format!("Attached: {}", h.attached_flow));
                                     });
                                 } else {
-                                    ui.small("No run open. Open a saved run to inspect its receipt.");
+                                    ui.small("No run open. Solve the current scene, or open a saved run to inspect its receipt.");
+                                    if ui.add_enabled(!self.solve_running, egui::Button::new(if self.solve_running { "Solving…" } else { "Solve Current Scene" })).clicked() {
+                                        self.dispatch_action(ActionId::SolveCurrentScene);
+                                    }
+                                    if !self.solve_status.is_empty() {
+                                        ui.label(egui::RichText::new(&self.solve_status).small().color(t.text_secondary));
+                                    }
                                 }
                             });
                             ui.add_space(6.0);
@@ -5808,8 +6095,11 @@ impl eframe::App for BlackbirdApp {
                                     ui.monospace(pick_readout(hit));
                                 });
                                 ui.add_space(6.0);
-                            } else if let Some(sel) = &self.selected_body {
-                                if let Some(body) = self.snapshot.bodies.iter().find(|b| &b.name == sel) {
+                            } else if let Some(sel) = self.selected_body.clone() {
+                                if let Some(body) = self.snapshot.bodies.iter().find(|b| b.name == sel).cloned() {
+                                    let fields = blackbird_ui::inspector_panel::inspector_fields(&self.demo_scene, &sel);
+                                    let read_only = blackbird_ui::inspector_panel::read_only_reason(&self.demo_scene, &sel);
+                                    let mut pending_edit: Option<(&'static str, f64)> = None;
                                     ui_kit::collapsible_card(ui, "card_selection", "Selection", true, &t, density, |ui| {
                                         ui.label(egui::RichText::new(&body.name).strong().size(12.0));
                                         if let Some(mat) = &body.material {
@@ -5817,8 +6107,36 @@ impl eframe::App for BlackbirdApp {
                                         }
                                         let sz = body.bbox_max - body.bbox_min;
                                         ui.monospace(format!("Span: {:.2} × {:.2} × {:.2} m", sz.x, sz.y, sz.z));
+                                        if !fields.is_empty() {
+                                            ui.add_space(4.0);
+                                            ui.small("Parametric edit (applies on release / Enter):");
+                                            for f in &fields {
+                                                let mut v = f.value;
+                                                let resp = ui.horizontal(|ui| {
+                                                    ui.label(format!("{} ({})", f.label, f.unit));
+                                                    ui.add(egui::DragValue::new(&mut v).range(f.min..=f.max).speed(0.01))
+                                                }).inner;
+                                                if (resp.drag_stopped() || resp.lost_focus()) && (v - f.value).abs() > 1e-12 {
+                                                    pending_edit = Some((f.key, v));
+                                                }
+                                            }
+                                        } else if let Some(reason) = &read_only {
+                                            ui.small(reason);
+                                        }
                                     });
                                     ui.add_space(6.0);
+                                    if let Some((key, value)) = pending_edit {
+                                        match blackbird_ui::inspector_panel::apply_edit(&mut self.demo_scene, &sel, key, value) {
+                                            Ok(()) => {
+                                                self.logs.push(format!("Inspector: {sel}.{key} = {value}"));
+                                                self.rebuild_snapshot_after_edit();
+                                            }
+                                            Err(e) => {
+                                                self.logs.push(e.clone());
+                                                self.set_status_notice(e);
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
@@ -5982,6 +6300,24 @@ impl eframe::App for BlackbirdApp {
                     let dock_h = (ui.available_height() - 6.0).max(90.0);
                     match self.bottom_tab {
                         BottomTab::Residuals => {
+                            ui.horizontal(|ui| {
+                                if ui.add_enabled(!self.solve_running, egui::Button::new(if self.solve_running { "Solving…" } else { "Solve Current Scene" })).clicked() {
+                                    self.dispatch_action(ActionId::SolveCurrentScene);
+                                }
+                                ui.label(egui::RichText::new(format!(
+                                    "{} ({})",
+                                    self.demo_scene.case_name,
+                                    self.demo_scene.solver.name()
+                                )).small().color(t.text_secondary));
+                            });
+                            if let Some(outcome) = &self.last_solve {
+                                for line in outcome.headline_lines() {
+                                    ui.monospace(egui::RichText::new(line).color(t.text_primary));
+                                }
+                            } else if !self.solve_status.is_empty() {
+                                ui.label(egui::RichText::new(&self.solve_status).color(t.text_secondary));
+                            }
+                            ui.add_space(4.0);
                             if !self.live_monitors.is_empty() {
                                 let pts: Vec<(f64, f64)> = self
                                     .live_monitors
@@ -6016,7 +6352,7 @@ impl eframe::App for BlackbirdApp {
                                 });
                             } else {
                                 ui.label(
-                                    egui::RichText::new("No active residual stream. Start Live Simulation or run the Demo Suite.")
+                                    egui::RichText::new("No active residual stream. Solve the current scene, start Live Simulation, or run the Demo Suite.")
                                         .color(t.text_muted),
                                 );
                             }
@@ -6102,18 +6438,137 @@ impl eframe::App for BlackbirdApp {
                             });
                         }
                         BottomTab::Agent => {
-                            ui.label(
-                                egui::RichText::new("Agent Session & Tool Bus")
-                                    .strong()
-                                    .color(t.text_primary),
-                            );
-                            ui.label(
-                                egui::RichText::new("Headless MCP (`blackbird-mcp`) and Rune scripts (`blackbird run script.rn`) share the same scene & receipt contract.")
+                            // Real agent state, not a session placeholder:
+                            // the launcher selection in force, any pending
+                            // agent proposal (human decides), the last
+                            // solve, and the log of actions dispatched
+                            // this session. Every button dispatches a
+                            // registry action or decides/clears for real.
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Agent Session & Tool Bus")
+                                        .strong()
+                                        .color(t.text_primary),
+                                );
+                                ui.label(
+                                    egui::RichText::new(
+                                        "MCP (`blackbird-mcp`), Rune scripts and this UI share \
+                                         the scene, launcher.json and receipt contract.",
+                                    )
                                     .small()
                                     .color(t.text_secondary),
+                                );
+                            });
+                            let summary = blackbird_ui::solve_panel::agent_summary_lines(
+                                &self.launcher_panel.selection,
+                                self.launcher_panel.proposal.as_ref(),
+                                self.last_solve.as_ref(),
+                                &self.solve_status,
                             );
+                            egui::ScrollArea::vertical()
+                                .id_salt("agent_summary")
+                                .max_height((dock_h * 0.45).max(48.0))
+                                .show(ui, |ui| {
+                                    for line in &summary {
+                                        ui.monospace(
+                                            egui::RichText::new(line).color(t.text_secondary),
+                                        );
+                                    }
+                                });
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !self.solve_running,
+                                        egui::Button::new(if self.solve_running {
+                                            "Solving…"
+                                        } else {
+                                            "Solve Current Scene"
+                                        }),
+                                    )
+                                    .clicked()
+                                {
+                                    self.dispatch_action(ActionId::SolveCurrentScene);
+                                }
+                                if ui.button("Open Launcher").clicked() {
+                                    self.dispatch_action(ActionId::Launcher);
+                                }
+                                if ui
+                                    .add_enabled(!self.demo_running, egui::Button::new("Run Demo Suite"))
+                                    .clicked()
+                                {
+                                    self.dispatch_action(ActionId::RunDemoSuite);
+                                }
+                                if ui.button("Copy Diagnostics").clicked() {
+                                    self.dispatch_action(ActionId::CopyDiagnostics);
+                                }
+                                if self.launcher_panel.proposal.is_some() {
+                                    if ui.button("Approve Proposal").clicked() {
+                                        if let Some(notice) =
+                                            self.launcher_panel.approve_proposal()
+                                        {
+                                            self.logs.push(notice.clone());
+                                            self.action_log
+                                                .record("Approve agent proposal", notice.clone());
+                                            self.set_status_notice(notice);
+                                        }
+                                    }
+                                    if ui.button("Reject Proposal").clicked() {
+                                        if let Some(notice) =
+                                            self.launcher_panel.reject_proposal()
+                                        {
+                                            self.logs.push(notice.clone());
+                                            self.action_log
+                                                .record("Reject agent proposal", notice.clone());
+                                            self.set_status_notice(notice);
+                                        }
+                                    }
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !self.action_log.is_empty(),
+                                        egui::Button::new("Clear Action Log"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.action_log.clear();
+                                    self.set_status_notice("Action log cleared".to_string());
+                                }
+                            });
                             ui.add_space(4.0);
-                            ui.monospace(self.diagnostics_summary());
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Action log ({} dispatched this session, newest first)",
+                                    self.action_log.len()
+                                ))
+                                .small()
+                                .color(t.text_muted),
+                            );
+                            if self.action_log.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Nothing dispatched yet — menu, toolbar, palette and \
+                                         panel actions are recorded here as they run.",
+                                    )
+                                    .small()
+                                    .color(t.text_muted),
+                                );
+                            } else {
+                                let lines: Vec<String> = self
+                                    .action_log
+                                    .newest_first()
+                                    .map(|e| e.line())
+                                    .collect();
+                                egui::ScrollArea::vertical()
+                                    .id_salt("agent_action_log")
+                                    .max_height((dock_h * 0.4).max(40.0))
+                                    .show(ui, |ui| {
+                                        for line in &lines {
+                                            ui.monospace(
+                                                egui::RichText::new(line).color(t.text_primary),
+                                            );
+                                        }
+                                    });
+                            }
                         }
                     }
                 });
@@ -6999,6 +7454,12 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         console_filter: String::new(),
         about_dialog: false,
         status_notice: None,
+            pending_clipboard: None,
+        solve_rx: None,
+        solve_running: false,
+        solve_status: String::new(),
+        last_solve: None,
+        action_log: blackbird_ui::solve_panel::ActionLog::new(),
     };
     if let Some(path) = &run_path {
         app.open_run_file(path);
@@ -7028,6 +7489,91 @@ fn dispatch_switches_workspace_opens_palette_and_resets_layout() {
     assert!(app.logs.iter().any(|l| l.contains("Layout reset")));
     // FrameModel runs through the same path without panicking headlessly.
     app.dispatch_action(ActionId::FrameModel);
+}
+
+/// Slice F: Solve Current Scene through the registry runs the current
+/// scene's real solver (first-flight panel scene here), lands its
+/// receipt as the open run for the results panels, and every dispatch
+/// is recorded in the agent action log. A second solve while one runs
+/// refuses by name instead of queueing silently.
+#[test]
+fn dispatch_solve_current_scene_runs_the_real_solver_and_logs_actions() {
+    use blackbird_ui::workspace::ActionId;
+    let mut app = test_app(None, None);
+    app.dispatch_action(ActionId::SolveCurrentScene);
+    assert!(app.solve_running, "solve worker started");
+    assert!(app.solve_status.contains("Solving"), "{}", app.solve_status);
+    app.dispatch_action(ActionId::SolveCurrentScene);
+    assert!(
+        app.solve_status.contains("solve_already_running"),
+        "{}",
+        app.solve_status
+    );
+    // Finish the worker headlessly (poll_solve is the frame drain).
+    for _ in 0..2000 {
+        app.poll_solve();
+        if !app.solve_running {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!app.solve_running, "solve finished");
+    let outcome = app.last_solve.as_ref().expect("solve outcome recorded");
+    let h = &outcome.run.receipt.headline_coefficients;
+    assert_eq!(outcome.run.receipt.solver, "panel_2d");
+    assert!((0.3..0.6).contains(&h.cl), "Cl {} implausible", h.cl);
+    assert!(app.run.is_some(), "receipt is the open run");
+    assert!(app.matched_scene.is_some(), "solved scene is current");
+    assert!(!app.geometry_is_demo, "viewport shows the solved scene");
+    let labels: Vec<String> = app
+        .action_log
+        .newest_first()
+        .map(|e| e.line())
+        .collect();
+    assert!(
+        labels.iter().any(|l| l.contains("Solve Current Scene")),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().any(|l| l.contains("Solve finished")),
+        "{labels:?}"
+    );
+}
+
+/// Slice F refusal path: a saved run whose case was never found has no
+/// current scene; solving refuses by name and starts no worker, rather
+/// than solving the unrelated built-in scene under the run's name.
+#[test]
+fn solve_with_unmatched_run_refuses_by_name() {
+    use blackbird_ui::workspace::ActionId;
+    let mut app = test_app(None, None);
+    let value = serde_json::json!({
+        "receipt": {
+            "run_id": "test-run",
+            "scene_hash": "0".repeat(64),
+            "solver": "panel_2d",
+            "solver_version": "0.1.0",
+            "seed": 0,
+            "host_gpu": "cpu",
+            "status": "completed",
+            "results_hash": "0".repeat(64),
+            "headline_coefficients": {"cl": 0.4, "cd": 0.01, "cm": -0.02, "attached_flow": true}
+        },
+        "results": {}
+    });
+    app.run = Some(
+        blackbird_ui::run_file::saved_run_from_value("test".to_string(), &value)
+            .expect("receipt parses"),
+    );
+    app.matched_scene = None;
+    app.dispatch_action(ActionId::SolveCurrentScene);
+    assert!(!app.solve_running, "no worker for a refused solve");
+    assert!(
+        app.solve_status.contains("run_open_scene_not_found"),
+        "{}",
+        app.solve_status
+    );
+    assert!(app.last_solve.is_none(), "no invented outcome");
 }
 
 /// The exclusivity of saved-run mode and live mode, proved without

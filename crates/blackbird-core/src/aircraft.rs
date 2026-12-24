@@ -56,6 +56,23 @@ pub enum ComponentKind {
     LandingGear,
     /// A free-standing rotor/propeller disk with blades, separate from an engine.
     Rotor,
+    /// A complete parametric rocket vehicle (nose, body tube, fins, motor mount).
+    Rocket,
+    /// A complete parametric quad-rotor drone vehicle (body, arms, motors, rotors).
+    Drone,
+}
+
+/// Nose profile of a rocket component. Mirrors `blackbird_cad::NoseShape`
+/// (this crate cannot depend on cad); the JSON spelling matches, so a
+/// scene component's numbers feed the CAD builder unchanged.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RocketNoseShape {
+    /// Straight cone from tip to body radius.
+    #[default]
+    Conical,
+    /// Tangent ogive; needs `nose_length_m >= body_diameter_m / 2`.
+    Ogive,
 }
 
 /// Maps an aircraft-frame point into the viewport's display frame.
@@ -147,6 +164,38 @@ pub struct JetNumbers {
     /// Exhaust velocity in metres per second.
     pub exhaust_velocity_m_s: f64,
 }
+
+// Rocket/drone field defaults mirror `RocketParams::default` /
+// `DroneParams::default` in blackbird-cad, so `{"kind":"rocket"}` and
+// `{"kind":"drone"}` are complete components an agent can then edit.
+fn d_rocket_length() -> f64 { 1.0 }
+fn d_rocket_diameter() -> f64 { 0.1 }
+fn d_rocket_nose_length() -> f64 { 0.2 }
+fn d_rocket_nose_stations() -> usize { 10 }
+fn d_rocket_body_stations() -> usize { 8 }
+fn d_rocket_radial() -> usize { 24 }
+fn d_rocket_fins() -> usize { 4 }
+fn d_rocket_fin_root() -> f64 { 0.15 }
+fn d_rocket_fin_tip() -> f64 { 0.075 }
+fn d_rocket_fin_span() -> f64 { 0.08 }
+fn d_rocket_fin_thickness() -> f64 { 0.004 }
+fn d_rocket_motor_len() -> f64 { 0.25 }
+fn d_rocket_motor_outer() -> f64 { 0.06 }
+fn d_rocket_motor_inner() -> f64 { 0.05 }
+fn d_drone_body_length() -> f64 { 0.30 }
+fn d_drone_body_radius() -> f64 { 0.055 }
+fn d_drone_arm_span() -> f64 { 0.34 }
+fn d_drone_motor_radius() -> f64 { 0.018 }
+fn d_drone_rotor_radius() -> f64 { 0.127 }
+fn d_drone_motor_height() -> f64 { 0.032 }
+fn d_drone_rotor_chord() -> f64 { 0.022 }
+fn d_drone_rotor_blades() -> usize { 2 }
+fn d_drone_rotor_pitch() -> f64 { 14.0 }
+fn d_drone_shell() -> f64 { 0.002 }
+fn d_drone_battery() -> f64 { 0.180 }
+fn d_drone_fc() -> f64 { 0.012 }
+fn d_drone_esc() -> f64 { 0.012 }
+fn d_drone_motor_mass() -> f64 { 0.035 }
 
 /// Kind-specific parameters for an aircraft component.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -395,6 +444,91 @@ pub enum ComponentParams {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rotation_euler_deg: Option<[f64; 3]>,
     },
+    /// A complete rocket vehicle. Field names/defaults mirror
+    /// `blackbird_cad::RocketParams` exactly; geometry is built by
+    /// `blackbird_cad::build_rocket`. Axis along aircraft +x_fwd from
+    /// the nose tip; `position` is the nose-tip point when declared.
+    Rocket {
+        #[serde(default = "d_rocket_length")]
+        length_m: f64,
+        #[serde(default = "d_rocket_diameter")]
+        body_diameter_m: f64,
+        #[serde(default)]
+        nose_shape: RocketNoseShape,
+        #[serde(default = "d_rocket_nose_length")]
+        nose_length_m: f64,
+        #[serde(default = "d_rocket_nose_stations")]
+        nose_stations: usize,
+        #[serde(default = "d_rocket_body_stations")]
+        body_axial_stations: usize,
+        #[serde(default = "d_rocket_radial")]
+        radial_points: usize,
+        /// 3 or 4.
+        #[serde(default = "d_rocket_fins")]
+        fin_count: usize,
+        #[serde(default = "d_rocket_fin_root")]
+        fin_root_chord_m: f64,
+        #[serde(default = "d_rocket_fin_tip")]
+        fin_tip_chord_m: f64,
+        #[serde(default = "d_rocket_fin_span")]
+        fin_span_m: f64,
+        #[serde(default = "d_rocket_fin_thickness")]
+        fin_thickness_m: f64,
+        #[serde(default = "d_rocket_motor_len")]
+        motor_mount_length_m: f64,
+        #[serde(default = "d_rocket_motor_outer")]
+        motor_mount_outer_diameter_m: f64,
+        #[serde(default = "d_rocket_motor_inner")]
+        motor_mount_inner_diameter_m: f64,
+        /// Aircraft-frame nose-tip position, metres.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position: Option<[f64; 3]>,
+        /// Euler rotation (degrees, XYZ) about the declared position.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotation_euler_deg: Option<[f64; 3]>,
+    },
+    /// A complete quad-rotor drone vehicle. Field names/defaults mirror
+    /// `blackbird_cad::DroneParams` exactly; geometry is built by
+    /// `blackbird_cad::build_drone` (body, 4 arms, 4 motors, 4 rotors).
+    /// `position` is the body centre when declared. Mass fields are
+    /// estimates, not weighed hardware (see cad drone mass model).
+    Drone {
+        #[serde(default = "d_drone_body_length")]
+        body_length_m: f64,
+        #[serde(default = "d_drone_body_radius")]
+        body_radius_m: f64,
+        /// Centre-to-motor arm length, metres.
+        #[serde(default = "d_drone_arm_span")]
+        arm_span_m: f64,
+        #[serde(default = "d_drone_motor_radius")]
+        motor_radius_m: f64,
+        #[serde(default = "d_drone_rotor_radius")]
+        rotor_radius_m: f64,
+        #[serde(default = "d_drone_motor_height")]
+        motor_height_m: f64,
+        #[serde(default = "d_drone_rotor_chord")]
+        rotor_chord_m: f64,
+        #[serde(default = "d_drone_rotor_blades")]
+        rotor_blades: usize,
+        #[serde(default = "d_drone_rotor_pitch")]
+        rotor_pitch_deg: f64,
+        #[serde(default = "d_drone_shell")]
+        shell_thickness_m: f64,
+        #[serde(default = "d_drone_battery")]
+        battery_mass_kg: f64,
+        #[serde(default = "d_drone_fc")]
+        flight_controller_mass_kg: f64,
+        #[serde(default = "d_drone_esc")]
+        esc_mass_kg: f64,
+        #[serde(default = "d_drone_motor_mass")]
+        motor_mass_kg: f64,
+        /// Aircraft-frame body-centre position, metres.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position: Option<[f64; 3]>,
+        /// Euler rotation (degrees, XYZ) about the declared position.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotation_euler_deg: Option<[f64; 3]>,
+    },
 }
 
 fn default_span_fraction() -> f64 {
@@ -418,7 +552,9 @@ impl ComponentParams {
             | ComponentParams::Canopy { position, .. }
             | ComponentParams::ControlSurface { position, .. }
             | ComponentParams::LandingGear { position, .. }
-            | ComponentParams::Rotor { position, .. } => *position,
+            | ComponentParams::Rotor { position, .. }
+            | ComponentParams::Rocket { position, .. }
+            | ComponentParams::Drone { position, .. } => *position,
             ComponentParams::Wing { .. } | ComponentParams::Fuselage { .. } => None,
         }
     }
@@ -445,6 +581,12 @@ impl ComponentParams {
                 rotation_euler_deg, ..
             }
             | ComponentParams::Rotor {
+                rotation_euler_deg, ..
+            }
+            | ComponentParams::Rocket {
+                rotation_euler_deg, ..
+            }
+            | ComponentParams::Drone {
                 rotation_euler_deg, ..
             } => *rotation_euler_deg,
             _ => None,
@@ -512,6 +654,8 @@ fn params_variant_name(params: &ComponentParams) -> &'static str {
         ComponentParams::ControlSurface { .. } => "control_surface",
         ComponentParams::LandingGear { .. } => "landing_gear",
         ComponentParams::Rotor { .. } => "rotor",
+        ComponentParams::Rocket { .. } => "rocket",
+        ComponentParams::Drone { .. } => "drone",
     }
 }
 
@@ -556,6 +700,8 @@ impl AircraftAssembly {
                     | (ComponentParams::ControlSurface { .. }, ComponentKind::ControlSurface)
                     | (ComponentParams::LandingGear { .. }, ComponentKind::LandingGear)
                     | (ComponentParams::Rotor { .. }, ComponentKind::Rotor)
+                    | (ComponentParams::Rocket { .. }, ComponentKind::Rocket)
+                    | (ComponentParams::Drone { .. }, ComponentKind::Drone)
             );
             if !kind_matches {
                 return Err(AircraftError::KindParamsMismatch(
@@ -788,6 +934,101 @@ impl AircraftAssembly {
                         ));
                     }
                     positive(name, "chord_m", *chord_m)?;
+                }
+                // Rocket/drone domains mirror the CAD builders exactly, so
+                // a scene that validates here builds there; the builder
+                // remains the final authority and refuses by field name.
+                ComponentParams::Rocket {
+                    length_m, body_diameter_m, nose_shape, nose_length_m,
+                    nose_stations, body_axial_stations, radial_points, fin_count,
+                    fin_root_chord_m, fin_tip_chord_m, fin_span_m, fin_thickness_m,
+                    motor_mount_length_m, motor_mount_outer_diameter_m,
+                    motor_mount_inner_diameter_m, ..
+                } => {
+                    for (f, v) in [
+                        ("length_m", *length_m), ("body_diameter_m", *body_diameter_m),
+                        ("nose_length_m", *nose_length_m), ("fin_root_chord_m", *fin_root_chord_m),
+                        ("fin_tip_chord_m", *fin_tip_chord_m), ("fin_span_m", *fin_span_m),
+                        ("fin_thickness_m", *fin_thickness_m),
+                        ("motor_mount_length_m", *motor_mount_length_m),
+                        ("motor_mount_outer_diameter_m", *motor_mount_outer_diameter_m),
+                        ("motor_mount_inner_diameter_m", *motor_mount_inner_diameter_m),
+                    ] { positive(name, f, v)?; }
+                    let radius = 0.5 * body_diameter_m;
+                    let tube = length_m - nose_length_m;
+                    if *nose_length_m >= *length_m {
+                        return Err(bad(name, "nose_length_m", *nose_length_m,
+                            "must be smaller than length_m so a body tube remains"));
+                    }
+                    if *nose_shape == RocketNoseShape::Ogive && *nose_length_m < radius {
+                        return Err(bad(name, "nose_length_m", *nose_length_m,
+                            "must be at least the body radius for a tangent ogive"));
+                    }
+                    if *nose_stations < 2 {
+                        return Err(bad(name, "nose_stations", *nose_stations as f64, "needs at least 2"));
+                    }
+                    if *body_axial_stations < 1 {
+                        return Err(bad(name, "body_axial_stations", *body_axial_stations as f64, "needs at least 1"));
+                    }
+                    if *radial_points < 6 {
+                        return Err(bad(name, "radial_points", *radial_points as f64, "needs at least 6"));
+                    }
+                    if *fin_count != 3 && *fin_count != 4 {
+                        return Err(bad(name, "fin_count", *fin_count as f64, "must be 3 or 4"));
+                    }
+                    if fin_tip_chord_m > fin_root_chord_m {
+                        return Err(bad(name, "fin_tip_chord_m", *fin_tip_chord_m,
+                            "must not exceed fin_root_chord_m"));
+                    }
+                    if *fin_root_chord_m > tube {
+                        return Err(bad(name, "fin_root_chord_m", *fin_root_chord_m,
+                            "must not exceed the body tube length (length_m - nose_length_m)"));
+                    }
+                    if *fin_thickness_m >= radius {
+                        return Err(bad(name, "fin_thickness_m", *fin_thickness_m,
+                            "must be smaller than the body radius"));
+                    }
+                    if *motor_mount_length_m > tube {
+                        return Err(bad(name, "motor_mount_length_m", *motor_mount_length_m,
+                            "must not exceed the body tube length"));
+                    }
+                    if motor_mount_outer_diameter_m >= body_diameter_m {
+                        return Err(bad(name, "motor_mount_outer_diameter_m",
+                            *motor_mount_outer_diameter_m, "must be smaller than body_diameter_m"));
+                    }
+                    if motor_mount_inner_diameter_m >= motor_mount_outer_diameter_m {
+                        return Err(bad(name, "motor_mount_inner_diameter_m",
+                            *motor_mount_inner_diameter_m,
+                            "must be smaller than motor_mount_outer_diameter_m"));
+                    }
+                }
+                ComponentParams::Drone {
+                    body_length_m, body_radius_m, arm_span_m, motor_radius_m,
+                    rotor_radius_m, motor_height_m, rotor_chord_m, rotor_blades,
+                    rotor_pitch_deg, shell_thickness_m, battery_mass_kg,
+                    flight_controller_mass_kg, esc_mass_kg, motor_mass_kg, ..
+                } => {
+                    for (f, v) in [
+                        ("body_length_m", *body_length_m), ("body_radius_m", *body_radius_m),
+                        ("arm_span_m", *arm_span_m), ("motor_radius_m", *motor_radius_m),
+                        ("rotor_radius_m", *rotor_radius_m), ("motor_height_m", *motor_height_m),
+                        ("rotor_chord_m", *rotor_chord_m), ("shell_thickness_m", *shell_thickness_m),
+                    ] { positive(name, f, v)?; }
+                    for (f, v) in [
+                        ("battery_mass_kg", *battery_mass_kg),
+                        ("flight_controller_mass_kg", *flight_controller_mass_kg),
+                        ("esc_mass_kg", *esc_mass_kg), ("motor_mass_kg", *motor_mass_kg),
+                    ] { non_negative(name, f, v)?; }
+                    if *rotor_blades == 0 {
+                        return Err(bad(name, "rotor_blades", 0.0, "needs at least 1 blade"));
+                    }
+                    if !(rotor_pitch_deg.is_finite() && *rotor_pitch_deg > 0.0 && *rotor_pitch_deg < 90.0) {
+                        return Err(bad(name, "rotor_pitch_deg", *rotor_pitch_deg, "must be in (0, 90) deg"));
+                    }
+                    if *rotor_radius_m <= 1.4 * motor_radius_m {
+                        return Err(bad(name, "rotor_radius_m", *rotor_radius_m,
+                            "must exceed the rotor hub radius (1.4 * motor_radius_m)"));
+                    }
                 }
                 _ => {}
             }
@@ -1452,5 +1693,41 @@ mod tests {
             components: vec![fuselage_component("fuselage")],
         };
         assert!(no_wing.first_wing().is_none());
+    }
+    #[test]
+    fn rocket_and_drone_components_default_round_trip_and_refuse_bad_numbers() {
+        let assembly: AircraftAssembly = serde_json::from_str(
+            r#"{"name":"vehicles","components":[
+                {"name":"rocket","kind":"rocket","params":{"kind":"rocket"}},
+                {"name":"drone","kind":"drone","params":{"kind":"drone","arm_span_m":0.5,
+                 "position":[0.0,2.0,0.5]}}
+            ]}"#,
+        )
+        .unwrap();
+        assembly.validate().unwrap();
+        let json = serde_json::to_string(&assembly).unwrap();
+        let back: AircraftAssembly = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, assembly);
+        assert_eq!(back.components[1].params.declared_position(), Some([0.0, 2.0, 0.5]));
+        for (params, field) in [
+            (r#"{"kind":"rocket","fin_count":5}"#, "fin_count"),
+            (r#"{"kind":"rocket","nose_length_m":2.0}"#, "nose_length_m"),
+            (r#"{"kind":"rocket","motor_mount_outer_diameter_m":0.2}"#,
+             "motor_mount_outer_diameter_m"),
+            (r#"{"kind":"drone","arm_span_m":-1.0}"#, "arm_span_m"),
+            (r#"{"kind":"drone","rotor_blades":0}"#, "rotor_blades"),
+        ] {
+            let kind = if params.contains("rocket") { "rocket" } else { "drone" };
+            let bad: AircraftAssembly = serde_json::from_str(&format!(
+                r#"{{"name":"x","components":[{{"name":"v","kind":"{kind}","params":{params}}}]}}"#
+            ))
+            .unwrap();
+            assert!(
+                matches!(bad.validate(),
+                    Err(AircraftError::BadComponentNumber { field: f, .. }) if f == field),
+                "{params} should refuse field {field}, got {:?}",
+                bad.validate()
+            );
+        }
     }
 }

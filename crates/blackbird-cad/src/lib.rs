@@ -53,7 +53,7 @@ pub use step_brep::{
 pub use vehicles::{
     AirplaneParams, BlueprintCanopy, BlueprintParams, ControlRange, DroneParams, EngineParams,
     FuselageStation, RotorParams, SurfaceStation, VehiclePart, blueprint_expected_bbox,
-    build_airplane, build_blueprint_airplane, build_drone, build_rotor_blades, mass_by_material,
+    build_airplane, build_blueprint_airplane, build_drone, build_drone_mesh, build_rotor_blades, mass_by_material,
     station_table_wing_area, vehicle_report, vehicle_report_with_kind, write_parts_stl_and_reload,
     write_vehicle_glb, write_vehicle_output, PartMassRow, VehicleReport, BboxRow,
     BboxGate, DroneMassComponent, DroneMassEstimate, bbox_gate, drone_mass_estimate,
@@ -1677,17 +1677,35 @@ impl Default for NacelleParams {
 }
 
 /// Nose profile of a parametric rocket body.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum NoseShape {
     /// Straight cone: radius grows linearly from the tip to the body radius.
+    #[default]
     Conical,
     /// Tangent ogive: circular arc tangent to the body tube at the base.
     /// Needs `nose_length_m >= body_radius_m` so the arc reaches the axis.
     Ogive,
 }
 
-/// Numbers for a parametric rocket body. The axis runs along X from the
+fn default_rocket_length_m() -> f64 { 1.0 }
+fn default_rocket_body_diameter_m() -> f64 { 0.1 }
+fn default_rocket_nose_length_m() -> f64 { 0.2 }
+fn default_rocket_nose_stations() -> usize { 10 }
+fn default_rocket_body_axial_stations() -> usize { 8 }
+fn default_rocket_radial_points() -> usize { 24 }
+fn default_rocket_fin_count() -> usize { 4 }
+fn default_rocket_fin_root_chord_m() -> f64 { 0.15 }
+fn default_rocket_fin_tip_chord_m() -> f64 { 0.075 }
+fn default_rocket_fin_span_m() -> f64 { 0.08 }
+fn default_rocket_fin_thickness_m() -> f64 { 0.004 }
+fn default_rocket_motor_mount_length_m() -> f64 { 0.25 }
+fn default_rocket_motor_mount_outer_diameter_m() -> f64 { 0.06 }
+fn default_rocket_motor_mount_inner_diameter_m() -> f64 { 0.05 }
+
+/// Numbers for a parametric rocket body. Every field defaults to the
+/// `Default` value below, so partial params JSON (an agent editing one
+/// dimension) builds the stated rocket instead of refusing missing fields. The axis runs along X from the
 /// nose tip at `x = 0` to the aft end at `x = length_m`. The body is one
 /// closed outer skin (nose cone + body tube); each fin is a closed
 /// trapezoidal plate with its trailing edge at `x = length_m`; the motor
@@ -1698,44 +1716,59 @@ pub enum NoseShape {
 #[serde(deny_unknown_fields)]
 pub struct RocketParams {
     /// Total length from nose tip to aft end, in metres. Must be positive.
+    #[serde(default = "default_rocket_length_m")]
     pub length_m: f64,
     /// Outer body-tube diameter, in metres. Must be positive.
+    #[serde(default = "default_rocket_body_diameter_m")]
     pub body_diameter_m: f64,
     /// Nose profile: `conical` or `ogive`.
+    #[serde(default)]
     pub nose_shape: NoseShape,
     /// Nose length along X, in metres. Must be positive and smaller than
     /// `length_m`; an ogive also needs at least the body radius.
+    #[serde(default = "default_rocket_nose_length_m")]
     pub nose_length_m: f64,
     /// Rings along the nose, excluding the tip apex. Must be at least 2.
+    #[serde(default = "default_rocket_nose_stations")]
     pub nose_stations: usize,
     /// Rings along the body tube after the nose base, including the tail
     /// ring. Must be at least 1.
+    #[serde(default = "default_rocket_body_axial_stations")]
     pub body_axial_stations: usize,
     /// Points around each ring. Must be at least 6.
+    #[serde(default = "default_rocket_radial_points")]
     pub radial_points: usize,
     /// Number of fins. Must be 3 or 4.
+    #[serde(default = "default_rocket_fin_count")]
     pub fin_count: usize,
     /// Fin root chord at the body, in metres. Must be positive and no
     /// longer than the body tube (the trailing edge sits at `length_m`).
+    #[serde(default = "default_rocket_fin_root_chord_m")]
     pub fin_root_chord_m: f64,
     /// Fin tip chord, in metres. Must be positive and no more than the root
     /// chord. The trailing edge is straight across at `x = length_m`, so the
     /// leading edge sweeps aft by `root - tip`.
+    #[serde(default = "default_rocket_fin_tip_chord_m")]
     pub fin_tip_chord_m: f64,
     /// Exposed fin span from the body surface to the tip, in metres.
+    #[serde(default = "default_rocket_fin_span_m")]
     pub fin_span_m: f64,
     /// Fin plate thickness, in metres. Must be positive and smaller than
     /// the body radius (the root is embedded by one thickness so it meets
     /// the curved tube).
+    #[serde(default = "default_rocket_fin_thickness_m")]
     pub fin_thickness_m: f64,
     /// Motor-mount tube length, in metres. Must be positive and no longer
     /// than the body tube.
+    #[serde(default = "default_rocket_motor_mount_length_m")]
     pub motor_mount_length_m: f64,
     /// Motor-mount tube outer diameter, in metres. Must be positive and
     /// smaller than the body diameter so the tube fits inside the body.
+    #[serde(default = "default_rocket_motor_mount_outer_diameter_m")]
     pub motor_mount_outer_diameter_m: f64,
     /// Motor-mount tube inner diameter, in metres. Must be positive and
     /// smaller than the outer diameter.
+    #[serde(default = "default_rocket_motor_mount_inner_diameter_m")]
     pub motor_mount_inner_diameter_m: f64,
 }
 
@@ -2774,7 +2807,8 @@ pub fn write_stl(path: &Path, mesh: &ValidatedMesh) -> Result<(), CadError> {
     })
 }
 
-/// Builds a wing, fuselage, nacelle, or rocket from its numbers, validates
+/// Builds a wing, fuselage, nacelle, rocket, or drone (merged parts) from
+/// its numbers, validates
 /// it, writes it as a binary STL file, and writes the validation
 /// report next to it as `<name>.validation.json`. The report is
 /// written through the same validation path as a loaded file, so
@@ -2808,9 +2842,14 @@ pub fn build_and_write_body(
                 serde_json::from_value(params.clone()).map_err(|e| bad("rocket", e))?;
             build_rocket(&p)?
         }
+        "drone" => {
+            let p: DroneParams =
+                serde_json::from_value(params.clone()).map_err(|e| bad("drone", e))?;
+            build_drone_mesh(&p)?
+        }
         other => {
             return Err(CadError::InvalidBody(format!(
-                "unknown body kind '{other}'; use wing, fuselage, nacelle, or rocket"
+                "unknown body kind '{other}'; use wing, fuselage, nacelle, rocket, or drone"
             )))
         }
     };

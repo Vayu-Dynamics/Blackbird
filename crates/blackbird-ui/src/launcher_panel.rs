@@ -85,6 +85,46 @@ impl LauncherPanel {
         }
     }
 
+    /// Approve the pending agent proposal, if any. Returns the notice
+    /// to show/log; `None` when nothing is pending (the caller then
+    /// explains the refusal instead of pretending a decision happened).
+    /// Shared by the launcher window and the Agent tab so both surfaces
+    /// apply a proposal the same way: only on this human decision.
+    pub fn approve_proposal(&mut self) -> Option<String> {
+        let mut proposal = self.proposal.take()?;
+        match proposal.approve() {
+            Some(sel) => {
+                let notice = format!(
+                    "Agent proposal approved: {} profile ({} modules) — {}",
+                    sel.profile.label(),
+                    sel.enabled_modules.len(),
+                    proposal.rationale
+                );
+                self.selection = sel;
+                self.notice = notice.clone();
+                Some(notice)
+            }
+            None => {
+                self.notice = "Agent proposal was already decided; nothing applied".into();
+                Some(self.notice.clone())
+            }
+        }
+    }
+
+    /// Reject the pending agent proposal, if any (see
+    /// [`Self::approve_proposal`]). The selection is untouched.
+    pub fn reject_proposal(&mut self) -> Option<String> {
+        let mut proposal = self.proposal.take()?;
+        proposal.reject();
+        let notice = format!(
+            "Agent proposal rejected: {} profile — {}",
+            proposal.proposed.profile.label(),
+            proposal.rationale
+        );
+        self.notice = notice.clone();
+        Some(notice)
+    }
+
     fn save(&mut self) {
         match std::fs::write(&self.save_path, self.selection.to_json()) {
             Ok(()) => {
@@ -108,32 +148,35 @@ impl LauncherPanel {
             .open(open)
             .default_size([980.0, 640.0])
             .show(ctx, |ui| {
-                // Agent proposal: human approves, never silent.
-                if let Some(mut proposal) = self.proposal.take() {
-                    let mut decided = false;
+                // Agent proposal: human approves, never silent. The
+                // decision goes through approve_proposal/reject_proposal,
+                // the same path the Agent tab uses.
+                if let Some(proposal) = &self.proposal {
+                    let label = format!(
+                        "Agent proposes profile {}: {}",
+                        proposal.proposed.profile.label(),
+                        proposal.rationale
+                    );
+                    let mut decision = None;
                     ui.group(|ui| {
-                        ui.label(format!(
-                            "Agent proposes profile {}: {}",
-                            proposal.proposed.profile.label(),
-                            proposal.rationale
-                        ));
+                        ui.label(label);
                         ui.horizontal(|ui| {
                             if ui.button("Approve").clicked() {
-                                if let Some(sel) = proposal.approve() {
-                                    self.selection = sel;
-                                    self.notice = "Agent proposal approved".into();
-                                }
-                                decided = true;
+                                decision = Some(true);
                             }
                             if ui.button("Reject").clicked() {
-                                proposal.reject();
-                                self.notice = "Agent proposal rejected".into();
-                                decided = true;
+                                decision = Some(false);
                             }
                         });
                     });
-                    if !decided {
-                        self.proposal = Some(proposal);
+                    match decision {
+                        Some(true) => {
+                            self.approve_proposal();
+                        }
+                        Some(false) => {
+                            self.reject_proposal();
+                        }
+                        None => {}
                     }
                     ui.separator();
                 }
@@ -278,5 +321,41 @@ mod tests {
         panel.toggle("A13", true);
         assert!(!panel.selection.is_enabled("A13"));
         assert!(panel.notice.contains("MISSING"), "{}", panel.notice);
+    }
+
+    fn panel_with_proposal() -> LauncherPanel {
+        LauncherPanel {
+            selection: LauncherSelection::from_profile(LauncherProfile::KernelOnly).unwrap(),
+            proposal: Some(blackbird_core::LauncherProposal::new(
+                LauncherSelection::from_profile(LauncherProfile::FixedWing).unwrap(),
+                "wing case opened",
+            )),
+            save_path: "launcher.json".into(),
+            notice: String::new(),
+        }
+    }
+
+    #[test]
+    fn proposal_applies_only_on_human_approval() {
+        let mut panel = panel_with_proposal();
+        // Pending: selection untouched until the decision.
+        assert_eq!(panel.selection.profile, LauncherProfile::KernelOnly);
+        let notice = panel.approve_proposal().expect("pending proposal");
+        assert!(notice.contains("approved"), "{notice}");
+        assert_eq!(panel.selection.profile, LauncherProfile::FixedWing);
+        assert!(panel.proposal.is_none());
+        // Nothing pending: no fake decision.
+        assert!(panel.approve_proposal().is_none());
+        assert!(panel.reject_proposal().is_none());
+    }
+
+    #[test]
+    fn rejected_proposal_leaves_the_selection_untouched() {
+        let mut panel = panel_with_proposal();
+        let before = panel.selection.selection_hash();
+        let notice = panel.reject_proposal().expect("pending proposal");
+        assert!(notice.contains("rejected"), "{notice}");
+        assert_eq!(panel.selection.selection_hash(), before);
+        assert!(panel.proposal.is_none());
     }
 }
