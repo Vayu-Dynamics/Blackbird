@@ -63,6 +63,11 @@ pub struct StepVolumeMesh {
     /// (each linear triangle gives one third of its area to each vertex)
     /// instead of being split equally across the node set.
     pub surface_triangles: BTreeMap<String, Vec<[usize; 3]>>,
+    /// Boundary Quad4 connectivity per Gmsh physical surface group. Gmsh can
+    /// emit quadrilaterals on a surface; they are integrated by splitting each
+    /// quad along its (0,2) diagonal into two Tri3 contributions so the total
+    /// area and centroid are preserved.
+    pub surface_quads: BTreeMap<String, Vec<[usize; 4]>>,
     pub msh_path: PathBuf,
 }
 
@@ -148,6 +153,258 @@ pub fn uniform_face_nodal_forces(
             )
         })
         .collect())
+}
+
+/// Computes the area vector `0.5 * cross(b - a, c - a)` of one linear
+/// triangle (magnitude = area, direction = right-hand normal), checking node
+/// indices and refusing a degenerate triangle by name.
+fn tri_area_vector(nodes: &[[f64; 3]], tri: [usize; 3], label: &str) -> Result<[f64; 3], MeshError> {
+    for &nid in &tri {
+        if nid >= nodes.len() {
+            return Err(MeshError::InvalidMesh(format!(
+                "{label} references out-of-range node {nid} (node count {})",
+                nodes.len()
+            )));
+        }
+    }
+    let a = nodes[tri[0]];
+    let b = nodes[tri[1]];
+    let c = nodes[tri[2]];
+    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let nv = [
+        0.5 * (ab[1] * ac[2] - ab[2] * ac[1]),
+        0.5 * (ab[2] * ac[0] - ab[0] * ac[2]),
+        0.5 * (ab[0] * ac[1] - ab[1] * ac[0]),
+    ];
+    let area = (nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]).sqrt();
+    if !area.is_finite() || area <= 0.0 {
+        return Err(MeshError::InvalidMesh(format!(
+            "{label} is degenerate (area {area:.3e} m^2)"
+        )));
+    }
+    Ok(nv)
+}
+
+/// Area weights for a constant uniform load over Tri3 and Quad4 boundary
+/// elements. A linear Tri3 gives `A/3` to each of its three vertices. A Quad4
+/// is split along its (0,2) diagonal into two triangles, each contributing
+/// `A/3` to its vertices; for a planar quad this preserves its area and
+/// centroid. The weights sum to the total surface area.
+pub fn surface_tributary_areas(
+    nodes: &[[f64; 3]],
+    triangles: &[[usize; 3]],
+    quads: &[[usize; 4]],
+) -> Result<BTreeMap<usize, f64>, MeshError> {
+    if triangles.is_empty() && quads.is_empty() {
+        return Err(MeshError::InvalidMesh(
+            "surface load face has no Tri3/Quad4 elements to integrate over".into(),
+        ));
+    }
+    let mut areas: BTreeMap<usize, f64> = BTreeMap::new();
+    for (ti, tri) in triangles.iter().enumerate() {
+        let nv = tri_area_vector(nodes, *tri, &format!("surface triangle {ti}"))?;
+        let area = (nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]).sqrt();
+        for &nid in tri {
+            *areas.entry(nid).or_insert(0.0) += area / 3.0;
+        }
+    }
+    for (qi, quad) in quads.iter().enumerate() {
+        for &nid in quad {
+            if nid >= nodes.len() {
+                return Err(MeshError::InvalidMesh(format!(
+                    "surface quad {qi} references out-of-range node {nid} (node count {})",
+                    nodes.len()
+                )));
+            }
+        }
+        for (si, sub) in [[quad[0], quad[1], quad[2]], [quad[0], quad[2], quad[3]]]
+            .into_iter()
+            .enumerate()
+        {
+            let nv = tri_area_vector(
+                nodes,
+                sub,
+                &format!("surface quad {qi} half-triangle {si}"),
+            )?;
+            let area = (nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]).sqrt();
+            for &nid in &sub {
+                *areas.entry(nid).or_insert(0.0) += area / 3.0;
+            }
+        }
+    }
+    Ok(areas)
+}
+
+/// Total area of a Tri3/Quad4 surface patch in m².
+pub fn surface_area(
+    nodes: &[[f64; 3]],
+    triangles: &[[usize; 3]],
+    quads: &[[usize; 4]],
+) -> Result<f64, MeshError> {
+    let areas = surface_tributary_areas(nodes, triangles, quads)?;
+    let total: f64 = areas.values().sum();
+    if !total.is_finite() || total <= 0.0 {
+        return Err(MeshError::InvalidMesh(format!(
+            "surface load face has non-positive total area {total:.3e} m^2"
+        )));
+    }
+    Ok(total)
+}
+
+/// Explicit surface load for consistent `∫ N^T t dA` integration over Tri3
+/// (and Quad4) boundary elements. Every variant states its own physical unit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SurfaceLoad {
+    /// Total resultant force vector in newtons [N]. Distributed proportional
+    /// to tributary area so the resultant vector and its moment are conserved.
+    TotalForce([f64; 3]),
+    /// Uniform pressure in pascals [Pa] (N/m²). Positive pressure is
+    /// compressive and acts inward, opposite the outward face normal. Each
+    /// element receives `-p * n_out * A_e`; `n_out` is the element normal
+    /// oriented to agree with [Self::UniformPressure]'s supplied CAD face
+    /// normal, so reversed mesh winding does not change the physical load.
+    UniformPressure { pressure_pa: f64, outward_normal: [f64; 3] },
+    /// Uniform surface traction in pascals [Pa] (N/m²) in global axes. The
+    /// integration is orientation-independent: `∫ N^T t dA`.
+    Traction([f64; 3]),
+}
+
+fn nodal_from_traction(
+    areas: &BTreeMap<usize, f64>,
+    traction: [f64; 3],
+) -> Vec<(usize, [f64; 3])> {
+    areas
+        .iter()
+        .map(|(&node, &area)| {
+            (
+                node,
+                [
+                    traction[0] * area,
+                    traction[1] * area,
+                    traction[2] * area,
+                ],
+            )
+        })
+        .collect()
+}
+
+/// Integrates one [SurfaceLoad] consistently over Tri3/Quad4 surface elements
+/// and returns `(node, force [N])` pairs whose vector sum equals the physical
+/// resultant. Invalid inputs (empty element set, out-of-range index,
+/// degenerate element, non-finite load, zero outward normal) are refused by
+/// name; a load is never silently dropped or replaced by equal splitting.
+pub fn integrate_surface_load(
+    nodes: &[[f64; 3]],
+    triangles: &[[usize; 3]],
+    quads: &[[usize; 4]],
+    load: SurfaceLoad,
+) -> Result<Vec<(usize, [f64; 3])>, MeshError> {
+    match load {
+        SurfaceLoad::TotalForce(total) => {
+            if total.iter().any(|v| !v.is_finite()) {
+                return Err(MeshError::InvalidMesh(format!(
+                    "total force load must be finite, got {total:?}"
+                )));
+            }
+            let areas = surface_tributary_areas(nodes, triangles, quads)?;
+            let total_area: f64 = areas.values().sum();
+            if !total_area.is_finite() || total_area <= 0.0 {
+                return Err(MeshError::InvalidMesh(format!(
+                    "surface load face has non-positive total area {total_area:.3e} m^2"
+                )));
+            }
+            Ok(areas
+                .into_iter()
+                .map(|(node, area)| {
+                    let fraction = area / total_area;
+                    (
+                        node,
+                        [
+                            total[0] * fraction,
+                            total[1] * fraction,
+                            total[2] * fraction,
+                        ],
+                    )
+                })
+                .collect())
+        }
+        SurfaceLoad::UniformPressure {
+            pressure_pa,
+            outward_normal,
+        } => {
+            if !pressure_pa.is_finite() {
+                return Err(MeshError::InvalidMesh(format!(
+                    "uniform pressure must be finite, got {pressure_pa}"
+                )));
+            }
+            if outward_normal.iter().any(|v| !v.is_finite()) {
+                return Err(MeshError::InvalidMesh(format!(
+                    "outward normal must be finite, got {outward_normal:?}"
+                )));
+            }
+            let nlen = (outward_normal[0] * outward_normal[0]
+                + outward_normal[1] * outward_normal[1]
+                + outward_normal[2] * outward_normal[2])
+                .sqrt();
+            if !nlen.is_finite() || nlen <= 0.0 {
+                return Err(MeshError::InvalidMesh(
+                    "outward normal for a uniform pressure load must be non-zero".into(),
+                ));
+            }
+            let hint = [
+                outward_normal[0] / nlen,
+                outward_normal[1] / nlen,
+                outward_normal[2] / nlen,
+            ];
+            if triangles.is_empty() && quads.is_empty() {
+                return Err(MeshError::InvalidMesh(
+                    "surface load face has no Tri3/Quad4 elements to integrate over".into(),
+                ));
+            }
+            let mut forces: BTreeMap<usize, [f64; 3]> = BTreeMap::new();
+            let mut add_sub = |sub: [usize; 3], label: String| -> Result<(), MeshError> {
+                let mut nv = tri_area_vector(nodes, sub, &label)?;
+                let dot = nv[0] * hint[0] + nv[1] * hint[1] + nv[2] * hint[2];
+                if dot < 0.0 {
+                    nv = [-nv[0], -nv[1], -nv[2]];
+                }
+                // Compressive pressure = -p * n_out; distribute A/3 to each vertex.
+                for &nid in &sub {
+                    let f = forces.entry(nid).or_insert([0.0; 3]);
+                    for d in 0..3 {
+                        f[d] += -pressure_pa * nv[d] / 3.0;
+                    }
+                }
+                Ok(())
+            };
+            for (ti, tri) in triangles.iter().enumerate() {
+                add_sub(*tri, format!("surface triangle {ti}"))?;
+            }
+            for (qi, quad) in quads.iter().enumerate() {
+                for &nid in quad {
+                    if nid >= nodes.len() {
+                        return Err(MeshError::InvalidMesh(format!(
+                            "surface quad {qi} references out-of-range node {nid} (node count {})",
+                            nodes.len()
+                        )));
+                    }
+                }
+                add_sub([quad[0], quad[1], quad[2]], format!("surface quad {qi} half-triangle 0"))?;
+                add_sub([quad[0], quad[2], quad[3]], format!("surface quad {qi} half-triangle 1"))?;
+            }
+            Ok(forces.into_iter().collect())
+        }
+        SurfaceLoad::Traction(traction) => {
+            if traction.iter().any(|v| !v.is_finite()) {
+                return Err(MeshError::InvalidMesh(format!(
+                    "surface traction must be finite, got {traction:?}"
+                )));
+            }
+            let areas = surface_tributary_areas(nodes, triangles, quads)?;
+            Ok(nodal_from_traction(&areas, traction))
+        }
+    }
 }
 
 /// Waits for a spawned worker with cooperative cancellation and a wall-clock
@@ -392,6 +649,7 @@ pub fn generate_volume_mesh_from_step_cancellable(
     let mut volume_elements: Vec<ElementRecord> = Vec::new();
     let mut surface_nodes: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut surface_triangles: BTreeMap<String, Vec<[usize; 3]>> = BTreeMap::new();
+    let mut surface_quads: BTreeMap<String, Vec<[usize; 4]>> = BTreeMap::new();
     for element in parsed.elements {
         match element.kind {
             ElementKind::Tet4 => {
@@ -410,14 +668,33 @@ pub fn generate_volume_mesh_from_step_cancellable(
                         entry.push(*node);
                     }
                 }
-                surface_triangles
-                    .entry(group)
-                    .or_default()
-                    .push([element.nodes[0], element.nodes[1], element.nodes[2]]);
+                surface_triangles.entry(group).or_default().push([
+                    element.nodes[0],
+                    element.nodes[1],
+                    element.nodes[2],
+                ]);
+            }
+            ElementKind::Quad4 => {
+                let group = element
+                    .physical_tag
+                    .clone()
+                    .unwrap_or_else(|| "surface".to_string());
+                let entry = surface_nodes.entry(group.clone()).or_default();
+                for node in &element.nodes {
+                    if !entry.contains(node) {
+                        entry.push(*node);
+                    }
+                }
+                surface_quads.entry(group).or_default().push([
+                    element.nodes[0],
+                    element.nodes[1],
+                    element.nodes[2],
+                    element.nodes[3],
+                ]);
             }
             other => {
                 return Err(MeshError::InvalidMesh(format!(
-                    "Gmsh volume mesh contains unsupported element kind {other:?}; only Tet4 volume elements and Tri3 boundary surfaces are accepted"
+                    "Gmsh volume mesh contains unsupported element kind {other:?}; only Tet4 volume elements and Tri3/Quad4 boundary surfaces are accepted"
                 )));
             }
         }
@@ -452,6 +729,7 @@ pub fn generate_volume_mesh_from_step_cancellable(
         gmsh_version: response.gmsh_version.unwrap_or_else(|| "unknown".into()),
         surface_groups: response.surface_groups,
         surface_triangles,
+        surface_quads,
         msh_path: out_msh.to_path_buf(),
     })
 }
