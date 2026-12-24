@@ -7,16 +7,20 @@ pub mod assemble;
 pub mod buckling;
 pub mod composites;
 pub mod constitutive;
+pub mod dof_estimator;
 pub mod dynamics;
 pub mod element;
 pub mod explicit;
+pub mod failure;
 pub mod fatigue;
 pub mod fracture;
 pub mod material;
+pub mod material_v2;
 pub mod mesh;
 pub mod nonlinear;
 pub mod optimize;
 pub mod particles;
+pub mod postprocess;
 pub mod preflight;
 pub mod recover;
 pub mod solve;
@@ -29,6 +33,20 @@ pub use material::{
     list_materials, load_material,
 };
 pub use constitutive::{CurveBranch, StressStrainCurve, StressStrainPoint};
+pub use dof_estimator::{
+    DofEstimate, DofEstimateError, DofEstimateRequest, estimate_structural_dofs,
+    require_dof_budget,
+};
+pub use failure::{
+    AllowableProvenance, ElementStressDemand, FailureAssessment, FailureCriterion, FailureError,
+    FailurePolicy, FailureReport, IsotropicAllowables, SafetyFactorBand, assess_failure,
+    assess_laminate_failure, isotropic_allowables, principal_stresses_pa, von_mises_pa,
+};
+pub use postprocess::{
+    AveragingPolicy, DeformationScale, DeformationView, ElementProbe, NodeProbe, PostprocessError,
+    PostprocessView, StressDisplayBand, apply_deformation_scale, build_postprocess_view,
+    display_band_for, probe_element, probe_node,
+};
 pub use mesh::{
     ElementKind, ElementRecord, MeshError, MeshReceipt, MeshValidationReport, StructMesh,
     GMSH_PINNED_VERSION, generate_box_geo, generate_hex8_box, generate_mesh, gmsh_version,
