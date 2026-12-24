@@ -1,21 +1,34 @@
 //! CPU `rayon` D3Q19 LBM reference & live-stepping solver (matching `lbm_d3q19.wgsl`).
 
 use std::path::Path;
-use std::sync::Once;
+use std::sync::OnceLock;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-static RAYON_INIT: Once = Once::new();
+static LBM_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
 
-/// Caps the global Rayon solver thread pool at 8 threads to avoid bandwidth
+/// The LBM stepper's own Rayon pool, capped at 8 threads to avoid bandwidth
 /// saturation and E-core straggling on the 10-core / 76.8 GB/s DDR5 host (§3A.4).
+///
+/// This is a private pool, not the process-wide Rayon pool: installing a global
+/// pool lazily races with other Rayon users in the same process and can stall
+/// them. Callers that just want the pool ready can still call
+/// [`init_solver_rayon_pool`].
+fn lbm_pool() -> &'static Option<rayon::ThreadPool> {
+    LBM_POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(8).build().ok())
+}
+
+fn with_lbm_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    match lbm_pool() {
+        Some(pool) => pool.install(f),
+        None => f(),
+    }
+}
+
+/// Prepares the dedicated 8-thread LBM solver pool.
 pub fn init_solver_rayon_pool() {
-    RAYON_INIT.call_once(|| {
-        let _ = rayon::ThreadPoolBuilder::new()
-            .num_threads(8)
-            .build_global();
-    });
+    let _ = lbm_pool();
 }
 
 const CX: [i32; 19] = [0, 1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0];
@@ -340,6 +353,7 @@ impl LbmPoiseuilleStepper {
 
         // Persistent scratch buffer (see the struct field): no allocation here.
         let next_vals = &mut self.next_vals;
+        with_lbm_pool(|| {
         next_vals.par_iter_mut().enumerate().for_each(|(idx, out_q)| {
             if flags[idx] != 0 {
                 *out_q = W;
@@ -387,6 +401,7 @@ impl LbmPoiseuilleStepper {
                 let ft = (1.0 - 0.5 * omega) * 3.0 * W[q] * (CX[q] as f64) * body_fx;
                 out_q[q] = f_loc[q] - omega * (f_loc[q] - feq) + ft;
             }
+        });
         });
 
         let mut total_mass = 0.0_f64;
