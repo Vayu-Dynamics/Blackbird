@@ -1,0 +1,838 @@
+//! Versioned JSON protocol between Blackbird and an external geometry kernel
+//! worker (`bb-geom/1`).
+//!
+//! One request object describes one operation. Paths are absolute local paths
+//! chosen by the Rust caller inside a per-request temp directory; the worker
+//! only reads those paths and writes the requested outputs plus one response
+//! object. Unknown fields are refused by name.
+
+use serde::{Deserialize, Serialize};
+
+use super::error::KernelError;
+
+pub const PROTOCOL_ID: &str = "bb-geom/1";
+pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+pub const MIN_TIMEOUT_MS: u64 = 1;
+pub const MAX_TIMEOUT_MS: u64 = 3_600_000;
+pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 512 * 1024 * 1024;
+
+fn default_timeout_ms() -> u64 {
+    DEFAULT_TIMEOUT_MS
+}
+
+fn default_max_output_bytes() -> u64 {
+    DEFAULT_MAX_OUTPUT_BYTES
+}
+
+/// Caps and timeouts for one request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RequestLimits {
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_max_output_bytes")]
+    pub max_output_bytes: u64,
+}
+
+impl Default for RequestLimits {
+    fn default() -> Self {
+        Self {
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+        }
+    }
+}
+
+impl RequestLimits {
+    fn validate(&self) -> Result<(), KernelError> {
+        if !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&self.timeout_ms) {
+            return Err(KernelError::InvalidRequest {
+                field: "limits.timeout_ms".into(),
+                message: format!(
+                    "must be in {MIN_TIMEOUT_MS}..={MAX_TIMEOUT_MS} ms, got {}",
+                    self.timeout_ms
+                ),
+            });
+        }
+        if self.max_output_bytes == 0 {
+            return Err(KernelError::InvalidRequest {
+                field: "limits.max_output_bytes".into(),
+                message: "must be greater than zero".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Where the worker writes its outputs. A request that produces a STEP or STL
+/// must name the path; nothing is guessed from the working directory.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct OutputSpec {
+    #[serde(default)]
+    pub step_path: Option<String>,
+    #[serde(default)]
+    pub stl_path: Option<String>,
+}
+
+/// Tessellation resolution in SI units (metres, radians).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TessellationOptions {
+    pub linear_deflection_m: f64,
+    pub angular_deflection_rad: f64,
+}
+
+impl Default for TessellationOptions {
+    fn default() -> Self {
+        Self {
+            linear_deflection_m: 0.001,
+            angular_deflection_rad: 0.25,
+        }
+    }
+}
+
+impl TessellationOptions {
+    fn validate(&self) -> Result<(), KernelError> {
+        if !self.linear_deflection_m.is_finite() || self.linear_deflection_m <= 0.0 {
+            return Err(KernelError::InvalidRequest {
+                field: "tessellation.linear_deflection_m".into(),
+                message: "must be finite and positive".into(),
+            });
+        }
+        if !self.angular_deflection_rad.is_finite() || self.angular_deflection_rad <= 0.0 {
+            return Err(KernelError::InvalidRequest {
+                field: "tessellation.angular_deflection_rad".into(),
+                message: "must be finite and positive".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BooleanOp {
+    Union,
+    Cut,
+    Intersect,
+}
+
+impl BooleanOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Union => "union",
+            Self::Cut => "cut",
+            Self::Intersect => "intersect",
+        }
+    }
+}
+
+/// One kernel operation. The tag `op` is reserved for the operation name; the
+/// boolean mode lives in `mode` so the JSON has no duplicate keys.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GeometryOperation {
+    Capabilities,
+    Health,
+    MakeBox {
+        width_m: f64,
+        height_m: f64,
+        depth_m: f64,
+    },
+    MakeCylinder {
+        radius_m: f64,
+        height_m: f64,
+    },
+    Boolean {
+        mode: BooleanOp,
+        base_step: String,
+        tool_step: String,
+    },
+    Fillet {
+        input_step: String,
+        radius_m: f64,
+    },
+    Chamfer {
+        input_step: String,
+        distance_m: f64,
+    },
+    Shell {
+        input_step: String,
+        thickness_m: f64,
+    },
+    Tessellate {
+        input_step: String,
+    },
+    Measure {
+        input_step: String,
+    },
+}
+
+impl GeometryOperation {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Capabilities => "capabilities",
+            Self::Health => "health",
+            Self::MakeBox { .. } => "make_box",
+            Self::MakeCylinder { .. } => "make_cylinder",
+            Self::Boolean { .. } => "boolean",
+            Self::Fillet { .. } => "fillet",
+            Self::Chamfer { .. } => "chamfer",
+            Self::Shell { .. } => "shell",
+            Self::Tessellate { .. } => "tessellate",
+            Self::Measure { .. } => "measure",
+        }
+    }
+
+    /// Whether a successful response must carry a STEP output file.
+    pub fn requires_step_output(&self) -> bool {
+        matches!(
+            self,
+            Self::MakeBox { .. }
+                | Self::MakeCylinder { .. }
+                | Self::Boolean { .. }
+                | Self::Fillet { .. }
+                | Self::Chamfer { .. }
+                | Self::Shell { .. }
+        )
+    }
+
+    /// Whether a successful response must carry an STL tessellation.
+    pub fn requires_stl_output(&self) -> bool {
+        matches!(self, Self::Tessellate { .. })
+    }
+
+    fn validate(&self, output: &OutputSpec) -> Result<(), KernelError> {
+        fn positive(field: &str, value: f64) -> Result<(), KernelError> {
+            if !value.is_finite() || value <= 0.0 {
+                return Err(KernelError::InvalidRequest {
+                    field: field.into(),
+                    message: format!("must be finite and positive, got {value}"),
+                });
+            }
+            Ok(())
+        }
+        fn non_empty(field: &str, value: &str) -> Result<(), KernelError> {
+            if value.trim().is_empty() {
+                return Err(KernelError::InvalidRequest {
+                    field: field.into(),
+                    message: "must be a non-empty path".into(),
+                });
+            }
+            Ok(())
+        }
+        match self {
+            Self::Capabilities | Self::Health => Ok(()),
+            Self::MakeBox {
+                width_m,
+                height_m,
+                depth_m,
+            } => {
+                positive("operation.width_m", *width_m)?;
+                positive("operation.height_m", *height_m)?;
+                positive("operation.depth_m", *depth_m)?;
+                require_step_output(output)
+            }
+            Self::MakeCylinder { radius_m, height_m } => {
+                positive("operation.radius_m", *radius_m)?;
+                positive("operation.height_m", *height_m)?;
+                require_step_output(output)
+            }
+            Self::Boolean {
+                base_step,
+                tool_step,
+                ..
+            } => {
+                non_empty("operation.base_step", base_step)?;
+                non_empty("operation.tool_step", tool_step)?;
+                require_step_output(output)
+            }
+            Self::Fillet { input_step, radius_m } => {
+                non_empty("operation.input_step", input_step)?;
+                positive("operation.radius_m", *radius_m)?;
+                require_step_output(output)
+            }
+            Self::Chamfer {
+                input_step,
+                distance_m,
+            } => {
+                non_empty("operation.input_step", input_step)?;
+                positive("operation.distance_m", *distance_m)?;
+                require_step_output(output)
+            }
+            Self::Shell {
+                input_step,
+                thickness_m,
+            } => {
+                non_empty("operation.input_step", input_step)?;
+                positive("operation.thickness_m", *thickness_m)?;
+                require_step_output(output)
+            }
+            Self::Tessellate { input_step } => {
+                non_empty("operation.input_step", input_step)?;
+                match &output.stl_path {
+                    Some(path) if !path.trim().is_empty() => Ok(()),
+                    _ => Err(KernelError::InvalidRequest {
+                        field: "output.stl_path".into(),
+                        message: "tessellate requires a non-empty output.stl_path".into(),
+                    }),
+                }
+            }
+            Self::Measure { input_step } => non_empty("operation.input_step", input_step),
+        }
+    }
+}
+
+fn require_step_output(output: &OutputSpec) -> Result<(), KernelError> {
+    match &output.step_path {
+        Some(path) if !path.trim().is_empty() => Ok(()),
+        _ => Err(KernelError::InvalidRequest {
+            field: "output.step_path".into(),
+            message: "operation requires a non-empty output.step_path".into(),
+        }),
+    }
+}
+
+/// One kernel request. `protocol` must equal [`PROTOCOL_ID`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GeometryRequest {
+    pub protocol: String,
+    pub request_id: String,
+    pub operation: GeometryOperation,
+    #[serde(default)]
+    pub output: OutputSpec,
+    #[serde(default)]
+    pub tessellation: Option<TessellationOptions>,
+    #[serde(default)]
+    pub limits: RequestLimits,
+}
+
+impl GeometryRequest {
+    pub fn new(request_id: impl Into<String>, operation: GeometryOperation) -> Self {
+        Self {
+            protocol: PROTOCOL_ID.to_string(),
+            request_id: request_id.into(),
+            operation,
+            output: OutputSpec::default(),
+            tessellation: None,
+            limits: RequestLimits::default(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), KernelError> {
+        if self.protocol != PROTOCOL_ID {
+            return Err(KernelError::InvalidRequest {
+                field: "protocol".into(),
+                message: format!(
+                    "expected '{PROTOCOL_ID}', got '{}'; unknown protocol versions are refused",
+                    self.protocol
+                ),
+            });
+        }
+        if self.request_id.trim().is_empty() {
+            return Err(KernelError::InvalidRequest {
+                field: "request_id".into(),
+                message: "must not be empty".into(),
+            });
+        }
+        self.limits.validate()?;
+        if let Some(tess) = &self.tessellation {
+            tess.validate()?;
+        }
+        self.operation.validate(&self.output)
+    }
+}
+
+/// Optional principal measurements reported by the backend (SI units).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct MeasuredProperties {
+    #[serde(default)]
+    pub volume_m3: Option<f64>,
+    #[serde(default)]
+    pub area_m2: Option<f64>,
+    #[serde(default)]
+    pub bbox_min_m: Option<[f64; 3]>,
+    #[serde(default)]
+    pub bbox_max_m: Option<[f64; 3]>,
+}
+
+/// What a backend reports it can do. Booleans are capability claims; the
+/// backend must still refuse an operation it cannot perform.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct KernelCapabilities {
+    pub make_box: bool,
+    pub make_cylinder: bool,
+    pub boolean: bool,
+    pub fillet: bool,
+    pub chamfer: bool,
+    pub shell: bool,
+    pub step_import: bool,
+    pub step_export: bool,
+    pub tessellation: bool,
+    pub measurement: bool,
+    #[serde(default)]
+    pub formats: Vec<String>,
+}
+
+impl KernelCapabilities {
+    pub fn supports_operation(&self, op: &GeometryOperation) -> bool {
+        match op {
+            GeometryOperation::Capabilities | GeometryOperation::Health => true,
+            GeometryOperation::MakeBox { .. } => self.make_box,
+            GeometryOperation::MakeCylinder { .. } => self.make_cylinder,
+            GeometryOperation::Boolean { .. } => self.boolean,
+            GeometryOperation::Fillet { .. } => self.fillet,
+            GeometryOperation::Chamfer { .. } => self.chamfer,
+            GeometryOperation::Shell { .. } => self.shell,
+            GeometryOperation::Tessellate { .. } => self.tessellation && self.step_import,
+            GeometryOperation::Measure { .. } => self.measurement && self.step_import,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseError {
+    pub code: String,
+    pub message: String,
+    #[serde(default)]
+    pub field: Option<String>,
+}
+
+/// One kernel response. A response with `ok == true` carries no error and
+/// must carry the output the request asked for; `ok == false` carries an error.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GeometryResponse {
+    pub protocol: String,
+    pub request_id: String,
+    pub backend: String,
+    #[serde(default)]
+    pub backend_version: Option<String>,
+    pub ok: bool,
+    #[serde(default)]
+    pub capabilities: Option<KernelCapabilities>,
+    #[serde(default)]
+    pub output_step: Option<String>,
+    #[serde(default)]
+    pub output_tessellation: Option<String>,
+    #[serde(default)]
+    pub tessellation_triangles: Option<usize>,
+    #[serde(default)]
+    pub measured: Option<MeasuredProperties>,
+    #[serde(default)]
+    pub error: Option<ResponseError>,
+}
+
+impl GeometryResponse {
+    pub fn error(
+        request: &GeometryRequest,
+        backend: &str,
+        version: Option<String>,
+        code: impl Into<String>,
+        message: impl Into<String>,
+        field: Option<String>,
+    ) -> Self {
+        Self {
+            protocol: PROTOCOL_ID.to_string(),
+            request_id: request.request_id.clone(),
+            backend: backend.to_string(),
+            backend_version: version,
+            ok: false,
+            capabilities: None,
+            output_step: None,
+            output_tessellation: None,
+            tessellation_triangles: None,
+            measured: None,
+            error: Some(ResponseError {
+                code: code.into(),
+                message: message.into(),
+                field,
+            }),
+        }
+    }
+
+    /// Checks the protocol envelope, the request/response match, and output
+    /// consistency. Files are checked separately by the runner.
+    pub fn validate_for(&self, request: &GeometryRequest) -> Result<(), KernelError> {
+        if self.protocol != PROTOCOL_ID {
+            return Err(KernelError::Protocol(format!(
+                "response protocol '{}' does not match '{PROTOCOL_ID}'",
+                self.protocol
+            )));
+        }
+        if self.request_id != request.request_id {
+            return Err(KernelError::Protocol(format!(
+                "response request_id '{}' does not match request '{}'",
+                self.request_id, request.request_id
+            )));
+        }
+        if self.backend.trim().is_empty() {
+            return Err(KernelError::Protocol(
+                "response names an empty backend".into(),
+            ));
+        }
+        if self.ok {
+            if let Some(err) = &self.error {
+                return Err(KernelError::Protocol(format!(
+                    "response has ok=true but also error '{}'",
+                    err.code
+                )));
+            }
+            if request.operation.requires_step_output() && self.output_step.is_none() {
+                return Err(KernelError::InvalidOutput(format!(
+                    "operation '{}' succeeded without an output_step",
+                    request.operation.name()
+                )));
+            }
+            if request.operation.requires_stl_output() && self.output_tessellation.is_none() {
+                return Err(KernelError::InvalidOutput(format!(
+                    "operation '{}' succeeded without an output_tessellation",
+                    request.operation.name()
+                )));
+            }
+            if let Some(measured) = &self.measured {
+                validate_measured(measured)?;
+            }
+        } else {
+            match &self.error {
+                Some(err) if !err.code.trim().is_empty() => {}
+                Some(_) => {
+                    return Err(KernelError::Protocol(
+                        "response error has an empty code".into(),
+                    ))
+                }
+                None => {
+                    return Err(KernelError::Protocol(
+                        "response has ok=false without an error object".into(),
+                    ))
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Turns a backend-side refusal response into a typed [`KernelError`].
+    pub fn into_error(&self, operation: &str) -> KernelError {
+        let (code, message, field) = match &self.error {
+            Some(err) => (err.code.clone(), err.message.clone(), err.field.clone()),
+            None => (
+                "protocol".to_string(),
+                "backend returned ok=false without an error".to_string(),
+                None,
+            ),
+        };
+        if code.eq_ignore_ascii_case("unsupported") {
+            KernelError::Unsupported {
+                backend: self.backend.clone(),
+                operation: operation.to_string(),
+                detail: if let Some(field) = field {
+                    format!("{message} (field '{field}')")
+                } else {
+                    message
+                },
+            }
+        } else {
+            KernelError::Backend {
+                code,
+                message,
+                field,
+            }
+        }
+    }
+}
+
+fn validate_measured(measured: &MeasuredProperties) -> Result<(), KernelError> {
+    if let Some(value) = measured.volume_m3 {
+        if !value.is_finite() {
+            return Err(KernelError::InvalidOutput(
+                "measured.volume_m3 is not finite".into(),
+            ));
+        }
+    }
+    if let Some(value) = measured.area_m2 {
+        if !value.is_finite() {
+            return Err(KernelError::InvalidOutput(
+                "measured.area_m2 is not finite".into(),
+            ));
+        }
+    }
+    for (name, value) in [
+        ("measured.bbox_min_m", measured.bbox_min_m),
+        ("measured.bbox_max_m", measured.bbox_max_m),
+    ] {
+        if let Some(point) = value {
+            if point.iter().any(|v| !v.is_finite()) {
+                return Err(KernelError::InvalidOutput(format!(
+                    "{name} contains a non-finite coordinate"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn box_request() -> GeometryRequest {
+        let mut request = GeometryRequest::new(
+            "req-1",
+            GeometryOperation::MakeBox {
+                width_m: 1.0,
+                height_m: 2.0,
+                depth_m: 3.0,
+            },
+        );
+        request.output = OutputSpec {
+            step_path: Some("C:/tmp/box.step".into()),
+            stl_path: None,
+        };
+        request
+    }
+
+    #[test]
+    fn request_round_trips_and_has_the_expected_json_shape() {
+        let request = box_request();
+        let json = serde_json::to_string(&request).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["protocol"], "bb-geom/1");
+        assert_eq!(value["operation"]["op"], "make_box");
+        assert_eq!(value["operation"]["width_m"], 1.0);
+        assert_eq!(value["output"]["step_path"], "C:/tmp/box.step");
+        let back: GeometryRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, request);
+        back.validate().unwrap();
+    }
+
+    #[test]
+    fn authorization_like_unknown_fields_are_refused_by_name() {
+        let json = r#"{
+            "protocol": "bb-geom/1",
+            "request_id": "x",
+            "operation": { "op": "make_box", "width_m": 1.0, "height_m": 1.0, "depth_m": 1.0 },
+            "output": { "step_path": "a.step" },
+            "surprise_field": 1
+        }"#;
+        let err = serde_json::from_str::<GeometryRequest>(json).unwrap_err();
+        assert!(err.to_string().contains("surprise_field"), "{err}");
+    }
+
+    #[test]
+    fn unknown_protocol_version_is_refused() {
+        let mut request = box_request();
+        request.protocol = "bb-geom/2".into();
+        let err = request.validate().unwrap_err();
+        match err {
+            KernelError::InvalidRequest { field, message } => {
+                assert_eq!(field, "protocol");
+                assert!(message.contains("bb-geom/2"));
+            }
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_positive_dimensions_are_refused_naming_the_field() {
+        let mut request = box_request();
+        request.operation = GeometryOperation::MakeBox {
+            width_m: 0.0,
+            height_m: 1.0,
+            depth_m: 1.0,
+        };
+        let err = request.validate().unwrap_err();
+        assert!(matches!(err, KernelError::InvalidRequest { ref field, .. } if field == "operation.width_m"));
+
+        let mut request = box_request();
+        request.operation = GeometryOperation::MakeBox {
+            width_m: f64::NAN,
+            height_m: 1.0,
+            depth_m: 1.0,
+        };
+        assert!(matches!(
+            request.validate().unwrap_err(),
+            KernelError::InvalidRequest { ref field, .. } if field == "operation.width_m"
+        ));
+    }
+
+    #[test]
+    fn missing_step_output_is_refused_before_any_backend_runs() {
+        let mut request = box_request();
+        request.output = OutputSpec::default();
+        let err = request.validate().unwrap_err();
+        assert!(matches!(err, KernelError::InvalidRequest { ref field, .. } if field == "output.step_path"));
+    }
+
+    #[test]
+    fn tessellation_requires_stl_and_positive_deflections() {
+        let mut request = GeometryRequest::new(
+            "t",
+            GeometryOperation::Tessellate {
+                input_step: "in.step".into(),
+            },
+        );
+        assert!(matches!(
+            request.validate().unwrap_err(),
+            KernelError::InvalidRequest { ref field, .. } if field == "output.stl_path"
+        ));
+        request.output.stl_path = Some("out.stl".into());
+        request.tessellation = Some(TessellationOptions {
+            linear_deflection_m: 0.0,
+            angular_deflection_rad: 0.2,
+        });
+        assert!(matches!(
+            request.validate().unwrap_err(),
+            KernelError::InvalidRequest { ref field, .. } if field == "tessellation.linear_deflection_m"
+        ));
+        request.tessellation = Some(TessellationOptions {
+            linear_deflection_m: 0.001,
+            angular_deflection_rad: 0.2,
+        });
+        request.validate().unwrap();
+    }
+
+    #[test]
+    fn response_request_id_mismatch_is_a_protocol_error() {
+        let request = box_request();
+        let mut response = GeometryResponse {
+            protocol: PROTOCOL_ID.into(),
+            request_id: "other".into(),
+            backend: "mock".into(),
+            backend_version: Some("1".into()),
+            ok: true,
+            capabilities: None,
+            output_step: Some("C:/tmp/box.step".into()),
+            output_tessellation: None,
+            tessellation_triangles: None,
+            measured: None,
+            error: None,
+        };
+        assert!(matches!(
+            response.validate_for(&request).unwrap_err(),
+            KernelError::Protocol(_)
+        ));
+        response.request_id = "req-1".into();
+        response.validate_for(&request).unwrap();
+    }
+
+    #[test]
+    fn success_without_required_output_or_with_error_is_refused() {
+        let request = box_request();
+        let mut response = GeometryResponse {
+            protocol: PROTOCOL_ID.into(),
+            request_id: "req-1".into(),
+            backend: "mock".into(),
+            backend_version: None,
+            ok: true,
+            capabilities: None,
+            output_step: None,
+            output_tessellation: None,
+            tessellation_triangles: None,
+            measured: None,
+            error: None,
+        };
+        assert!(matches!(
+            response.validate_for(&request).unwrap_err(),
+            KernelError::InvalidOutput(_)
+        ));
+        response.output_step = Some("C:/tmp/box.step".into());
+        response.error = Some(ResponseError {
+            code: "x".into(),
+            message: "boom".into(),
+            field: None,
+        });
+        assert!(matches!(
+            response.validate_for(&request).unwrap_err(),
+            KernelError::Protocol(_)
+        ));
+    }
+
+    #[test]
+    fn failure_without_error_object_is_refused_and_unsupported_maps_to_error() {
+        let request = box_request();
+        let mut response = GeometryResponse {
+            protocol: PROTOCOL_ID.into(),
+            request_id: "req-1".into(),
+            backend: "freecad".into(),
+            backend_version: None,
+            ok: false,
+            capabilities: None,
+            output_step: None,
+            output_tessellation: None,
+            tessellation_triangles: None,
+            measured: None,
+            error: None,
+        };
+        assert!(matches!(
+            response.validate_for(&request).unwrap_err(),
+            KernelError::Protocol(_)
+        ));
+        response.error = Some(ResponseError {
+            code: "unsupported".into(),
+            message: "no fillet".into(),
+            field: Some("operation".into()),
+        });
+        response.validate_for(&request).unwrap();
+        let err = response.into_error("fillet");
+        assert!(matches!(err, KernelError::Unsupported { .. }));
+    }
+
+    #[test]
+    fn non_finite_measured_values_are_refused() {
+        let request = box_request();
+        let mut response = GeometryResponse {
+            protocol: PROTOCOL_ID.into(),
+            request_id: "req-1".into(),
+            backend: "mock".into(),
+            backend_version: None,
+            ok: true,
+            capabilities: None,
+            output_step: Some("C:/tmp/box.step".into()),
+            output_tessellation: None,
+            tessellation_triangles: None,
+            measured: Some(MeasuredProperties {
+                volume_m3: Some(f64::INFINITY),
+                ..Default::default()
+            }),
+            error: None,
+        };
+        assert!(matches!(
+            response.validate_for(&request).unwrap_err(),
+            KernelError::InvalidOutput(_)
+        ));
+        response.measured = Some(MeasuredProperties {
+            bbox_max_m: Some([0.0, f64::NAN, 1.0]),
+            ..Default::default()
+        });
+        assert!(matches!(
+            response.validate_for(&request).unwrap_err(),
+            KernelError::InvalidOutput(_)
+        ));
+    }
+
+    #[test]
+    fn output_size_and_timeout_limits_are_validated() {
+        let mut request = box_request();
+        request.limits = RequestLimits {
+            timeout_ms: 0,
+            max_output_bytes: 1024,
+        };
+        assert!(matches!(
+            request.validate().unwrap_err(),
+            KernelError::InvalidRequest { ref field, .. } if field == "limits.timeout_ms"
+        ));
+        request.limits = RequestLimits {
+            timeout_ms: 1000,
+            max_output_bytes: 0,
+        };
+        assert!(matches!(
+            request.validate().unwrap_err(),
+            KernelError::InvalidRequest { ref field, .. } if field == "limits.max_output_bytes"
+        ));
+    }
+}
