@@ -1108,6 +1108,10 @@ struct BlackbirdApp {
     workbench_dialog: bool,
     /// Unified Workbench Studio state (Phase P8).
     workbench_state: blackbird_ui::workbench::WorkbenchState,
+    /// Interactive CAD/CAE Bracket Workbench window open (Milestone 2).
+    cad_panel_dialog: bool,
+    /// Interactive CAD/CAE Bracket Workbench state (Milestone 2).
+    cad_panel: blackbird_ui::cad_panel::CadPanelState,
     /// Exact bracket structural results view (real OCCT -> Gmsh -> solver data).
     bracket_results: blackbird_ui::bracket_results::BracketResultsState,
     /// Active tab in the Tests window.
@@ -1548,6 +1552,8 @@ impl BlackbirdApp {
             tests_dialog: false,
             workbench_dialog: false,
             workbench_state: blackbird_ui::workbench::WorkbenchState::default(),
+            cad_panel_dialog: false,
+            cad_panel: blackbird_ui::cad_panel::CadPanelState::default(),
             bracket_results: blackbird_ui::bracket_results::BracketResultsState::new(),
             tests_tab: TestsTab::What,
             // All groups selected except Live (slow — minutes in release).
@@ -2914,6 +2920,7 @@ impl BlackbirdApp {
             A::NamedSelections => self.selections_dialog = true,
             A::TestSelection => self.tests_dialog = true,
             A::WorkbenchStudio => self.workbench_dialog = true,
+            A::CadBracketWorkbench => self.cad_panel_dialog = true,
             A::RigidBodies => {
                 if self.rigid_live.is_none() {
                     self.start_rigid_live(0);
@@ -4908,6 +4915,7 @@ impl eframe::App for BlackbirdApp {
                                 }
                                 ActionCategory::Model => {
                                     item(ui, "Materials Library…", "", None, ActionId::MaterialsLibrary);
+                                    item(ui, "CAD/CAE Bracket Workbench…", "", None, ActionId::CadBracketWorkbench);
                                     item(ui, "Workbench Studio…", "", None, ActionId::WorkbenchStudio);
                                 }
                                 ActionCategory::Mesh => {
@@ -5313,6 +5321,9 @@ impl eframe::App for BlackbirdApp {
                 &mut self.workbench_dialog,
                 &mut self.workbench_state,
             );
+        }
+        if self.cad_panel_dialog {
+            self.cad_panel.show(&ctx, &mut self.cad_panel_dialog, &t, density);
         }
         self.bracket_results.show_window(&ctx);
         if let Some((pos, tris, scalars, label)) = self.workbench_state.pending_snapshot.take() {
@@ -7365,6 +7376,8 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         tests_dialog: false,
         workbench_dialog: false,
         workbench_state: blackbird_ui::workbench::WorkbenchState::default(),
+        cad_panel_dialog: false,
+        cad_panel: blackbird_ui::cad_panel::CadPanelState::default(),
         bracket_results: blackbird_ui::bracket_results::BracketResultsState::new(),
         tests_tab: TestsTab::What,
         // All groups selected except Live (slow — minutes in release).
