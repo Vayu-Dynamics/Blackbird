@@ -1,0 +1,16 @@
+{
+  "schema_version": "bb-engineering/1",
+  "material": "Al 7075-T6",
+  "mesh": {
+    "global_size_m": 0.004,
+    "min_size_m": 0.002,
+    "max_size_m": 0.006,
+    "element_family": "tet4"
+  },
+  "structural": {
+    "fixed_face_names": ["FixedSupport_01"],
+    "force_face_name": "LoadFace_01",
+    "force_direction": [0.0, -1.0, 0.0],
+    "force_magnitude_n": 150.0
+  }
+}
