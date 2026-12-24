@@ -1108,6 +1108,8 @@ struct BlackbirdApp {
     workbench_dialog: bool,
     /// Unified Workbench Studio state (Phase P8).
     workbench_state: blackbird_ui::workbench::WorkbenchState,
+    /// Exact bracket structural results view (real OCCT -> Gmsh -> solver data).
+    bracket_results: blackbird_ui::bracket_results::BracketResultsState,
     /// Active tab in the Tests window.
     tests_tab: TestsTab,
     /// One checkbox per verify group, in `VerifyGroup::all()` order.
@@ -1276,6 +1278,9 @@ struct StartArgs {
     extensions_probe: Option<PathBuf>,
     /// Phase-3 acceptance probe log path (`--phase3-probe <file>`).
     phase3_probe: Option<PathBuf>,
+    /// Saved bracket document opened in the structural results view at start
+    /// (`--bracket-doc <file>`).
+    bracket_document: Option<PathBuf>,
     open_materials: bool,
     select_material: Option<String>,
     /// `(azimuth_deg, elevation_deg)` for the starting camera.
@@ -1338,6 +1343,7 @@ impl BlackbirdApp {
             mode_probe,
             extensions_probe,
             phase3_probe,
+            bracket_document,
             open_materials,
             select_material,
             camera_deg,
@@ -1542,6 +1548,7 @@ impl BlackbirdApp {
             tests_dialog: false,
             workbench_dialog: false,
             workbench_state: blackbird_ui::workbench::WorkbenchState::default(),
+            bracket_results: blackbird_ui::bracket_results::BracketResultsState::new(),
             tests_tab: TestsTab::What,
             // All groups selected except Live (slow — minutes in release).
             test_selected: DEFAULT_TEST_SELECTED,
@@ -1596,6 +1603,12 @@ impl BlackbirdApp {
 
         if let Some(path) = &run_path {
             app.open_run_file(path);
+        }
+        if let Some(path) = &bracket_document {
+            app.bracket_results.open = true;
+            if let Err(e) = app.bracket_results.open_saved_model(path) {
+                app.logs.push(format!("Bracket results view: {e}"));
+            }
         }
         // `--scene` only used to seed `scene_path`, which is consulted when a
         // run is opened. Started with `--scene` alone, the window kept the
@@ -4809,6 +4822,7 @@ impl eframe::App for BlackbirdApp {
 
         // Top cascading menu bar (File, Edit, View, Model, Mesh, Solve, Results, Tools, Help).
         let mut menu_action: Option<ActionId> = None;
+        let mut open_bracket_results = false;
         egui::Panel::top("menu_bar")
             .frame(
                 egui::Frame::new()
@@ -4912,6 +4926,11 @@ impl eframe::App for BlackbirdApp {
                                     item(ui, "Cp Plot Tab", "", Some(self.show_bottom_panel && self.bottom_tab == BottomTab::CpPlot), ActionId::SelectBottomTab(BottomTab::CpPlot));
                                     item(ui, "Console Tab", "", Some(self.show_bottom_panel && self.bottom_tab == BottomTab::Console), ActionId::SelectBottomTab(BottomTab::Console));
                                     item(ui, "Agent Tab", "", Some(self.show_bottom_panel && self.bottom_tab == BottomTab::Agent), ActionId::SelectBottomTab(BottomTab::Agent));
+                                    ui.separator();
+                                    if ui_kit::menu_item_row(ui, "Structural Results - Bracket...", "", None, false, &t).clicked() {
+                                        open_bracket_results = true;
+                                        ui.close();
+                                    }
                                 }
                                 ActionCategory::Tools => {
                                     item(ui, "Extensions Manager…", "", None, ActionId::ExtensionsManager);
@@ -4942,6 +4961,9 @@ impl eframe::App for BlackbirdApp {
             });
         if let Some(a) = menu_action {
             self.dispatch_action(a);
+        }
+        if open_bracket_results {
+            self.bracket_results.open = true;
         }
 
         // Workspace tab bar + quick viewport/appearance controls.
@@ -5292,6 +5314,7 @@ impl eframe::App for BlackbirdApp {
                 &mut self.workbench_state,
             );
         }
+        self.bracket_results.show_window(&ctx);
         if let Some((pos, tris, scalars, label)) = self.workbench_state.pending_snapshot.take() {
             self.snapshot_version += 1;
             let (snap, range) = build_triangle_mesh_snapshot(
@@ -6829,7 +6852,7 @@ fn main() -> eframe::Result<()> {
         println!(
             "blackbird-ui {} - Blackbird desktop GUI\n\
              \n\
-             Usage: blackbird-ui [--scene <scene.json>] [--run <run.json>] [flags]\n\
+             Usage: blackbird-ui [--scene <scene.json>] [--run <run.json>] [--bracket-doc <document.json>] [flags]\n\
              \n\
              The GUI is optional; the `blackbird` CLI runs headless.\n\
              See docs/UI_DESIGN.md for the full flag list.",
@@ -6843,6 +6866,7 @@ fn main() -> eframe::Result<()> {
     let mut mode_probe: Option<PathBuf> = None;
     let mut extensions_probe: Option<PathBuf> = None;
     let mut phase3_probe: Option<PathBuf> = None;
+    let mut bracket_document: Option<PathBuf> = None;
     let mut open_materials = false;
     let mut select_material: Option<String> = None;
     let mut camera_deg: Option<(f32, f32)> = None;
@@ -6911,6 +6935,13 @@ fn main() -> eframe::Result<()> {
             std::process::exit(2);
         };
         phase3_probe = Some(PathBuf::from(p));
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--bracket-doc") {
+        let Some(p) = args.get(pos + 1) else {
+            eprintln!("blackbird-ui: --bracket-doc needs a saved bracket document path");
+            std::process::exit(2);
+        };
+        bracket_document = Some(PathBuf::from(p));
     }
     let rigid_live_flag = args.iter().any(|a| a == "--rigid-live");
 
@@ -7026,6 +7057,7 @@ fn main() -> eframe::Result<()> {
                     mode_probe: mode_probe.clone(),
                     extensions_probe: extensions_probe.clone(),
                     phase3_probe: phase3_probe.clone(),
+                    bracket_document: bracket_document.clone(),
                     open_materials,
                     select_material: select_material.clone(),
                     camera_deg,
@@ -7333,6 +7365,7 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         tests_dialog: false,
         workbench_dialog: false,
         workbench_state: blackbird_ui::workbench::WorkbenchState::default(),
+        bracket_results: blackbird_ui::bracket_results::BracketResultsState::new(),
         tests_tab: TestsTab::What,
         // All groups selected except Live (slow — minutes in release).
         test_selected: [true, true, true, true, false, true, true, true, true, true],
