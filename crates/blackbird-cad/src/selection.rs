@@ -246,15 +246,15 @@ mod tests {
             reason: "removed".into(),
         }];
         let report = set.resolve_after_rebuild(&lost);
-        assert_eq!(report[0], SelectionResolution::Unnamed);
         assert_eq!(
-            report[1],
+            report[0],
             SelectionResolution::Lost {
                 reason: "removed".into()
             }
         );
+        assert_eq!(report[1], SelectionResolution::Unnamed);
         assert_eq!(set.len(), 2);
-        assert_eq!(set.items[1].kernel_id, "Face1");
+        assert_eq!(set.items[0].kernel_id, "Face1");
 
         let ambiguous = vec![NameResolution::Ambiguous {
             name: "top".into(),
@@ -262,7 +262,7 @@ mod tests {
         }];
         let report = set.resolve_after_rebuild(&ambiguous);
         assert!(matches!(
-            &report[1],
+            &report[0],
             SelectionResolution::Ambiguous { candidates }
                 if candidates == &vec!["A".to_string(), "B".to_string()]
         ));
