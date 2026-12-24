@@ -1,0 +1,388 @@
+//! Mesh convergence assessment for structural results.
+//!
+//! Compares reported peak displacement and peak von Mises stress across at
+//! least two mesh refinement levels and reports:
+//! - the relative change between the two finest levels (percent),
+//! - the observed order of accuracy for a monotonic three-or-more-level
+//!   sequence (using element-count refinement `r = (N_fine / N_coarse)^(1/3)`),
+//! - a [`ConvergenceStatus`] against a caller criterion.
+//!
+//! This module assesses numbers a solver run produced; it does not run meshes
+//! or invent missing levels. A stress peak at a singularity may not converge
+//! even while displacement does; the report says so in its `note`.
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// One mesh refinement level's reported result.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ConvergenceSample {
+    pub label: String,
+    pub element_count: usize,
+    pub node_count: usize,
+    /// Peak displacement magnitude (m). Must be finite and positive.
+    pub max_displacement_m: f64,
+    /// Peak von Mises stress (Pa). Must be finite and positive.
+    pub max_von_mises_pa: f64,
+}
+
+/// Convergence verdict against the caller's criterion.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConvergenceStatus {
+    Converged,
+    NotConverged,
+}
+
+/// Result of [`assess_convergence`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ConvergenceReport {
+    pub criterion_percent: f64,
+    pub levels: usize,
+    pub finest_label: String,
+    pub displacement_change_percent: f64,
+    pub stress_change_percent: f64,
+    /// Observed order from the last three levels; `None` when fewer than
+    /// three levels exist or the sequence is not monotonic.
+    pub observed_order_displacement: Option<f64>,
+    pub observed_order_stress: Option<f64>,
+    pub status: ConvergenceStatus,
+    pub note: String,
+}
+
+/// Refusals from [`assess_convergence`]; every message names the level/field.
+#[derive(Debug, Error, Clone, PartialEq)]
+pub enum ConvergenceError {
+    #[error("convergence assessment needs at least two mesh levels, got {0}")]
+    TooFewLevels(usize),
+    #[error("convergence criterion must be finite and positive, got {0}")]
+    BadCriterion(f64),
+    #[error("level {index} has an empty label")]
+    EmptyLabel { index: usize },
+    #[error("level {index} ('{label}') has {field} = {value}; must be finite and positive")]
+    BadValue {
+        index: usize,
+        label: String,
+        field: &'static str,
+        value: f64,
+    },
+    #[error(
+        "level {index} ('{label}') has {field} = {value}, below the previous level's {previous}; \
+         levels must be ordered from coarsest to finest"
+    )]
+    NotRefining {
+        index: usize,
+        label: String,
+        field: &'static str,
+        value: usize,
+        previous: usize,
+    },
+}
+
+fn validate_samples(samples: &[ConvergenceSample]) -> Result<(), ConvergenceError> {
+    if samples.len() < 2 {
+        return Err(ConvergenceError::TooFewLevels(samples.len()));
+    }
+    for (index, sample) in samples.iter().enumerate() {
+        let label = sample.label.trim();
+        if label.is_empty() {
+            return Err(ConvergenceError::EmptyLabel { index });
+        }
+        for (field, value) in [
+            ("max_displacement_m", sample.max_displacement_m),
+            ("max_von_mises_pa", sample.max_von_mises_pa),
+        ] {
+            if !value.is_finite() || value <= 0.0 {
+                return Err(ConvergenceError::BadValue {
+                    index,
+                    label: sample.label.clone(),
+                    field,
+                    value,
+                });
+            }
+        }
+        if sample.element_count == 0 {
+            return Err(ConvergenceError::BadValue {
+                index,
+                label: sample.label.clone(),
+                field: "element_count",
+                value: 0.0,
+            });
+        }
+        if sample.node_count == 0 {
+            return Err(ConvergenceError::BadValue {
+                index,
+                label: sample.label.clone(),
+                field: "node_count",
+                value: 0.0,
+            });
+        }
+        if index > 0 {
+            let previous = &samples[index - 1];
+            if sample.element_count < previous.element_count {
+                return Err(ConvergenceError::NotRefining {
+                    index,
+                    label: sample.label.clone(),
+                    field: "element_count",
+                    value: sample.element_count,
+                    previous: previous.element_count,
+                });
+            }
+            if sample.node_count < previous.node_count {
+                return Err(ConvergenceError::NotRefining {
+                    index,
+                    label: sample.label.clone(),
+                    field: "node_count",
+                    value: sample.node_count,
+                    previous: previous.node_count,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Observed order of accuracy from the last three levels, or `None` when the
+/// last three deltas do not have the same sign or the mesh did not refine in
+/// element count.
+fn observed_order(levels: &[(usize, f64)]) -> Option<f64> {
+    if levels.len() < 3 {
+        return None;
+    }
+    let n = levels.len();
+    let (_coarse_n, coarse_v) = levels[n - 3];
+    let (mid_n, mid_v) = levels[n - 2];
+    let (fine_n, fine_v) = levels[n - 1];
+    let d0 = mid_v - coarse_v;
+    let d1 = fine_v - mid_v;
+    if d0 == 0.0 || d1 == 0.0 || d0.signum() != d1.signum() {
+        return None;
+    }
+    if fine_n <= mid_n {
+        return None;
+    }
+    let r = (fine_n as f64 / mid_n as f64).powf(1.0 / 3.0);
+    if r.is_nan() || r <= 1.0 {
+        return None;
+    }
+    let p = (d0.abs() / d1.abs()).ln() / r.ln();
+    if p.is_finite() && p > 0.0 {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+/// Assesses a coarse-to-fine sequence of mesh levels.
+///
+/// Relative change is `|finest - previous| / finest * 100` for each peak
+/// value. The status is `Converged` only when both changes are at or below
+/// `criterion_percent` and (for three or more levels) the last change does
+/// not grow or reverse sign against the previous one.
+pub fn assess_convergence(
+    samples: &[ConvergenceSample],
+    criterion_percent: f64,
+) -> Result<ConvergenceReport, ConvergenceError> {
+    if !criterion_percent.is_finite() || criterion_percent <= 0.0 {
+        return Err(ConvergenceError::BadCriterion(criterion_percent));
+    }
+    validate_samples(samples)?;
+    let n = samples.len();
+    let previous = &samples[n - 2];
+    let finest = &samples[n - 1];
+
+    // Values are validated positive, so the finest value is a safe divisor.
+    let relative_change = |coarse: f64, fine: f64| (fine - coarse).abs() / fine * 100.0;
+    let displacement_change_percent =
+        relative_change(previous.max_displacement_m, finest.max_displacement_m);
+    let stress_change_percent = relative_change(previous.max_von_mises_pa, finest.max_von_mises_pa);
+
+    let mut converged =
+        displacement_change_percent <= criterion_percent && stress_change_percent <= criterion_percent;
+    let mut notes: Vec<String> = Vec::new();
+
+    if n >= 3 {
+        let d0 = previous.max_displacement_m - samples[n - 3].max_displacement_m;
+        let d1 = finest.max_displacement_m - previous.max_displacement_m;
+        let s0 = previous.max_von_mises_pa - samples[n - 3].max_von_mises_pa;
+        let s1 = finest.max_von_mises_pa - previous.max_von_mises_pa;
+        let displacement_unsettled =
+            d0 != 0.0 && d1 != 0.0 && (d0.signum() != d1.signum() || d1.abs() > d0.abs());
+        let stress_unsettled =
+            s0 != 0.0 && s1 != 0.0 && (s0.signum() != s1.signum() || s1.abs() > s0.abs());
+        if displacement_unsettled || stress_unsettled {
+            converged = false;
+            notes.push(
+                "changes grow or reverse sign between the last levels; refining further is not shown to converge"
+                    .into(),
+            );
+        }
+    } else {
+        notes.push("two-level check only: observed order needs at least three levels".into());
+    }
+    notes.push(
+        "stress peaks at singularities or concentrations may not converge even when displacement does; check both"
+            .into(),
+    );
+
+    let displacement_levels: Vec<(usize, f64)> = samples
+        .iter()
+        .map(|s| (s.element_count, s.max_displacement_m))
+        .collect();
+    let stress_levels: Vec<(usize, f64)> = samples
+        .iter()
+        .map(|s| (s.element_count, s.max_von_mises_pa))
+        .collect();
+
+    Ok(ConvergenceReport {
+        criterion_percent,
+        levels: n,
+        finest_label: finest.label.clone(),
+        displacement_change_percent,
+        stress_change_percent,
+        observed_order_displacement: observed_order(&displacement_levels),
+        observed_order_stress: observed_order(&stress_levels),
+        status: if converged {
+            ConvergenceStatus::Converged
+        } else {
+            ConvergenceStatus::NotConverged
+        },
+        note: notes.join("; "),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(label: &str, elements: usize, disp: f64, stress: f64) -> ConvergenceSample {
+        ConvergenceSample {
+            label: label.into(),
+            element_count: elements,
+            node_count: elements / 5 + 1,
+            max_displacement_m: disp,
+            max_von_mises_pa: stress,
+        }
+    }
+
+    #[test]
+    fn second_order_refinement_reports_order_two_and_converges() {
+        // h = N^(-1/3), value = exact * (1 - h^2) with exact = 100: N = 1000,
+        // 8000, 64000 gives h = 0.1, 0.05, 0.025 and values 99, 99.75, 99.9375.
+        let levels = vec![
+            sample("coarse", 1_000, 99.0, 198.0),
+            sample("medium", 8_000, 99.75, 199.5),
+            sample("fine", 64_000, 99.9375, 199.875),
+        ];
+        let report = assess_convergence(&levels, 0.5).unwrap();
+        assert_eq!(report.levels, 3);
+        assert_eq!(report.finest_label, "fine");
+        assert_eq!(report.status, ConvergenceStatus::Converged);
+        let disp_order = report.observed_order_displacement.unwrap();
+        assert!((disp_order - 2.0).abs() < 1e-9, "{disp_order}");
+        let stress_order = report.observed_order_stress.unwrap();
+        assert!((stress_order - 2.0).abs() < 1e-9, "{stress_order}");
+        // |99.9375 - 99.75| / 99.9375 * 100
+        assert!((report.displacement_change_percent - 18.75 / 99.9375).abs() < 1e-9);
+        assert!(report.note.contains("singularities"));
+    }
+
+    #[test]
+    fn two_level_check_reports_change_and_no_order() {
+        let levels = vec![
+            sample("coarse", 1_000, 90.0, 180.0),
+            sample("fine", 8_000, 100.0, 200.0),
+        ];
+        let report = assess_convergence(&levels, 12.0).unwrap();
+        assert_eq!(report.status, ConvergenceStatus::Converged);
+        assert!(report.observed_order_displacement.is_none());
+        assert!(report.observed_order_stress.is_none());
+        assert!(report.note.contains("two-level check only"));
+        let tight = assess_convergence(&levels, 5.0).unwrap();
+        assert_eq!(tight.status, ConvergenceStatus::NotConverged);
+    }
+
+    #[test]
+    fn diverging_or_unsettled_sequences_are_not_converged() {
+        let growing = vec![
+            sample("a", 1_000, 99.5, 100.0),
+            sample("b", 8_000, 99.0, 100.0),
+            sample("c", 64_000, 98.2, 100.0),
+        ];
+        let report = assess_convergence(&growing, 50.0).unwrap();
+        assert_eq!(report.status, ConvergenceStatus::NotConverged);
+        assert!(report.note.contains("not shown to converge"), "{}", report.note);
+        assert!(report.observed_order_displacement.is_none());
+
+        let reversing = vec![
+            sample("a", 1_000, 90.0, 100.0),
+            sample("b", 8_000, 99.0, 100.0),
+            sample("c", 64_000, 98.999, 100.0),
+        ];
+        let report = assess_convergence(&reversing, 50.0).unwrap();
+        assert_eq!(report.status, ConvergenceStatus::NotConverged);
+    }
+
+    #[test]
+    fn invalid_inputs_are_refused_naming_level_and_field() {
+        let good = sample("ok", 1_000, 1.0, 1.0);
+        assert_eq!(
+            assess_convergence(std::slice::from_ref(&good), 1.0).unwrap_err(),
+            ConvergenceError::TooFewLevels(1)
+        );
+        let two = vec![good.clone(), sample("fine", 2_000, 0.9, 0.9)];
+        assert_eq!(
+            assess_convergence(&two, 0.0).unwrap_err(),
+            ConvergenceError::BadCriterion(0.0)
+        );
+        assert!(matches!(
+            assess_convergence(&two, f64::NAN).unwrap_err(),
+            ConvergenceError::BadCriterion(v) if v.is_nan()
+        ));
+
+        let bad_label = vec![sample("", 1_000, 1.0, 1.0), sample("fine", 2_000, 0.9, 0.9)];
+        assert_eq!(
+            assess_convergence(&bad_label, 1.0).unwrap_err(),
+            ConvergenceError::EmptyLabel { index: 0 }
+        );
+
+        let bad_disp = vec![sample("coarse", 1_000, 1.0, 1.0), sample("fine", 2_000, -0.5, 0.9)];
+        match assess_convergence(&bad_disp, 1.0).unwrap_err() {
+            ConvergenceError::BadValue { index, label, field, value } => {
+                assert_eq!(index, 1);
+                assert_eq!(label, "fine");
+                assert_eq!(field, "max_displacement_m");
+                assert_eq!(value, -0.5);
+            }
+            other => panic!("expected BadValue, got {other:?}"),
+        }
+
+        let coarsened = vec![sample("coarse", 8_000, 1.0, 1.0), sample("fine", 1_000, 0.9, 0.9)];
+        match assess_convergence(&coarsened, 1.0).unwrap_err() {
+            ConvergenceError::NotRefining { index, field, value, previous, .. } => {
+                assert_eq!(index, 1);
+                assert_eq!(field, "element_count");
+                assert_eq!(value, 1_000);
+                assert_eq!(previous, 8_000);
+            }
+            other => panic!("expected NotRefining, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn report_serializes_with_schema_tag_and_known_fields() {
+        let levels = vec![
+            sample("coarse", 1_000, 99.0, 198.0),
+            sample("fine", 8_000, 99.75, 199.5),
+        ];
+        let report = assess_convergence(&levels, 1.0).unwrap();
+        let json = serde_json::to_string(&report).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["status"], "converged");
+        assert!(value["observed_order_displacement"].is_null());
+        let back: ConvergenceReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, report);
+    }
+}
