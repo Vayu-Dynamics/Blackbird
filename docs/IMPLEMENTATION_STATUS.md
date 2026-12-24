@@ -27,6 +27,7 @@ not met).
 | 8 | Profiling + performance report: `scripts/profile.ps1`, `docs/PERFORMANCE_REPORT.md` with measured wall times, binary sizes, and explicit null peak working set | done-verified locally; memory unmeasured | commit `c8e8710`; profile run exit 0 |
 | 9 | Security audit: `docs/SECURITY_AUDIT.md` | done-built (document review, not a pen test) | this commit |
 | 10 | Status + readiness docs, final CI check | done-verified | this commit; CI green on `c100435` (run 51624699571, all jobs success, mod-lifecycle skipped) |
+| M40 | Milestone 40%: baseline audit, parametric L-bracket (`LBracketParams` + `build_l_bracket_document`), automated mesh study + Richardson/GCI (`mesh_study.rs`), `AnalysisStatus` & `CadTopologySelectionState`, `examples/structural/l_bracket/`, `docs/MILESTONE_40_REPORT.md` | done-built (external OCCT/Gmsh/`ccx` absent on host) | `blackbird-cad` 225/0, `blackbird-structures` 158/0, `cad_workspace::` 4/0, `sketch_view::` 3/0 |
 
 ## Validation gates (honest)
 
