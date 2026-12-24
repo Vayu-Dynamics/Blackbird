@@ -13,7 +13,7 @@ formatting decision. It is kept in sync with the workflow file.
 | `tests` | 2 OS × 6 crate groups (`core`, `solvers`, `runtime`, `extensions`, `cli`, `ui`) | `cargo test --locked --no-fail-fast` per group; failed-test lines are emitted as check-run annotations and `test.log` is uploaded on failure. |
 | `clippy` | 2 OS | `cargo clippy --workspace --all-targets --locked -- -D warnings`. Warnings are errors. |
 | `verify` | 2 OS × 2 halves (`gates`, `systems`) | `blackbird verify` gate harness in release mode plus the Rune polar-sweep script check/run. |
-| `package` | 2 OS | Builds the release CLI, stages the alpha bundle (`scripts/package-alpha.ps1` / `.sh`), smoke-runs the staged binary on both example scenes, uploads `blackbird-alpha-<OS>-x64`. |
+| `package` | 2 OS | Builds the release CLI **and** `blackbird-ui` GUI, stages the alpha bundle (`scripts/package-alpha.ps1` / `.sh`) including the GUI binary and launcher/desktop files, checks `blackbird-ui --version` headlessly, smoke-runs the staged CLI on both example scenes, uploads `blackbird-alpha-<OS>-x64`. |
 | `summary` | Ubuntu | Release gate: `needs: [tests, clippy, verify, package]`, `if: always()`; fails unless every required leg is `success`. Runs the policy checks below. Prints a per-leg table to the job summary. |
 | `mod-lifecycle` | 2 OS, gated | User-built native `.dll` and `.wasm` lifecycle gates plus the `wasmtime-jit` library test leg. Runs only on schedule, manual dispatch, a `mods` PR label, or a push message containing `[mods]`. Not a dependency of `summary` because it is intentionally skipped on ordinary pushes. |
 

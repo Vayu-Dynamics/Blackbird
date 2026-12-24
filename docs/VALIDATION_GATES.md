@@ -2,10 +2,17 @@
 
 > **Rule**: No solver ships without an external oracle or analytic solution it must reproduce. AI agents may never mark a case "validated" — only the automated harness (`blackbird verify`), comparing against stored reference numbers and tolerances, can pass a gate.
 
-> **Status of this file**: Phase 0 gates, Phase 1 closing gates (`blackbird report`),
-> the 9 scene cases in `run_scene_verification`, the 28 structures gates, and
-> the 10 live gates are measured by `blackbird verify` / `blackbird report` today.
-> Phase 2–3 gates below remain targets, not measured gates yet.
+> **Status of this file (synced 2026-12-24)**: Phase 0 gates, Phase 1 closing
+> gates (`blackbird report`), the 9 scene cases in `run_scene_verification`,
+> the 28 structures gates, the 10 live gates and the rigid/reference-library
+> groups are measured by `blackbird verify` / `blackbird report` today.
+> Phase 2–3 target gates are **RED** where measured: **S2** Ladson NACA 0012
+> drag +45.6 counts vs the ≤5-count target (not met; ~17 h run not executed),
+> **S3** grid study 14.86% → 10.80% vs <3% (not met), **S4** GPU cylinder drag
+> Cd 1.0954 (−8.7% vs 1.2) with 7.3% window drift (not met; resolution limit).
+> The common report structure is `blackbird_solvers::benchmark::BenchmarkReport`
+> (Phase 3); it preserves gate verdicts without inventing relative errors and
+> serialises unmeasured fields as null. A red gate is never reported as passed.
 
 
 ## Phase 0 / Tier 0–1 Gates

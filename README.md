@@ -11,9 +11,11 @@ modest hardware (integrated graphics included, no dedicated GPU required).
 
 **New here?** Start with the 5-minute quickstart:
 [`docs/ALPHA_QUICKSTART.md`](docs/ALPHA_QUICKSTART.md) (alpha bundle:
-single `blackbird` executable + example scenes; Windows zip built by
-`scripts\package-alpha.ps1`, Linux tarball by `scripts/package-alpha.sh`
-or the CI `blackbird-alpha-Linux-x64` artifact).
+`blackbird` CLI executable + optional `blackbird-ui` GUI + launcher scripts
++ example scenes; Windows zip built by `scripts\package-alpha.ps1`, Linux
+tarball by `scripts/package-alpha.sh` or the CI `blackbird-alpha-Linux-x64`
+artifact; `-SkipUi` / `BLACKBIRD_SKIP_UI=1` builds a CLI-only bundle and
+records `ui_included: false`).
 
 ## Honest status (2026-12-22)
 
@@ -54,7 +56,7 @@ with 78 modules and DONE/PARTIAL/MISSING counts: [`docs/MODULE_MAP.md`](docs/MOD
 | `blackbird-remote` | Remote compute worker/client with verified receipts and Colab notebook generator |
 | `blackbird-cli` | Headless CLI (`blackbird`); JSON on stdout, logs on stderr |
 | `blackbird-mcp` | Hand-written MCP JSON-RPC server (stdio and HTTP) |
-| `blackbird-ui` | Optional `eframe`/`egui-wgpu` 3D viewport, workbench, panels, live mode |
+| `blackbird-ui` | Optional `eframe`/`egui-wgpu` 3D viewport, workbench, panels, edit history (undo/redo), live mode; bundled with the alpha package and smoke-checked headlessly (`--version`/`--help`) in CI |
 
 ## Building & running
 
