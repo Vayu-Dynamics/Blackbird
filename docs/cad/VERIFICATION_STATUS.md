@@ -74,3 +74,32 @@ $ct = 'C:\Users\DELL\AppData\Local\Temp\opencode\ct-e.cmd'
 - `blackbird_structures::material_v2::{MaterialExtension, TemperatureTable, engineering_to_true_plastic}`
 - `blackbird_cad::exchange::{format_support_matrix, plan_exchange, atomic_write_bytes, load_json_with_recovery, save_json_atomic}`
 - `blackbird_ui::cad_workspace::{WorkspaceId, workspace_descriptors, WorkspaceState}`
+
+## Exact-workflow phase (2026-12-24)
+
+Measured on this host with Python 3.11 + `cadquery-ocp 7.9.3.1` + `gmsh 5.0.0`
+(child processes only; `freecadcmd` and `ccx` absent).
+
+| Item | Status | Evidence |
+|---|---|---|
+| Exact kernel protocol + OCCT worker | run-proven | `kernel_integration` 4/4 passed: extrude volume/6 faces, pocket+fillet, persistent-name loss, cancellation |
+| Exact document recompute + rollback | run-proven | `exact_workflow` rollback test passed; invalid feature leaves document unchanged |
+| Boolean union/cut/intersect | run-proven | `exact_workflow::boolean_operations_run_through_the_exact_kernel` passed with analytic volume checks |
+| Gmsh STEP -> Tet4 volume mesh | run-proven | 1301 Tet4 at 4 mm, 2880 at 2.5 mm; mesh validation passed |
+| CAD face -> mesh node-set map | run-proven | 7/7 faces bound on plate-with-hole model; workflow refuses unresolved names |
+| Material -> solver | run-proven | Al 7075-T6 and Steel 4130 runs; displacement ratio matched E ratio within 5 % |
+| Linear static + equilibrium + FoS | run-proven | max U 6.429531e-6 m, max VM 3.585368e6 Pa, FoS 140.292; equilibrium gate passed |
+| Save/reload engineering config | run-proven | document hash equal; material, mesh, BCs, analysis record preserved |
+| Existing analytical gates | automated-test-passed | `verify::phase0_and_phase1_gates_pass` passed (7.89 s) |
+| Independent CalculiX comparison | not run | `ccx` absent; no claim |
+| Interactive sketcher / GUI workspaces / live result contours | incomplete | not wired or visually verified in this phase |
+| Mesh convergence workflow | incomplete | only two-level element-count/result comparison measured, no plot or convergence claim |
+
+Suite result after the change: `cargo test --package blackbird-cad --package
+blackbird-structures --offline --locked` exited 0 with 0 failed and 0 ignored
+(199 cad lib, 145 structures lib, all integration tests including 4 exact
+workflow tests). `check --workspace --all-targets` exited 0; clippy workspace
+run exited 0 with the style warning fixed afterwards and rechecked.
+
+See `IMPLEMENTATION_REPORT.md`, `VALIDATION_REPORT.md` and
+`KNOWN_LIMITATIONS.md` for the full evidence and remaining gaps.
