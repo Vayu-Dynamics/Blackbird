@@ -92,3 +92,9 @@ wasmtime = { version = "51.0.1", default-features = false, features = [
     "wat",
 ] }
 wat = "1.264.0"
+
+# Validation tests run the real solvers (MRT channel, RANS grid study, ...).
+# Optimize the test targets so those genuinely heavy cases finish in seconds
+# instead of many minutes of unoptimised arithmetic. Assertions are unchanged.
+[profile.test]
+opt-level = 2
