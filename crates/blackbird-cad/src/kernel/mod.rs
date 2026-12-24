@@ -13,17 +13,22 @@ pub mod error;
 pub mod external;
 pub mod freecad;
 pub mod mock;
+pub mod occt;
 pub mod protocol;
 
 pub use cache::{CachedTessellation, TessellationCache};
 pub use error::KernelError;
-pub use external::{ExternalKernel, ExternalKernelConfig, TempWorkspace};
+pub use external::{
+    discover_external_kernel, ExternalDriver, ExternalKernel, ExternalKernelConfig, TempWorkspace,
+};
 pub use freecad::{freecad_capabilities, freecad_driver_script, freecad_version};
 pub use mock::MockKernel;
+pub use occt::{occt_capabilities, occt_driver_script, OCCT_BACKEND};
 pub use protocol::{
     BooleanOp, GeometryOperation, GeometryRequest, GeometryResponse, KernelCapabilities,
-    MeasuredProperties, OutputSpec, RequestLimits, ResponseError, TessellationOptions,
-    DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, PROTOCOL_ID,
+    KernelEdge, KernelFace, KernelTopology, MeasuredProperties, OutputSpec, RequestLimits,
+    ResponseError, TessellationOptions, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS,
+    MIN_TIMEOUT_MS, PROTOCOL_ID,
 };
 
 use blackbird_core::cancel::CancelToken;
