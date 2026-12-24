@@ -71,8 +71,11 @@
   kernel id selection (protocol/test/library) exists.
 - Fillet/chamfer/shell selection UI is absent; default is all edges (fillet,
   chamfer) and no opening faces (shell).
-- Curve profiles (arcs, circles) are not extruded as wires; only polygon
-  profiles.
+- Curved profiles of lines and circular arcs (and a single full circle) now
+  reach the exact kernel as wires (`ExtrudeWire`, `PocketWireAt`; protocol
+  `extrude_wire`, `pocket_wire`), with closure/radius/sweep validation in both
+  the protocol and the document. Ellipses and splines are still unsupported;
+  the pure-Rust preview evaluator refuses curved wires as design-only.
 - Revolve, loft, sweep, slot, rib, draft, groove, sphere/cone/torus/wedge in
   `recompute_exact` report named unsupported-operation errors.
 - Downstream-only (incremental) recomputation is not implemented.
