@@ -255,21 +255,122 @@ mod tests {
         dir
     }
 
+    struct StubExactKernel;
+
+    impl GeometryKernel for StubExactKernel {
+        fn info(&self) -> crate::kernel::KernelInfo {
+            MockKernel::new().info()
+        }
+
+        fn probe(&self, cancel: &CancelToken) -> Result<crate::kernel::KernelProbe, crate::kernel::KernelError> {
+            MockKernel::new().probe(cancel)
+        }
+
+        fn execute(
+            &self,
+            request: &crate::kernel::GeometryRequest,
+            cancel: &CancelToken,
+        ) -> Result<crate::kernel::GeometryResponse, crate::kernel::KernelError> {
+            let mut resp = MockKernel::new().execute(request, cancel)?;
+            if resp.ok {
+                if let Some(step) = &resp.output_step {
+                    let _ = std::fs::write(step, b"ISO-10303-21;
+END-ISO-10303-21;
+");
+                }
+                if let Some(stl) = &resp.output_tessellation {
+                    // Write a valid watertight unit-cube ASCII STL for this test only.
+                    let tris: &[([f32; 3], [f32; 3], [f32; 3])] = &[
+                        ([0.0,0.0,0.0],[0.0,1.0,0.0],[1.0,1.0,0.0]),
+                        ([0.0,0.0,0.0],[1.0,1.0,0.0],[1.0,0.0,0.0]),
+                        ([0.0,0.0,1.0],[1.0,0.0,1.0],[1.0,1.0,1.0]),
+                        ([0.0,0.0,1.0],[1.0,1.0,1.0],[0.0,1.0,1.0]),
+                        ([0.0,0.0,0.0],[1.0,0.0,0.0],[1.0,0.0,1.0]),
+                        ([0.0,0.0,0.0],[1.0,0.0,1.0],[0.0,0.0,1.0]),
+                        ([0.0,1.0,0.0],[0.0,1.0,1.0],[1.0,1.0,1.0]),
+                        ([0.0,1.0,0.0],[1.0,1.0,1.0],[1.0,1.0,0.0]),
+                        ([0.0,0.0,0.0],[0.0,0.0,1.0],[0.0,1.0,1.0]),
+                        ([0.0,0.0,0.0],[0.0,1.0,1.0],[0.0,1.0,0.0]),
+                        ([1.0,0.0,0.0],[1.0,1.0,0.0],[1.0,1.0,1.0]),
+                        ([1.0,0.0,0.0],[1.0,1.0,1.0],[1.0,0.0,1.0]),
+                    ];
+                    let mut out = String::from("solid cube
+");
+                    for (a, b, c) in tris {
+                        out.push_str(&format!(
+                            "facet normal 0 0 0
+ outer loop
+  vertex {} {} {}
+  vertex {} {} {}
+  vertex {} {} {}
+ endloop
+endfacet
+",
+                            a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]
+                        ));
+                    }
+                    out.push_str("endsolid cube
+");
+                    let _ = std::fs::write(stl, out);
+                }
+                resp.topology = Some(crate::kernel::KernelTopology {
+                    valid: true,
+                    solid_count: 1,
+                    volume_m3: 1.0,
+                    area_m2: 6.0,
+                    bbox_min_m: [0.0, 0.0, 0.0],
+                    bbox_max_m: [1.0, 1.0, 1.0],
+                    faces: vec![crate::kernel::KernelFace {
+                        kernel_id: 1,
+                        surface_type: "plane".into(),
+                        area_m2: 1.0,
+                        centroid_m: [0.5, 0.5, 1.0],
+                        normal: [0.0, 0.0, 1.0],
+                        edge_ids: vec![],
+                        adjacent_face_ids: vec![2, 3, 4, 5],
+                    }],
+                    edges: vec![],
+                });
+            }
+            Ok(resp)
+        }
+    }
+
     #[test]
-    fn a_mock_exact_job_completes_with_a_report() {
+    fn a_stub_exact_job_completes_with_a_report_and_topology() {
         let mut runner = ExactJobRunner::new();
-        let kernel: Arc<dyn GeometryKernel> = Arc::new(MockKernel::new());
+        let kernel: Arc<dyn GeometryKernel> = Arc::new(StubExactKernel);
         let id = runner
             .submit(box_document(), "part-0001", kernel, temp_dir("complete"))
             .unwrap();
-        let status = runner.wait(id).unwrap();
-        match status {
+        match runner.wait(id).unwrap() {
             ExactJobStatus::Completed { report } => {
                 assert_eq!(report.part_id, "part-0001");
                 assert!(report.shape.is_some());
+                assert!(report.topology.is_some());
                 assert_eq!(report.active_feature_count, 1);
             }
             other => panic!("expected completed job, got {other:?}"),
+        }
+        assert_eq!(runner.active_count(), 0);
+        assert_eq!(runner.job_ids(), vec![id]);
+    }
+
+    #[test]
+    fn a_mock_without_topology_fails_loudly_instead_of_faking_a_report() {
+        let mut runner = ExactJobRunner::new();
+        let kernel: Arc<dyn GeometryKernel> = Arc::new(MockKernel::new());
+        let id = runner
+            .submit(box_document(), "part-0001", kernel, temp_dir("no-topo"))
+            .unwrap();
+        match runner.wait(id).unwrap() {
+            ExactJobStatus::Failed { message } => {
+                assert!(
+                    message.contains("no boundary topology"),
+                    "expected named no-boundary-topology error, got: {message}"
+                );
+            }
+            other => panic!("expected failed job, got {other:?}"),
         }
         assert_eq!(runner.active_count(), 0);
         assert_eq!(runner.job_ids(), vec![id]);
