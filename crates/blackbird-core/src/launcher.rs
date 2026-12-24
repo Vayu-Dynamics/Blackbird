@@ -4,7 +4,7 @@
 //! Single source of truth shared by UI, CLI, MCP and daemon: a
 //! [`LauncherSelection`] (persisted as `launcher.json`) names a profile and
 //! the enabled module ids from the static [`MODULE_REGISTRY`], which mirrors
-//! `docs/MODULE_MAP.md` (78 modules: 56 DONE / 13 PARTIAL / 9 MISSING; the
+//! `docs/MODULE_MAP.md` (78 modules: 57 DONE / 12 PARTIAL / 9 MISSING; the
 //! S2/S3/S4 red gates stay red here too). Dependency closure auto-enables
 //! prerequisites *with a stated reason*; unknown ids are refused by name.
 //!
@@ -114,7 +114,7 @@ pub static MODULE_REGISTRY: &[LauncherModule] = &[
     m("C1", "2D panel + integral boundary layer (Drela 1989)", Done, "blackbird-solvers", None),
     m("C2", "NeuralFoil-style second-opinion cross-check", Done, "blackbird-solvers", None),
     m("C3", "3D horseshoe VLM (ground effect, sweep, dihedral, sideslip, spanwise gust)", Done, "blackbird-solvers", None),
-    m("C4", "AVL `.avl` geometry import", Partial, "blackbird-solvers", None),
+    m("C4", "AVL `.avl` geometry import", Done, "blackbird-solvers", None),
     m("C5", "Viscous/compressible VLM (Karman–Tsien, Mach limit 0.88)", Done, "blackbird-solvers", None),
     m("C6", "Propeller BEMT (hover + axial) + actuator-disk propwash", Done, "blackbird-solvers", None),
     m("C7", "Unsteady pitch + Leishman–Beddoes dynamic stall", Done, "blackbird-solvers", None),
@@ -665,8 +665,8 @@ mod tests {
     fn registry_mirrors_module_map_counts() {
         assert_eq!(MODULE_REGISTRY.len(), 78);
         let count = |s: ModuleStatus| MODULE_REGISTRY.iter().filter(|m| m.status == s).count();
-        assert_eq!(count(ModuleStatus::Done), 56);
-        assert_eq!(count(ModuleStatus::Partial), 13);
+        assert_eq!(count(ModuleStatus::Done), 57);
+        assert_eq!(count(ModuleStatus::Partial), 12);
         assert_eq!(count(ModuleStatus::Missing), 9);
         // Red gates stay red and partial.
         for id in ["C10", "C11"] {

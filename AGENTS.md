@@ -443,17 +443,30 @@ Entrypoints are re-exported from `blackbird-solvers/src/lib.rs`.
   `ground_height_m` of zero is refused (the mirror plane is singular); the
   `0.05 * MAC` height floor and the `0.85` lift knock inside it are named
   modelling substitutes.
-  **AVL import (`avl::parse_avl`, F8)** — keyword-driven `.avl` geometry
-  subset per the AVL 3.40 User Primer §5.2.1/§5.3 (SURFACE, SECTION,
-  NACA/AFILE/AIRFOIL, ANGLE, YDUPLICATE, TRANSLATE, SCALE, CONTROL,
-  BODY); control surfaces and bodies are parsed, recorded, and warned
-  about, never solved; sweep/dihedral are recorded and warned about, the
-  wing is solved unswept/flat; `avl_to_vlm_config` maps the first surface
-  to a `VlmWingConfig`. Gate: `cases/avl_rect_wing/` rectangular AR 6 wing
-  vs lifting-line theory (CL below Helmbold within 10%, CDi within 5%) +
-  parse/re-emit round-trip — no citable wing-only AVL numbers exist, so
-  the AVL-numbers comparison is deferred to cycle 5. AVL itself is never
-  ported, linked, or run (GPL oracle boundary).
+  **AVL import (`avl::parse_avl` + `avl::solve_avl`, C4 DONE
+  2026-12-25)** — keyword-driven `.avl` geometry per the AVL 3.40 User
+  Primer §5.2.1/§5.3 (SURFACE, SECTION, NACA/AFILE/AIRFOIL, ANGLE,
+  YDUPLICATE, TRANSLATE, SCALE, CONTROL, COMPONENT/INDEX, DESIGN, BODY).
+  Every lifting surface is solved together on one flat-plate horseshoe
+  lattice (wing/tail/fin interference in the numbers): panels are placed
+  from the section coordinates as written, so sweep/dihedral/incidence/
+  SCALE/TRANSLATE/YDUPLICATE are the solved geometry, with per-surface
+  CL/CY/CDi/Cm contributions referenced to header Sref/Cref/Bref and
+  moment about Xref/Yref/Zref, PG scaling, Trefftz CDi, Mach ≤ 0.7
+  refused above by name. CONTROL deflections enter as a stated
+  thin-airfoil equivalent incidence `tau(Xhinge)*gain*input` (mirror
+  copy signed by SgnDup; not hinged-panel geometry; hinge axis >30° off
+  span warned by name). Bodies are parsed/recorded/warned, not solved;
+  DESIGN/CLAF/CDCL/CDp/header-symmetry/NOWAKE/NOALBE/NOLOAD and airfoil
+  shape are warned by name, never silently dropped; duplicate/unknown/
+  malformed constructs are refused by name. `avl_to_vlm_config`/
+  `avl_to_vlm_stations` remain the single-surface tapered-wing mapping.
+  Gates: `multi_surface_geometry_matches_hand_computed_values`,
+  `multi_surface_solve_and_control_deflections`,
+  `single_surface_regression_rect_wing`, `bad_avl_files_are_refused_by_name`
+  plus `cases/avl_rect_wing/` vs lifting-line. **No AVL-binary number
+  parity is claimed** (no AVL available; GPL oracle boundary — never
+  ported, linked, or run).
   **Sweep and dihedral (`vlm::VlmStation`, `solve_vlm_wing_with_stations`)** —
   a station list places each leading edge at `x_le` (sweep) and `z_le`
   (dihedral) with its own chord and incidence, so a swept or raised wing is
@@ -740,7 +753,8 @@ pipeline audit; `--help` is the authority for flags):
 - Solvers: `vlm [--avl <file>] [--span ..] [--chord ..] [--alpha ..]
   [--mach ..] [--ground-height ..] [--gust-amp .. --gust-wavelength ..
   --gust-phase ..]` (`--avl` imports an AVL `.avl` geometry file and
-  solves its first lifting surface; conflicts with `--span`/`--chord`),
+  solves all its lifting surfaces together, `--avl-control name=deg`
+  repeatable for CONTROL deflections; conflicts with `--span`/`--chord`),
   `propwash [--rpm ..] [--airspeed ..]`, `unsteady [--k ..]
   [--altitude ..] [--wind-20ft ..]`, `struct run|validate|modal|thermal|buckling|fatigue|fracture <scene.json>`,
   `struct optimize [--nx ..] [--ny ..] [--vol-frac ..]`,
@@ -957,7 +971,7 @@ three-view `drawing.svg` and external-FreeCAD STEP with a named
 `step_error`; see `docs/AGENT_VEHICLE_WORKFLOW.md`) and `selection.list`
 (same JSON as `blackbird selection list`; read-only, no materials
 resolution, no mutation tool) and `vlm.avl` (parse a
-project-relative `.avl` file and solve its first lifting surface; same
+project-relative `.avl` file and solve all its lifting surfaces; same
 JSON as `blackbird vlm --avl`) and `cfd.lbm_external` (synchronous by
 default; `"async": true` returns a `task-lbm-external-<seq>` id immediately,
 polled/cancelled through `run.status` / `run.results` / `run.cancel`, with

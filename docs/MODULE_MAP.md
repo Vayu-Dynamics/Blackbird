@@ -21,9 +21,9 @@
 _Counts computed from the table below (rows = modules; see §4 for the command)._
 
 - **Modules total**: 78
-- **DONE**: 56  ·  **PARTIAL**: 13  ·  **MISSING**: 9
-- **Strict breadth (DONE / total)**: 71.8% (56 / 78)
-- **Weighted breadth (DONE=1, PARTIAL=0.5, MISSING=0)**: 80.1% (62.5 / 78) — crossed 80% on 2026-12-24 (A3 glTF import, C5 viscous VLM, F4 parametric beyond wing)
+- **DONE**: 57  ·  **PARTIAL**: 12  ·  **MISSING**: 9
+- **Strict breadth (DONE / total)**: 73.1% (57 / 78)
+- **Weighted breadth (DONE=1, PARTIAL=0.5, MISSING=0)**: 80.8% (63 / 78) — crossed 80% on 2026-12-24 (A3 glTF import, C5 viscous VLM, F4 parametric beyond wing); C4 AVL multi-surface import 2026-12-25
 - **Verified accuracy gates currently red**: S2 Ladson RANS drag
   (+45.6 counts vs 5 at 112,640 cells; ~17 h to close), S3 RANS grid study
   (14.86% → 10.80% vs < 3%), S4 GPU-LBM cylinder drag (finest Cd 1.0954,
@@ -72,7 +72,7 @@ breadth works today"); the strict number is the honest "done" count.
 | C1 | 2D panel + integral boundary layer (Drela 1989) | DONE | `blackbird-solvers::panel_2d` | verify `airfoil` group: NACA 0012/2412 Cl within 3%, Cd within 10%, sweep < 5 s |
 | C2 | NeuralFoil-style second-opinion cross-check | DONE | `blackbird-solvers::neuralfoil` | surrogate (not MIT MLP weights), flags dCl > 0.12 / dCd > 35%; labelled |
 | C3 | 3D horseshoe VLM (ground effect, sweep, dihedral, sideslip, spanwise gust) | DONE | `blackbird-solvers::vlm` | verify `scene` group (`vlm` induced drag vs lifting line 5%); sweep convergence test; gust roll test; `vlm --params wing.json` derives planform/twist stations from CAD wing params (F9 seam; airfoil camber/thickness not used, approximation labelled in output) |
-| C4 | AVL `.avl` geometry import | PARTIAL | `blackbird-solvers::avl` | first surface parsed/solved; control surfaces/sweep/dihedral warned; AVL-numbers comparison deferred |
+| C4 | AVL `.avl` geometry import | DONE | `blackbird-solvers::avl` | All surfaces parsed and solved together on one flat-plate horseshoe lattice (`solve_avl`): every section's sweep/dihedral/incidence/SCALE/TRANSLATE/YDUPLICATE geometry placed as written, wing/tail/fin interference included, per-surface CL/CY/CDi/Cm contributions summing to totals referenced to header Sref/Cref/Bref/Xref; CONTROL deflections via stated thin-airfoil equivalent-incidence model `tau(Xhinge)*gain*input` (mirror signed by SgnDup; hinge vector validated, >30° off-span warned by name); duplicate/unknown/malformed constructs refused or warned by name (duplicate surface/SCALE/CONTROL, extra tokens, non-finite, Xhinge/SgnDup ranges, YDUPLICATE both-sides; DESIGN/CLAF/CDCL/CDp/header-symmetry/NOWAKE/NOALBE/NOLOAD/airfoil-shape warned, bodies parsed-not-solved). Gates: `multi_surface_geometry_matches_hand_computed_values` (span/area/dihedral-height/sweep analytic), `multi_surface_solve_and_control_deflections` (elevator/rudder/aileron sign+magnitude vs hand estimates), `single_surface_regression_rect_wing`, `full_span_wing_without_yduplicate_solves_both_halves`, `bad_avl_files_are_refused_by_name`, `ignored_constructs_warn_by_name`; CLI `vlm --avl [--avl-control name=deg]`. **Limit stated: no AVL binary available, so no AVL-number parity is claimed** — DONE is built+gated import per the legend above, flat-plate sections, PG Mach ≤0.7 |
 | C5 | Viscous/compressible VLM (Karman–Tsien, Mach limit 0.88) | DONE | `blackbird-solvers::vlm` | `cfd vlm-viscous` + MCP `cfd.vlm_viscous`; incompressible lattice + KT once (coefficient form with `min(\|cl0\|,1.5)`, as `panel_2d`); chord-weighted strip profile drag (Hoerner + flat-plate Cf); Korn `M_dd = 0.87 - t/c - 0.1\|cl\|` (conventional section) + Lock wave drag; stored-reference gate `viscous_vlm_matches_the_stored_c5_reference` (Mach 0/0.5/0.8/0.88 rows computed independently from the stated formulas) + KT monotonic/below-PG, Mach>0.88 refusal-by-name, analytic alpha-0 viscous/wave and tapered chord-weighting gates. Limits stated: induced drag and strip lift stay incompressible, KT is the coefficient form not pointwise Cp integration, no shock model — DONE is built+gated, not ANSYS parity |
 | C6 | Propeller BEMT (hover + axial) + actuator-disk propwash | DONE | `blackbird-solvers::propulsion` | verify `scene` group (slipstream vs actuator disk 5%); hover figure of merit measured |
 | C7 | Unsteady pitch + Leishman–Beddoes dynamic stall | DONE | `blackbird-solvers::unsteady` | verify `scene` group (peak Cl vs published 1.95 within 12%) |
@@ -150,7 +150,7 @@ breadth works today"); the strict number is the honest "done" count.
 
 ## 3. What the 80%-by-June-2027 set is
 
-Today the weighted score is **80.1%** (56 DONE, 13 PARTIAL, 9 MISSING out of
+Today the weighted score is **80.8%** (57 DONE, 12 PARTIAL, 9 MISSING out of
 78), crossing the **≥ 80% weighted** line on 2026-12-24 via A3, C5 and F4
 (each PARTIAL→DONE is +0.64%). With the weighted score
 as the planning measure, the shortest honest path to **≥ 80% weighted**
@@ -163,7 +163,8 @@ is the following named set — in this order:
    Cd: 5% vs a labelled resolution limit). A red gate stays red in every
    document until it passes.
 2. **Fixed-wing chain completion**: stored-reference gate for viscous VLM
-   (C5), AVL wing-vs-AVL comparison (C4), and one end-to-end "aircraft
+   (C5), AVL wing-vs-AVL numbers comparison (C4 import is DONE; numeric
+   parity vs the AVL binary remains unclaimed), and one end-to-end "aircraft
    study → polar → report" flow on the trainer aircraft (a real user path
    through existing crates).
 3. **Drone / mechatronics learning path**: circuit CLI surface for

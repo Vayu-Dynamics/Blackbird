@@ -372,7 +372,7 @@ struct HorseshoePanel {
 /// 0.96 -> 0.92 -> 1.02 as `n_span` went 32 -> 64 -> 128 on an AR 24 wing),
 /// so sideslip instead enters the boundary condition, the Kutta-Joukowski
 /// force and the Trefftz-plane projection (see [`solve_vlm_wing_with_sideslip`]).
-fn horseshoe_velocity(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(crate) fn horseshoe_velocity(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     let v_ab = vortex_segment_vel(p, a, b);
     let far_a = [a[0] + 1000.0, a[1], a[2]];
     let far_b = [b[0] + 1000.0, b[1], b[2]];

@@ -5,7 +5,7 @@
 //! - `aircraft.build`, `aircraft.list` (via `blackbird-cad`, path-scoped)
  //! - `vehicle.build`, `vehicle.report`, `cad.validate`, `cad.step.export`, `cad.step.import` (via `blackbird-cad`, path-scoped)
 //! - `vlm.avl` (via `blackbird-solvers`, path-scoped): parse an AVL
-//!   `.avl` geometry file and solve its first lifting surface with the VLM
+//!   `.avl` geometry file and solve all its lifting surfaces together with the VLM
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -1693,7 +1693,7 @@ pub fn mcp_selection_list(project_root: &Path, scene_rel: &str) -> Result<Value,
 }
 
 /// Parses a project-relative AVL `.avl` geometry file and solves its
-/// first lifting surface with the Blackbird VLM. Returns the same JSON
+/// lifting surfaces together with the Blackbird VLM. Returns the same JSON
 /// shape as `blackbird vlm --avl`. Paths are project-scoped exactly
 /// like `aircraft.list`: absolute paths and `..` escapes are rejected.
 /// Alpha/mach default to 5 deg / 0.0 when omitted.
@@ -2351,7 +2351,7 @@ impl McpServer {
                     { "name": "cad.step.export", "description": "Export a project-relative mesh file to a project-relative native STEP AP214 file (path, out, units?, name?); returns {step, volume_m3, triangles, vertices} of the exported mesh" },
                     { "name": "cad.step.import", "description": "Import a project-relative native STEP file (.step/.stp; units declared in the file) and return its validation report (watertight, volume, bbox, valid_for_solver)" },
                     { "name": "selection.list", "description": "List the named selections of a project-relative scene JSON with resolved flags and material assignments (same JSON as `blackbird selection list`; read-only, no materials resolution)" },
-                    { "name": "vlm.avl", "description": "Parse a project-relative AVL .avl geometry file and solve its first lifting surface with the VLM (returns the same JSON as `blackbird vlm --avl`)" },
+                    { "name": "vlm.avl", "description": "Parse a project-relative AVL .avl geometry file and solve all its lifting surfaces together with the VLM (returns the same JSON as `blackbird vlm --avl`)" },
                     { "name": "cfd.rans_unstructured", "description": "Run unstructured Gmsh .msh v2 FVM RANS (project-relative msh_path or built-in channel)" },
                     { "name": "cfd.lbm_external", "description": "Run 3D external-flow D3Q19 LBM with Bouzidi walls and Smagorinsky LES. Synchronous by default (blocks until done, returns the result payload). With \"async\": true it returns a task_id immediately: poll run.status / run.results, and run.cancel stops it at the next chunk/step boundary discarding partial coefficients; the completed async result is the same payload. The default 15 steps is a start-up transient, not a settled drag. Read cd_status / cd_convergence in the result before quoting cd: 'unconverged' (shorter than one domain flow-through, or window drift at/past 0.10) means cd is a transient, with the reasons and remedy in cd_convergence; only 'settled_window' may be quoted, and even that is not validation. Read reynolds_band too: 'outside_band' means the stated re is not the re the lattice simulated (omega floored at very low re, LES-dominated past the fragile rate at very high re), whatever cd_status says" },
                     { "name": "cfd.vlm_viscous", "description": "Run compressible + viscous-coupled 3D VLM wing polar point" },

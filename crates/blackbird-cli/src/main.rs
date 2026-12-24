@@ -206,9 +206,15 @@ enum Commands {
     /// `--avl <file>` imports an AVL geometry file instead of the
     /// rectangular wing built from `--span`/`--chord` (F8).
     Vlm {
-        /// Import an AVL `.avl` geometry file; conflicts with --span/--chord
+        /// Import an AVL `.avl` geometry file (all surfaces solved
+        /// together); conflicts with --span/--chord
         #[arg(long, conflicts_with_all = ["span", "chord", "gust_amp"])]
         avl: Option<PathBuf>,
+        /// AVL control deflection `name=degrees`, repeatable; requires
+        /// --avl. Degrees are of the control variable (flap angle is
+        /// gain x input; equivalent-incidence model, see solvers::avl)
+        #[arg(long = "avl-control", value_name = "NAME=DEG", requires = "avl")]
+        avl_control: Vec<String>,
         /// JSON file of wing parameters matching `cad build wing --params`
         /// (F9 seam: derives the VLM planform and twist from the CAD wing
         /// numbers; airfoil section shape is not used; S2/S3/S4 untouched)
@@ -2760,16 +2766,30 @@ fn run_cli() -> Result<()> {
             gust_amp,
             gust_wavelength,
             gust_phase,
+            avl_control,
         } => {
             if let Some(avl_path) = avl {
                 let text = std::fs::read_to_string(&avl_path)
                     .with_context(|| format!("failed to read AVL file '{}'", avl_path.display()))?;
                 let file = blackbird_solvers::parse_avl(&text)?;
-                let out = blackbird_solvers::avl_solve_json(
+                let mut deflections: Vec<(String, f64)> = Vec::new();
+                for entry in &avl_control {
+                    let (name, degrees) = entry.split_once('=').ok_or_else(|| {
+                        anyhow::anyhow!("--avl-control '{entry}' must be name=degrees")
+                    })?;
+                    let degrees: f64 = degrees.parse().map_err(|_| {
+                        anyhow::anyhow!(
+                            "--avl-control '{entry}': '{degrees}' is not a number of degrees"
+                        )
+                    })?;
+                    deflections.push((name.to_string(), degrees));
+                }
+                let out = blackbird_solvers::avl_solve_json_with_controls(
                     &file,
                     &avl_path.display().to_string(),
                     alpha,
                     mach,
+                    &deflections,
                 )?;
                 println!("{}", serde_json::to_string_pretty(&out)?);
                 return Ok(());

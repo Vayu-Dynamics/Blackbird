@@ -34,8 +34,10 @@ pub use aircraft::{
     assembly_freestream_m_s, assembly_mean_chord_m, mean_aerodynamic_chord_m,
 };
 pub use avl::{
-    AvlBody, AvlControl, AvlError, AvlFile, AvlSection, AvlSurface, avl_solve_json,
-    avl_to_vlm_config, avl_to_vlm_stations, emit_avl, parse_avl,
+    AvlBody, AvlControl, AvlControlSummary, AvlError, AvlFile, AvlSection, AvlSolveResult,
+    AvlSurface, AvlSurfaceGeometry, AvlSurfaceResult, avl_solve_json,
+    avl_solve_json_with_controls, avl_surface_geometry, avl_to_vlm_config, avl_to_vlm_stations,
+    control_effectiveness, emit_avl, parse_avl, solve_avl,
 };
 pub use compressible::{
     Boundary1d, CompressibleError, Conserved, DEFAULT_CFL, Euler1dConfig, Euler1dSnapshot,
