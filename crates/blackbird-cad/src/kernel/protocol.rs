@@ -128,6 +128,31 @@ impl BooleanOp {
     }
 }
 
+/// One edge of a closed planar sketch profile in the XY plane (metres).
+///
+/// Angles are degrees, counter-clockwise from +X. An `Arc` sweeps
+/// counter-clockwise from `start_deg` to `end_deg` with a positive sweep
+/// strictly below 360 degrees; a full turn is a `Circle`. A `Circle` must be
+/// the only segment in its wire (it is already closed).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WireSegment {
+    Line {
+        start: [f64; 2],
+        end: [f64; 2],
+    },
+    Arc {
+        center: [f64; 2],
+        radius_m: f64,
+        start_deg: f64,
+        end_deg: f64,
+    },
+    Circle {
+        center: [f64; 2],
+        radius_m: f64,
+    },
+}
+
 /// One kernel operation. The tag `op` is reserved for the operation name; the
 /// boolean mode lives in `mode` so the JSON has no duplicate keys.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -173,6 +198,23 @@ pub enum GeometryOperation {
         depth_m: f64,
         #[serde(default)]
         symmetric: bool,
+    },
+    /// Curved sketch profile (a closed wire of lines/arcs or a single circle in
+    /// the XY plane, metres) extruded along +Z.
+    ExtrudeWire {
+        segments: Vec<WireSegment>,
+        depth_m: f64,
+        #[serde(default)]
+        symmetric: bool,
+    },
+    /// Subtractive curved-profile pocket cut downward from the base solid's top
+    /// (maximum Z) face.
+    PocketWire {
+        base_step: String,
+        segments: Vec<WireSegment>,
+        depth_m: f64,
+        #[serde(default)]
+        through_all: bool,
     },
     /// Subtractive pocket: the profile is placed on the XY plane at the base
     /// solid's top (maximum Z) and cut downward. `through_all` ignores depth
@@ -229,6 +271,8 @@ impl GeometryOperation {
             Self::Chamfer { .. } => "chamfer",
             Self::Shell { .. } => "shell",
             Self::ExtrudeProfile { .. } => "extrude_profile",
+            Self::ExtrudeWire { .. } => "extrude_wire",
+            Self::PocketWire { .. } => "pocket_wire",
             Self::Pocket { .. } => "pocket",
             Self::Hole { .. } => "hole",
             Self::TransformSolid { .. } => "transform_solid",
@@ -250,6 +294,8 @@ impl GeometryOperation {
                 | Self::Chamfer { .. }
                 | Self::Shell { .. }
                 | Self::ExtrudeProfile { .. }
+                | Self::ExtrudeWire { .. }
+                | Self::PocketWire { .. }
                 | Self::Pocket { .. }
                 | Self::Hole { .. }
                 | Self::TransformSolid { .. }
@@ -338,6 +384,28 @@ impl GeometryOperation {
             } => {
                 validate_profile_xy(profile_xy_m)?;
                 positive("operation.depth_m", *depth_m)?;
+                require_step_output(output)
+            }
+            Self::ExtrudeWire {
+                segments,
+                depth_m,
+                ..
+            } => {
+                validate_wire_segments("operation.segments", segments)?;
+                positive("operation.depth_m", *depth_m)?;
+                require_step_output(output)
+            }
+            Self::PocketWire {
+                base_step,
+                segments,
+                depth_m,
+                through_all,
+            } => {
+                non_empty("operation.base_step", base_step)?;
+                validate_wire_segments("operation.segments", segments)?;
+                if !*through_all {
+                    positive("operation.depth_m", *depth_m)?;
+                }
                 require_step_output(output)
             }
             Self::Pocket {
@@ -455,6 +523,163 @@ fn validate_profile_xy(profile: &[[f64; 2]]) -> Result<(), KernelError> {
     Ok(())
 }
 
+/// Maximum segment count in one curved sketch profile wire.
+pub const MAX_WIRE_SEGMENTS: usize = 256;
+
+fn wire_error(field: &str, message: impl Into<String>) -> KernelError {
+    KernelError::InvalidRequest {
+        field: field.into(),
+        message: message.into(),
+    }
+}
+
+fn wire_segment_start(segment: &WireSegment) -> Option<[f64; 2]> {
+    match segment {
+        WireSegment::Line { start, .. } => Some(*start),
+        WireSegment::Arc {
+            center,
+            radius_m,
+            start_deg,
+            ..
+        } => {
+            let a = start_deg.to_radians();
+            Some([
+                center[0] + radius_m * a.cos(),
+                center[1] + radius_m * a.sin(),
+            ])
+        }
+        WireSegment::Circle { .. } => None,
+    }
+}
+
+fn wire_segment_end(segment: &WireSegment) -> Option<[f64; 2]> {
+    match segment {
+        WireSegment::Line { end, .. } => Some(*end),
+        WireSegment::Arc {
+            center,
+            radius_m,
+            end_deg,
+            ..
+        } => {
+            let a = end_deg.to_radians();
+            Some([
+                center[0] + radius_m * a.cos(),
+                center[1] + radius_m * a.sin(),
+            ])
+        }
+        WireSegment::Circle { .. } => None,
+    }
+}
+
+/// Validates a closed wire profile: finite positive radii, non-degenerate arc
+/// sweeps, a lone full circle, and a closed loop (each segment's start meets
+/// the previous segment's end within [`WIRE_CLOSURE_TOL_M`]).
+#[allow(clippy::needless_range_loop)]
+pub fn validate_wire_segments(field: &str, segments: &[WireSegment]) -> Result<(), KernelError> {
+    const WIRE_CLOSURE_TOL_M: f64 = 1e-6;
+    if segments.is_empty() {
+        return Err(wire_error(field, "a closed profile needs at least one segment"));
+    }
+    if segments.len() > MAX_WIRE_SEGMENTS {
+        return Err(wire_error(
+            field,
+            format!(
+                "profile has {} segments, above the limit of {MAX_WIRE_SEGMENTS}",
+                segments.len()
+            ),
+        ));
+    }
+    for (i, segment) in segments.iter().enumerate() {
+        match segment {
+            WireSegment::Line { start, end } => {
+                if start.iter().chain(end.iter()).any(|v| !v.is_finite()) {
+                    return Err(wire_error(field, format!("segment {i} has a non-finite point")));
+                }
+                let dx = end[0] - start[0];
+                let dy = end[1] - start[1];
+                if (dx * dx + dy * dy).sqrt() <= 1e-12 {
+                    return Err(wire_error(
+                        field,
+                        format!("segment {i} is a zero-length line"),
+                    ));
+                }
+            }
+            WireSegment::Arc {
+                center,
+                radius_m,
+                start_deg,
+                end_deg,
+            } => {
+                if center.iter().any(|v| !v.is_finite())
+                    || !radius_m.is_finite()
+                    || !start_deg.is_finite()
+                    || !end_deg.is_finite()
+                {
+                    return Err(wire_error(field, format!("segment {i} has a non-finite value")));
+                }
+                if *radius_m <= 0.0 {
+                    return Err(wire_error(
+                        field,
+                        format!("segment {i} radius_m must be finite and positive, got {radius_m}"),
+                    ));
+                }
+                let sweep = (end_deg - start_deg).rem_euclid(360.0);
+                if sweep <= 1e-9 || sweep >= 360.0 - 1e-9 {
+                    return Err(wire_error(
+                        field,
+                        format!(
+                            "segment {i} arc sweep must be strictly between 0 and 360 degrees; use a circle for a full turn"
+                        ),
+                    ));
+                }
+            }
+            WireSegment::Circle { center, radius_m } => {
+                if center.iter().any(|v| !v.is_finite()) || !radius_m.is_finite() {
+                    return Err(wire_error(field, format!("segment {i} has a non-finite value")));
+                }
+                if *radius_m <= 0.0 {
+                    return Err(wire_error(
+                        field,
+                        format!("segment {i} radius_m must be finite and positive, got {radius_m}"),
+                    ));
+                }
+                if segments.len() != 1 {
+                    return Err(wire_error(
+                        field,
+                        format!("segment {i} is a full circle and must be the only segment in its wire"),
+                    ));
+                }
+            }
+        }
+    }
+    if segments.len() == 1 {
+        // A lone arc or line is not a closed loop.
+        if !matches!(segments[0], WireSegment::Circle { .. }) {
+            return Err(wire_error(
+                field,
+                "a single line or arc does not form a closed profile; use a circle or add segments",
+            ));
+        }
+        return Ok(());
+    }
+    for i in 0..segments.len() {
+        let next = (i + 1) % segments.len();
+        let end = wire_segment_end(&segments[i]).expect("only circles have no endpoints");
+        let start = wire_segment_start(&segments[next]).expect("only circles have no endpoints");
+        let gap = ((end[0] - start[0]).powi(2) + (end[1] - start[1]).powi(2)).sqrt();
+        if gap > WIRE_CLOSURE_TOL_M {
+            return Err(wire_error(
+                field,
+                format!(
+                    "profile is not closed: segment {i} ends at ({:.6}, {:.6}) but segment {next} starts at ({:.6}, {:.6}) (gap {gap:.3e} m)",
+                    end[0], end[1], start[0], start[1]
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn require_step_output(output: &OutputSpec) -> Result<(), KernelError> {
     match &output.step_path {
         Some(path) if !path.trim().is_empty() => Ok(()),
@@ -548,7 +773,11 @@ pub struct KernelCapabilities {
     #[serde(default)]
     pub extrude_profile: bool,
     #[serde(default)]
+    pub extrude_wire: bool,
+    #[serde(default)]
     pub pocket: bool,
+    #[serde(default)]
+    pub pocket_wire: bool,
     #[serde(default)]
     pub hole: bool,
     #[serde(default)]
@@ -574,6 +803,8 @@ impl KernelCapabilities {
             GeometryOperation::Chamfer { .. } => self.chamfer,
             GeometryOperation::Shell { .. } => self.shell,
             GeometryOperation::ExtrudeProfile { .. } => self.extrude_profile,
+            GeometryOperation::ExtrudeWire { .. } => self.extrude_wire,
+            GeometryOperation::PocketWire { .. } => self.pocket_wire,
             GeometryOperation::Pocket { .. } | GeometryOperation::Hole { .. } => self.pocket && self.hole,
             GeometryOperation::TransformSolid { .. } => self.transform,
             GeometryOperation::MirrorSolid { .. } => self.mirror,
@@ -1117,6 +1348,188 @@ mod tests {
         assert!(matches!(
             request.validate().unwrap_err(),
             KernelError::InvalidRequest { ref field, .. } if field == "limits.max_output_bytes"
+        ));
+    }
+
+    fn wire_request(op: GeometryOperation) -> GeometryRequest {
+        let mut request = GeometryRequest::new("req-wire", op);
+        request.output = OutputSpec {
+            step_path: Some("C:/tmp/wire.step".into()),
+            stl_path: None,
+        };
+        request
+    }
+
+    fn stadium_segments() -> Vec<WireSegment> {
+        vec![
+            WireSegment::Line {
+                start: [0.0, 0.0],
+                end: [0.02, 0.0],
+            },
+            WireSegment::Arc {
+                center: [0.02, 0.01],
+                radius_m: 0.01,
+                start_deg: -90.0,
+                end_deg: 90.0,
+            },
+            WireSegment::Line {
+                start: [0.02, 0.02],
+                end: [0.0, 0.02],
+            },
+            WireSegment::Arc {
+                center: [0.0, 0.01],
+                radius_m: 0.01,
+                start_deg: 90.0,
+                end_deg: 270.0,
+            },
+        ]
+    }
+
+    #[test]
+    fn curved_wire_operations_round_trip_and_validate() {
+        let request = wire_request(GeometryOperation::ExtrudeWire {
+            segments: stadium_segments(),
+            depth_m: 0.01,
+            symmetric: false,
+        });
+        let json = serde_json::to_string(&request).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["operation"]["op"], "extrude_wire");
+        assert_eq!(value["operation"]["segments"][1]["kind"], "arc");
+        let back: GeometryRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, request);
+        back.validate().unwrap();
+
+        let circle = wire_request(GeometryOperation::PocketWire {
+            base_step: "base.step".into(),
+            segments: vec![WireSegment::Circle {
+                center: [0.01, 0.01],
+                radius_m: 0.005,
+            }],
+            depth_m: 0.003,
+            through_all: false,
+        });
+        circle.validate().unwrap();
+        let back: GeometryRequest =
+            serde_json::from_str(&serde_json::to_string(&circle).unwrap()).unwrap();
+        assert_eq!(back, circle);
+
+        // Capability gating names the new flags.
+        let caps = KernelCapabilities {
+            make_box: true,
+            make_cylinder: true,
+            boolean: true,
+            fillet: true,
+            chamfer: true,
+            shell: true,
+            step_import: true,
+            step_export: true,
+            tessellation: true,
+            measurement: true,
+            extrude_profile: true,
+            extrude_wire: true,
+            pocket: true,
+            pocket_wire: false,
+            hole: true,
+            transform: true,
+            mirror: true,
+            pattern: true,
+            topology: true,
+            formats: vec![],
+        };
+        assert!(caps.supports_operation(&GeometryOperation::ExtrudeWire {
+            segments: stadium_segments(),
+            depth_m: 0.01,
+            symmetric: false,
+        }));
+        assert!(!caps.supports_operation(&GeometryOperation::PocketWire {
+            base_step: "base.step".into(),
+            segments: vec![WireSegment::Circle {
+                center: [0.0, 0.0],
+                radius_m: 0.005,
+            }],
+            depth_m: 0.003,
+            through_all: false,
+        }));
+    }
+
+    #[test]
+    fn malformed_wire_profiles_are_refused_naming_the_segments_field() {
+        let check = |segments: Vec<WireSegment>, needle: &str| {
+            let mut request = wire_request(GeometryOperation::ExtrudeWire {
+                segments,
+                depth_m: 0.01,
+                symmetric: false,
+            });
+            let err = request.validate().unwrap_err();
+            match err {
+                KernelError::InvalidRequest { field, message } => {
+                    assert_eq!(field, "operation.segments");
+                    assert!(message.contains(needle), "{message} vs {needle}");
+                }
+                other => panic!("expected InvalidRequest, got {other:?}"),
+            }
+            let _ = &mut request;
+        };
+
+        // Empty profile.
+        check(vec![], "at least one segment");
+        // Unclosed three-line loop.
+        check(
+            vec![
+                WireSegment::Line { start: [0.0, 0.0], end: [0.02, 0.0] },
+                WireSegment::Line { start: [0.02, 0.0], end: [0.02, 0.02] },
+                WireSegment::Line { start: [0.02, 0.02], end: [0.0, 0.02] },
+            ],
+            "not closed",
+        );
+        // A single line is not a loop.
+        check(
+            vec![WireSegment::Line { start: [0.0, 0.0], end: [0.02, 0.0] }],
+            "single line or arc",
+        );
+        // A full circle must stand alone.
+        check(
+            vec![
+                WireSegment::Circle { center: [0.0, 0.0], radius_m: 0.01 },
+                WireSegment::Line { start: [0.01, 0.0], end: [0.01, 0.002] },
+            ],
+            "only segment",
+        );
+        // Zero-radius circle.
+        check(
+            vec![WireSegment::Circle { center: [0.0, 0.0], radius_m: 0.0 }],
+            "radius_m must be finite and positive",
+        );
+        // Zero-length line.
+        check(
+            vec![WireSegment::Line { start: [0.0, 0.0], end: [0.0, 0.0] }],
+            "zero-length line",
+        );
+        // Arc sweep of zero.
+        check(
+            vec![WireSegment::Arc {
+                center: [0.0, 0.0],
+                radius_m: 0.01,
+                start_deg: 30.0,
+                end_deg: 30.0,
+            }],
+            "sweep must be strictly between",
+        );
+        // Non-finite arc value.
+        let request = wire_request(GeometryOperation::ExtrudeWire {
+            segments: vec![WireSegment::Arc {
+                center: [0.0, 0.0],
+                radius_m: f64::NAN,
+                start_deg: 0.0,
+                end_deg: 90.0,
+            }],
+            depth_m: 0.01,
+            symmetric: false,
+        });
+        assert!(matches!(
+            request.validate().unwrap_err(),
+            KernelError::InvalidRequest { ref field, .. } if field == "operation.segments"
         ));
     }
 }
