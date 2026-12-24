@@ -39,7 +39,9 @@ pub fn freecad_capabilities() -> KernelCapabilities {
         // The FreeCAD driver does not yet implement these operations; a live
         // probe must not claim them.
         extrude_profile: false,
+        extrude_wire: false,
         pocket: false,
+        pocket_wire: false,
         hole: false,
         transform: false,
         mirror: false,
