@@ -24,4 +24,5 @@ pub mod versioning_panel;
 pub mod viewport;
 pub mod vtu;
 pub mod workbench;
+pub mod cad_workspace;
 pub mod workspace;
