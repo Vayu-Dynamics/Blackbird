@@ -86,6 +86,183 @@ fn default_force_direction() -> [f64; 3] {
     [0.0, 0.0, -1.0]
 }
 
+/// Explicit kind of a surface load applied to a persistent CAD face.
+///
+/// The kind names the physical unit so a load is never ambiguous between a
+/// total force and a stress:
+/// - `TotalForce` — total resultant force vector in newtons [N].
+/// - `UniformPressure` — uniform pressure in pascals [Pa] (N/m²). Positive
+///   pressure is compressive and acts **inward**, opposite the face's outward
+///   normal.
+/// - `Traction` — distributed surface traction in pascals [Pa] (N/m²) in
+///   global coordinates, resolved into the global axes as given.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceLoadKind {
+    TotalForce,
+    UniformPressure,
+    Traction,
+}
+
+impl SurfaceLoadKind {
+    pub fn unit(&self) -> &'static str {
+        match self {
+            Self::TotalForce => "N",
+            Self::UniformPressure => "Pa",
+            Self::Traction => "Pa",
+        }
+    }
+}
+
+/// One surface load on one persistent CAD face, with its unit-bearing value.
+///
+/// [kind] selects which of the three value fields applies; the other fields
+/// must be absent, so a load can never silently change type when a value is
+/// edited.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FaceLoadSpec {
+    /// Persistent CAD face name (must resolve to a kernel face).
+    pub face_name: String,
+    pub kind: SurfaceLoadKind,
+    /// Total resultant force vector in newtons [N] (kind = `total_force`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_force_n: Option<[f64; 3]>,
+    /// Uniform pressure in pascals [Pa] (kind = `uniform_pressure`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_pa: Option<f64>,
+    /// Distributed traction vector in pascals [Pa] = N/m² (kind = `traction`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traction_pa: Option<[f64; 3]>,
+}
+
+impl FaceLoadSpec {
+    pub fn total_force(face_name: impl Into<String>, total_force_n: [f64; 3]) -> Self {
+        Self {
+            face_name: face_name.into(),
+            kind: SurfaceLoadKind::TotalForce,
+            total_force_n: Some(total_force_n),
+            pressure_pa: None,
+            traction_pa: None,
+        }
+    }
+
+    pub fn uniform_pressure(face_name: impl Into<String>, pressure_pa: f64) -> Self {
+        Self {
+            face_name: face_name.into(),
+            kind: SurfaceLoadKind::UniformPressure,
+            total_force_n: None,
+            pressure_pa: Some(pressure_pa),
+            traction_pa: None,
+        }
+    }
+
+    pub fn traction(face_name: impl Into<String>, traction_pa: [f64; 3]) -> Self {
+        Self {
+            face_name: face_name.into(),
+            kind: SurfaceLoadKind::Traction,
+            total_force_n: None,
+            pressure_pa: None,
+            traction_pa: Some(traction_pa),
+        }
+    }
+
+    pub fn validate(&self, index: usize) -> Result<(), DocumentError> {
+        if self.face_name.trim().is_empty() {
+            return Err(engineering_err(
+                &format!("structural.face_loads[{index}].face_name"),
+                "face name must not be empty".into(),
+            ));
+        }
+        let field = format!("structural.face_loads[{index}]");
+        match self.kind {
+            SurfaceLoadKind::TotalForce => {
+                let Some(v) = self.total_force_n else {
+                    return Err(engineering_err(
+                        &format!("{field}.total_force_n"),
+                        "kind 'total_force' requires a total_force_n vector in N".into(),
+                    ));
+                };
+                if v.iter().any(|c| !c.is_finite()) {
+                    return Err(engineering_err(
+                        &format!("{field}.total_force_n"),
+                        format!("total force vector must be finite, got {v:?}"),
+                    ));
+                }
+                let mag = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                if !mag.is_finite() || mag <= 0.0 {
+                    return Err(engineering_err(
+                        &format!("{field}.total_force_n"),
+                        "total force vector must be non-zero".into(),
+                    ));
+                }
+                if self.pressure_pa.is_some() || self.traction_pa.is_some() {
+                    return Err(engineering_err(
+                        &field,
+                        "kind 'total_force' must not also carry pressure_pa or traction_pa".into(),
+                    ));
+                }
+            }
+            SurfaceLoadKind::UniformPressure => {
+                let Some(p) = self.pressure_pa else {
+                    return Err(engineering_err(
+                        &format!("{field}.pressure_pa"),
+                        "kind 'uniform_pressure' requires pressure_pa in Pa".into(),
+                    ));
+                };
+                if !p.is_finite() {
+                    return Err(engineering_err(
+                        &format!("{field}.pressure_pa"),
+                        format!("pressure must be finite, got {p}"),
+                    ));
+                }
+                if p == 0.0 {
+                    return Err(engineering_err(
+                        &format!("{field}.pressure_pa"),
+                        "pressure must be non-zero; remove the load instead of a zero-pressure load"
+                            .into(),
+                    ));
+                }
+                if self.total_force_n.is_some() || self.traction_pa.is_some() {
+                    return Err(engineering_err(
+                        &field,
+                        "kind 'uniform_pressure' must not also carry total_force_n or traction_pa"
+                            .into(),
+                    ));
+                }
+            }
+            SurfaceLoadKind::Traction => {
+                let Some(t) = self.traction_pa else {
+                    return Err(engineering_err(
+                        &format!("{field}.traction_pa"),
+                        "kind 'traction' requires traction_pa in Pa (N/m^2)".into(),
+                    ));
+                };
+                if t.iter().any(|c| !c.is_finite()) {
+                    return Err(engineering_err(
+                        &format!("{field}.traction_pa"),
+                        format!("traction vector must be finite, got {t:?}"),
+                    ));
+                }
+                let mag = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
+                if !mag.is_finite() || mag <= 0.0 {
+                    return Err(engineering_err(
+                        &format!("{field}.traction_pa"),
+                        "traction vector must be non-zero".into(),
+                    ));
+                }
+                if self.total_force_n.is_some() || self.pressure_pa.is_some() {
+                    return Err(engineering_err(
+                        &field,
+                        "kind 'traction' must not also carry total_force_n or pressure_pa".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Boundary conditions attached to persistent CAD face names. The workflow
 /// resolves each name to the mapped mesh node set; an unresolved name is an
 /// error, never an arbitrary node.
@@ -100,6 +277,10 @@ pub struct StructuralSetup {
     pub force_direction: [f64; 3],
     #[serde(default)]
     pub force_magnitude_n: f64,
+    /// Explicit surface loads with named units (see [FaceLoadSpec]). Additive
+    /// and skipped when empty so existing documents keep their hash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub face_loads: Vec<FaceLoadSpec>,
 }
 
 impl StructuralSetup {
@@ -127,6 +308,9 @@ impl StructuralSetup {
                     "direction must be a finite non-zero vector".into(),
                 ));
             }
+        }
+        for (index, load) in self.face_loads.iter().enumerate() {
+            load.validate(index)?;
         }
         Ok(())
     }
