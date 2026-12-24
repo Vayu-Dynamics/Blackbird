@@ -198,3 +198,131 @@ fn cancellation_stops_a_kernel_operation_with_named_error() {
     assert!(err.to_string().contains("cancelled") || err.to_string().contains("Cancelled"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn curved_wire_extrude_and_pocket_are_exact() {
+    use blackbird_cad::document::WireSegment;
+    let kernel = require_kernel!("curved_wire_extrude_and_pocket_are_exact");
+    let dir = temp_dir("curved_wire");
+    let cancel = CancelToken::never();
+
+    // Circular boss: volume pi r^2 h, one cylindrical side face.
+    let mut doc = CadDocument::new("curved");
+    let part = doc.add_part("Part");
+    doc.add_feature(
+        &part,
+        "CylinderBoss",
+        CadOperation::ExtrudeWire {
+            segments: vec![WireSegment::Circle {
+                center: [0.0, 0.0],
+                radius_m: 0.01,
+            }],
+            depth_m: 0.02,
+            symmetric: false,
+        },
+        vec![],
+    )
+    .unwrap();
+    let report = doc
+        .recompute_exact(&part, &kernel, &dir.join("boss"), &cancel)
+        .expect("curved extrude through kernel");
+    let topo = report.topology.as_ref().unwrap();
+    assert!(topo.valid && topo.solid_count == 1);
+    let expected = std::f64::consts::PI * 0.01 * 0.01 * 0.02;
+    assert!(
+        (topo.volume_m3 - expected).abs() / expected < 1e-6,
+        "{} vs {expected}",
+        topo.volume_m3
+    );
+    assert_eq!(topo.faces.len(), 3, "top, bottom and cylindrical side");
+    assert!(topo.faces.iter().any(|f| f.surface_type.contains("Cylinder")));
+    assert_eq!(
+        report.statuses[0].kernel_operation.as_deref(),
+        Some("extrude_wire")
+    );
+
+    // Rounded wire (two lines + two semicircular arcs) extrudes to its exact
+    // stadium area: rectangle 0.02 x 0.02 plus one circle radius 0.01.
+    let mut doc2 = CadDocument::new("stadium");
+    let part2 = doc2.add_part("Part");
+    doc2.add_feature(
+        &part2,
+        "Stadium",
+        CadOperation::ExtrudeWire {
+            segments: vec![
+                WireSegment::Line { start: [0.0, 0.0], end: [0.02, 0.0] },
+                WireSegment::Arc {
+                    center: [0.02, 0.01],
+                    radius_m: 0.01,
+                    start_deg: -90.0,
+                    end_deg: 90.0,
+                },
+                WireSegment::Line { start: [0.02, 0.02], end: [0.0, 0.02] },
+                WireSegment::Arc {
+                    center: [0.0, 0.01],
+                    radius_m: 0.01,
+                    start_deg: 90.0,
+                    end_deg: 270.0,
+                },
+            ],
+            depth_m: 0.01,
+            symmetric: false,
+        },
+        vec![],
+    )
+    .unwrap();
+    let stadium = doc2
+        .recompute_exact(&part2, &kernel, &dir.join("stadium"), &cancel)
+        .expect("stadium extrude through kernel");
+    let topo = stadium.topology.as_ref().unwrap();
+    assert!(topo.valid && topo.solid_count == 1);
+    let stadium_expected = (0.02 * 0.02 + std::f64::consts::PI * 0.01 * 0.01) * 0.01;
+    assert!(
+        (topo.volume_m3 - stadium_expected).abs() / stadium_expected < 1e-6,
+        "{} vs {stadium_expected}",
+        topo.volume_m3
+    );
+
+    // Circular pocket in a square plate: volume subtracts pi r^2 depth.
+    let mut doc3 = CadDocument::new("pocket_wire");
+    let part3 = doc3.add_part("Part");
+    let base = doc3
+        .add_feature(
+            &part3,
+            "Plate",
+            CadOperation::Extrude {
+                polygon_xy: rect(0.04, 0.04),
+                depth_m: 0.01,
+                symmetric: false,
+            },
+            vec![],
+        )
+        .unwrap();
+    doc3.add_feature(
+        &part3,
+        "RoundPocket",
+        CadOperation::PocketWireAt {
+            segments: vec![WireSegment::Circle {
+                center: [0.02, 0.02],
+                radius_m: 0.005,
+            }],
+            depth_m: 0.003,
+            through_all: false,
+        },
+        vec![base],
+    )
+    .unwrap();
+    let pocketed = doc3
+        .recompute_exact(&part3, &kernel, &dir.join("pocket"), &cancel)
+        .expect("curved pocket through kernel");
+    let topo = pocketed.topology.as_ref().unwrap();
+    assert!(topo.valid && topo.solid_count == 1);
+    let expected = 0.04 * 0.04 * 0.01 - std::f64::consts::PI * 0.005 * 0.005 * 0.003;
+    assert!(
+        (topo.volume_m3 - expected).abs() / expected < 1e-6,
+        "{} vs {expected}",
+        topo.volume_m3
+    );
+    assert!(topo.faces.iter().any(|f| f.surface_type.contains("Cylinder")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
