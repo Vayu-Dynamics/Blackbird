@@ -1,103 +1,85 @@
-# Known Limitations of the Additive CAD/CAE Layer
+# Known Limitations
 
-Date: 2026-12-24/25. Base commit `44c835c`; all programme files uncommitted.
-This file lists what is genuinely absent or unproven so no status label is
-inflated. Status definitions follow the programme: `design-only`,
-`prototype`, `implemented`, `compiled`, `automated-test-passed`,
-`independently-verified`, `release-ready`.
+- Date: 2026-12-24 (updated for the exact-workflow phase)
 
-## External tools not exercised on this host
+## External tools
 
-`freecadcmd`, `gmsh` and `ccx` were not on PATH during this work. Therefore:
+- `freecadcmd` is not installed on the validation host. The FreeCAD driver
+  remains at the original operation set and declares the new capability flags
+  false. The runnable exact backend here is Python with `cadquery-ocp`.
+- The Python OCCT and Gmsh environments must be installed separately:
+  `scripts/setup-external-tools.ps1` creates `.tools/venv`, or set
+  `BLACKBIRD_PYTHON` / `BLACKBIRD_GMSH_PYTHON`. Missing tools produce named
+  errors or explicit test skips; no mock substitutes for them.
+- CalculiX (`ccx`) is absent, so no independent external solver comparison was
+  executed. The validation report does not claim one.
 
-- The `bb-geom/1` external FreeCAD worker (`kernel/external.rs`,
-  `kernel/freecad.rs`) is tested through its protocol/mock/plan paths and a
-  tool-gated smoke test that skips when `freecadcmd` is absent. **No real
-  FreeCAD geometry operation or exact B-rep result was produced here.**
-- Gmsh volume meshing from `MeshPolicy` (`mesh_pipeline.rs::run_gmsh_plan`)
-  is planned and refusal-tested; no `.msh` was produced by this new slice.
-- No CalculiX (`ccx`) cross-check exists.
+## Geometry kernel and document
 
-## Exact CAD vs triangulated geometry
+- `CadDocument::recompute()` is still a pure-Rust preview mesh evaluator.
+  Exact geometry comes only from `recompute_exact()` through the external
+  worker. Callers must choose the exact path for engineering work.
+- Only polygon sketch profiles reach the kernel as wires. Arcs, circles,
+  ellipses and splines are not yet converted to exact wires for extrusion.
+- `revolve`, `loft`, `sweep`, `groove`, `slot`, `rib`, `draft`, and
+  `sphere`/`cone`/`torus`/`wedge` have no `bb-geom/1` operation and are
+  refused by name in `recompute_exact`.
+- Pocket and hole are placed on the base solid's top (maximum Z) face; there
+  is no general sketch-plane/face placement yet.
+- Fillet/chamfer default to all edges when no kernel edge ids are given; there
+  is no interactive edge picker.
+- Shell removes no faces by default; opening-face selection exists only in the
+  protocol, not in the UI.
+- Boolean combines a base solid (first non-tool dependency or current solid)
+  with the named tool feature's standalone solid. Multi-body boolean
+  selection is not modelled.
+- Linear pattern fuses copies into one solid; copies are not separate bodies.
+- Recompute is whole-part; there is no downstream-only dirty propagation.
+- Persistent names use area, centroid, normal, adjacency and feature id with
+  tight tolerances. Faces whose area or centroid changes beyond tolerance are
+  reported `Lost` and must be re-anchored. Face/edge identity from STEP entity
+  names is not used.
+- Display tessellation is STL from OCCT. For filleted/curved faces the STL
+  text precision can leave small open seams; `EvaluatedShape.closed` reports
+  this and the exact solid validity rests on the kernel topology report.
 
-- In-repo feature evaluation (`document.rs`) produces closed triangulated
-  solids (boxes/cylinders/spheres/cones/tori/wedges, extrude, transform,
-  linear pattern) for parametric history, display and basic volume/bounds.
-  This is **mesh geometry, not an exact B-rep solid kernel**, and is labelled
-  as such (`EvaluatedShape.evaluator`).
-- `Boolean` and the surface/revolve/loft/sweep/hole/cut/pocket/groove/slot/
-  rib/draft/circular_pattern/mirror operations are `DesignOnly` and refused
-  by name. A mesh boolean is never presented as an exact boolean.
-- The document `recompute` is not wired to the external kernel.
+## Meshing and structural workflow
 
-## Sketcher
+- The Gmsh worker creates one physical surface group per imported face and a
+  single volume group. Local refinement, curvature sizing and boundary layers
+  are not exposed by the worker.
+- Higher-order elements (Tet10/Hex20/Wedge6/Pyramid5) and mixed-dimensional
+  structural meshes are refused; the solver mesh is volume-only Tet4.
+- Face matching between kernel faces and Gmsh surfaces uses area and centre of
+  mass; two near-identical faces are refused as ambiguous and need a finer
+  mesh or a different selection.
+- Face pressure (`FacePressureLoad`) applies to shell Tri3 elements only. On a
+  volume solid, the workflow converts a face force into equivalent nodal point
+  loads.
+- Gravity, centrifugal loads, prescribed non-zero displacement and symmetry
+  presets are supported by the solver library but not yet exposed by the
+  workflow's persisted setup.
+- All values are SI (m, N, Pa, kg). There is no unit display/conversion layer
+  or dimensional-type checker.
+- The workflow's equilibrium gate tolerance is `1e-6 * max(applied, 1 N)`.
 
-- Solver/profile logic is library-tested; there is no interactive sketch
-  editor, snapping, drag, constraint icons or sketch-to-B-rep extrusion.
-- Ellipses/splines are carried as geometry but do not expose their own
-  constraints; profile loops are polygonal from points/lines.
+## Validation and postprocessing
 
-## Assembly
+- No mesh convergence plot or certified convergence check exists. Only a
+  two-level element-count/result comparison was measured.
+- The factor of safety is `yield / max von Mises` for isotropic yielding and
+  is not proof of structural safety; singularities and mesh-dependent peaks
+  are not automatically separated.
+- Material record loading supports the checked-in isotropic records; the
+  extended `material_v2` temperature/plasticity schema is not consumed by the
+  linear static workflow.
+- The postprocess view model exists, but live contours of the new workflow
+  results in the egui viewport were not implemented or visually verified.
 
-- Mates solve rigid transforms (Gauss-Newton/minimum-norm, 14 mate kinds) with
-  DOF/rank/over-constraint diagnostics. Interference is a transformed-AABB
-  pre-screen, **not exact B-rep interference or clearance**.
-- Explode is display-only. BOM mass stays `None` unless supplied by the caller
-  (derived from mesh solid volume, not exact B-rep properties).
-- No fastener model, no assembly animation, no dedicated Assembly UI panel.
+## UI
 
-## Materials
-
-- The database still has the 6 existing records. The plan's broader catalogue
-  was **not populated** because no traceable values were supplied; inventing
-  values is prohibited.
-- `material_v2` (`bb-material-ext/1`) adds provenance, temperature tables
-  (in-range interpolation only; extrapolation refused) and engineering ->
-  true/plastic conversion (pre-yield refused). These are **not yet consumed**
-  by the structural solvers.
-- Constitutive coverage is what already existed: linear isotropic/orthotropic
-  elasticity, 1D bilinear plastic return mapping, uniaxial Neo-Hookean,
-  penalty contact, CLT laminate criteria. No 3D multilinear/kinematic
-  hardening driver, creep, or general 3D contact.
-
-## Meshing
-
-- Supported solver elements only: Bar2, Beam2, Tri3, Quad4, Tet4, Hex8
-  (first order). Tet10/Hex20/Wedge6/Pyramid5 and order > 1 are refused by
-  name.
-- The one-command STEP->MSH Gmsh plan refuses local refinements, curvature
-  angle and growth rate rather than dropping them.
-- CAD-to-mesh identity (`bb-mesh-identity/1`) is an annotation packet; it does
-  not yet write physical groups or identity tags into a `.msh`.
-
-## Structural workbench / UI
-
-- There is **no dedicated CAD/CAE egui workspace** in this pass.
-  `blackbird-ui/src/cad_workspace.rs` provides descriptors and serializable
-  view state only (no solver logic); the pre-existing `workspace.rs` shell is
-  unchanged from HEAD.
-- No GUI stress contour, probe overlay, analysis tree or mesh-inspection view
-  was rendered or screenshot-verified. No pixel-level oracle exists.
-- `failure.rs` / `postprocess.rs` / `dof_estimator.rs` are library APIs with
-  unit tests; they are not on the CLI/MCP/scene-run path yet.
-
-## Exchange
-
-- `exchange.rs` reports the exact-vs-tessellated format support matrix and
-  metadata preservation/drops, requires explicit units, and provides atomic
-  save + backup recovery. It does not itself implement new exact STEP/B-rep
-  writers; existing importers/exporters are unchanged.
-
-## Broader workspace residuals (unchanged by this programme)
-
-- S2/S3/S4 CFD accuracy gates remain NOT met; peak working-set memory is
-  unmeasured; full M9 benchmark suite, large-model timing, security fuzzing
-  and the full `verify`/CI rerun were not run in this pass.
-- `docs/cad/` describes the CAD/CAE layer; root docs were not all rewritten
-  for the programme (see `IMPLEMENTATION_ROADMAP.md` and
-  `VERIFICATION_STATUS.md` for the measured state and re-run commands).
-
-## Rule 15 / repository state
-
-Nothing has been committed, pushed or published. All new files are in the
-working tree only, pending explicit user permission.
+- The CAD/CAE workspace descriptors and state exist, but the new exact
+  workflow, sketcher interactions (draw, snap, dimension edit, undo, pick),
+  feature tree editing, material assignment, mesh quality report and result
+  contours are not wired into functional egui panels in this phase.
+- No screenshots were taken and no GUI interaction was checked.
