@@ -140,6 +140,16 @@ pub struct StructResults {
     pub min_safety_factor_yield: Option<f64>,
     pub reaction_sum_n: [f64; 3],
     pub applied_load_sum_n: [f64; 3],
+    /// Sum of reaction moments about the origin, including `r × F` from
+    /// translational reactions and any rotational reaction components.
+    /// `#[serde(default)]` keeps pre-M0 saved results loadable (zero until
+    /// recomputed).
+    #[serde(default)]
+    pub reaction_moment_sum_nm: [f64; 3],
+    /// Sum of applied moments about the origin, including `r × F` from
+    /// translational loads and any applied point-moment components.
+    #[serde(default)]
+    pub applied_load_moment_sum_nm: [f64; 3],
     pub nodal_displacements_m: Vec<[f64; 3]>,
     pub element_stresses: Vec<ElementStressResult>,
     pub load_path: LoadPathSummary,
@@ -381,6 +391,37 @@ pub fn run_struct_scene(
         applied_load_sum_n[2] += sys.f_global[i * dof_per_node + 2];
     }
 
+    // Moment equilibrium about the global origin. For a 6-DOF node the
+    // rotational slots carry applied/reaction couples; for a 3-DOF node they
+    // do not exist.
+    let mut reaction_moment_sum_nm = [0.0_f64; 3];
+    let mut applied_load_moment_sum_nm = [0.0_f64; 3];
+    for i in 0..scene.mesh.nodes.len() {
+        let p = scene.mesh.nodes[i];
+        let r = [
+            sol.reactions[i * dof_per_node],
+            sol.reactions[i * dof_per_node + 1],
+            sol.reactions[i * dof_per_node + 2],
+        ];
+        let f = [
+            sys.f_global[i * dof_per_node],
+            sys.f_global[i * dof_per_node + 1],
+            sys.f_global[i * dof_per_node + 2],
+        ];
+        reaction_moment_sum_nm[0] += p[1] * r[2] - p[2] * r[1];
+        reaction_moment_sum_nm[1] += p[2] * r[0] - p[0] * r[2];
+        reaction_moment_sum_nm[2] += p[0] * r[1] - p[1] * r[0];
+        applied_load_moment_sum_nm[0] += p[1] * f[2] - p[2] * f[1];
+        applied_load_moment_sum_nm[1] += p[2] * f[0] - p[0] * f[2];
+        applied_load_moment_sum_nm[2] += p[0] * f[1] - p[1] * f[0];
+        if dof_per_node == 6 {
+            for d in 0..3 {
+                reaction_moment_sum_nm[d] += sol.reactions[i * dof_per_node + 3 + d];
+                applied_load_moment_sum_nm[d] += sys.f_global[i * dof_per_node + 3 + d];
+            }
+        }
+    }
+
     let peak_stress = max_von_mises_pa.max(max_abs_axial_stress_pa);
     let min_safety_factor_yield = mat.strength.as_ref().and_then(|s| {
         if peak_stress > 0.0 {
@@ -413,6 +454,8 @@ pub fn run_struct_scene(
         min_safety_factor_yield,
         reaction_sum_n,
         applied_load_sum_n,
+        reaction_moment_sum_nm,
+        applied_load_moment_sum_nm,
         nodal_displacements_m,
         element_stresses,
         load_path,
@@ -531,5 +574,28 @@ mod tests {
         // Equilibrium: reactions balance the applied -1000 N in z.
         assert!((out.results.reaction_sum_n[2] - 1000.0).abs() < 1e-6);
         assert!((out.results.applied_load_sum_n[2] + 1000.0).abs() < 1e-9);
+
+        // Moment equilibrium about the origin: the applied tip force has
+        // r x F = (L, 0, 0) x (0, 0, -P) = (0, +P*L, 0). The root reactions
+        // must supply the opposite moment; the rotational reaction slots
+        // plus r x F sum to -P*L.
+        let residual_m = [
+            out.results.reaction_moment_sum_nm[0] + out.results.applied_load_moment_sum_nm[0],
+            out.results.reaction_moment_sum_nm[1] + out.results.applied_load_moment_sum_nm[1],
+            out.results.reaction_moment_sum_nm[2] + out.results.applied_load_moment_sum_nm[2],
+        ];
+        for d in 0..3 {
+            assert!(
+                residual_m[d].abs() < 1e-6,
+                "moment residual {residual_m:?} (reaction {:?}, applied {:?})",
+                out.results.reaction_moment_sum_nm,
+                out.results.applied_load_moment_sum_nm
+            );
+        }
+        assert!(
+            out.results.applied_load_moment_sum_nm[1] > 0.0,
+            "tip load moment about y must be positive: {:?}",
+            out.results.applied_load_moment_sum_nm
+        );
     }
 }

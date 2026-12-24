@@ -10,14 +10,24 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use blackbird_cad::KernelFace;
+use blackbird_core::cancel::CancelToken;
 use serde::{Deserialize, Serialize};
 
 use crate::mesh::{ElementKind, ElementRecord, MeshError, StructMesh, parse_gmsh_msh2};
 
 pub const MESH_PROTOCOL: &str = "bb-mesh/1";
+
+/// Default wall-clock bound for one external Gmsh worker run. A mesher that
+/// hangs (broken OCC kernel, huge refinement) is killed and reported by name
+/// instead of blocking the caller forever.
+pub const DEFAULT_MESH_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Poll interval for the worker's `try_wait` loop.
+const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SurfaceGroup {
@@ -48,7 +58,141 @@ pub struct StepVolumeMesh {
     pub mesh: StructMesh,
     pub gmsh_version: String,
     pub surface_groups: BTreeMap<String, SurfaceGroup>,
+    /// Boundary Tri3 connectivity per Gmsh physical surface group. Kept so a
+    /// face load can be integrated consistently over the surface triangles
+    /// (each linear triangle gives one third of its area to each vertex)
+    /// instead of being split equally across the node set.
+    pub surface_triangles: BTreeMap<String, Vec<[usize; 3]>>,
     pub msh_path: PathBuf,
+}
+
+/// Area weights for a constant uniform load over a Tri3 surface mesh.
+///
+/// For a linear triangle with area `A`, the consistent nodal load of a uniform
+/// traction `t` (force per area) is `A/3 * t` at each of its three nodes. A
+/// node's tributary area is therefore the sum of `A/3` over its incident
+/// triangles. The weights sum to the total surface area.
+pub fn tri3_tributary_areas(
+    nodes: &[[f64; 3]],
+    triangles: &[[usize; 3]],
+) -> Result<BTreeMap<usize, f64>, MeshError> {
+    if triangles.is_empty() {
+        return Err(MeshError::InvalidMesh(
+            "surface load face has no Tri3 triangles to integrate over".into(),
+        ));
+    }
+    let mut areas: BTreeMap<usize, f64> = BTreeMap::new();
+    for (ti, tri) in triangles.iter().enumerate() {
+        for &nid in tri {
+            if nid >= nodes.len() {
+                return Err(MeshError::InvalidMesh(format!(
+                    "surface triangle {ti} references out-of-range node {nid} (node count {})",
+                    nodes.len()
+                )));
+            }
+        }
+        let a = nodes[tri[0]];
+        let b = nodes[tri[1]];
+        let c = nodes[tri[2]];
+        let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let cr = [
+            ab[1] * ac[2] - ab[2] * ac[1],
+            ab[2] * ac[0] - ab[0] * ac[2],
+            ab[0] * ac[1] - ab[1] * ac[0],
+        ];
+        let area = 0.5 * (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+        if !area.is_finite() || area <= 0.0 {
+            return Err(MeshError::InvalidMesh(format!(
+                "surface triangle {ti} is degenerate (area {area:.3e} m^2)"
+            )));
+        }
+        for &nid in tri {
+            *areas.entry(nid).or_insert(0.0) += area / 3.0;
+        }
+    }
+    Ok(areas)
+}
+
+/// Consistent nodal force distribution for a uniform total force applied over
+/// a Tri3 face. Returns `(node, force)` pairs whose vector sum is exactly the
+/// requested total (to round-off), weighted by each node's tributary area.
+pub fn uniform_face_nodal_forces(
+    nodes: &[[f64; 3]],
+    triangles: &[[usize; 3]],
+    total_force: [f64; 3],
+) -> Result<Vec<(usize, [f64; 3])>, MeshError> {
+    if total_force.iter().any(|v| !v.is_finite()) {
+        return Err(MeshError::InvalidMesh(format!(
+            "face load total force must be finite, got {total_force:?}"
+        )));
+    }
+    let areas = tri3_tributary_areas(nodes, triangles)?;
+    let total_area: f64 = areas.values().sum();
+    if !total_area.is_finite() || total_area <= 0.0 {
+        return Err(MeshError::InvalidMesh(format!(
+            "surface load face has non-positive total area {total_area:.3e} m^2"
+        )));
+    }
+    Ok(areas
+        .into_iter()
+        .map(|(node, area)| {
+            let fraction = area / total_area;
+            (
+                node,
+                [
+                    total_force[0] * fraction,
+                    total_force[1] * fraction,
+                    total_force[2] * fraction,
+                ],
+            )
+        })
+        .collect())
+}
+
+/// Waits for a spawned worker with cooperative cancellation and a wall-clock
+/// timeout. On either stop condition the child is killed and reaped before the
+/// named error is returned; no orphan worker is left running.
+fn wait_for_worker(
+    child: &mut Child,
+    cancel: &CancelToken,
+    timeout: Option<Duration>,
+    input_path: &Path,
+    started: Instant,
+) -> Result<ExitStatus, MeshError> {
+    loop {
+        if cancel.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(MeshError::GmshCancelled {
+                path: input_path.display().to_string(),
+            });
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(source) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(MeshError::Io {
+                    path: input_path.display().to_string(),
+                    source,
+                });
+            }
+        }
+        if let Some(limit) = timeout {
+            let elapsed = started.elapsed();
+            if elapsed >= limit {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(MeshError::GmshTimeout {
+                    path: input_path.display().to_string(),
+                    timeout_s: limit.as_secs_f64(),
+                });
+            }
+        }
+        std::thread::sleep(WORKER_POLL_INTERVAL);
+    }
 }
 
 fn find_worker_script() -> Option<PathBuf> {
@@ -106,13 +250,40 @@ fn discover_gmsh_python() -> Option<String> {
 }
 
 /// Runs the external Gmsh worker on a STEP file and returns a volume-only
-/// Tet4 mesh plus the Gmsh surface groups.
+/// Tet4 mesh plus the Gmsh surface groups. Uses the default 10-minute
+/// timeout and an uncancelled token; callers that need cancellation or a
+/// different timeout use [`generate_volume_mesh_from_step_cancellable`].
 pub fn generate_volume_mesh_from_step(
     input_step: &Path,
     out_msh: &Path,
     global_size_m: f64,
     min_size_m: Option<f64>,
     max_size_m: Option<f64>,
+) -> Result<StepVolumeMesh, MeshError> {
+    generate_volume_mesh_from_step_cancellable(
+        input_step,
+        out_msh,
+        global_size_m,
+        min_size_m,
+        max_size_m,
+        &CancelToken::never(),
+        Some(DEFAULT_MESH_TIMEOUT),
+    )
+}
+
+/// Runs the external Gmsh worker with cooperative cancellation and an
+/// optional wall-clock timeout. The worker is a separate process; on cancel
+/// or timeout it is killed and reaped and the result is a named
+/// [`MeshError::GmshCancelled`] / [`MeshError::GmshTimeout`].
+#[allow(clippy::too_many_arguments)]
+pub fn generate_volume_mesh_from_step_cancellable(
+    input_step: &Path,
+    out_msh: &Path,
+    global_size_m: f64,
+    min_size_m: Option<f64>,
+    max_size_m: Option<f64>,
+    cancel: &CancelToken,
+    timeout: Option<Duration>,
 ) -> Result<StepVolumeMesh, MeshError> {
     if !global_size_m.is_finite() || global_size_m <= 0.0 {
         return Err(MeshError::InvalidMesh(format!(
@@ -162,17 +333,30 @@ pub fn generate_volume_mesh_from_step(
         source,
     })?;
     let _ = std::fs::remove_file(&response_path);
+    if cancel.is_cancelled() {
+        return Err(MeshError::GmshCancelled {
+            path: input_step.display().to_string(),
+        });
+    }
     let mut command = Command::new(&python);
-    command.arg(&worker).arg(&request_path).arg(&response_path);
+    command
+        .arg(&worker)
+        .arg(&request_path)
+        .arg(&response_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = command.output().map_err(|e| {
+    let started = Instant::now();
+    let mut child = command.spawn().map_err(|e| {
         MeshError::GmshUnavailable(format!("could not start Gmsh worker '{python}': {e}"))
     })?;
+    let status = wait_for_worker(&mut child, cancel, timeout, input_step, started)?;
     let response_text = std::fs::read_to_string(&response_path).map_err(|e| MeshError::Io {
         path: response_path.display().to_string(),
         source: e,
@@ -193,7 +377,7 @@ pub fn generate_volume_mesh_from_step(
             .unwrap_or_else(|| "worker reported failure".into());
         let stderr_tail = response.traceback.clone().unwrap_or_default();
         return Err(MeshError::GmshFailed {
-            code: output.status.code().unwrap_or(-1),
+            code: status.code().unwrap_or(-1),
             stderr: format!("{detail}\n{stderr_tail}"),
         });
     }
@@ -207,6 +391,7 @@ pub fn generate_volume_mesh_from_step(
     // named by their physical surface group.
     let mut volume_elements: Vec<ElementRecord> = Vec::new();
     let mut surface_nodes: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut surface_triangles: BTreeMap<String, Vec<[usize; 3]>> = BTreeMap::new();
     for element in parsed.elements {
         match element.kind {
             ElementKind::Tet4 => {
@@ -219,12 +404,16 @@ pub fn generate_volume_mesh_from_step(
                     .physical_tag
                     .clone()
                     .unwrap_or_else(|| "surface".to_string());
-                let entry = surface_nodes.entry(group).or_default();
+                let entry = surface_nodes.entry(group.clone()).or_default();
                 for node in &element.nodes {
                     if !entry.contains(node) {
                         entry.push(*node);
                     }
                 }
+                surface_triangles
+                    .entry(group)
+                    .or_default()
+                    .push([element.nodes[0], element.nodes[1], element.nodes[2]]);
             }
             other => {
                 return Err(MeshError::InvalidMesh(format!(
@@ -262,6 +451,7 @@ pub fn generate_volume_mesh_from_step(
         mesh,
         gmsh_version: response.gmsh_version.unwrap_or_else(|| "unknown".into()),
         surface_groups: response.surface_groups,
+        surface_triangles,
         msh_path: out_msh.to_path_buf(),
     })
 }
@@ -361,5 +551,119 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, MeshError::Io { .. }), "{err:?}");
+    }
+
+    fn sleeping_command() -> Command {
+        #[cfg(windows)]
+        {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/C", "ping", "-n", "6", "127.0.0.1"]);
+            cmd
+        }
+        #[cfg(not(windows))]
+        {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "sleep 5"]);
+            cmd
+        }
+    }
+
+    #[test]
+    fn worker_timeout_and_cancel_are_named_and_reap_the_child() {
+        let mut cmd = sleeping_command();
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = cmd.spawn().expect("start sleeping test process");
+        let started = Instant::now();
+        let err = wait_for_worker(
+            &mut child,
+            &CancelToken::new(),
+            Some(Duration::from_millis(80)),
+            Path::new("timeout.step"),
+            started,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, MeshError::GmshTimeout { path, .. } if path == "timeout.step"),
+            "{err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(3), "timeout did not stop promptly");
+        assert!(child.try_wait().unwrap().is_some(), "timed-out worker was not reaped");
+
+        let mut cmd = sleeping_command();
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = cmd.spawn().expect("start sleeping test process");
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let err = wait_for_worker(
+            &mut child,
+            &cancel,
+            Some(Duration::from_secs(10)),
+            Path::new("cancel.step"),
+            Instant::now(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, MeshError::GmshCancelled { path } if path == "cancel.step"),
+            "{err:?}"
+        );
+        assert!(child.try_wait().unwrap().is_some(), "cancelled worker was not reaped");
+    }
+
+    #[test]
+    fn tri3_load_integration_is_area_weighted_and_sums_to_the_total_force() {
+        // Two adjacent triangles of unequal area: 1.0 and 1.5 m^2.
+        let nodes = [
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [5.0, 0.0, 0.0],
+        ];
+        let triangles = [[0, 1, 2], [1, 3, 2]];
+        let areas = tri3_tributary_areas(&nodes, &triangles).unwrap();
+        assert!((areas[&0] - 1.0 / 3.0).abs() < 1e-12);
+        assert!((areas[&1] - (1.0 / 3.0 + 0.5)).abs() < 1e-12);
+        assert!((areas[&2] - (1.0 / 3.0 + 0.5)).abs() < 1e-12);
+        assert!((areas[&3] - 0.5).abs() < 1e-12);
+        let sum_areas: f64 = areas.values().sum();
+        assert!((sum_areas - 2.5).abs() < 1e-12);
+
+        let total = [25.0, -10.0, 0.0];
+        let loads = uniform_face_nodal_forces(&nodes, &triangles, total).unwrap();
+        let by_node: BTreeMap<usize, [f64; 3]> = loads.iter().copied().collect();
+        assert!((by_node[&0][1] + 10.0 * (2.0 / 15.0)).abs() < 1e-12);
+        assert!((by_node[&1][1] + 10.0 / 3.0).abs() < 1e-12);
+        assert!((by_node[&2][1] + 10.0 / 3.0).abs() < 1e-12);
+        assert!((by_node[&3][1] + 2.0).abs() < 1e-12);
+        let sum = [
+            loads.iter().map(|(_, f)| f[0]).sum::<f64>(),
+            loads.iter().map(|(_, f)| f[1]).sum::<f64>(),
+            loads.iter().map(|(_, f)| f[2]).sum::<f64>(),
+        ];
+        for d in 0..3 {
+            assert!((sum[d] - total[d]).abs() < 1e-12, "sum {sum:?} vs {total:?}");
+        }
+        // Resultant moment about z from the y-load: integral x*t_y dA =
+        // xbar * F_y with xbar = (1*2/3 + 1.5*7/3)/2.5 = 5/3 m.
+        let moment_z: f64 = loads
+            .iter()
+            .map(|(n, f)| nodes[*n][0] * f[1])
+            .sum::<f64>();
+        assert!(
+            (moment_z - (-10.0 * 5.0 / 3.0)).abs() < 1e-12,
+            "moment {moment_z} vs analytic {}",
+            -10.0 * 5.0 / 3.0
+        );
+        // Equal nodal splitting would give xbar = 7/4 m; prove the new path
+        // is not doing that.
+        assert!((moment_z - (-10.0 * 7.0 / 4.0)).abs() > 0.1);
+    }
+
+    #[test]
+    fn empty_and_degenerate_load_triangles_are_refused_by_name() {
+        let err = uniform_face_nodal_forces(&[[0.0; 3]], &[], [1.0, 0.0, 0.0]).unwrap_err();
+        assert!(matches!(err, MeshError::InvalidMesh(_)), "{err:?}");
+        let nodes = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
+        let err = uniform_face_nodal_forces(&nodes, &[[0, 1, 2]], [1.0, 0.0, 0.0]).unwrap_err();
+        assert!(matches!(err, MeshError::InvalidMesh(_)), "{err:?}");
     }
 }

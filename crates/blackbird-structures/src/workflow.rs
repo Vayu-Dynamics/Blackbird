@@ -27,7 +27,8 @@ use crate::material::{load_material, MaterialError};
 use crate::mesh::MeshError;
 use crate::recover::{run_struct_scene, RecoverError, StructAnalysisKind, StructRunOutput, StructScene};
 use crate::step_mesh::{
-    generate_volume_mesh_from_step, map_cad_faces_to_surface_groups, FaceMeshBinding, StepVolumeMesh,
+    generate_volume_mesh_from_step_cancellable, map_cad_faces_to_surface_groups,
+    uniform_face_nodal_forces, FaceMeshBinding, StepVolumeMesh, DEFAULT_MESH_TIMEOUT,
 };
 
 #[derive(Debug, Error)]
@@ -48,6 +49,15 @@ pub enum WorkflowError {
     UnresolvedFace { name: String, reason: String },
     #[error("boundary condition targets an empty node set for face '{face}'")]
     EmptyFaceNodes { face: String },
+    #[error("force face load direction must be finite and non-zero (got {0:?})")]
+    BadLoadDirection([f64; 3]),
+    #[error("solution is not in moment equilibrium: residual {residual:?} N*m exceeds tolerance {tolerance:.3e} N*m (reactions {reaction:?} N*m, applied {applied:?} N*m)")]
+    NotInMomentEquilibrium {
+        residual: [f64; 3],
+        reaction: [f64; 3],
+        applied: [f64; 3],
+        tolerance: f64,
+    },
     #[error("solution is not in equilibrium: residual {residual:?} N exceeds tolerance {tolerance:.3e} N (reactions {reaction:?} N, applied {applied:?} N)")]
     NotInEquilibrium {
         residual: [f64; 3],
@@ -318,12 +328,14 @@ pub fn run_structural_workflow(
 
     // 2. Real Gmsh volume mesh from the STEP solid.
     let msh_path = out_dir.join("mesh.msh");
-    let volume = generate_volume_mesh_from_step(
+    let volume = generate_volume_mesh_from_step_cancellable(
         &step_path,
         &msh_path,
         mesh_settings.global_size_m,
         mesh_settings.min_size_m,
         mesh_settings.max_size_m,
+        cancel,
+        Some(DEFAULT_MESH_TIMEOUT),
     )?;
 
     // 3. Map CAD faces to Gmsh surface groups.
@@ -358,7 +370,6 @@ pub fn run_structural_workflow(
     }
 
     let mut point_loads: Vec<PointLoad> = Vec::new();
-    let mut applied_total = [0.0_f64; 3];
     if let Some(force_face) = &structural.force_face_name {
         let face_id = name_to_kernel_face(&exact, force_face)?;
         resolved_faces.push((force_face.clone(), face_id));
@@ -378,22 +389,58 @@ pub fn run_structural_workflow(
             return Err(WorkflowError::EmptyFaceNodes { face: force_face.clone() });
         }
         let d = structural.force_direction;
+        if d.iter().any(|v| !v.is_finite()) {
+            return Err(WorkflowError::BadLoadDirection(d));
+        }
         let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if !len.is_finite() || len <= 0.0 {
+            return Err(WorkflowError::BadLoadDirection(d));
+        }
         let total = [
             d[0] / len * structural.force_magnitude_n,
             d[1] / len * structural.force_magnitude_n,
             d[2] / len * structural.force_magnitude_n,
         ];
-        let n = nodes.len() as f64;
-        for &node in nodes {
+        let triangles = volume
+            .surface_triangles
+            .get(&binding.surface_group)
+            .ok_or_else(|| {
+                WorkflowError::UnresolvedFace {
+                    name: force_face.clone(),
+                    reason: format!(
+                        "Gmsh surface group '{}' has no Tri3 connectivity for load integration",
+                        binding.surface_group
+                    ),
+                }
+            })?;
+        // Consistent nodal loads: for a constant traction over linear Tri3
+        // boundary elements every vertex receives one third of its incident
+        // triangles' area times the traction. Equal splitting per node would
+        // put the load's resultant at the node average instead of the face
+        // centroid and fabricate a spurious moment.
+        let integrated = uniform_face_nodal_forces(&volume.mesh.nodes, triangles, total)?;
+        let mut integrated_total = [0.0_f64; 3];
+        for (node, force) in integrated {
+            integrated_total[0] += force[0];
+            integrated_total[1] += force[1];
+            integrated_total[2] += force[2];
             point_loads.push(PointLoad {
                 node,
-                force: [total[0] / n, total[1] / n, total[2] / n],
+                force,
                 moment: [0.0; 3],
             });
-            applied_total[0] += total[0] / n;
-            applied_total[1] += total[1] / n;
-            applied_total[2] += total[2] / n;
+        }
+        // Guard against a silent mismatch between the triangle set and the
+        // face resultant before the solve starts.
+        for d in 0..3 {
+            if (integrated_total[d] - total[d]).abs() > 1.0e-9 * total[d].abs().max(1.0) {
+                return Err(WorkflowError::UnresolvedFace {
+                    name: force_face.clone(),
+                    reason: format!(
+                        "integrated face load {integrated_total:?} N does not match requested total {total:?} N"
+                    ),
+                });
+            }
         }
     }
 
@@ -419,7 +466,8 @@ pub fn run_structural_workflow(
     let material = load_material(&material_name, materials_dir)?;
     let run = run_struct_scene(&scene, materials_dir)?;
 
-    // 5. Equilibrium validation: reactions must balance applied loads.
+    // 5. Equilibrium validation: reactions must balance applied loads in
+    // both force and moment about the global origin.
     let reaction = run.results.reaction_sum_n;
     let residual = [
         reaction[0] + run.results.applied_load_sum_n[0],
@@ -438,6 +486,29 @@ pub fn run_structural_workflow(
             reaction,
             applied: run.results.applied_load_sum_n,
             tolerance,
+        });
+    }
+    let reaction_moment = run.results.reaction_moment_sum_nm;
+    let residual_moment = [
+        reaction_moment[0] + run.results.applied_load_moment_sum_nm[0],
+        reaction_moment[1] + run.results.applied_load_moment_sum_nm[1],
+        reaction_moment[2] + run.results.applied_load_moment_sum_nm[2],
+    ];
+    let applied_moment_mag = (run.results.applied_load_moment_sum_nm[0].powi(2)
+        + run.results.applied_load_moment_sum_nm[1].powi(2)
+        + run.results.applied_load_moment_sum_nm[2].powi(2))
+    .sqrt();
+    let residual_moment_mag = (residual_moment[0].powi(2)
+        + residual_moment[1].powi(2)
+        + residual_moment[2].powi(2))
+    .sqrt();
+    let moment_tolerance = 1.0e-6 * applied_moment_mag.max(applied_mag).max(1.0);
+    if !residual_moment_mag.is_finite() || residual_moment_mag > moment_tolerance {
+        return Err(WorkflowError::NotInMomentEquilibrium {
+            residual: residual_moment,
+            reaction: reaction_moment,
+            applied: run.results.applied_load_moment_sum_nm,
+            tolerance: moment_tolerance,
         });
     }
 

@@ -380,6 +380,8 @@ mod tests {
             min_safety_factor_yield: Some(2.0),
             reaction_sum_n: [0.0; 3],
             applied_load_sum_n: [0.0; 3],
+            reaction_moment_sum_nm: [0.0; 3],
+            applied_load_moment_sum_nm: [0.0; 3],
             nodal_displacements_m: vec![[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.02, 0.0, 0.0]],
             element_stresses: vec![
                 ElementStressResult {

@@ -718,13 +718,36 @@ pub fn run_bar_thermal_stress(
 
     let mut reaction_sum_n = [0.0_f64; 3];
     let mut applied_load_sum_n = [0.0_f64; 3];
+    let mut reaction_moment_sum_nm = [0.0_f64; 3];
+    let mut applied_load_moment_sum_nm = [0.0_f64; 3];
     for i in 0..scene.mesh.nodes.len() {
-        reaction_sum_n[0] += sol.reactions[i * sys.dof_per_node];
-        reaction_sum_n[1] += sol.reactions[i * sys.dof_per_node + 1];
-        reaction_sum_n[2] += sol.reactions[i * sys.dof_per_node + 2];
-        applied_load_sum_n[0] += sys.f_global[i * sys.dof_per_node];
-        applied_load_sum_n[1] += sys.f_global[i * sys.dof_per_node + 1];
-        applied_load_sum_n[2] += sys.f_global[i * sys.dof_per_node + 2];
+        let p = scene.mesh.nodes[i];
+        let r = [
+            sol.reactions[i * sys.dof_per_node],
+            sol.reactions[i * sys.dof_per_node + 1],
+            sol.reactions[i * sys.dof_per_node + 2],
+        ];
+        let f = [
+            sys.f_global[i * sys.dof_per_node],
+            sys.f_global[i * sys.dof_per_node + 1],
+            sys.f_global[i * sys.dof_per_node + 2],
+        ];
+        for d in 0..3 {
+            reaction_sum_n[d] += r[d];
+            applied_load_sum_n[d] += f[d];
+        }
+        reaction_moment_sum_nm[0] += p[1] * r[2] - p[2] * r[1];
+        reaction_moment_sum_nm[1] += p[2] * r[0] - p[0] * r[2];
+        reaction_moment_sum_nm[2] += p[0] * r[1] - p[1] * r[0];
+        applied_load_moment_sum_nm[0] += p[1] * f[2] - p[2] * f[1];
+        applied_load_moment_sum_nm[1] += p[2] * f[0] - p[0] * f[2];
+        applied_load_moment_sum_nm[2] += p[0] * f[1] - p[1] * f[0];
+        if sys.dof_per_node == 6 {
+            for d in 0..3 {
+                reaction_moment_sum_nm[d] += sol.reactions[i * sys.dof_per_node + 3 + d];
+                applied_load_moment_sum_nm[d] += sys.f_global[i * sys.dof_per_node + 3 + d];
+            }
+        }
     }
 
     let min_safety_factor_yield = mat.strength.as_ref().and_then(|s| {
@@ -749,6 +772,8 @@ pub fn run_bar_thermal_stress(
         min_safety_factor_yield,
         reaction_sum_n,
         applied_load_sum_n,
+        reaction_moment_sum_nm,
+        applied_load_moment_sum_nm,
         nodal_displacements_m,
         element_stresses,
         load_path: LoadPathSummary {

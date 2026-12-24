@@ -23,6 +23,10 @@ pub enum MeshError {
     GmshUnavailable(String),
     #[error("Gmsh exited with status {code}: {stderr}")]
     GmshFailed { code: i32, stderr: String },
+    #[error("Gmsh worker was cancelled while meshing '{path}'")]
+    GmshCancelled { path: String },
+    #[error("Gmsh worker timed out after {timeout_s:.3} s while meshing '{path}'")]
+    GmshTimeout { path: String, timeout_s: f64 },
     #[error("Gmsh .msh parse error: {0}")]
     MshParse(String),
     #[error("mesh validation failed: {0}")]
