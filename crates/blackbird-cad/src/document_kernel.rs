@@ -392,6 +392,22 @@ impl CadDocument {
                         symmetric: *symmetric,
                     });
                 }
+                CadOperation::ExtrudeWire { segments, depth_m, symmetric } => {
+                    op = Some(GeometryOperation::ExtrudeWire {
+                        segments: kernel_wire_segments(segments),
+                        depth_m: *depth_m,
+                        symmetric: *symmetric,
+                    });
+                }
+                CadOperation::PocketWireAt { segments, depth_m, through_all } => {
+                    let base = require_current(&current_step, feature, "pocket_wire_at")?;
+                    op = Some(GeometryOperation::PocketWire {
+                        base_step: path_string(base),
+                        segments: kernel_wire_segments(segments),
+                        depth_m: *depth_m,
+                        through_all: *through_all,
+                    });
+                }
                 CadOperation::PocketAt { polygon_xy, depth_m, through_all } => {
                     let base = require_current(&current_step, feature, "pocket")?;
                     op = Some(GeometryOperation::Pocket {
@@ -517,7 +533,7 @@ impl CadDocument {
                         op: op_name.to_string(),
                         status: "design-only".into(),
                         detail: format!(
-                            "exact kernel has no bb-geom/1 operation for '{}'; use Box, Cylinder, Extrude, PocketAt, HoleAt, Boolean, Fillet, Chamfer, Shell, Transform, Mirror or LinearPattern",
+                            "exact kernel has no bb-geom/1 operation for '{}'; use Box, Cylinder, Extrude, ExtrudeWire, PocketAt, PocketWireAt, HoleAt, Boolean, Fillet, Chamfer, Shell, Transform, Mirror or LinearPattern",
                             other.kind_name()
                         ),
                     });
@@ -721,6 +737,37 @@ impl CadDocument {
             })?;
         self.anchor_kernel_face(name, face, feature_id)
     }
+}
+
+fn kernel_wire_segments(
+    segments: &[crate::document::WireSegment],
+) -> Vec<crate::kernel::protocol::WireSegment> {
+    use crate::document::WireSegment as Doc;
+    use crate::kernel::protocol::WireSegment as Ker;
+    segments
+        .iter()
+        .map(|segment| match segment {
+            Doc::Line { start, end } => Ker::Line {
+                start: *start,
+                end: *end,
+            },
+            Doc::Arc {
+                center,
+                radius_m,
+                start_deg,
+                end_deg,
+            } => Ker::Arc {
+                center: *center,
+                radius_m: *radius_m,
+                start_deg: *start_deg,
+                end_deg: *end_deg,
+            },
+            Doc::Circle { center, radius_m } => Ker::Circle {
+                center: *center,
+                radius_m: *radius_m,
+            },
+        })
+        .collect()
 }
 
 fn require_current<'a>(
