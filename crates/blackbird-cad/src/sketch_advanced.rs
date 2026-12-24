@@ -25,6 +25,14 @@ const LM_LAMBDA_MAX: f64 = 1e12;
 const LM_MAX_DAMPING_TRIES: usize = 40;
 const MIN_RELATIVE_PIVOT_TOL: f64 = 1e-12;
 const LOOP_AREA_MIN_M2: f64 = 1e-12;
+/// Orthonormality tolerance for a sketch plane frame (unit and perpendicular).
+const PLANE_ORTHO_TOL: f64 = 1e-9;
+/// Maximum distance of a world point from the sketch plane for `world_to_local`.
+pub const PLANE_OFFSET_TOL_M: f64 = 1e-6;
+/// Minimum line length accepted by profile validation (metres).
+pub const LINE_MIN_LEN_M: f64 = 1e-12;
+/// Relative tolerance on the two radii of an arc from its centre.
+const ARC_RADIUS_TOL: f64 = 1e-9;
 
 #[derive(Debug, Error)]
 pub enum AdvSketchError {
@@ -52,6 +60,306 @@ pub enum AdvSketchError {
     BadSpline(usize),
     #[error("sketch: negative radius result on circle {0} ({1})")]
     NegativeRadius(usize, f64),
+    #[error("sketch plane kind '{0}' is not one of xy, xz, yz, custom, face")]
+    UnknownPlaneKind(String),
+    #[error("sketch plane frame is invalid: {0}")]
+    BadPlaneFrame(String),
+    #[error("sketch plane attached to a face needs a non-empty persistent face reference")]
+    FacePlaneWithoutReference,
+    #[error("world point is {offset_m:.3e} m off the sketch plane (limit {PLANE_OFFSET_TOL_M:.1e} m)")]
+    PointOffPlane { offset_m: f64 },
+    #[error("sketch profile line {line} is zero-length")]
+    ZeroLengthLine { line: usize },
+    #[error("sketch profile has duplicate {kind} entities {a} and {b}")]
+    DuplicateEntity { kind: String, a: usize, b: usize },
+    #[error("sketch profile curves '{a}' and '{b}' intersect")]
+    SelfIntersection { a: String, b: String },
+    #[error("sketch that arc {arc} is invalid: {reason}")]
+    InvalidArc { arc: usize, reason: String },
+    #[error("sketch profile has unsupported {kind} entity {index}; only lines, arcs and circles form closed profiles")]
+    UnsupportedProfileEntity { kind: String, index: usize },
+    #[error("sketch constraints {a} and {b} reference the same geometry with conflicting parameters")]
+    OverlappingContours { a: usize, b: usize },
+    #[error("exact wire extraction refused: {0}")]
+    ExactWireRefused(String),
+    #[error("sketch: constraint id {0} not found")]
+    UnknownConstraint(u64),
+    #[error("sketch: geometry reference {0} cannot be deleted while constraint {1} uses it")]
+    GeometryInUse(String, u64),
+    #[error("sketch: geometry {0} cannot be deleted while {1} uses it")]
+    GeometryReferenced(String, String),
+}
+
+/// Attachment of a 2-D sketch to a plane in world space.
+///
+/// The local sketch coordinates `(x, y)` map to world space through
+/// `origin_m + x * x_axis + y * y_axis`. The frame axes must be unit length
+/// and orthogonal. A `face` plane carries a persistent topological face
+/// reference (`face_ref`) rather than a raw kernel index; resolving that
+/// reference against a document is the document layer's job.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SketchPlane {
+    /// One of `xy`, `xz`, `yz`, `custom`, `face`.
+    pub kind: String,
+    #[serde(default)]
+    pub origin_m: [f64; 3],
+    #[serde(default = "plane_default_x")]
+    pub x_axis: [f64; 3],
+    #[serde(default = "plane_default_y")]
+    pub y_axis: [f64; 3],
+    #[serde(default)]
+    pub face_ref: Option<String>,
+}
+
+fn plane_default_x() -> [f64; 3] {
+    [1.0, 0.0, 0.0]
+}
+
+fn plane_default_y() -> [f64; 3] {
+    [0.0, 1.0, 0.0]
+}
+
+impl Default for SketchPlane {
+    fn default() -> Self {
+        Self::xy()
+    }
+}
+
+impl SketchPlane {
+    pub fn xy() -> Self {
+        Self {
+            kind: "xy".to_string(),
+            origin_m: [0.0, 0.0, 0.0],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+            face_ref: None,
+        }
+    }
+
+    pub fn xz() -> Self {
+        Self {
+            kind: "xz".to_string(),
+            origin_m: [0.0, 0.0, 0.0],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 0.0, 1.0],
+            face_ref: None,
+        }
+    }
+
+    pub fn yz() -> Self {
+        Self {
+            kind: "yz".to_string(),
+            origin_m: [0.0, 0.0, 0.0],
+            x_axis: [0.0, 1.0, 0.0],
+            y_axis: [0.0, 0.0, 1.0],
+            face_ref: None,
+        }
+    }
+
+    /// A custom orthonormal frame; refused by name if the axes are not unit
+    /// and orthogonal.
+    pub fn custom(
+        origin_m: [f64; 3],
+        x_axis: [f64; 3],
+        y_axis: [f64; 3],
+    ) -> Result<Self, AdvSketchError> {
+        Self::from_axes("custom", origin_m, x_axis, y_axis, None)
+    }
+
+    /// A plane attached to a persistent CAD face name.
+    pub fn face(
+        face_ref: impl Into<String>,
+        origin_m: [f64; 3],
+        x_axis: [f64; 3],
+        y_axis: [f64; 3],
+    ) -> Result<Self, AdvSketchError> {
+        let name = face_ref.into();
+        if name.trim().is_empty() {
+            return Err(AdvSketchError::FacePlaneWithoutReference);
+        }
+        Self::from_axes("face", origin_m, x_axis, y_axis, Some(name))
+    }
+
+    pub fn from_axes(
+        kind: &str,
+        origin_m: [f64; 3],
+        x_axis: [f64; 3],
+        y_axis: [f64; 3],
+        face_ref: Option<String>,
+    ) -> Result<Self, AdvSketchError> {
+        let plane = Self {
+            kind: kind.to_string(),
+            origin_m,
+            x_axis,
+            y_axis,
+            face_ref,
+        };
+        plane.validate()?;
+        Ok(plane)
+    }
+
+    pub fn validate(&self) -> Result<(), AdvSketchError> {
+        if !matches!(self.kind.as_str(), "xy" | "xz" | "yz" | "custom" | "face") {
+            return Err(AdvSketchError::UnknownPlaneKind(self.kind.clone()));
+        }
+        if self.origin_m.iter().chain(self.x_axis.iter()).chain(self.y_axis.iter()).any(|v| !v.is_finite()) {
+            return Err(AdvSketchError::BadPlaneFrame(
+                "origin and axes must be finite".to_string(),
+            ));
+        }
+        let x_len = dot3(self.x_axis, self.x_axis).sqrt();
+        let y_len = dot3(self.y_axis, self.y_axis).sqrt();
+        if (x_len - 1.0).abs() > PLANE_ORTHO_TOL {
+            return Err(AdvSketchError::BadPlaneFrame(format!(
+                "x_axis length is {x_len:.6e}, expected 1"
+            )));
+        }
+        if (y_len - 1.0).abs() > PLANE_ORTHO_TOL {
+            return Err(AdvSketchError::BadPlaneFrame(format!(
+                "y_axis length is {y_len:.6e}, expected 1"
+            )));
+        }
+        let d = dot3(self.x_axis, self.y_axis);
+        if d.abs() > PLANE_ORTHO_TOL {
+            return Err(AdvSketchError::BadPlaneFrame(format!(
+                "x_axis and y_axis are not orthogonal (dot {d:.6e})"
+            )));
+        }
+        let builtin = match self.kind.as_str() {
+            "xy" => Some(([1.0, 0.0, 0.0], [0.0, 1.0, 0.0])),
+            "xz" => Some(([1.0, 0.0, 0.0], [0.0, 0.0, 1.0])),
+            "yz" => Some(([0.0, 1.0, 0.0], [0.0, 0.0, 1.0])),
+            _ => None,
+        };
+        if let Some((x, y)) = builtin {
+            if !vec3_close(self.x_axis, x) || !vec3_close(self.y_axis, y) {
+                return Err(AdvSketchError::BadPlaneFrame(format!(
+                    "plane kind '{}' requires its canonical axes",
+                    self.kind
+                )));
+            }
+        }
+        if self.kind == "face"
+            && self
+                .face_ref
+                .as_deref()
+                .is_none_or(|r| r.trim().is_empty())
+        {
+            return Err(AdvSketchError::FacePlaneWithoutReference);
+        }
+        Ok(())
+    }
+
+    /// Outward plane normal `x_axis x y_axis`.
+    pub fn normal_m(&self) -> Result<[f64; 3], AdvSketchError> {
+        self.validate()?;
+        Ok(cross3(self.x_axis, self.y_axis))
+    }
+
+    /// Local sketch `(x, y)` to world `(X, Y, Z)` in metres.
+    pub fn local_to_world(&self, p: [f64; 2]) -> Result<[f64; 3], AdvSketchError> {
+        self.validate()?;
+        if !p.iter().all(|v| v.is_finite()) {
+            return Err(AdvSketchError::NonFinite {
+                field: "local_point".to_string(),
+            });
+        }
+        Ok([
+            self.origin_m[0] + p[0] * self.x_axis[0] + p[1] * self.y_axis[0],
+            self.origin_m[1] + p[0] * self.x_axis[1] + p[1] * self.y_axis[1],
+            self.origin_m[2] + p[0] * self.x_axis[2] + p[1] * self.y_axis[2],
+        ])
+    }
+
+    /// World point to local sketch coordinates. A point off the plane by more
+    /// than [`PLANE_OFFSET_TOL_M`] is refused by name, not projected.
+    pub fn world_to_local(&self, p: [f64; 3]) -> Result<[f64; 2], AdvSketchError> {
+        let n = self.normal_m()?;
+        if p.iter().any(|v| !v.is_finite()) {
+            return Err(AdvSketchError::NonFinite {
+                field: "world_point".to_string(),
+            });
+        }
+        let d = [p[0] - self.origin_m[0], p[1] - self.origin_m[1], p[2] - self.origin_m[2]];
+        let offset = dot3(d, n).abs();
+        if offset > PLANE_OFFSET_TOL_M {
+            return Err(AdvSketchError::PointOffPlane { offset_m: offset });
+        }
+        Ok([dot3(d, self.x_axis), dot3(d, self.y_axis)])
+    }
+
+    /// True only for the XY plane at the origin with canonical axes — the one
+    /// frame the current exact wire protocol extrudes along +Z.
+    pub fn is_identity_xy(&self) -> bool {
+        self.kind == "xy"
+            && self.origin_m.iter().all(|v| v.abs() <= PLANE_ORTHO_TOL)
+            && vec3_close(self.x_axis, [1.0, 0.0, 0.0])
+            && vec3_close(self.y_axis, [0.0, 1.0, 0.0])
+    }
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn vec3_close(a: [f64; 3], b: [f64; 3]) -> bool {
+    (a[0] - b[0]).abs() <= PLANE_ORTHO_TOL
+        && (a[1] - b[1]).abs() <= PLANE_ORTHO_TOL
+        && (a[2] - b[2]).abs() <= PLANE_ORTHO_TOL
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// A persisted parameter of a constraint, for display and editing.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ConstraintParameter {
+    pub name: String,
+    pub value: f64,
+}
+
+/// Stable identity and diagnostics for one constraint in `SketchProfile`.
+///
+/// `SketchProfile.constraints` keeps the bare `AdvancedConstraint` payload for
+/// backward compatibility; `constraint_meta` is a parallel list (same order)
+/// carrying the stable id, referenced geometry ids, parameter view, validity
+/// and last error message. Legacy sketches without metadata get deterministic
+/// ids (`index + 1`) from [`SketchProfile::constraint_ids`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ConstraintMeta {
+    pub id: u64,
+    #[serde(default)]
+    pub references: Vec<String>,
+    #[serde(default)]
+    pub parameters: Vec<ConstraintParameter>,
+    #[serde(default = "default_true")]
+    pub valid: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl ConstraintMeta {
+    pub fn fresh(id: u64, constraint: &AdvancedConstraint) -> Self {
+        Self {
+            id,
+            references: constraint.references(),
+            parameters: constraint.parameters(),
+            valid: true,
+            error: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -68,6 +376,9 @@ pub struct AdvPoint {
 pub struct SketchCircle {
     pub center: usize,
     pub radius_m: f64,
+    /// Construction geometry is excluded from closed-profile extraction.
+    #[serde(default)]
+    pub construction: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +387,9 @@ pub struct SketchArc {
     pub center: usize,
     pub start: usize,
     pub end: usize,
+    /// Construction geometry is excluded from closed-profile extraction.
+    #[serde(default)]
+    pub construction: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -84,6 +398,8 @@ pub struct SketchEllipse {
     pub center: usize,
     pub rx_m: f64,
     pub ry_m: f64,
+    #[serde(default)]
+    pub construction: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -91,6 +407,8 @@ pub struct SketchEllipse {
 pub struct SketchSpline {
     pub control_points: Vec<usize>,
     pub closed: bool,
+    #[serde(default)]
+    pub construction: bool,
 }
 
 /// Line segments reference point ids. Segments are used by profile validation
@@ -159,6 +477,75 @@ impl AdvancedConstraint {
             _ => 1,
         }
     }
+
+    /// Stable descriptive identifiers of the geometry this constraint uses.
+    pub fn references(&self) -> Vec<String> {
+        let pt = |id: usize| format!("point:{id}");
+        let ln = |line: &LineRef| format!("line:{}-{}", line[0], line[1]);
+        let circ = |i: usize| format!("circle:{i}");
+        match self {
+            Self::Coincident { a, b }
+            | Self::Horizontal { a, b }
+            | Self::Vertical { a, b }
+            | Self::DistanceX { a, b, .. }
+            | Self::DistanceY { a, b, .. }
+            | Self::Distance { a, b, .. } => vec![pt(*a), pt(*b)],
+            Self::Parallel { line_a, line_b }
+            | Self::Perpendicular { line_a, line_b }
+            | Self::EqualLength { line_a, line_b }
+            | Self::Angle { line_a, line_b, .. } => vec![ln(line_a), ln(line_b)],
+            Self::Collinear { a, b, c } => vec![pt(*a), pt(*b), pt(*c)],
+            Self::TangentLineCircle { line, circle } => vec![ln(line), circ(*circle)],
+            Self::Concentric { circle_a, circle_b }
+            | Self::EqualRadius { circle_a, circle_b } => {
+                vec![circ(*circle_a), circ(*circle_b)]
+            }
+            Self::Symmetric { a, b, axis } => vec![pt(*a), pt(*b), ln(axis)],
+            Self::Midpoint { point, a, b } => vec![pt(*point), pt(*a), pt(*b)],
+            Self::PointOnLine { point, line } => vec![pt(*point), ln(line)],
+            Self::Radius { circle, .. } | Self::Diameter { circle, .. } => vec![circ(*circle)],
+            Self::Fixed { point, .. } => vec![pt(*point)],
+        }
+    }
+
+    /// Numeric parameter view of this constraint (driving dimensions only).
+    pub fn parameters(&self) -> Vec<ConstraintParameter> {
+        let one = |name: &str, value: f64| {
+            vec![ConstraintParameter {
+                name: name.to_string(),
+                value,
+            }]
+        };
+        match self {
+            Self::DistanceX { value_m, .. }
+            | Self::DistanceY { value_m, .. }
+            | Self::Distance { value_m, .. }
+            | Self::Radius { value_m, .. }
+            | Self::Diameter { value_m, .. } => one("value_m", *value_m),
+            Self::Angle { value_deg, .. } => one("value_deg", *value_deg),
+            Self::Fixed { x_m, y_m, .. } => vec![
+                ConstraintParameter { name: "x_m".to_string(), value: *x_m },
+                ConstraintParameter { name: "y_m".to_string(), value: *y_m },
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    /// True when the constraint carries a driving numeric parameter.
+    pub fn is_dimension(&self) -> bool {
+        !self.parameters().is_empty()
+    }
+}
+
+/// A constraint's residual diagnostic from the last solve.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ConstraintDiagnostic {
+    pub constraint_id: u64,
+    pub kind: String,
+    pub max_residual: f64,
+    pub satisfied: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -171,9 +558,20 @@ pub struct SketchProfile {
     pub ellipses: Vec<SketchEllipse>,
     pub splines: Vec<SketchSpline>,
     pub constraints: Vec<AdvancedConstraint>,
+    /// Construction line segments: used for constraints and display, excluded
+    /// from closed-profile validation and exact-wire extraction.
+    #[serde(default)]
+    pub construction_lines: Vec<LineRef>,
+    /// Plane attachment; defaults to the XY plane at the origin.
+    #[serde(default)]
+    pub plane: SketchPlane,
+    /// Parallel metadata for `constraints` (same index order; legacy sketches
+    /// without metadata get deterministic ids `index + 1`).
+    #[serde(default)]
+    pub constraint_meta: Vec<ConstraintMeta>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AdvSolveReport {
     pub converged: bool,
     pub iterations: usize,
@@ -184,9 +582,36 @@ pub struct AdvSolveReport {
     pub redundant_equations: usize,
     pub fully_constrained: bool,
     pub over_constrained: bool,
-    /// `"fully-constrained"`, `"under-constrained"`,
-    /// `"over-constrained"` or `"inconsistent"`.
+    /// `"fully-constrained"`, `"under-constrained"`, `"over-constrained"`,
+    /// `"inconsistent"` or `"solver-failure"` (numerical stall/singular step).
     pub status: String,
+    /// Per-constraint residual diagnostics for the state reported here.
+    #[serde(default)]
+    pub diagnostics: Vec<ConstraintDiagnostic>,
+}
+
+/// One ordered curve of a closed profile loop.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProfileCurve {
+    Line {
+        start_m: [f64; 2],
+        end_m: [f64; 2],
+    },
+    Arc {
+        center_m: [f64; 2],
+        radius_m: f64,
+        start_deg: f64,
+        end_deg: f64,
+        /// True when the closed loop traverses this arc from `end_deg` to
+        /// `start_deg` (clockwise); the exact wire protocol requires `false`.
+        #[serde(default)]
+        reversed: bool,
+    },
+    Circle {
+        center_m: [f64; 2],
+        radius_m: f64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -197,6 +622,9 @@ pub struct ProfileLoop {
     pub nesting_depth: usize,
     /// `"outer"` (even depth) or `"hole"` (odd depth).
     pub kind: String,
+    /// Ordered curves around this loop's boundary.
+    #[serde(default)]
+    pub curves: Vec<ProfileCurve>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -250,9 +678,59 @@ impl SketchProfile {
         })
     }
 
+    /// Derives the geometric view of arc `index`: centre, radius, CCW start
+    /// and end angles (degrees, `[0, 360)`) and sweep in `(0, 360)`. An arc
+    /// whose start or end is coincident with the centre, whose endpoint radii
+    /// disagree, or whose sweep is zero is refused by name.
+    fn arc_geometry(&self, index: usize) -> Result<(f64, f64, f64, f64, f64), AdvSketchError> {
+        let a = self.arcs.get(index).ok_or_else(|| AdvSketchError::InvalidArc {
+            arc: index,
+            reason: format!("arc index out of range ({} arc(s))", self.arcs.len()),
+        })?;
+        let (cx, cy) = self.xy(a.center)?;
+        let (sx, sy) = self.xy(a.start)?;
+        let (ex, ey) = self.xy(a.end)?;
+        let rs = (sx - cx).hypot(sy - cy);
+        let re = (ex - cx).hypot(ey - cy);
+        if !rs.is_finite() || !re.is_finite() || rs <= LINE_MIN_LEN_M {
+            return Err(AdvSketchError::InvalidArc {
+                arc: index,
+                reason: format!("start point coincides with the centre (radius {rs:.3e})"),
+            });
+        }
+        if (rs - re).abs() > ARC_RADIUS_TOL * rs.max(re).max(1.0) {
+            return Err(AdvSketchError::InvalidArc {
+                arc: index,
+                reason: format!(
+                    "start radius {rs:.9} m and end radius {re:.9} m differ by more than {ARC_RADIUS_TOL:.1e} relative"
+                ),
+            });
+        }
+        let mut start_deg = (sy - cy).atan2(sx - cx).to_degrees().rem_euclid(360.0);
+        let mut end_deg = (ey - cy).atan2(ex - cx).to_degrees().rem_euclid(360.0);
+        if start_deg >= 360.0 {
+            start_deg = 0.0;
+        }
+        if end_deg >= 360.0 {
+            end_deg = 0.0;
+        }
+        let sweep = (end_deg - start_deg).rem_euclid(360.0);
+        if sweep <= 1e-9 || (360.0 - sweep) <= 1e-9 {
+            return Err(AdvSketchError::InvalidArc {
+                arc: index,
+                reason: format!(
+                    "start and end points are coincident or opposite (sweep {sweep:.3e} deg); a full turn is a circle"
+                ),
+            });
+        }
+        Ok((cx, cy, rs, start_deg, end_deg))
+    }
+
     /// Validates ids, finite coordinates and positive radii/shape dimensions,
-    /// without solving.
+    /// without solving. Also validates the plane frame, construction line
+    /// references and arc geometry.
     pub fn validate(&self) -> Result<(), AdvSketchError> {
+        self.plane.validate()?;
         let mut seen = std::collections::BTreeSet::new();
         for p in &self.points {
             if !seen.insert(p.id) {
@@ -265,6 +743,10 @@ impl SketchProfile {
             self.point_index(line[0])?;
             self.point_index(line[1])?;
         }
+        for line in &self.construction_lines {
+            self.point_index(line[0])?;
+            self.point_index(line[1])?;
+        }
         for c in &self.circles {
             self.point_index(c.center)?;
             if !c.radius_m.is_finite() || c.radius_m <= 0.0 {
@@ -274,10 +756,11 @@ impl SketchProfile {
                 });
             }
         }
-        for a in &self.arcs {
+        for (i, a) in self.arcs.iter().enumerate() {
             self.point_index(a.center)?;
             self.point_index(a.start)?;
             self.point_index(a.end)?;
+            self.arc_geometry(i)?;
         }
         for e in &self.ellipses {
             self.point_index(e.center)?;
@@ -620,13 +1103,16 @@ impl SketchProfile {
         tol: f64,
         converged: bool,
         iterations: usize,
+        solver_failure: bool,
     ) -> Result<AdvSolveReport, AdvSketchError> {
         let mut copy = self.clone();
         let rank = copy.jacobian_rank(vars, tol)?;
         let free_dofs = vars.len().saturating_sub(rank);
         let redundant = equations.saturating_sub(rank);
         let over = converged && redundant > 0;
-        let status = if !converged {
+        let status = if solver_failure && !converged {
+            "solver-failure"
+        } else if !converged {
             "inconsistent"
         } else if free_dofs > 0 {
             "under-constrained"
@@ -635,6 +1121,39 @@ impl SketchProfile {
         } else {
             "fully-constrained"
         };
+        let ids = self.constraint_ids();
+        let residuals = self.residuals()?;
+        let mut diagnostics = Vec::with_capacity(self.constraints.len());
+        let mut row = 0usize;
+        for (i, c) in self.constraints.iter().enumerate() {
+            let rows = c.row_count();
+            let slice = &residuals[row.min(residuals.len())..(row + rows).min(residuals.len())];
+            let max_residual = slice.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+            let satisfied = converged && max_residual <= tol;
+            let error = if satisfied {
+                None
+            } else if solver_failure {
+                Some(format!(
+                    "solver failed numerically before satisfying this constraint (residual {max_residual:.3e})"
+                ))
+            } else if converged {
+                Some(format!(
+                    "residual {max_residual:.3e} exceeds tolerance {tol:.1e}"
+                ))
+            } else {
+                Some(format!(
+                    "constraint not satisfied: residual {max_residual:.3e} exceeds tolerance {tol:.1e}"
+                ))
+            };
+            diagnostics.push(ConstraintDiagnostic {
+                constraint_id: ids.get(i).copied().unwrap_or((i + 1) as u64),
+                kind: c.kind_name().to_string(),
+                max_residual,
+                satisfied,
+                error,
+            });
+            row += rows;
+        }
         Ok(AdvSolveReport {
             converged,
             iterations,
@@ -646,7 +1165,61 @@ impl SketchProfile {
             fully_constrained: converged && free_dofs == 0 && redundant == 0,
             over_constrained: over,
             status: status.to_string(),
+            diagnostics,
         })
+    }
+
+    /// Deterministic stable ids for the constraint list. Legacy sketches
+    /// without `constraint_meta` get `index + 1`.
+    pub fn constraint_ids(&self) -> Vec<u64> {
+        let mut ids = Vec::with_capacity(self.constraints.len());
+        let max_meta = self.constraint_meta.iter().map(|m| m.id).max().unwrap_or(0);
+        let mut next = max_meta.max(self.constraints.len() as u64);
+        for i in 0..self.constraints.len() {
+            match self.constraint_meta.get(i) {
+                Some(meta) => ids.push(meta.id),
+                None => {
+                    next += 1;
+                    ids.push(if max_meta == 0 { (i + 1) as u64 } else { next });
+                }
+            }
+        }
+        ids
+    }
+
+    /// Ensures `constraint_meta` has one entry per constraint (fresh entries
+    /// get a new unique id) and refreshes the derived references/parameters.
+    pub fn ensure_constraint_meta(&mut self) {
+        let mut next = self
+            .constraint_meta
+            .iter()
+            .map(|m| m.id)
+            .max()
+            .unwrap_or(0)
+            .max(self.constraints.len() as u64);
+        while self.constraint_meta.len() < self.constraints.len() {
+            next += 1;
+            let idx = self.constraint_meta.len();
+            let c = &self.constraints[idx];
+            self.constraint_meta.push(ConstraintMeta::fresh(next, c));
+        }
+        for (i, c) in self.constraints.iter().enumerate() {
+            if let Some(meta) = self.constraint_meta.get_mut(i) {
+                meta.references = c.references();
+                meta.parameters = c.parameters();
+            }
+        }
+    }
+
+    fn apply_meta_diagnostics(&mut self, rep: &AdvSolveReport) {
+        if self.constraint_meta.len() != self.constraints.len() {
+            return;
+        }
+        for (meta, diag) in self.constraint_meta.iter_mut().zip(&rep.diagnostics) {
+            meta.id = diag.constraint_id;
+            meta.valid = diag.satisfied;
+            meta.error = diag.error.clone();
+        }
     }
 
     fn check_radii(&self) -> Result<(), AdvSketchError> {
@@ -669,15 +1242,17 @@ impl SketchProfile {
         for c in &self.constraints {
             self.check_constraint_refs(c)?;
         }
+        self.ensure_constraint_meta();
         let vars = self.variables();
         let n_eq = self.residuals()?.len();
         if vars.is_empty() {
             let res = self.max_residual()?;
             let converged = res <= tol;
-            let rep = self.report(&vars, n_eq, tol, converged, 0)?;
+            let rep = self.report(&vars, n_eq, tol, converged, 0, false)?;
             if converged {
                 self.check_radii()?;
             }
+            self.apply_meta_diagnostics(&rep);
             return Ok(rep);
         }
         let mut iters = 0usize;
@@ -751,7 +1326,11 @@ impl SketchProfile {
                     converged = true;
                     break;
                 }
-                return Err(AdvSketchError::Stalled { residual: res, damping: lambda });
+                // A numerical stall is a deterministic solver status, not an
+                // error: callers show `solver-failure` with the diagnostics.
+                let rep = self.report(&vars, n_eq, tol, false, iters, true)?;
+                self.apply_meta_diagnostics(&rep);
+                return Ok(rep);
             }
         }
         let last = self.max_residual()?;
@@ -760,92 +1339,305 @@ impl SketchProfile {
         }
         if converged {
             self.check_radii()?;
-        } else if iters >= max_iters.max(1) {
-            // The loop ran out of iterations with a residual above tolerance;
-            // report an inconsistent/unconverged sketch rather than an error so
-            // callers can show the diagnostics, but set converged=false.
-            let rep = self.report(&vars, n_eq, tol, false, iters)?;
-            return Ok(rep);
         }
-        let rep = self.report(&vars, n_eq, tol, converged, iters)?;
-        if !converged {
-            return Err(AdvSketchError::DidNotConverge(last));
-        }
+        let rep = self.report(&vars, n_eq, tol, converged, iters, false)?;
+        self.apply_meta_diagnostics(&rep);
         Ok(rep)
     }
 
-    /// Traces the line segments into closed loops, orders each loop around its
-    /// boundary, computes signed area (positive = counter-clockwise) and
-    /// classifies loops by nesting depth: even depth = outer boundary, odd
-    /// depth = hole.
+    /// Traces non-construction line and arc segments into closed loops, treats
+    /// each non-construction circle as its own loop, orders each loop's curves,
+    /// computes signed area (positive = counter-clockwise) and classifies loops
+    /// by nesting depth: even depth = outer boundary, odd depth = hole.
+    ///
+    /// Structured defects are refused by name: zero-length or duplicate
+    /// entities, invalid arcs, self-intersecting curves, open chains,
+    /// degenerate loops, and non-construction ellipses/splines.
     pub fn validate_profile(&self) -> Result<ProfileReport, AdvSketchError> {
         self.validate()?;
-        let mut neighbors: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
-        for (idx, line) in self.lines.iter().enumerate() {
-            neighbors.entry(line[0]).or_default().push((line[1], idx));
-            neighbors.entry(line[1]).or_default().push((line[0], idx));
-        }
-        for (&id, edges) in &neighbors {
-            if edges.len() != 2 {
-                return Err(AdvSketchError::OpenProfile(id, edges.len()));
+        for (i, e) in self.ellipses.iter().enumerate() {
+            if !e.construction {
+                return Err(AdvSketchError::UnsupportedProfileEntity {
+                    kind: "ellipse".to_string(),
+                    index: i,
+                });
             }
         }
-        let mut visited = vec![false; self.lines.len()];
-        let mut raw_loops: Vec<Vec<usize>> = Vec::new();
-        for start_edge in 0..self.lines.len() {
+        for (i, s) in self.splines.iter().enumerate() {
+            if !s.construction {
+                return Err(AdvSketchError::UnsupportedProfileEntity {
+                    kind: "spline".to_string(),
+                    index: i,
+                });
+            }
+        }
+        let is_construction_line = |line: &LineRef| -> bool {
+            self.construction_lines.iter().any(|c| {
+                (c[0] == line[0] && c[1] == line[1]) || (c[0] == line[1] && c[1] == line[0])
+            })
+        };
+        let mut profile_lines: Vec<(usize, LineRef)> = Vec::new();
+        for (i, line) in self.lines.iter().enumerate() {
+            if !is_construction_line(line) {
+                profile_lines.push((i, *line));
+            }
+        }
+        let mut edges: Vec<ProfileEdge> = Vec::new();
+        for (idx, line) in &profile_lines {
+            let a = self.xy(line[0])?;
+            let b = self.xy(line[1])?;
+            let len = (b.0 - a.0).hypot(b.1 - a.1);
+            if len <= LINE_MIN_LEN_M {
+                return Err(AdvSketchError::ZeroLengthLine { line: *idx });
+            }
+            edges.push(ProfileEdge::Line {
+                index: *idx,
+                p0: line[0],
+                p1: line[1],
+                a,
+                b,
+            });
+        }
+        // Duplicate lines by point pair or by coordinates.
+        for i in 0..edges.len() {
+            for j in (i + 1)..edges.len() {
+                if let (ProfileEdge::Line { index: i0, a: a0, b: b0, .. }, ProfileEdge::Line { index: i1, a: a1, b: b1, .. }) = (&edges[i], &edges[j]) {
+                    let same = near2(*a0, *a1) && near2(*b0, *b1)
+                        || near2(*a0, *b1) && near2(*b0, *a1);
+                    if same {
+                        return Err(AdvSketchError::DuplicateEntity {
+                            kind: "line".to_string(),
+                            a: *i0,
+                            b: *i1,
+                        });
+                    }
+                }
+            }
+        }
+        // Profile arcs (validated by `validate()`; guard construction skip).
+        for i in 0..self.arcs.len() {
+            if self.arcs[i].construction {
+                continue;
+            }
+            let (cx, cy, r, start_deg, end_deg) = self.arc_geometry(i)?;
+            let (a_start, a_end) = (self.arcs[i].start, self.arcs[i].end);
+            let a_pt = self.xy(a_start)?;
+            let b_pt = self.xy(a_end)?;
+            let sweep = (end_deg - start_deg).rem_euclid(360.0);
+            edges.push(ProfileEdge::Arc {
+                index: i,
+                s: a_start,
+                e: a_end,
+                cx,
+                cy,
+                r,
+                start_deg,
+                end_deg,
+                sweep_deg: sweep,
+                a: a_pt,
+                b: b_pt,
+            });
+        }
+        // Duplicate arcs (same endpoints or same centre/angles/radius).
+        for i in 0..edges.len() {
+            for j in (i + 1)..edges.len() {
+                if let (ProfileEdge::Arc { index: i0, cx: cx0, cy: cy0, r: r0, start_deg: s0, end_deg: e0, .. }, ProfileEdge::Arc { index: i1, cx: cx1, cy: cy1, r: r1, start_deg: s1, end_deg: e1, .. }) = (&edges[i], &edges[j]) {
+                    if near2((*cx0, *cy0), (*cx1, *cy1))
+                        && (*r0 - *r1).abs() <= PROFILE_EPS
+                        && ((*s0 - *s1).abs() <= 1e-9 && (*e0 - *e1).abs() <= 1e-9
+                            || (*s0 - *e1).abs() <= 1e-9 && (*e0 - *s1).abs() <= 1e-9)
+                    {
+                        // Only a duplicate when traversed the same way; two
+                        // complementary arcs between the same endpoints form a
+                        // valid lens/shape.
+                        if (*s0 - *s1).abs() <= 1e-9 && (*e0 - *e1).abs() <= 1e-9 {
+                            return Err(AdvSketchError::DuplicateEntity {
+                                kind: "arc".to_string(),
+                                a: *i0,
+                                b: *i1,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // Profile circles: duplicate check.
+        let mut profile_circles: Vec<usize> = Vec::new();
+        for (i, c) in self.circles.iter().enumerate() {
+            if !c.construction {
+                profile_circles.push(i);
+            }
+        }
+        for i in 0..profile_circles.len() {
+            for j in (i + 1)..profile_circles.len() {
+                let ci = &self.circles[profile_circles[i]];
+                let cj = &self.circles[profile_circles[j]];
+                let pi = self.xy(ci.center)?;
+                let pj = self.xy(cj.center)?;
+                if near2(pi, pj) && (ci.radius_m - cj.radius_m).abs() <= PROFILE_EPS {
+                    return Err(AdvSketchError::DuplicateEntity {
+                        kind: "circle".to_string(),
+                        a: profile_circles[i],
+                        b: profile_circles[j],
+                    });
+                }
+            }
+        }
+        // Self-intersection between every pair of profile curves.
+        let mut curves_geom: Vec<CurveGeom> = Vec::new();
+        for e in &edges {
+            match e {
+                ProfileEdge::Line { a, b, .. } => curves_geom.push(CurveGeom::Seg(*a, *b)),
+                ProfileEdge::Arc { cx, cy, r, start_deg, sweep_deg, .. } => {
+                    curves_geom.push(CurveGeom::Arc {
+                        center: (*cx, *cy),
+                        radius: *r,
+                        start_deg: *start_deg,
+                        sweep_deg: *sweep_deg,
+                    });
+                }
+            }
+        }
+        let mut descriptors: Vec<String> = edges
+            .iter()
+            .map(|e| match e {
+                ProfileEdge::Line { index, .. } => format!("line:{index}"),
+                ProfileEdge::Arc { index, .. } => format!("arc:{index}"),
+            })
+            .collect();
+        for &ci in &profile_circles {
+            let c = &self.circles[ci];
+            let center = self.xy(c.center)?;
+            curves_geom.push(CurveGeom::Circle {
+                center,
+                radius: c.radius_m,
+            });
+            descriptors.push(format!("circle:{ci}"));
+        }
+        for i in 0..curves_geom.len() {
+            for j in (i + 1)..curves_geom.len() {
+                let shared = shared_endpoints(&edges, i, j, &self.circles, &profile_circles);
+                if curves_intersect(&curves_geom[i], &curves_geom[j], &shared) {
+                    return Err(AdvSketchError::SelfIntersection {
+                        a: descriptors[i].clone(),
+                        b: descriptors[j].clone(),
+                    });
+                }
+            }
+        }
+        // Graph walk over line/arc edge vertices (point ids).
+        let mut neighbors: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (ei, e) in edges.iter().enumerate() {
+            let (v0, v1) = match e {
+                ProfileEdge::Line { p0, p1, .. } => (*p0, *p1),
+                ProfileEdge::Arc { s, e: end, .. } => (*s, *end),
+            };
+            neighbors.entry(v0).or_default().push(ei);
+            neighbors.entry(v1).or_default().push(ei);
+        }
+        for (&id, incident) in &neighbors {
+            if incident.len() != 2 {
+                return Err(AdvSketchError::OpenProfile(id, incident.len()));
+            }
+        }
+        let mut visited = vec![false; edges.len()];
+        struct RawLoop {
+            points: Vec<usize>,
+            curves: Vec<ProfileCurve>,
+            signed_area_m2: f64,
+            polygon: Vec<(f64, f64)>,
+        }
+        let mut raw_loops: Vec<RawLoop> = Vec::new();
+        for start_edge in 0..edges.len() {
             if visited[start_edge] {
                 continue;
             }
-            let start_pt = self.lines[start_edge][0];
-            let mut loop_pts = vec![start_pt];
-            let mut cur_edge = start_edge;
-            let mut cur_pt = start_pt;
+            let (start_v, _) = edge_vertices(&edges[start_edge]);
+            let mut cur_v = start_v;
+            let mut cur_e = start_edge;
+            let mut points = vec![start_v];
+            let mut curves = Vec::new();
+            let mut area = 0.0_f64;
+            let mut polygon: Vec<(f64, f64)> = Vec::new();
             loop {
-                visited[cur_edge] = true;
-                let line = self.lines[cur_edge];
-                let next = if line[0] == cur_pt { line[1] } else { line[0] };
-                if next == start_pt {
+                visited[cur_e] = true;
+                let (next_v, curve, contribution, samples) =
+                    self.traverse_edge(&edges[cur_e], cur_v)?;
+                curves.push(curve);
+                area += contribution;
+                for p in samples {
+                    if polygon.last().is_none_or(|q| !near2(*q, p)) {
+                        polygon.push(p);
+                    }
+                }
+                if next_v == start_v {
                     break;
                 }
-                loop_pts.push(next);
-                let edges = &neighbors[&next];
-                let next_edge = edges
+                points.push(next_v);
+                let next_edge = neighbors[&next_v]
                     .iter()
-                    .find(|(_, idx)| *idx != cur_edge && !visited[*idx])
-                    .map(|(_, idx)| *idx);
+                    .copied()
+                    .find(|ei| *ei != cur_e && !visited[*ei]);
                 let Some(next_edge) = next_edge else {
-                    return Err(AdvSketchError::OpenProfile(next, 1));
+                    return Err(AdvSketchError::OpenProfile(next_v, 1));
                 };
-                cur_edge = next_edge;
-                cur_pt = next;
+                cur_e = next_edge;
+                cur_v = next_v;
             }
-            raw_loops.push(loop_pts);
-        }
-        let mut coords = Vec::with_capacity(raw_loops.len());
-        for pts in &raw_loops {
-            let mut poly = Vec::with_capacity(pts.len());
-            for id in pts {
-                poly.push(self.xy(*id)?);
-            }
-            let mut area2 = 0.0_f64;
-            for i in 0..poly.len() {
-                let j = (i + 1) % poly.len();
-                area2 += poly[i].0 * poly[j].1 - poly[j].0 * poly[i].1;
-            }
-            let area = 0.5 * area2;
             if !area.is_finite() || area.abs() <= LOOP_AREA_MIN_M2 {
                 return Err(AdvSketchError::DegenerateLoop(area));
             }
-            coords.push((poly, area));
+            if polygon.len() >= 2 && near2(polygon[0], *polygon.last().unwrap()) {
+                polygon.pop();
+            }
+            raw_loops.push(RawLoop {
+                points,
+                curves,
+                signed_area_m2: area,
+                polygon,
+            });
         }
+        // Circle loops.
+        for &ci in &profile_circles {
+            let c = &self.circles[ci];
+            let center = self.xy(c.center)?;
+            let area = std::f64::consts::PI * c.radius_m * c.radius_m;
+            let polygon = sample_full_circle(center, c.radius_m, 48);
+            raw_loops.push(RawLoop {
+                points: vec![c.center],
+                curves: vec![ProfileCurve::Circle {
+                    center_m: [center.0, center.1],
+                    radius_m: c.radius_m,
+                }],
+                signed_area_m2: area,
+                polygon,
+            });
+        }
+        // A line/arc loop may have zero net area above the floor check; a
+        // circle loop is always positive.
+        // Self-intersection check integrates curves; overlapping contours
+        // are curves that cross (refused above) or duplicate entities.
         let mut loops = Vec::new();
         let mut outer_loops = 0usize;
         let mut hole_loops = 0usize;
         for i in 0..raw_loops.len() {
-            let probe = coords[i].0[0];
+            let probe = raw_loops[i].polygon.first().copied().unwrap_or((0.0, 0.0));
             let mut depth = 0usize;
-            for (j, (poly_j, _)) in coords.iter().enumerate() {
-                if i != j && point_in_polygon(probe, poly_j) {
+            for (j, raw_j) in raw_loops.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let is_circle_j = matches!(raw_j.curves.as_slice(), [ProfileCurve::Circle { .. }]);
+                let inside = if is_circle_j {
+                    if let ProfileCurve::Circle { center_m, radius_m } = &raw_j.curves[0] {
+                        (probe.0 - center_m[0]).hypot(probe.1 - center_m[1]) < *radius_m
+                    } else {
+                        false
+                    }
+                } else {
+                    point_in_polygon(probe, &raw_j.polygon)
+                };
+                if inside {
                     depth += 1;
                 }
             }
@@ -856,20 +1648,187 @@ impl SketchProfile {
                 hole_loops += 1;
                 "hole"
             };
+            let raw = &raw_loops[i];
             loops.push(ProfileLoop {
-                points: raw_loops[i].clone(),
-                signed_area_m2: coords[i].1,
+                points: raw.points.clone(),
+                signed_area_m2: raw.signed_area_m2,
                 nesting_depth: depth,
                 kind: kind.to_string(),
+                curves: raw.curves.clone(),
             });
         }
+        let segments = loops.iter().map(|l| l.curves.len()).sum();
         Ok(ProfileReport {
             closed: true,
             loops,
             outer_loops,
             hole_loops,
-            segments: self.lines.len(),
+            segments,
         })
+    }
+
+    /// Extracts the sketch profile as the exact kernel's closed XY-plane wire.
+    ///
+    /// Refuses by name anything the `bb-geom/1` wire protocol cannot express:
+    /// a non-XY plane, more than one contour, inner holes, clockwise arcs, or
+    /// unsupported curved entities (ellipses/splines). Construction geometry is
+    /// ignored. Output is validated with the same rule as the kernel protocol.
+    pub fn exact_wire_segments(&self) -> Result<Vec<crate::document::WireSegment>, AdvSketchError> {
+        use crate::document::WireSegment;
+        self.validate()?;
+        if !self.plane.is_identity_xy() {
+            return Err(AdvSketchError::ExactWireRefused(format!(
+                "sketch plane kind '{}' is not the XY plane at the origin; the exact wire protocol extrudes along +Z only",
+                self.plane.kind
+            )));
+        }
+        let report = self.validate_profile()?;
+        if report.loops.len() != 1 || report.outer_loops != 1 || report.hole_loops != 0 {
+            return Err(AdvSketchError::ExactWireRefused(format!(
+                "sketch profile has {} loop(s) ({} outer, {} hole); the exact wire protocol supports exactly one outer contour and no holes",
+                report.loops.len(),
+                report.outer_loops,
+                report.hole_loops
+            )));
+        }
+        let loop_ = &report.loops[0];
+        let mut segments = Vec::new();
+        if loop_.curves.len() == 1 {
+            if let ProfileCurve::Circle { center_m, radius_m } = loop_.curves[0] {
+                segments.push(WireSegment::Circle {
+                    center: center_m,
+                    radius_m,
+                });
+            }
+        }
+        if segments.is_empty() {
+            for (ci, curve) in loop_.curves.iter().enumerate() {
+                match curve {
+                    ProfileCurve::Line { start_m, end_m } => segments.push(WireSegment::Line {
+                        start: *start_m,
+                        end: *end_m,
+                    }),
+                    ProfileCurve::Arc {
+                        center_m,
+                        radius_m,
+                        start_deg,
+                        end_deg,
+                        reversed,
+                    } => {
+                        if *reversed {
+                            return Err(AdvSketchError::ExactWireRefused(format!(
+                                "arc curve {ci} is traversed clockwise around its loop; the exact wire protocol requires counter-clockwise start_deg -> end_deg arcs"
+                            )));
+                        }
+                        segments.push(WireSegment::Arc {
+                            center: *center_m,
+                            radius_m: *radius_m,
+                            start_deg: *start_deg,
+                            end_deg: *end_deg,
+                        });
+                    }
+                    ProfileCurve::Circle { .. } => {
+                        return Err(AdvSketchError::ExactWireRefused(
+                            "a circle must be the only curve in its loop".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        crate::document::validate_wire_segments("sketch profile", "profile", &segments)
+            .map_err(|e| AdvSketchError::ExactWireRefused(e.to_string()))?;
+        Ok(segments)
+    }
+
+    /// Builds the exact kernel `ExtrudeWire` operation for this profile with a
+    /// positive finite depth. Refuses non-finite/non-positive depths and any
+    /// profile `exact_wire_segments` refuses.
+    pub fn extrude_wire_operation(
+        &self,
+        depth_m: f64,
+        symmetric: bool,
+    ) -> Result<crate::document::CadOperation, AdvSketchError> {
+        if !depth_m.is_finite() || depth_m <= 0.0 {
+            return Err(AdvSketchError::BadValue {
+                field: "extrude.depth_m".to_string(),
+                value: depth_m,
+            });
+        }
+        let segments = self.exact_wire_segments()?;
+        Ok(crate::document::CadOperation::ExtrudeWire {
+            segments,
+            depth_m,
+            symmetric,
+        })
+    }
+
+    fn traverse_edge(
+        &self,
+        edge: &ProfileEdge,
+        from: usize,
+    ) -> Result<TraversedEdge, AdvSketchError> {
+        match edge {
+            ProfileEdge::Line { p0, p1, a, b, .. } => {
+                let (to, (s, e)) = if *p0 == from {
+                    (*p1, (*a, *b))
+                } else {
+                    (*p0, (*b, *a))
+                };
+                let area = 0.5 * (s.0 * e.1 - e.0 * s.1);
+                Ok((
+                    to,
+                    ProfileCurve::Line {
+                        start_m: [s.0, s.1],
+                        end_m: [e.0, e.1],
+                    },
+                    area,
+                    vec![s, e],
+                ))
+            }
+            ProfileEdge::Arc {
+                s,
+                e,
+                cx,
+                cy,
+                r,
+                start_deg,
+                end_deg,
+                sweep_deg,
+                a,
+                b,
+                ..
+            } => {
+                let forward = *s == from;
+                let to = if forward { *e } else { *s };
+                let (start_rad, sweep_rad) = if forward {
+                    (
+                        start_deg.to_radians(),
+                        sweep_deg.to_radians(),
+                    )
+                } else {
+                    (
+                        end_deg.to_radians(),
+                        -sweep_deg.to_radians(),
+                    )
+                };
+                let area = arc_area_contribution(*cx, *cy, *r, start_rad, sweep_rad);
+                let n = ((sweep_rad.abs().to_degrees() / 10.0).ceil() as usize).clamp(4, 96);
+                let mut samples = Vec::with_capacity(n + 1);
+                for k in 0..=n {
+                    let th = start_rad + sweep_rad * (k as f64 / n as f64);
+                    samples.push((cx + r * th.cos(), cy + r * th.sin()));
+                }
+                let curve = ProfileCurve::Arc {
+                    center_m: [*cx, *cy],
+                    radius_m: *r,
+                    start_deg: *start_deg,
+                    end_deg: *end_deg,
+                    reversed: !forward,
+                };
+                let _ = (a, b);
+                Ok((to, curve, area, samples))
+            }
+        }
     }
 
     /// All constraint kinds present in this sketch, deduplicated, in a stable
@@ -880,6 +1839,300 @@ impl SketchProfile {
         kinds.dedup();
         kinds
     }
+}
+
+/// Geometric tolerance for profile duplicate/intersection checks (metres).
+const PROFILE_EPS: f64 = 1e-9;
+
+/// One traversal step: destination point id, the curve segment, the signed
+/// area contribution, and the ordered boundary samples for this edge.
+type TraversedEdge = (usize, ProfileCurve, f64, Vec<(f64, f64)>);
+
+#[derive(Debug, Clone, Copy)]
+enum ProfileEdge {
+    Line {
+        index: usize,
+        p0: usize,
+        p1: usize,
+        a: (f64, f64),
+        b: (f64, f64),
+    },
+    Arc {
+        index: usize,
+        s: usize,
+        e: usize,
+        cx: f64,
+        cy: f64,
+        r: f64,
+        start_deg: f64,
+        end_deg: f64,
+        sweep_deg: f64,
+        a: (f64, f64),
+        b: (f64, f64),
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CurveGeom {
+    Seg((f64, f64), (f64, f64)),
+    Arc {
+        center: (f64, f64),
+        radius: f64,
+        start_deg: f64,
+        sweep_deg: f64,
+    },
+    Circle {
+        center: (f64, f64),
+        radius: f64,
+    },
+}
+
+fn near2(a: (f64, f64), b: (f64, f64)) -> bool {
+    (a.0 - b.0).abs() <= PROFILE_EPS && (a.1 - b.1).abs() <= PROFILE_EPS
+}
+
+fn edge_vertices(e: &ProfileEdge) -> (usize, usize) {
+    match e {
+        ProfileEdge::Line { p0, p1, .. } => (*p0, *p1),
+        ProfileEdge::Arc { s, e, .. } => (*s, *e),
+    }
+}
+
+fn edge_endpoint_list(e: &ProfileEdge) -> [(usize, (f64, f64)); 2] {
+    match e {
+        ProfileEdge::Line { p0, p1, a, b, .. } => [(*p0, *a), (*p1, *b)],
+        ProfileEdge::Arc { s, e, a, b, .. } => [(*s, *a), (*e, *b)],
+    }
+}
+
+fn arc_area_contribution(cx: f64, cy: f64, r: f64, start_rad: f64, sweep_rad: f64) -> f64 {
+    let b = start_rad + sweep_rad;
+    let sa = start_rad.sin();
+    let ca = start_rad.cos();
+    let sb = b.sin();
+    let cb = b.cos();
+    0.5 * (r * r * sweep_rad + cx * r * (sb - sa) - cy * r * (cb - ca))
+}
+
+fn sample_full_circle(center: (f64, f64), r: f64, n: usize) -> Vec<(f64, f64)> {
+    (0..n)
+        .map(|k| {
+            let th = std::f64::consts::TAU * (k as f64) / (n as f64);
+            (center.0 + r * th.cos(), center.1 + r * th.sin())
+        })
+        .collect()
+}
+
+fn shared_endpoints(
+    edges: &[ProfileEdge],
+    i: usize,
+    j: usize,
+    _circles: &[SketchCircle],
+    _profile_circles: &[usize],
+) -> Vec<(f64, f64)> {
+    if i >= edges.len() || j >= edges.len() {
+        return Vec::new();
+    }
+    let ei = edge_endpoint_list(&edges[i]);
+    let ej = edge_endpoint_list(&edges[j]);
+    let mut out = Vec::new();
+    for (vi, pi) in ei {
+        for (vj, pj) in ej {
+            if vi == vj {
+                out.push(if near2(pi, pj) { pi } else { pj });
+            }
+        }
+    }
+    out
+}
+
+fn point_on_arc(p: (f64, f64), center: (f64, f64), start_deg: f64, sweep_deg: f64) -> bool {
+    let ang = (p.1 - center.1).atan2(p.0 - center.0).to_degrees().rem_euclid(360.0);
+    let delta = (ang - start_deg).rem_euclid(360.0);
+    let tol = 1e-6;
+    delta <= sweep_deg + tol || delta >= 360.0 - tol
+}
+
+fn seg_seg_hits(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> Vec<(f64, f64)> {
+    let r = (b.0 - a.0, b.1 - a.1);
+    let s = (d.0 - c.0, d.1 - c.1);
+    let rxs = r.0 * s.1 - r.1 * s.0;
+    let qmp = (c.0 - a.0, c.1 - a.1);
+    let scale = r.0.hypot(r.1).max(s.0.hypot(s.1)).max(1.0);
+    let eps = 1e-12 * scale;
+    if rxs.abs() > eps {
+        let t = (qmp.0 * s.1 - qmp.1 * s.0) / rxs;
+        let u = (qmp.0 * r.1 - qmp.1 * r.0) / rxs;
+        let tol = 1e-9;
+        if t >= -tol && t <= 1.0 + tol && u >= -tol && u <= 1.0 + tol {
+            return vec![(a.0 + t * r.0, a.1 + t * r.1)];
+        }
+        return Vec::new();
+    }
+    let collinear = (qmp.0 * r.1 - qmp.1 * r.0).abs() <= 1e-9 * scale * scale;
+    if !collinear {
+        return Vec::new();
+    }
+    let len2 = r.0 * r.0 + r.1 * r.1;
+    if len2 <= 0.0 {
+        return Vec::new();
+    }
+    let t0 = (qmp.0 * r.0 + qmp.1 * r.1) / len2;
+    let t1 = ((d.0 - a.0) * r.0 + (d.1 - a.1) * r.1) / len2;
+    let lo = t0.min(t1).max(0.0);
+    let hi = t0.max(t1).min(1.0);
+    let tol = 1e-12;
+    if hi >= lo - tol && hi <= 1.0 + tol && lo >= -tol {
+        let tm = 0.5 * (lo + hi).clamp(0.0, 1.0);
+        return vec![(a.0 + tm * r.0, a.1 + tm * r.1)];
+    }
+    Vec::new()
+}
+
+fn seg_circle_hits(
+    a: (f64, f64),
+    b: (f64, f64),
+    center: (f64, f64),
+    radius: f64,
+) -> Vec<(f64, f64)> {
+    let d = (b.0 - a.0, b.1 - a.1);
+    let f = (a.0 - center.0, a.1 - center.1);
+    let aa = d.0 * d.0 + d.1 * d.1;
+    if aa <= 0.0 {
+        return Vec::new();
+    }
+    let bb = 2.0 * (f.0 * d.0 + f.1 * d.1);
+    let cc = f.0 * f.0 + f.1 * f.1 - radius * radius;
+    let disc = bb * bb - 4.0 * aa * cc;
+    if disc < -1e-9 * (bb * bb).max(1.0) {
+        return Vec::new();
+    }
+    let sq = disc.max(0.0).sqrt();
+    let mut out = Vec::new();
+    for t in [(-bb - sq) / (2.0 * aa), (-bb + sq) / (2.0 * aa)] {
+        if (-1e-9..=1.0 + 1e-9).contains(&t) {
+            let p = (a.0 + t * d.0, a.1 + t * d.1);
+            if !out
+                .iter()
+                .any(|q: &(f64, f64)| (q.0 - p.0).hypot(q.1 - p.1) <= 1e-12)
+            {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+fn circle_circle_hits(
+    c1: (f64, f64),
+    r1: f64,
+    c2: (f64, f64),
+    r2: f64,
+) -> Vec<(f64, f64)> {
+    let dx = c2.0 - c1.0;
+    let dy = c2.1 - c1.1;
+    let d = dx.hypot(dy);
+    if d <= 1e-12 {
+        return Vec::new();
+    }
+    if d > r1 + r2 + 1e-9 || d < (r1 - r2).abs() - 1e-9 {
+        return Vec::new();
+    }
+    let a = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d);
+    let h2 = r1 * r1 - a * a;
+    let h = if h2 < 0.0 { 0.0 } else { h2.sqrt() };
+    let ux = dx / d;
+    let uy = dy / d;
+    let bx = c1.0 + a * ux;
+    let by = c1.1 + a * uy;
+    let p1 = (bx - h * uy, by + h * ux);
+    let p2 = (bx + h * uy, by - h * ux);
+    if h <= 1e-12 {
+        vec![p1]
+    } else {
+        vec![p1, p2]
+    }
+}
+
+fn curve_hits(a: &CurveGeom, b: &CurveGeom) -> Vec<(f64, f64)> {
+    match (a, b) {
+        (CurveGeom::Seg(p0, p1), CurveGeom::Seg(q0, q1)) => seg_seg_hits(*p0, *p1, *q0, *q1),
+        (CurveGeom::Seg(p0, p1), CurveGeom::Circle { center, radius })
+        | (CurveGeom::Circle { center, radius }, CurveGeom::Seg(p0, p1)) => {
+            seg_circle_hits(*p0, *p1, *center, *radius)
+        }
+        (
+            CurveGeom::Seg(p0, p1),
+            CurveGeom::Arc {
+                center,
+                radius,
+                start_deg,
+                sweep_deg,
+            },
+        )
+        | (
+            CurveGeom::Arc {
+                center,
+                radius,
+                start_deg,
+                sweep_deg,
+            },
+            CurveGeom::Seg(p0, p1),
+        ) => seg_circle_hits(*p0, *p1, *center, *radius)
+            .into_iter()
+            .filter(|p| point_on_arc(*p, *center, *start_deg, *sweep_deg))
+            .collect(),
+        (
+            CurveGeom::Circle { center: c1, radius: r1 },
+            CurveGeom::Circle { center: c2, radius: r2 },
+        ) => circle_circle_hits(*c1, *r1, *c2, *r2),
+        (
+            CurveGeom::Circle { center: c1, radius: r1 },
+            CurveGeom::Arc {
+                center,
+                radius,
+                start_deg,
+                sweep_deg,
+            },
+        )
+        | (
+            CurveGeom::Arc {
+                center,
+                radius,
+                start_deg,
+                sweep_deg,
+            },
+            CurveGeom::Circle { center: c1, radius: r1 },
+        ) => circle_circle_hits(*c1, *r1, *center, *radius)
+            .into_iter()
+            .filter(|p| point_on_arc(*p, *center, *start_deg, *sweep_deg))
+            .collect(),
+        (
+            CurveGeom::Arc {
+                center: c1,
+                radius: r1,
+                start_deg: s1,
+                sweep_deg: w1,
+            },
+            CurveGeom::Arc {
+                center: c2,
+                radius: r2,
+                start_deg: s2,
+                sweep_deg: w2,
+            },
+        ) => circle_circle_hits(*c1, *r1, *c2, *r2)
+            .into_iter()
+            .filter(|p| {
+                point_on_arc(*p, *c1, *s1, *w1) && point_on_arc(*p, *c2, *s2, *w2)
+            })
+            .collect(),
+    }
+}
+
+fn curves_intersect(c1: &CurveGeom, c2: &CurveGeom, shared: &[(f64, f64)]) -> bool {
+    curve_hits(c1, c2)
+        .iter()
+        .any(|p| !shared.iter().any(|q| (p.0 - q.0).hypot(p.1 - q.1) <= 1e-7))
 }
 
 fn point_in_polygon(p: (f64, f64), poly: &[(f64, f64)]) -> bool {
@@ -973,6 +2226,7 @@ mod tests {
                 AdvancedConstraint::Vertical { a: 0, b: 3 },
                 AdvancedConstraint::DistanceY { a: 0, b: 3, value_m: 1.0 },
             ],
+            ..Default::default()
         };
         let rep = sk.solve(200, 1e-9).expect("rectangle solves");
         assert!(rep.converged, "{rep:?}");
@@ -995,7 +2249,7 @@ mod tests {
                 pt(2, 2.0, 3.0, false), // circle centre, free
             ],
             lines: vec![[0, 1]],
-            circles: vec![SketchCircle { center: 2, radius_m: 0.4 }],
+            circles: vec![SketchCircle { center: 2, radius_m: 0.4, construction: false }],
             arcs: vec![],
             ellipses: vec![],
             splines: vec![],
@@ -1005,6 +2259,7 @@ mod tests {
                 AdvancedConstraint::DistanceY { a: 0, b: 2, value_m: 1.0 },
                 AdvancedConstraint::Diameter { circle: 0, value_m: 2.0 },
             ],
+            ..Default::default()
         };
         let rep = sk.solve(200, 1e-9).expect("tangent solves");
         assert!(rep.converged, "{rep:?}");
@@ -1032,6 +2287,7 @@ mod tests {
                 AdvancedConstraint::Midpoint { point: 4, a: 2, b: 3 },
                 AdvancedConstraint::PointOnLine { point: 4, line: [0, 1] },
             ],
+            ..Default::default()
         };
         // Point 3 is the mirror of point 2 (-1, 0) across the x-axis, so it
         // lands at (-1, 0); point 4 is its midpoint on the axis.
@@ -1068,6 +2324,7 @@ mod tests {
                 AdvancedConstraint::Distance { a: 2, b: 3, value_m: 2.0 },
                 AdvancedConstraint::Collinear { a: 0, b: 4, c: 5 },
             ],
+            ..Default::default()
         };
         let rep = sk.solve(200, 1e-9).expect("angle solves");
         assert!(rep.converged, "{rep:?}");
@@ -1138,8 +2395,8 @@ mod tests {
                 pt(1, 0.4, -0.3, false),
             ],
             circles: vec![
-                SketchCircle { center: 0, radius_m: 1.0 },
-                SketchCircle { center: 1, radius_m: 0.6 },
+                SketchCircle { center: 0, radius_m: 1.0, construction: false },
+                SketchCircle { center: 1, radius_m: 0.6, construction: false },
             ],
             constraints: vec![
                 AdvancedConstraint::Concentric { circle_a: 0, circle_b: 1 },
@@ -1155,7 +2412,7 @@ mod tests {
 
         let mut bad = SketchProfile {
             points: vec![pt(0, 0.0, 0.0, true)],
-            circles: vec![SketchCircle { center: 0, radius_m: 0.5 }],
+            circles: vec![SketchCircle { center: 0, radius_m: 0.5, construction: false }],
             constraints: vec![AdvancedConstraint::Radius {
                 circle: 0,
                 value_m: -1.0,
@@ -1221,11 +2478,12 @@ mod tests {
                 pt(3, 0.0, 1.0, false),
             ],
             lines: vec![[0, 1], [1, 2]],
-            circles: vec![SketchCircle { center: 0, radius_m: 2.0 }],
-            arcs: vec![SketchArc { center: 0, start: 1, end: 3 }],
-            ellipses: vec![SketchEllipse { center: 0, rx_m: 2.0, ry_m: 1.0 }],
-            splines: vec![SketchSpline { control_points: vec![0, 1, 2], closed: false }],
+            circles: vec![SketchCircle { center: 0, radius_m: 2.0, construction: false }],
+            arcs: vec![SketchArc { center: 0, start: 1, end: 3, construction: false }],
+            ellipses: vec![SketchEllipse { center: 0, rx_m: 2.0, ry_m: 1.0, construction: false }],
+            splines: vec![SketchSpline { control_points: vec![0, 1, 2], closed: false, construction: false }],
             constraints: vec![AdvancedConstraint::Radius { circle: 0, value_m: 2.0 }],
+            ..Default::default()
         };
         sk.validate().expect("valid entities");
         let json = serde_json::to_string(&sk).expect("serialize");

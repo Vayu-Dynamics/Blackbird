@@ -59,6 +59,7 @@ fn rectangle_sketch() -> SketchProfile {
             AdvancedConstraint::Vertical { a: 0, b: 3 },
             AdvancedConstraint::DistanceY { a: 0, b: 3, value_m: 0.01 },
         ],
+        ..Default::default()
     }
 }
 

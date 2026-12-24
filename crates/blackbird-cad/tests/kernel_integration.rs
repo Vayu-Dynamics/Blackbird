@@ -8,6 +8,8 @@
 use std::path::PathBuf;
 
 use blackbird_cad::document::{CadDocument, CadOperation};
+use blackbird_cad::sketch_advanced::{AdvancedConstraint, SketchProfile};
+use blackbird_cad::sketch_editor::SketchEditor;
 use blackbird_cad::kernel::discover_external_kernel;
 use blackbird_core::cancel::CancelToken;
 
@@ -324,5 +326,42 @@ fn curved_wire_extrude_and_pocket_are_exact() {
         topo.volume_m3
     );
     assert!(topo.faces.iter().any(|f| f.surface_type.contains("Cylinder")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sketch_profile_extrudes_to_exact_solid_through_editor_bridge() {
+    // Tool-gated: prints an explicit SKIP when no exact worker exists and
+    // never counts as a pass on this host.
+    let kernel = require_kernel!("sketch_profile_extrudes_to_exact_solid_through_editor_bridge");
+    let dir = temp_dir("sketch_editor_extrude");
+    let mut ed = SketchEditor::new(SketchProfile::default());
+    ed.add_rectangle([0.0, 0.0], [0.03, 0.015]).unwrap();
+    ed.set_point_fixed(0, true).unwrap();
+    let w = ed
+        .add_constraint(AdvancedConstraint::DistanceX { a: 0, b: 1, value_m: 0.03 })
+        .unwrap();
+    let h = ed
+        .add_constraint(AdvancedConstraint::DistanceY { a: 1, b: 2, value_m: 0.015 })
+        .unwrap();
+    let rep = ed.solve().unwrap();
+    assert_eq!(rep.status, "fully-constrained", "{rep:?}");
+    let _ = (w, h);
+    let op = ed.extrude_operation(0.01, false).expect("bridge operation");
+    let mut doc = CadDocument::new("sketch_editor_extrude");
+    let part = doc.add_part("Part");
+    doc.add_feature(&part, "SketchExtrude", op, vec![]).unwrap();
+    let report = doc
+        .recompute_exact(&part, &kernel, &dir, &CancelToken::never())
+        .expect("sketch extrude through kernel");
+    let topo = report.topology.as_ref().unwrap();
+    assert!(topo.valid && topo.solid_count == 1);
+    assert_eq!(topo.faces.len(), 6);
+    let expected = 0.03 * 0.015 * 0.01;
+    assert!(
+        (topo.volume_m3 - expected).abs() / expected < 1e-6,
+        "{} vs {expected}",
+        topo.volume_m3
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

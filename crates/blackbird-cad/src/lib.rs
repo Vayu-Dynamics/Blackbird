@@ -47,6 +47,7 @@ pub mod mates;
 pub mod mesh_pipeline;
 pub mod sketch;
 pub mod sketch_advanced;
+pub mod sketch_editor;
 pub mod step;
 pub mod step_brep;
 pub mod vehicles;

@@ -18,6 +18,7 @@ pub mod q_window;
 pub mod remote_panel;
 pub mod rigid_view;
 pub mod run_file;
+pub mod sketch_view;
 pub mod solve_panel;
 pub mod styled_plot;
 pub mod ui_kit;
