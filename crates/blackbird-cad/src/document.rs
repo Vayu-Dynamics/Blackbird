@@ -92,6 +92,171 @@ pub enum SupportLevel {
     DesignOnly,
 }
 
+/// One edge of a closed planar sketch profile in the XY plane (metres).
+///
+/// Angles are degrees, counter-clockwise from +X. An `Arc` sweeps
+/// counter-clockwise from `start_deg` to `end_deg` with a positive sweep
+/// strictly below 360 degrees; a full turn is a `Circle`, which must be the
+/// only segment in its wire. These profiles are evaluated by the exact kernel
+/// (`recompute_exact`); the pure-Rust preview evaluator does not approximate
+/// them.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WireSegment {
+    Line { start: [f64; 2], end: [f64; 2] },
+    Arc {
+        center: [f64; 2],
+        radius_m: f64,
+        start_deg: f64,
+        end_deg: f64,
+    },
+    Circle {
+        center: [f64; 2],
+        radius_m: f64,
+    },
+}
+
+/// Maximum segment count in one curved sketch profile wire.
+pub const MAX_WIRE_SEGMENTS: usize = 256;
+
+/// Validates a closed wire profile (same rule as the `bb-geom/1` protocol):
+/// finite positive radii, non-degenerate arc sweeps, a lone full circle, and a
+/// closed loop within `WIRE_CLOSURE_TOL_M`.
+#[allow(clippy::needless_range_loop)]
+pub fn validate_wire_segments(
+    feature: &str,
+    field: &str,
+    segments: &[WireSegment],
+) -> Result<(), DocumentError> {
+    const WIRE_CLOSURE_TOL_M: f64 = 1e-6;
+    let bad = |message: String| DocumentError::InvalidFeatureParameter {
+        feature: feature.to_string(),
+        field: field.to_string(),
+        message,
+    };
+    if segments.is_empty() {
+        return Err(bad("a closed profile needs at least one segment".into()));
+    }
+    if segments.len() > MAX_WIRE_SEGMENTS {
+        return Err(bad(format!(
+            "profile has {} segments, above the limit of {MAX_WIRE_SEGMENTS}",
+            segments.len()
+        )));
+    }
+    let start_of = |segment: &WireSegment| -> Option<[f64; 2]> {
+        match segment {
+            WireSegment::Line { start, .. } => Some(*start),
+            WireSegment::Arc {
+                center,
+                radius_m,
+                start_deg,
+                ..
+            } => {
+                let a = start_deg.to_radians();
+                Some([
+                    center[0] + radius_m * a.cos(),
+                    center[1] + radius_m * a.sin(),
+                ])
+            }
+            WireSegment::Circle { .. } => None,
+        }
+    };
+    let end_of = |segment: &WireSegment| -> Option<[f64; 2]> {
+        match segment {
+            WireSegment::Line { end, .. } => Some(*end),
+            WireSegment::Arc {
+                center,
+                radius_m,
+                end_deg,
+                ..
+            } => {
+                let a = end_deg.to_radians();
+                Some([
+                    center[0] + radius_m * a.cos(),
+                    center[1] + radius_m * a.sin(),
+                ])
+            }
+            WireSegment::Circle { .. } => None,
+        }
+    };
+    for (i, segment) in segments.iter().enumerate() {
+        match segment {
+            WireSegment::Line { start, end } => {
+                if start.iter().chain(end.iter()).any(|v| !v.is_finite()) {
+                    return Err(bad(format!("segment {i} has a non-finite point")));
+                }
+                let dx = end[0] - start[0];
+                let dy = end[1] - start[1];
+                if (dx * dx + dy * dy).sqrt() <= 1e-12 {
+                    return Err(bad(format!("segment {i} is a zero-length line")));
+                }
+            }
+            WireSegment::Arc {
+                center,
+                radius_m,
+                start_deg,
+                end_deg,
+            } => {
+                if center.iter().any(|v| !v.is_finite())
+                    || !radius_m.is_finite()
+                    || !start_deg.is_finite()
+                    || !end_deg.is_finite()
+                {
+                    return Err(bad(format!("segment {i} has a non-finite value")));
+                }
+                if *radius_m <= 0.0 {
+                    return Err(bad(format!(
+                        "segment {i} radius_m must be finite and positive, got {radius_m}"
+                    )));
+                }
+                let sweep = (end_deg - start_deg).rem_euclid(360.0);
+                if sweep <= 1e-9 || sweep >= 360.0 - 1e-9 {
+                    return Err(bad(format!(
+                        "segment {i} arc sweep must be strictly between 0 and 360 degrees; use a circle for a full turn"
+                    )));
+                }
+            }
+            WireSegment::Circle { center, radius_m } => {
+                if center.iter().any(|v| !v.is_finite()) || !radius_m.is_finite() {
+                    return Err(bad(format!("segment {i} has a non-finite value")));
+                }
+                if *radius_m <= 0.0 {
+                    return Err(bad(format!(
+                        "segment {i} radius_m must be finite and positive, got {radius_m}"
+                    )));
+                }
+                if segments.len() != 1 {
+                    return Err(bad(format!(
+                        "segment {i} is a full circle and must be the only segment in its wire"
+                    )));
+                }
+            }
+        }
+    }
+    if segments.len() == 1 {
+        if !matches!(segments[0], WireSegment::Circle { .. }) {
+            return Err(bad(
+                "a single line or arc does not form a closed profile; use a circle or add segments"
+                    .into(),
+            ));
+        }
+        return Ok(());
+    }
+    for i in 0..segments.len() {
+        let next = (i + 1) % segments.len();
+        let end = end_of(&segments[i]).expect("only circles have no endpoints");
+        let start = start_of(&segments[next]).expect("only circles have no endpoints");
+        let gap = ((end[0] - start[0]).powi(2) + (end[1] - start[1]).powi(2)).sqrt();
+        if gap > WIRE_CLOSURE_TOL_M {
+            return Err(bad(format!(
+                "profile is not closed: segment {i} ends at ({:.6}, {:.6}) but segment {next} starts at ({:.6}, {:.6}) (gap {gap:.3e} m)",
+                end[0], end[1], start[0], start[1]
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Operation kind. Several are deliberately design-only until an exact-kernel
 /// or verified evaluator exists; they are refused by name rather than faked.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -106,6 +271,8 @@ pub enum CadOperation {
     Wedge { width_m: f64, depth_m: f64, height_m: f64 },
     // Sketch-based features
     Extrude { polygon_xy: Vec<[f64; 2]>, depth_m: f64, symmetric: bool },
+    /// Curved closed-wire profile extruded along +Z (exact kernel only).
+    ExtrudeWire { segments: Vec<WireSegment>, depth_m: f64, symmetric: bool },
     Revolve { radius_m: f64, height_m: f64, segments: usize },
     Loft { sections: Vec<Vec<[f64; 3]>> },
     Sweep { profile_xy: Vec<[f64; 2]>, path_xy: Vec<[f64; 2]> },
@@ -114,6 +281,8 @@ pub enum CadOperation {
     Pocket { width_m: f64, depth_m: f64 },
     /// Sketch-profile pocket on the top face of the previous solid (exact kernel only).
     PocketAt { polygon_xy: Vec<[f64; 2]>, depth_m: f64, through_all: bool },
+    /// Curved closed-wire pocket on the top face of the previous solid (exact kernel only).
+    PocketWireAt { segments: Vec<WireSegment>, depth_m: f64, through_all: bool },
     /// Cylindrical hole on the top face of the previous solid (exact kernel only).
     HoleAt { center_xy_m: [f64; 2], diameter_m: f64, depth_m: f64, through_all: bool },
     Groove { radius_m: f64, width_m: f64 },
@@ -152,6 +321,7 @@ impl CadOperation {
             Self::Torus { .. } => "torus",
             Self::Wedge { .. } => "wedge",
             Self::Extrude { .. } => "extrude",
+            Self::ExtrudeWire { .. } => "extrude_wire",
             Self::Revolve { .. } => "revolve",
             Self::Loft { .. } => "loft",
             Self::Sweep { .. } => "sweep",
@@ -159,6 +329,7 @@ impl CadOperation {
             Self::CutExtrude { .. } => "cut_extrude",
             Self::Pocket { .. } => "pocket",
             Self::PocketAt { .. } => "pocket_at",
+            Self::PocketWireAt { .. } => "pocket_wire_at",
             Self::HoleAt { .. } => "hole_at",
             Self::Groove { .. } => "groove",
             Self::Slot { .. } => "slot",
@@ -210,6 +381,8 @@ impl CadOperation {
             | Self::CutExtrude { .. }
             | Self::Pocket { .. }
             | Self::PocketAt { .. }
+            | Self::PocketWireAt { .. }
+            | Self::ExtrudeWire { .. }
             | Self::HoleAt { .. }
             | Self::Groove { .. }
             | Self::Slot { .. }
@@ -232,6 +405,8 @@ impl CadOperation {
             Self::CutExtrude { .. }
             | Self::Pocket { .. }
             | Self::PocketAt { .. }
+            | Self::PocketWireAt { .. }
+            | Self::ExtrudeWire { .. }
             | Self::Hole {
                 ..
             }
@@ -322,6 +497,17 @@ impl CadOperation {
                     });
                 }
                 pos(feature, "depth_m", *depth_m)
+            }
+            Self::ExtrudeWire { segments, depth_m, .. } => {
+                validate_wire_segments(feature, "segments", segments)?;
+                pos(feature, "depth_m", *depth_m)
+            }
+            Self::PocketWireAt { segments, depth_m, through_all } => {
+                validate_wire_segments(feature, "segments", segments)?;
+                if !*through_all {
+                    pos(feature, "depth_m", *depth_m)?;
+                }
+                Ok(())
             }
             Self::Revolve { radius_m, height_m, segments } => {
                 pos(feature, "radius_m", *radius_m)?;
@@ -2035,5 +2221,129 @@ mod tests {
         assert!((max[0] - 12.0).abs() < 1e-9);
         // volume scales by 2^3 = 8 -> 48
         assert!((shape.signed_volume_m3() - 48.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn curved_wire_profiles_validate_round_trip_and_refuse_in_preview() {
+        let mut doc = CadDocument::new("doc");
+        let part = doc.add_part("Part1");
+        let base = doc
+            .add_feature(
+                &part,
+                "Base",
+                CadOperation::ExtrudeWire {
+                    segments: vec![WireSegment::Circle {
+                        center: [0.02, 0.02],
+                        radius_m: 0.02,
+                    }],
+                    depth_m: 0.01,
+                    symmetric: false,
+                },
+                vec![],
+            )
+            .unwrap();
+        doc.add_feature(
+            &part,
+            "Pocket",
+            CadOperation::PocketWireAt {
+                segments: vec![WireSegment::Circle {
+                    center: [0.02, 0.02],
+                    radius_m: 0.005,
+                }],
+                depth_m: 0.003,
+                through_all: false,
+            },
+            vec![base.clone()],
+        )
+        .unwrap();
+
+        // Operation metadata is explicit and design-only for the preview.
+        assert_eq!(
+            CadOperation::ExtrudeWire {
+                segments: vec![],
+                depth_m: 0.01,
+                symmetric: false,
+            }
+            .kind_name(),
+            "extrude_wire"
+        );
+        assert_eq!(
+            CadOperation::PocketWireAt {
+                segments: vec![],
+                depth_m: 0.003,
+                through_all: false,
+            }
+            .kind_name(),
+            "pocket_wire_at"
+        );
+        assert_eq!(
+            CadOperation::ExtrudeWire {
+                segments: vec![],
+                depth_m: 0.01,
+                symmetric: false,
+            }
+            .support_level(),
+            SupportLevel::DesignOnly
+        );
+
+        // JSON round-trip preserves segments, ids and hash.
+        let json = doc.save_json().unwrap();
+        let back = CadDocument::load_json(&json).unwrap();
+        assert_eq!(back.document_hash(), doc.document_hash());
+
+        // The pure-Rust preview evaluator refuses by name rather than faking arcs.
+        match doc.recompute(&part).unwrap_err() {
+            DocumentError::UnsupportedFeature { op, status, detail, .. } => {
+                assert_eq!(op, "extrude_wire");
+                assert_eq!(status, "design-only");
+                assert!(detail.contains("exact geometry kernel"), "{detail}");
+            }
+            other => panic!("expected UnsupportedFeature, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn malformed_wire_profiles_are_refused_by_the_document() {
+        let mut doc = CadDocument::new("doc");
+        let part = doc.add_part("Part1");
+        let err = doc
+            .add_feature(
+                &part,
+                "BadWire",
+                CadOperation::ExtrudeWire {
+                    segments: vec![
+                        WireSegment::Line { start: [0.0, 0.0], end: [0.02, 0.0] },
+                        WireSegment::Line { start: [0.02, 0.0], end: [0.02, 0.02] },
+                    ],
+                    depth_m: 0.01,
+                    symmetric: false,
+                },
+                vec![],
+            )
+            .unwrap_err();
+        match err {
+            DocumentError::InvalidFeatureParameter { feature, field, message } => {
+                assert_eq!(feature, "feat-0002");
+                assert_eq!(field, "segments");
+                assert!(message.contains("not closed"), "{message}");
+            }
+            other => panic!("expected InvalidFeatureParameter, got {other:?}"),
+        }
+        assert!(doc.part(&part).unwrap().features.is_empty());
+        // A through-all curved pocket needs no positive depth.
+        let ok = doc.add_feature(
+            &part,
+            "ThroughPocket",
+            CadOperation::PocketWireAt {
+                segments: vec![WireSegment::Circle {
+                    center: [0.0, 0.0],
+                    radius_m: 0.005,
+                }],
+                depth_m: 0.0,
+                through_all: true,
+            },
+            vec![],
+        );
+        assert!(ok.is_ok(), "{ok:?}");
     }
 }
