@@ -152,14 +152,62 @@ pub enum GeometryOperation {
     Fillet {
         input_step: String,
         radius_m: f64,
+        #[serde(default)]
+        edge_ids: Option<Vec<usize>>,
     },
     Chamfer {
         input_step: String,
         distance_m: f64,
+        #[serde(default)]
+        edge_ids: Option<Vec<usize>>,
     },
     Shell {
         input_step: String,
         thickness_m: f64,
+        #[serde(default)]
+        opening_face_ids: Option<Vec<usize>>,
+    },
+    /// Sketch profile (closed polygon in the XY plane, metres) extruded along +Z.
+    ExtrudeProfile {
+        profile_xy_m: Vec<[f64; 2]>,
+        depth_m: f64,
+        #[serde(default)]
+        symmetric: bool,
+    },
+    /// Subtractive pocket: the profile is placed on the XY plane at the base
+    /// solid's top (maximum Z) and cut downward. `through_all` ignores depth
+    /// and cuts through the whole solid.
+    Pocket {
+        base_step: String,
+        profile_xy_m: Vec<[f64; 2]>,
+        depth_m: f64,
+        #[serde(default)]
+        through_all: bool,
+    },
+    /// Cylindrical hole cut from the top face of the base solid.
+    Hole {
+        base_step: String,
+        center_xy_m: [f64; 2],
+        diameter_m: f64,
+        depth_m: f64,
+        #[serde(default)]
+        through_all: bool,
+    },
+    TransformSolid {
+        input_step: String,
+        translate_m: [f64; 3],
+        rotate_deg: [f64; 3],
+        scale: f64,
+    },
+    MirrorSolid {
+        input_step: String,
+        /// One of `xy`, `xz`, `yz` (plane through the origin).
+        plane: String,
+    },
+    LinearPatternSolid {
+        input_step: String,
+        count: usize,
+        spacing_m: [f64; 3],
     },
     Tessellate {
         input_step: String,
@@ -180,6 +228,12 @@ impl GeometryOperation {
             Self::Fillet { .. } => "fillet",
             Self::Chamfer { .. } => "chamfer",
             Self::Shell { .. } => "shell",
+            Self::ExtrudeProfile { .. } => "extrude_profile",
+            Self::Pocket { .. } => "pocket",
+            Self::Hole { .. } => "hole",
+            Self::TransformSolid { .. } => "transform_solid",
+            Self::MirrorSolid { .. } => "mirror_solid",
+            Self::LinearPatternSolid { .. } => "linear_pattern_solid",
             Self::Tessellate { .. } => "tessellate",
             Self::Measure { .. } => "measure",
         }
@@ -195,6 +249,12 @@ impl GeometryOperation {
                 | Self::Fillet { .. }
                 | Self::Chamfer { .. }
                 | Self::Shell { .. }
+                | Self::ExtrudeProfile { .. }
+                | Self::Pocket { .. }
+                | Self::Hole { .. }
+                | Self::TransformSolid { .. }
+                | Self::MirrorSolid { .. }
+                | Self::LinearPatternSolid { .. }
         )
     }
 
@@ -248,7 +308,7 @@ impl GeometryOperation {
                 non_empty("operation.tool_step", tool_step)?;
                 require_step_output(output)
             }
-            Self::Fillet { input_step, radius_m } => {
+            Self::Fillet { input_step, radius_m, .. } => {
                 non_empty("operation.input_step", input_step)?;
                 positive("operation.radius_m", *radius_m)?;
                 require_step_output(output)
@@ -256,6 +316,7 @@ impl GeometryOperation {
             Self::Chamfer {
                 input_step,
                 distance_m,
+                ..
             } => {
                 non_empty("operation.input_step", input_step)?;
                 positive("operation.distance_m", *distance_m)?;
@@ -264,9 +325,103 @@ impl GeometryOperation {
             Self::Shell {
                 input_step,
                 thickness_m,
+                ..
             } => {
                 non_empty("operation.input_step", input_step)?;
                 positive("operation.thickness_m", *thickness_m)?;
+                require_step_output(output)
+            }
+            Self::ExtrudeProfile {
+                profile_xy_m,
+                depth_m,
+                ..
+            } => {
+                validate_profile_xy(profile_xy_m)?;
+                positive("operation.depth_m", *depth_m)?;
+                require_step_output(output)
+            }
+            Self::Pocket {
+                base_step,
+                profile_xy_m,
+                depth_m,
+                through_all,
+            } => {
+                non_empty("operation.base_step", base_step)?;
+                validate_profile_xy(profile_xy_m)?;
+                if !*through_all {
+                    positive("operation.depth_m", *depth_m)?;
+                }
+                require_step_output(output)
+            }
+            Self::Hole {
+                base_step,
+                center_xy_m,
+                diameter_m,
+                depth_m,
+                through_all,
+            } => {
+                non_empty("operation.base_step", base_step)?;
+                if center_xy_m.iter().any(|v| !v.is_finite()) {
+                    return Err(KernelError::InvalidRequest {
+                        field: "operation.center_xy_m".into(),
+                        message: "must be finite".into(),
+                    });
+                }
+                positive("operation.diameter_m", *diameter_m)?;
+                if !*through_all {
+                    positive("operation.depth_m", *depth_m)?;
+                }
+                require_step_output(output)
+            }
+            Self::TransformSolid {
+                input_step,
+                translate_m,
+                rotate_deg,
+                scale,
+            } => {
+                non_empty("operation.input_step", input_step)?;
+                if translate_m.iter().chain(rotate_deg.iter()).any(|v| !v.is_finite()) {
+                    return Err(KernelError::InvalidRequest {
+                        field: "operation.translate_m/rotate_deg".into(),
+                        message: "must be finite".into(),
+                    });
+                }
+                if !scale.is_finite() || *scale == 0.0 {
+                    return Err(KernelError::InvalidRequest {
+                        field: "operation.scale".into(),
+                        message: format!("must be finite and non-zero, got {scale}"),
+                    });
+                }
+                require_step_output(output)
+            }
+            Self::MirrorSolid { input_step, plane } => {
+                non_empty("operation.input_step", input_step)?;
+                if !matches!(plane.as_str(), "xy" | "xz" | "yz") {
+                    return Err(KernelError::InvalidRequest {
+                        field: "operation.plane".into(),
+                        message: format!("must be xy, xz or yz, got '{plane}'"),
+                    });
+                }
+                require_step_output(output)
+            }
+            Self::LinearPatternSolid {
+                input_step,
+                count,
+                spacing_m,
+            } => {
+                non_empty("operation.input_step", input_step)?;
+                if *count < 2 || *count > 64 {
+                    return Err(KernelError::InvalidRequest {
+                        field: "operation.count".into(),
+                        message: format!("must be in 2..=64, got {count}"),
+                    });
+                }
+                if spacing_m.iter().any(|v| !v.is_finite()) {
+                    return Err(KernelError::InvalidRequest {
+                        field: "operation.spacing_m".into(),
+                        message: "must be finite".into(),
+                    });
+                }
                 require_step_output(output)
             }
             Self::Tessellate { input_step } => {
@@ -282,6 +437,22 @@ impl GeometryOperation {
             Self::Measure { input_step } => non_empty("operation.input_step", input_step),
         }
     }
+}
+
+fn validate_profile_xy(profile: &[[f64; 2]]) -> Result<(), KernelError> {
+    if profile.len() < 3 {
+        return Err(KernelError::InvalidRequest {
+            field: "operation.profile_xy_m".into(),
+            message: format!("a closed profile needs at least 3 points, got {}", profile.len()),
+        });
+    }
+    if profile.iter().flatten().any(|v| !v.is_finite()) {
+        return Err(KernelError::InvalidRequest {
+            field: "operation.profile_xy_m".into(),
+            message: "profile coordinates must be finite".into(),
+        });
+    }
+    Ok(())
 }
 
 fn require_step_output(output: &OutputSpec) -> Result<(), KernelError> {
@@ -375,6 +546,20 @@ pub struct KernelCapabilities {
     pub tessellation: bool,
     pub measurement: bool,
     #[serde(default)]
+    pub extrude_profile: bool,
+    #[serde(default)]
+    pub pocket: bool,
+    #[serde(default)]
+    pub hole: bool,
+    #[serde(default)]
+    pub transform: bool,
+    #[serde(default)]
+    pub mirror: bool,
+    #[serde(default)]
+    pub pattern: bool,
+    #[serde(default)]
+    pub topology: bool,
+    #[serde(default)]
     pub formats: Vec<String>,
 }
 
@@ -388,6 +573,11 @@ impl KernelCapabilities {
             GeometryOperation::Fillet { .. } => self.fillet,
             GeometryOperation::Chamfer { .. } => self.chamfer,
             GeometryOperation::Shell { .. } => self.shell,
+            GeometryOperation::ExtrudeProfile { .. } => self.extrude_profile,
+            GeometryOperation::Pocket { .. } | GeometryOperation::Hole { .. } => self.pocket && self.hole,
+            GeometryOperation::TransformSolid { .. } => self.transform,
+            GeometryOperation::MirrorSolid { .. } => self.mirror,
+            GeometryOperation::LinearPatternSolid { .. } => self.pattern,
             GeometryOperation::Tessellate { .. } => self.tessellation && self.step_import,
             GeometryOperation::Measure { .. } => self.measurement && self.step_import,
         }
@@ -424,8 +614,56 @@ pub struct GeometryResponse {
     pub tessellation_triangles: Option<usize>,
     #[serde(default)]
     pub measured: Option<MeasuredProperties>,
+    /// Solid boundary topology reported by the kernel for persistent naming.
+    /// Absent for old workers; an absent report is `None`, never invented.
+    #[serde(default)]
+    pub topology: Option<KernelTopology>,
     #[serde(default)]
     pub error: Option<ResponseError>,
+}
+
+/// One kernel face with a geometric signature used for persistent naming.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct KernelFace {
+    pub kernel_id: usize,
+    pub surface_type: String,
+    pub area_m2: f64,
+    pub centroid_m: [f64; 3],
+    pub normal: [f64; 3],
+    #[serde(default)]
+    pub edge_ids: Vec<usize>,
+    #[serde(default)]
+    pub adjacent_face_ids: Vec<usize>,
+}
+
+/// One kernel edge with a geometric signature used for selection.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct KernelEdge {
+    pub kernel_id: usize,
+    pub curve_type: String,
+    pub length_m: f64,
+    pub midpoint_m: [f64; 3],
+    pub tangent: [f64; 3],
+    #[serde(default)]
+    pub face_ids: Vec<usize>,
+}
+
+/// Boundary topology + validity report for a solid.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct KernelTopology {
+    pub valid: bool,
+    pub solid_count: usize,
+    pub volume_m3: f64,
+    pub area_m2: f64,
+    pub bbox_min_m: [f64; 3],
+    pub bbox_max_m: [f64; 3],
+    #[serde(default)]
+    pub faces: Vec<KernelFace>,
+    #[serde(default)]
+    pub edges: Vec<KernelEdge>,
 }
 
 impl GeometryResponse {
@@ -448,6 +686,7 @@ impl GeometryResponse {
             output_tessellation: None,
             tessellation_triangles: None,
             measured: None,
+            topology: None,
             error: Some(ResponseError {
                 code: code.into(),
                 message: message.into(),
@@ -498,6 +737,9 @@ impl GeometryResponse {
             if let Some(measured) = &self.measured {
                 validate_measured(measured)?;
             }
+            if let Some(topology) = &self.topology {
+                validate_topology(topology)?;
+            }
         } else {
             match &self.error {
                 Some(err) if !err.code.trim().is_empty() => {}
@@ -544,6 +786,44 @@ impl GeometryResponse {
             }
         }
     }
+}
+
+fn validate_topology(topology: &KernelTopology) -> Result<(), KernelError> {
+    let finite = |values: &[f64]| values.iter().all(|v| v.is_finite());
+    if !(topology.volume_m3.is_finite() && topology.volume_m3 >= 0.0) {
+        return Err(KernelError::InvalidOutput(format!(
+            "topology.volume_m3 must be finite and non-negative, got {}",
+            topology.volume_m3
+        )));
+    }
+    if !(topology.area_m2.is_finite() && topology.area_m2 >= 0.0) {
+        return Err(KernelError::InvalidOutput(format!(
+            "topology.area_m2 must be finite and non-negative, got {}",
+            topology.area_m2
+        )));
+    }
+    if !finite(&topology.bbox_min_m) || !finite(&topology.bbox_max_m) {
+        return Err(KernelError::InvalidOutput(
+            "topology bounding box has a non-finite coordinate".into(),
+        ));
+    }
+    for face in &topology.faces {
+        if !finite(&face.centroid_m) || !finite(&face.normal) || !face.area_m2.is_finite() {
+            return Err(KernelError::InvalidOutput(format!(
+                "topology face {} has a non-finite area, centroid or normal",
+                face.kernel_id
+            )));
+        }
+    }
+    for edge in &topology.edges {
+        if !finite(&edge.midpoint_m) || !finite(&edge.tangent) || !edge.length_m.is_finite() {
+            return Err(KernelError::InvalidOutput(format!(
+                "topology edge {} has a non-finite length, midpoint or tangent",
+                edge.kernel_id
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_measured(measured: &MeasuredProperties) -> Result<(), KernelError> {
@@ -710,6 +990,7 @@ mod tests {
             output_tessellation: None,
             tessellation_triangles: None,
             measured: None,
+            topology: None,
             error: None,
         };
         assert!(matches!(
@@ -734,6 +1015,7 @@ mod tests {
             output_tessellation: None,
             tessellation_triangles: None,
             measured: None,
+            topology: None,
             error: None,
         };
         assert!(matches!(
@@ -766,6 +1048,7 @@ mod tests {
             output_tessellation: None,
             tessellation_triangles: None,
             measured: None,
+            topology: None,
             error: None,
         };
         assert!(matches!(
@@ -799,6 +1082,7 @@ mod tests {
                 volume_m3: Some(f64::INFINITY),
                 ..Default::default()
             }),
+            topology: None,
             error: None,
         };
         assert!(matches!(
