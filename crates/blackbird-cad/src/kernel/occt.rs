@@ -1,0 +1,617 @@
+//! External OpenCASCADE worker through Python (`cadquery-ocp` / `OCP`) for
+//! protocol `bb-geom/1`.
+//!
+//! FreeCAD (`freecadcmd`) exposes the same OCCT kernel; this worker exists so
+//! the exact-geometry path can run where only Python OCCT bindings are
+//! installed. It is a separate child process: no GPL/LGPL code is linked into
+//! Blackbird (AGENTS.md section 4). The generated script embeds the request
+//! and response paths as single-quoted Python literals.
+//!
+//! Units: protocol values are metres. The worker sets both STEP read/write
+//! units to metres so every OCCT internal coordinate stays in SI metres.
+
+use super::protocol::{KernelCapabilities, PROTOCOL_ID};
+
+/// Backend label reported by this worker.
+pub const OCCT_BACKEND: &str = "occt-python-external";
+
+pub fn occt_capabilities() -> KernelCapabilities {
+    KernelCapabilities {
+        make_box: true,
+        make_cylinder: true,
+        boolean: true,
+        fillet: true,
+        chamfer: true,
+        shell: true,
+        step_import: true,
+        step_export: true,
+        tessellation: true,
+        measurement: true,
+        extrude_profile: true,
+        pocket: true,
+        hole: true,
+        transform: true,
+        mirror: true,
+        pattern: true,
+        topology: true,
+        formats: vec![
+            "step_ap214".to_string(),
+            "step_ap242".to_string(),
+            "stl".to_string(),
+        ],
+    }
+}
+
+fn py_string_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Builds the self-contained Python OCCT driver for one request/response pair.
+pub fn occt_driver_script(request_path: &str, response_path: &str) -> String {
+    let script = r#"# Blackbird geometry kernel worker -- protocol bb-geom/1 (OpenCASCADE via OCP)
+import json
+import math
+import sys
+import traceback
+
+PROTOCOL = 'bb-geom/1'
+BACKEND = 'occt-python-external'
+REQUEST_PATH = __REQUEST_PATH__
+RESPONSE_PATH = __RESPONSE_PATH__
+
+try:
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakePrism
+    from OCP.BRepBuilderAPI import (
+        BRepBuilderAPI_MakePolygon, BRepBuilderAPI_MakeFace, BRepBuilderAPI_Transform,
+    )
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse, BRepAlgoAPI_Cut, BRepAlgoAPI_Common
+    from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet, BRepFilletAPI_MakeChamfer
+    from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeThickSolid
+    from OCP.BRepOffset import BRepOffset_Skin
+    from OCP.GeomAbs import GeomAbs_Arc
+    from OCP.STEPControl import STEPControl_Writer, STEPControl_Reader, STEPControl_AsIs
+    from OCP.Interface import Interface_Static
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.StlAPI import StlAPI_Writer
+    from OCP.TopExp import TopExp, TopExp_Explorer
+    from OCP.TopAbs import TopAbs_FACE, TopAbs_EDGE, TopAbs_SOLID, TopAbs_REVERSED, TopAbs_FORWARD
+    from OCP.TopoDS import TopoDS
+    from OCP.BRepGProp import BRepGProp, BRepGProp_Face
+    from OCP.GProp import GProp_GProps
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRepBndLib import BRepBndLib
+    from OCP.BRepAdaptor import BRepAdaptor_Surface, BRepAdaptor_Curve
+    from OCP.BRepTools import BRepTools
+    from OCP.TopTools import TopTools_IndexedMapOfShape, TopTools_IndexedDataMapOfShapeListOfShape
+    from OCP.gp import gp_Pnt, gp_Vec, gp_Ax1, gp_Ax2, gp_Dir, gp_Trsf
+    OCP_ERROR = None
+except Exception as exc:  # pragma: no cover - reported as a backend error
+    OCP_ERROR = str(exc)
+
+
+def write_response(resp):
+    with open(RESPONSE_PATH, 'w', encoding='utf-8') as f:
+        json.dump(resp, f, indent=2)
+        f.write('\n')
+
+
+def failure(req, code, message, field=None):
+    resp = {
+        'protocol': PROTOCOL,
+        'request_id': str(req.get('request_id', '')) if isinstance(req, dict) else '',
+        'backend': BACKEND,
+        'backend_version': backend_version(),
+        'ok': False,
+        'error': {'code': code, 'message': str(message)},
+    }
+    if field is not None:
+        resp['error']['field'] = field
+    return resp
+
+
+def backend_version():
+    try:
+        from OCP.Standard import Standard_Version
+        return 'occt-' + str(Standard_Version.String_s())
+    except Exception:
+        return None
+
+
+def set_units():
+    Interface_Static.SetCVal_s('xstep.cascade.unit', 'M')
+    Interface_Static.SetCVal_s('write.step.unit', 'M')
+
+
+def read_step(path):
+    reader = STEPControl_Reader()
+    status = reader.ReadFile(path)
+    if status != 1:
+        raise RuntimeError('could not read STEP file %s (status %s)' % (path, status))
+    reader.TransferRoots()
+    shape = reader.OneShape()
+    if shape is None or shape.IsNull():
+        raise RuntimeError('STEP file %s produced a null shape' % path)
+    return shape
+
+
+def write_step(shape, path):
+    writer = STEPControl_Writer()
+    writer.Transfer(shape, STEPControl_AsIs)
+    status = writer.Write(path)
+    if int(status) != 1:
+        raise RuntimeError('STEP write failed for %s (status %s)' % (path, status))
+
+
+def positive(op, key):
+    value = float(op[key])
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError('%s must be finite and positive' % key)
+    return value
+
+
+def profile_wire(profile, z):
+    poly = BRepBuilderAPI_MakePolygon()
+    for point in profile:
+        poly.Add(gp_Pnt(float(point[0]), float(point[1]), z))
+    poly.Close()
+    if not poly.IsDone():
+        raise ValueError('profile did not form a closed wire')
+    return poly.Wire()
+
+
+def prism(profile, depth, z0, direction):
+    face = BRepBuilderAPI_MakeFace(profile_wire(profile, z0)).Face()
+    vec = gp_Vec(0.0, 0.0, direction * depth)
+    shape = BRepPrimAPI_MakePrism(face, vec).Shape()
+    return shape
+
+
+def bbox(shape):
+    box = Bnd_Box()
+    BRepBndLib.Add_s(shape, box)
+    xmin, ymin, zmin, xmax, ymax, zmax = box.Get()
+    return [xmin, ymin, zmin], [xmax, ymax, zmax]
+
+
+def count_solids(shape):
+    exp = TopExp_Explorer(shape, TopAbs_SOLID)
+    n = 0
+    while exp.More():
+        n += 1
+        exp.Next()
+    return n
+
+
+def face_normal(face, fallback):
+    try:
+        u1, u2, v1, v2 = BRepTools.UVBounds_s(face)
+        u = 0.5 * (u1 + u2)
+        v = 0.5 * (v1 + v2)
+        prop = BRepGProp_Face(face)
+        from OCP.gp import gp_Pnt as _P, gp_Vec as _V
+        p = _P()
+        n = _V()
+        prop.Normal(u, v, p, n)
+        vec = [n.X(), n.Y(), n.Z()]
+        length = math.sqrt(sum(c * c for c in vec))
+        if length > 1e-12:
+            if face.Orientation() == TopAbs_REVERSED:
+                vec = [-c for c in vec]
+            return [c / length for c in vec]
+    except Exception:
+        pass
+    try:
+        surf = BRepAdaptor_Surface(face)
+        d = surf.Plane().Axis().Direction()
+        vec = [d.X(), d.Y(), d.Z()]
+        if face.Orientation() == TopAbs_REVERSED:
+            vec = [-c for c in vec]
+        return vec
+    except Exception:
+        return fallback
+
+
+def topology(shape):
+    faces_map = TopTools_IndexedMapOfShape()
+    TopExp.MapShapes_s(shape, TopAbs_FACE, faces_map)
+    edges_map = TopTools_IndexedMapOfShape()
+    TopExp.MapShapes_s(shape, TopAbs_EDGE, edges_map)
+    edge_faces = TopTools_IndexedDataMapOfShapeListOfShape()
+    TopExp.MapShapesAndAncestors_s(shape, TopAbs_EDGE, TopAbs_FACE, edge_faces)
+
+    def face_index(sub):
+        return faces_map.FindIndex(sub)
+
+    faces = []
+    face_edge_ids = {}
+    face_adjacent = {}
+    for i in range(1, faces_map.Extent() + 1):
+        face = TopoDS.Face_s(faces_map.FindKey(i))
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face, props)
+        c = props.CentreOfMass()
+        surf = BRepAdaptor_Surface(face)
+        stype = str(surf.GetType()).split('.')[-1]
+        fallback = [c.X(), c.Y(), c.Z()]
+        length = math.sqrt(sum(v * v for v in fallback))
+        fallback = [v / length for v in fallback] if length > 1e-12 else [0.0, 0.0, 1.0]
+        normal = face_normal(face, fallback)
+        edges_here = []
+        eexp = TopExp_Explorer(face, TopAbs_EDGE)
+        while eexp.More():
+            edge = TopoDS.Edge_s(eexp.Current())
+            eid = edges_map.FindIndex(edge)
+            if eid > 0:
+                edges_here.append(eid)
+            eexp.Next()
+        edges_here = sorted(set(edges_here))
+        face_edge_ids[i] = edges_here
+        adjacent = set()
+        for eid in edges_here:
+            edge = edges_map.FindKey(eid)
+            if edge_faces.Contains(edge):
+                lst = edge_faces.FindFromKey(edge)
+                it = lst.cbegin() if hasattr(lst, 'cbegin') else None
+                for other in lst:
+                    oi = face_index(other)
+                    if oi > 0 and oi != i:
+                        adjacent.add(oi)
+        face_adjacent[i] = sorted(adjacent)
+        faces.append({
+            'kernel_id': i,
+            'surface_type': stype,
+            'area_m2': float(props.Mass()),
+            'centroid_m': [c.X(), c.Y(), c.Z()],
+            'normal': normal,
+            'edge_ids': edges_here,
+            'adjacent_face_ids': sorted(adjacent),
+        })
+
+    edges = []
+    for i in range(1, edges_map.Extent() + 1):
+        edge = TopoDS.Edge_s(edges_map.FindKey(i))
+        props = GProp_GProps()
+        BRepGProp.LinearProperties_s(edge, props)
+        c = props.CentreOfMass()
+        curve = BRepAdaptor_Curve(edge)
+        u1 = curve.FirstParameter()
+        u2 = curve.LastParameter()
+        um = 0.5 * (u1 + u2)
+        p = gp_Pnt()
+        d = gp_Vec()
+        curve.D0(um, p)
+        curve.D1(um, p, d)
+        tan = [d.X(), d.Y(), d.Z()]
+        length = math.sqrt(sum(v * v for v in tan))
+        tan = [v / length for v in tan] if length > 1e-12 else [0.0, 0.0, 1.0]
+        if edge.Orientation() == TopAbs_REVERSED:
+            tan = [-v for v in tan]
+        owners = []
+        if edge_faces.Contains(edge):
+            for other in edge_faces.FindFromKey(edge):
+                oi = face_index(other)
+                if oi > 0 and oi not in owners:
+                    owners.append(oi)
+        edges.append({
+            'kernel_id': i,
+            'curve_type': str(curve.GetType()).split('.')[-1],
+            'length_m': float(props.Mass()),
+            'midpoint_m': [c.X(), c.Y(), c.Z()],
+            'tangent': tan,
+            'face_ids': sorted(owners),
+        })
+
+    volume = GProp_GProps()
+    BRepGProp.VolumeProperties_s(shape, volume)
+    surface = GProp_GProps()
+    BRepGProp.SurfaceProperties_s(shape, surface)
+    bmin, bmax = bbox(shape)
+    try:
+        valid = bool(BRepCheck_Analyzer(shape).IsValid())
+    except Exception:
+        valid = False
+    return {
+        'valid': valid,
+        'solid_count': count_solids(shape),
+        'volume_m3': float(volume.Mass()),
+        'area_m2': float(surface.Mass()),
+        'bbox_min_m': bmin,
+        'bbox_max_m': bmax,
+        'faces': faces,
+        'edges': edges,
+    }
+
+
+def tessellate(shape, out_stl, tess):
+    linear = float(tess.get('linear_deflection_m', 0.001))
+    angular = float(tess.get('angular_deflection_rad', 0.25))
+    BRepMesh_IncrementalMesh(shape, linear, False, angular, True)
+    writer = StlAPI_Writer()
+    writer.ASCIIMode = True
+    ok = writer.Write(shape, out_stl)
+    faces_map = TopTools_IndexedMapOfShape()
+    TopExp.MapShapes_s(shape, TopAbs_FACE, faces_map)
+    triangles = 0
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.BRep import BRep_Tool
+    for i in range(1, faces_map.Extent() + 1):
+        face = TopoDS.Face_s(faces_map.FindKey(i))
+        loc = TopLoc_Location()
+        tri = BRep_Tool.Triangulation_s(face, loc)
+        if tri is not None:
+            try:
+                triangles += int(tri.NbTriangles())
+            except Exception:
+                pass
+    if not ok:
+        raise RuntimeError('STL write failed for %s' % out_stl)
+    return triangles
+
+
+def capabilities():
+    return {
+        'make_box': True,
+        'make_cylinder': True,
+        'boolean': True,
+        'fillet': True,
+        'chamfer': True,
+        'shell': True,
+        'step_import': True,
+        'step_export': True,
+        'tessellation': True,
+        'measurement': True,
+        'extrude_profile': True,
+        'pocket': True,
+        'hole': True,
+        'transform': True,
+        'mirror': True,
+        'pattern': True,
+        'topology': True,
+        'formats': ['step_ap214', 'step_ap242', 'stl'],
+    }
+
+
+def rotation(axis, degrees):
+    trsf = gp_Trsf()
+    trsf.SetRotation(gp_Ax1(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(*axis)), math.radians(degrees))
+    return trsf
+
+
+def run(req):
+    if OCP_ERROR is not None:
+        raise RuntimeError('OpenCASCADE Python bindings (OCP) are unavailable: %s' % OCP_ERROR)
+    set_units()
+    op = req['operation']
+    name = op.get('op')
+    out = req.get('output') or {}
+    out_step = out.get('step_path')
+    out_stl = out.get('stl_path')
+
+    if name == 'health':
+        return {'protocol': PROTOCOL, 'request_id': req['request_id'], 'backend': BACKEND,
+                'backend_version': backend_version(), 'ok': True}
+    if name == 'capabilities':
+        return {'protocol': PROTOCOL, 'request_id': req['request_id'], 'backend': BACKEND,
+                'backend_version': backend_version(), 'ok': True, 'capabilities': capabilities()}
+    if name not in ('tessellate', 'measure') and not out_step:
+        raise ValueError('output.step_path is required')
+
+    def solid_response(shape):
+        write_step(shape, out_step)
+        topo = topology(shape)
+        return {
+            'protocol': PROTOCOL, 'request_id': req['request_id'], 'backend': BACKEND,
+            'backend_version': backend_version(), 'ok': True, 'output_step': out_step,
+            'measured': {
+                'volume_m3': topo['volume_m3'], 'area_m2': topo['area_m2'],
+                'bbox_min_m': topo['bbox_min_m'], 'bbox_max_m': topo['bbox_max_m'],
+            },
+            'topology': topo,
+        }
+
+    if name == 'make_box':
+        shape = BRepPrimAPI_MakeBox(positive(op, 'width_m'), positive(op, 'height_m'), positive(op, 'depth_m')).Shape()
+    elif name == 'make_cylinder':
+        shape = BRepPrimAPI_MakeCylinder(positive(op, 'radius_m'), positive(op, 'height_m')).Shape()
+    elif name == 'extrude_profile':
+        depth = positive(op, 'depth_m')
+        if op.get('symmetric'):
+            shape = prism(op['profile_xy_m'], depth, -0.5 * depth, 1.0)
+        else:
+            shape = prism(op['profile_xy_m'], depth, 0.0, 1.0)
+    elif name == 'boolean':
+        base = read_step(op['base_step'])
+        tool = read_step(op['tool_step'])
+        mode = op.get('mode')
+        if mode == 'union':
+            shape = BRepAlgoAPI_Fuse(base, tool).Shape()
+        elif mode == 'cut':
+            shape = BRepAlgoAPI_Cut(base, tool).Shape()
+        elif mode == 'intersect':
+            shape = BRepAlgoAPI_Common(base, tool).Shape()
+        else:
+            raise ValueError("unknown boolean mode '%s'" % mode)
+    elif name == 'pocket' or name == 'hole':
+        base = read_step(op['base_step'])
+        bmin, bmax = bbox(base)
+        ztop = bmax[2]
+        through = bool(op.get('through_all'))
+        if through:
+            depth = (bmax[2] - bmin[2]) + 0.01 * max(1.0, bmax[2] - bmin[2])
+            clearance = 0.005 * max(1.0, bmax[2] - bmin[2])
+        else:
+            depth = positive(op, 'depth_m')
+            clearance = min(1e-4, 1e-3 * depth)
+        if name == 'pocket':
+            tool = prism(op['profile_xy_m'], depth + clearance, ztop + clearance, -1.0)
+        else:
+            diameter = positive(op, 'diameter_m')
+            cx, cy = op['center_xy_m']
+            ax = gp_Ax2(gp_Pnt(float(cx), float(cy), ztop + clearance), gp_Dir(0.0, 0.0, -1.0))
+            tool = BRepPrimAPI_MakeCylinder(ax, 0.5 * diameter, depth + clearance).Shape()
+        shape = BRepAlgoAPI_Cut(base, tool).Shape()
+    elif name == 'fillet' or name == 'chamfer':
+        base = read_step(op['input_step'])
+        value = positive(op, 'radius_m' if name == 'fillet' else 'distance_m')
+        ids = op.get('edge_ids')
+        builder = BRepFilletAPI_MakeFillet(base) if name == 'fillet' else BRepFilletAPI_MakeChamfer(base)
+        edges_map = TopTools_IndexedMapOfShape()
+        TopExp.MapShapes_s(base, TopAbs_EDGE, edges_map)
+        if ids is None:
+            eexp = TopExp_Explorer(base, TopAbs_EDGE)
+            while eexp.More():
+                builder.Add(value, TopoDS.Edge_s(eexp.Current()))
+                eexp.Next()
+        else:
+            if not ids:
+                raise ValueError('edge_ids must name at least one edge or be omitted for all edges')
+            for eid in ids:
+                if eid < 1 or eid > edges_map.Extent():
+                    raise ValueError('edge id %s is outside 1..%s' % (eid, edges_map.Extent()))
+                builder.Add(value, TopoDS.Edge_s(edges_map.FindKey(int(eid))))
+        builder.Build()
+        if not builder.IsDone():
+            raise RuntimeError('%s operation did not complete' % name)
+        result = builder.Shape()
+        if result.IsNull():
+            raise RuntimeError('%s operation produced a null shape' % name)
+        shape = result
+    elif name == 'shell':
+        base = read_step(op['input_step'])
+        thickness = positive(op, 'thickness_m')
+        faces_to_remove = []
+        faces_map = TopTools_IndexedMapOfShape()
+        TopExp.MapShapes_s(base, TopAbs_FACE, faces_map)
+        for fid in (op.get('opening_face_ids') or []):
+            if fid < 1 or fid > faces_map.Extent():
+                raise ValueError('face id %s is outside 1..%s' % (fid, faces_map.Extent()))
+            faces_to_remove.append(faces_map.FindKey(int(fid)))
+        builder = BRepOffsetAPI_MakeThickSolid()
+        builder.MakeThickSolidByJoin(base, faces_to_remove, -thickness, 1e-6, BRepOffset_Skin,
+                                     False, False, GeomAbs_Arc, False)
+        builder.Build()
+        if not builder.IsDone():
+            raise RuntimeError('shell operation did not complete')
+        result = builder.Shape()
+        if result.IsNull():
+            raise RuntimeError('shell operation produced a null shape')
+        shape = result
+    elif name == 'transform_solid':
+        base = read_step(op['input_step'])
+        trsf = gp_Trsf()
+        trsf.SetScale(gp_Pnt(0.0, 0.0, 0.0), float(op['scale']))
+        rx, ry, rz = [float(v) for v in op['rotate_deg']]
+        trsf = rotation((1.0, 0.0, 0.0), rx).Multiplied(trsf)
+        trsf = rotation((0.0, 1.0, 0.0), ry).Multiplied(trsf)
+        trsf = rotation((0.0, 0.0, 1.0), rz).Multiplied(trsf)
+        t = gp_Trsf()
+        tx, ty, tz = [float(v) for v in op['translate_m']]
+        t.SetTranslation(gp_Vec(tx, ty, tz))
+        trsf = t.Multiplied(trsf)
+        shape = BRepBuilderAPI_Transform(base, trsf, True).Shape()
+    elif name == 'mirror_solid':
+        base = read_step(op['input_step'])
+        normal = {'xy': (0.0, 0.0, 1.0), 'xz': (0.0, 1.0, 0.0), 'yz': (1.0, 0.0, 0.0)}[op['plane']]
+        trsf = gp_Trsf()
+        trsf.SetMirror(gp_Ax2(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(*normal)))
+        shape = BRepBuilderAPI_Transform(base, trsf, True).Shape()
+    elif name == 'linear_pattern_solid':
+        base = read_step(op['input_step'])
+        count = int(op['count'])
+        sx, sy, sz = [float(v) for v in op['spacing_m']]
+        shape = base
+        for i in range(1, count):
+            trsf = gp_Trsf()
+            trsf.SetTranslation(gp_Vec(sx * i, sy * i, sz * i))
+            copy = BRepBuilderAPI_Transform(base, trsf, True).Shape()
+            shape = BRepAlgoAPI_Fuse(shape, copy).Shape()
+    elif name == 'measure':
+        base = read_step(op['input_step'])
+        topo = topology(base)
+        return {'protocol': PROTOCOL, 'request_id': req['request_id'], 'backend': BACKEND,
+                'backend_version': backend_version(), 'ok': True, 'topology': topo,
+                'measured': {'volume_m3': topo['volume_m3'], 'area_m2': topo['area_m2'],
+                             'bbox_min_m': topo['bbox_min_m'], 'bbox_max_m': topo['bbox_max_m']}}
+    elif name == 'tessellate':
+        if not out_stl:
+            raise ValueError('output.stl_path is required')
+        base = read_step(op['input_step'])
+        tris = tessellate(base, out_stl, req.get('tessellation') or {})
+        return {'protocol': PROTOCOL, 'request_id': req['request_id'], 'backend': BACKEND,
+                'backend_version': backend_version(), 'ok': True, 'output_tessellation': out_stl,
+                'tessellation_triangles': tris}
+    else:
+        raise ValueError("unsupported operation '%s'" % name)
+
+    if shape is None or shape.IsNull():
+        raise RuntimeError('operation produced a null shape')
+    return solid_response(shape)
+
+
+def main():
+    req = {}
+    try:
+        with open(REQUEST_PATH, 'r', encoding='utf-8') as f:
+            req = json.load(f)
+        if not isinstance(req, dict):
+            raise ValueError('request JSON is not an object')
+        resp = run(req)
+    except KeyError as e:
+        resp = failure(req, 'invalid_request', 'missing field: %s' % e, field=str(e))
+    except ValueError as e:
+        code = 'unsupported' if 'unsupported' in str(e).lower() else 'invalid_request'
+        resp = failure(req, code, str(e))
+    except Exception as e:
+        resp = failure(req, 'backend_error', '%s\n%s' % (e, traceback.format_exc()))
+    write_response(resp)
+
+
+main()
+"#;
+    script
+        .replace("__REQUEST_PATH__", &py_string_literal(request_path))
+        .replace("__RESPONSE_PATH__", &py_string_literal(response_path))
+}
+
+/// Driver protocol identity used in tests.
+pub fn protocol_id() -> &'static str {
+    PROTOCOL_ID
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn occt_driver_embeds_paths_and_operations() {
+        let script = occt_driver_script("C:\\\\tmp\\\\a'b\\\\request.json", "/tmp/bb/resp.json");
+        assert!(script.contains("REQUEST_PATH = 'C:\\\\\\\\tmp\\\\\\\\a\\'b\\\\\\\\request.json'"));
+        assert!(script.contains("BRepAlgoAPI_Cut"));
+        assert!(script.contains("write.step.unit"));
+        assert!(script.contains("MakeThickSolidByJoin"));
+        assert!(!script.contains("__REQUEST_PATH__"));
+    }
+
+    #[test]
+    fn occt_capabilities_cover_the_exact_operations() {
+        let caps = occt_capabilities();
+        assert!(caps.extrude_profile && caps.pocket && caps.hole);
+        assert!(caps.transform && caps.mirror && caps.pattern && caps.topology);
+        assert_eq!(protocol_id(), PROTOCOL_ID);
+    }
+}
