@@ -3,6 +3,7 @@
 //! (solving goes through the shared `run_scene` seam, see `solve_panel`).
 
 pub mod app_helpers;
+pub mod bracket_results;
 pub mod camera;
 pub mod design;
 pub mod edit_history;
