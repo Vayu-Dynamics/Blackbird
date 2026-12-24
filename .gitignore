@@ -9,3 +9,5 @@ Thumbs.db
 /.blackbird/
 /dist/
 /artifacts/
+# Optional local external-tool virtual environment (scripts/setup-external-tools.ps1).
+/.tools/
