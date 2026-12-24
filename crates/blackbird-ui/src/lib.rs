@@ -2,8 +2,10 @@
 //! Client of `blackbird-core` & `blackbird-solvers`; no solver logic inside UI
 //! (solving goes through the shared `run_scene` seam, see `solve_panel`).
 
+pub mod app_helpers;
 pub mod camera;
 pub mod design;
+pub mod edit_history;
 pub mod extensions_manager;
 pub mod gizmo;
 pub mod inspector_panel;

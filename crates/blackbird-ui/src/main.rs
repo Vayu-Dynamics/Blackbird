@@ -16,8 +16,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use blackbird_core::{
-    load_xfoil_ref, selection_target_problem, validate_reference_library, xfoil_point_at_alpha,
-    Airfoil, CaseScene, Preferences, Project, RunReceipt, SelectionTarget, UiState, Units,
+    load_xfoil_ref, validate_reference_library, xfoil_point_at_alpha,
+    Airfoil, CaseScene, Preferences, Project, RunReceipt, UiState, Units,
     VerifyGroup,
 };
 use blackbird_gpu::{probe_gpu, run_lbm_gpu_bench, tier_banner, verify_tier};
@@ -43,7 +43,7 @@ use blackbird_ui::gizmo::{
     projected_axis_ends,
 };
 use blackbird_ui::mesh_field::{
-    ColorMap, DisplaySnapshot, PickHit, PickQuantity, ScalarRange,
+    ColorMap, DisplaySnapshot, PickHit, ScalarRange,
     SceneDisplay, build_display_snapshot_with_assembly, build_display_snapshot_with_terrain,
     DEFAULT_DISPLACEMENT_EXAGGERATION, build_live_snapshot, build_triangle_mesh_snapshot,
     colour_bar_ticks, map_scalar, pick_mesh,
@@ -66,117 +66,11 @@ use blackbird_ui::workspace::{ActionCategory, ActionId, BottomTab, Workspace};
 use eframe::egui;
 
 
-/// One row of the Named Selections panel (F12): the display fields
-/// for a scene's named selection. Pure data, no egui: the panel
-/// renders these rows, and the unit test asserts on them.
-#[derive(Debug, Clone, PartialEq)]
-struct NamedSelectionRow {
-    /// Selection name.
-    name: String,
-    /// Target kind label: `"physical_group"` or `"aircraft_component"`.
-    target_kind: &'static str,
-    /// Target name (group name or component name).
-    target_name: String,
-    /// True when the target resolves against the scene.
-    resolved: bool,
-    /// Preflight message when unresolved, else `None`.
-    reason: Option<String>,
-    /// Assigned material name, if any.
-    material: Option<String>,
-}
-
-/// Builds the Named Selections panel rows for a scene, in scene
-/// order. The panel (and its test) read through this function so the
-/// displayed names, targets, and resolved flags are exactly the
-/// scene's data plus the shared preflight wording.
-fn named_selection_rows(scene: &CaseScene) -> Vec<NamedSelectionRow> {
-    scene
-        .named_selections
-        .iter()
-        .map(|sel| {
-            let problem = selection_target_problem(scene, sel);
-            let (target_kind, target_name) = match &sel.target {
-                SelectionTarget::PhysicalGroup { group } => ("physical_group", group.clone()),
-                SelectionTarget::AircraftComponent { component } => {
-                    ("aircraft_component", component.clone())
-                }
-            };
-            NamedSelectionRow {
-                name: sel.name.clone(),
-                target_kind,
-                target_name,
-                resolved: problem.is_none(),
-                reason: problem.map(|(_, message)| message),
-                material: scene
-                    .material_assignments
-                    .iter()
-                    .find(|assignment| assignment.selection == sel.name)
-                    .map(|assignment| assignment.material.clone()),
-            }
-        })
-        .collect()
-}
-
-/// Text the Named Selections panel shows when the loaded scene has
-/// no selections (no empty table, no fake rows).
-const SELECTIONS_EMPTY_TEXT: &str = "No named selections in this scene.";
-
-/// Readout text for a picked point. A pressure coefficient also reports the
-/// local speed ratio through Bernoulli; a generic scalar reports only itself.
-fn pick_readout(hit: &PickHit) -> String {
-    // A non-wing assembly body has no Cp: name the component and the
-    // point instead of printing a pressure coefficient it lacks.
-    if let (Some(component), PickQuantity::Scalar) = (&hit.component, hit.quantity) {
-        return format!(
-            "Pick {component} at ({:.2}, {:.2}, {:.2}) m (no Cp on this body)",
-            hit.point.x, hit.point.y, hit.point.z
-        );
-    }
-    match (hit.quantity, hit.speed_ratio) {
-        (PickQuantity::PressureCoefficient, Some(ratio)) => match &hit.component {
-            Some(component) => format!(
-                "Pick {component} Cp = {:.3} | |V|/Vinf = {:.3}",
-                hit.value, ratio
-            ),
-            None => format!("Pick Cp = {:.3} | |V|/Vinf = {:.3}", hit.value, ratio),
-        },
-        _ => format!("Pick = {:.4}", hit.value),
-    }
-}
-
-/// Label for the live-mode real-time ratio. A zero or negative wall time
-/// means the frame timer never measured a step; say "unmeasured" instead of
-/// flooring the divisor (the old `max(1e-4)` printed a fake ratio for an
-/// unmeasured frame).
-fn live_frame_rate_label(dt_ms: f64, wall_time_ms: f64) -> String {
-    if wall_time_ms > 0.0 {
-        let rt_ratio = dt_ms / wall_time_ms;
-        let rt_tag = if rt_ratio >= 1.0 {
-            "real-time"
-        } else {
-            "slow-mo"
-        };
-        format!("{rt_ratio:.2}x {rt_tag}")
-    } else {
-        "unmeasured".to_string()
-    }
-}
-
-/// Project colormap string for a UI `ColorMap`; `None` for a mod LUT, because
-/// a project file names only the three built-in ramps.
-fn colormap_to_project_str(colormap: &ColorMap) -> Option<&'static str> {
-    colormap.builtin_project_str()
-}
-
-/// UI `ColorMap` for a project colormap string; `None` keeps the current one.
-fn colormap_from_project_str(name: &str) -> Option<ColorMap> {
-    match name {
-        "viridis" => Some(ColorMap::Viridis),
-        "turbo" => Some(ColorMap::Turbo),
-        "blue_white_red" => Some(ColorMap::BlueWhiteRed),
-        _ => None,
-    }
-}
+use blackbird_ui::app_helpers::{
+    colormap_from_project_str, colormap_to_project_str, live_frame_rate_label,
+    named_selection_rows, pick_readout, write_rgba_png, SELECTIONS_EMPTY_TEXT,
+};
+use blackbird_ui::edit_history::EditHistory;
 
 /// Project live-mode string for a UI `LiveSimMode`.
 fn live_mode_to_project_str(mode: LiveSimMode) -> &'static str {
@@ -1106,6 +1000,8 @@ struct BlackbirdApp {
     scene_path: Option<PathBuf>,
     /// The built-in first-flight scene, shown before any run opens.
     demo_scene: CaseScene,
+    /// Undo/redo and dirty-state history for inspector edits.
+    edit_history: EditHistory,
     camera: OrbitCamera,
     show_streamlines: bool,
     show_slice: bool,
@@ -1568,6 +1464,7 @@ impl BlackbirdApp {
             geometry_is_demo: true,
             snapshot_version: 1,
             scene_path: scene_path.clone(),
+            edit_history: EditHistory::new(demo_scene.clone()),
             demo_scene,
             camera: {
                 let mut cam = OrbitCamera::default();
@@ -1924,6 +1821,31 @@ impl BlackbirdApp {
         ));
     }
 
+    /// Undo the last inspector edit. Restores the previous scene snapshot,
+    /// rebuilds the display, and clears any run receipt that described it.
+    fn undo_edit(&mut self) -> bool {
+        if self.edit_history.undo(&mut self.demo_scene) {
+            self.logs.push("Undo: restored the previous scene edit.".to_string());
+            self.rebuild_snapshot_after_edit();
+            true
+        } else {
+            self.logs.push("Undo: nothing to undo.".to_string());
+            false
+        }
+    }
+
+    /// Redo the last undone inspector edit.
+    fn redo_edit(&mut self) -> bool {
+        if self.edit_history.redo(&mut self.demo_scene) {
+            self.logs.push("Redo: re-applied the scene edit.".to_string());
+            self.rebuild_snapshot_after_edit();
+            true
+        } else {
+            self.logs.push("Redo: nothing to redo.".to_string());
+            false
+        }
+    }
+
     /// Rebuild the display snapshot from `demo_scene` after an inspector
     /// edit. Camera stays put (editing must not yank the view); any open
     /// run receipt is cleared because it no longer describes this
@@ -2209,6 +2131,7 @@ impl BlackbirdApp {
                 self.run_xfoil_ref = None;
                 let scene = project.scene.clone();
                 self.demo_scene = scene.clone();
+                self.edit_history.reset(&scene);
                 // Rebuild the 3D view from the project scene's airfoil
                 // when one resolves; otherwise keep the last geometry.
                 if let Ok(foil) = resolve_airfoil(&scene, path.parent().unwrap_or(Path::new("."))) {
@@ -2310,6 +2233,7 @@ impl BlackbirdApp {
                     project.project_name,
                     path.display()
                 ));
+                self.edit_history.mark_saved(&self.demo_scene);
                 self.project_path_text = path.display().to_string();
             }
             Err(e) => {
@@ -4850,6 +4774,28 @@ impl eframe::App for BlackbirdApp {
                 }
                 ctx.request_repaint();
             }
+            // Undo / redo: Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y (not while typing).
+            let edit_shortcut = if wants_kb {
+                None
+            } else {
+                ui.input(|i| {
+                    if i.modifiers.command && i.key_pressed(egui::Key::Z) {
+                        Some(if i.modifiers.shift { "redo" } else { "undo" })
+                    } else if i.modifiers.command && i.key_pressed(egui::Key::Y) {
+                        Some("redo")
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(kind) = edit_shortcut {
+                if kind == "undo" {
+                    self.undo_edit();
+                } else {
+                    self.redo_edit();
+                }
+                ctx.request_repaint();
+            }
         }
         let t = self.design.tokens();
         let density = self.design.density;
@@ -6138,9 +6084,11 @@ impl eframe::App for BlackbirdApp {
                                     });
                                     ui.add_space(6.0);
                                     if let Some((key, value)) = pending_edit {
+                                        let before_edit = self.demo_scene.clone();
                                         match blackbird_ui::inspector_panel::apply_edit(&mut self.demo_scene, &sel, key, value) {
                                             Ok(()) => {
-                                                self.logs.push(format!("Inspector: {sel}.{key} = {value}"));
+                                                self.edit_history.record_before(before_edit);
+                                                self.logs.push(format!("Inspector: {sel}.{key} = {value} (unsaved changes)"));
                                                 self.rebuild_snapshot_after_edit();
                                             }
                                             Err(e) => {
@@ -6828,76 +6776,6 @@ impl eframe::App for BlackbirdApp {
     }
 }
 
-/// Writes an uncompressed 8-bit RGBA PNG (zero external image-crate dependency).
-fn write_rgba_png(path: &PathBuf, width: usize, height: usize, rgba: &[u8]) -> std::io::Result<()> {
-    let mut out = Vec::with_capacity(rgba.len() + 256);
-    out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
-
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&(width as u32).to_be_bytes());
-    ihdr.extend_from_slice(&(height as u32).to_be_bytes());
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-    push_png_chunk(&mut out, b"IHDR", &ihdr);
-
-    let row_bytes = width * 4 + 1;
-    let mut raw = Vec::with_capacity(row_bytes * height);
-    for y in 0..height {
-        raw.push(0); // filter type 0
-        raw.extend_from_slice(&rgba[y * width * 4..(y + 1) * width * 4]);
-    }
-    let zlib = zlib_stored(&raw);
-    push_png_chunk(&mut out, b"IDAT", &zlib);
-    push_png_chunk(&mut out, b"IEND", &[]);
-    std::fs::write(path, out)
-}
-
-fn zlib_stored(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + 64);
-    out.extend_from_slice(&[0x78, 0x01]); // zlib header
-    let chunks: Vec<&[u8]> = data.chunks(65535).collect();
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let is_last = if idx + 1 == chunks.len() { 1u8 } else { 0u8 };
-        out.push(is_last);
-        let len = chunk.len() as u16;
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&(!len).to_le_bytes());
-        out.extend_from_slice(chunk);
-    }
-    let adler = adler32(data);
-    out.extend_from_slice(&adler.to_be_bytes());
-    out
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
-    for &byte in data {
-        a = (a + byte as u32) % 65521;
-        b = (b + a) % 65521;
-    }
-    (b << 16) | a
-}
-
-fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(kind);
-    out.extend_from_slice(data);
-    let mut crc_in = Vec::with_capacity(4 + data.len());
-    crc_in.extend_from_slice(kind);
-    crc_in.extend_from_slice(data);
-    out.extend_from_slice(&crc32(&crc_in).to_be_bytes());
-}
-
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
-        }
-    }
-    !crc
-}
-
 /// Parse a `--screenshot-size` value of the form `WxH` (item 20).
 ///
 /// Both dimensions must be positive integers; anything else is refused
@@ -7361,6 +7239,7 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         geometry_is_demo: true,
         snapshot_version: 1,
         scene_path: None,
+        edit_history: EditHistory::new(demo_scene.clone()),
         demo_scene,
         camera: OrbitCamera::default(),
         show_streamlines: true,
