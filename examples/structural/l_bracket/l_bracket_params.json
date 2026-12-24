@@ -1,0 +1,13 @@
+{
+  "base_length_m": 0.08,
+  "base_width_m": 0.04,
+  "base_thickness_m": 0.01,
+  "wall_height_m": 0.05,
+  "wall_thickness_m": 0.01,
+  "hole_diameter_m": 0.008,
+  "hole_count": 2,
+  "edge_clearance_m": 0.008,
+  "material": "Al 7075-T6",
+  "mesh_size_m": 0.004,
+  "load_magnitude_n": 150.0
+}
