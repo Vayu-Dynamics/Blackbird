@@ -34,7 +34,9 @@ fn all_capabilities() -> KernelCapabilities {
         tessellation: true,
         measurement: true,
         extrude_profile: true,
+        extrude_wire: true,
         pocket: true,
+        pocket_wire: true,
         hole: true,
         transform: true,
         mirror: true,
@@ -88,7 +90,9 @@ impl MockKernel {
             "chamfer" => caps.chamfer = false,
             "shell" => caps.shell = false,
             "extrude_profile" => caps.extrude_profile = false,
+            "extrude_wire" => caps.extrude_wire = false,
             "pocket" => caps.pocket = false,
+            "pocket_wire" => caps.pocket_wire = false,
             "hole" => caps.hole = false,
             "transform_solid" => caps.transform = false,
             "mirror_solid" => caps.mirror = false,
@@ -271,6 +275,8 @@ impl GeometryKernel for MockKernel {
             | GeometryOperation::Chamfer { .. }
             | GeometryOperation::Shell { .. }
             | GeometryOperation::ExtrudeProfile { .. }
+            | GeometryOperation::ExtrudeWire { .. }
+            | GeometryOperation::PocketWire { .. }
             | GeometryOperation::Pocket { .. }
             | GeometryOperation::Hole { .. }
             | GeometryOperation::TransformSolid { .. }
