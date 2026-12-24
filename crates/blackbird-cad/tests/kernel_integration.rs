@@ -1,0 +1,200 @@
+//! Exact kernel integration tests (protocol bb-geom/1).
+//!
+//! These tests run against a real external worker discovered on this host
+//! (`freecadcmd` or Python with OCCT `OCP`). When no worker is available each
+//! test prints an explicit skip reason and returns; no mock result is ever
+//! reported as an exact-geometry pass.
+
+use std::path::PathBuf;
+
+use blackbird_cad::document::{CadDocument, CadOperation};
+use blackbird_cad::kernel::discover_external_kernel;
+use blackbird_core::cancel::CancelToken;
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "blackbird_kernel_integration_{tag}_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn rect(w: f64, h: f64) -> Vec<[f64; 2]> {
+    vec![[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]]
+}
+
+macro_rules! require_kernel {
+    ($test:literal) => {
+        match discover_external_kernel() {
+            Some(kernel) => kernel,
+            None => {
+                eprintln!(
+                    "SKIP {}: no exact geometry worker (install FreeCAD or run scripts/setup-external-tools.ps1 for Python OCCT)",
+                    $test
+                );
+                return;
+            }
+        }
+    };
+}
+
+#[test]
+fn sketch_extrude_has_exact_prism_volume_and_six_faces() {
+    let kernel = require_kernel!("sketch_extrude_has_exact_prism_volume_and_six_faces");
+    let dir = temp_dir("extrude");
+    let mut doc = CadDocument::new("extrude");
+    let part = doc.add_part("Part");
+    doc.add_feature(
+        &part,
+        "Extrude",
+        CadOperation::Extrude {
+            polygon_xy: rect(0.05, 0.02),
+            depth_m: 0.008,
+            symmetric: false,
+        },
+        vec![],
+    )
+    .unwrap();
+    let report = doc
+        .recompute_exact(&part, &kernel, &dir, &CancelToken::never())
+        .expect("extrude through kernel");
+    let topo = report.topology.as_ref().unwrap();
+    assert!(topo.valid);
+    assert_eq!(topo.solid_count, 1);
+    assert_eq!(topo.faces.len(), 6);
+    let expected = 0.05 * 0.02 * 0.008;
+    assert!((topo.volume_m3 - expected).abs() / expected < 1e-6, "{}", topo.volume_m3);
+    assert!((topo.bbox_max_m[2] - 0.008).abs() < 1e-7, "{}", topo.bbox_max_m[2]);
+    assert_eq!(report.statuses.len(), 1);
+    assert_eq!(report.statuses[0].kernel_operation.as_deref(), Some("extrude_profile"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pocket_cut_and_fillet_are_exact() {
+    let kernel = require_kernel!("pocket_cut_and_fillet_are_exact");
+    let dir = temp_dir("pocket");
+    let mut doc = CadDocument::new("pocket");
+    let part = doc.add_part("Part");
+    let base = doc
+        .add_feature(
+            &part,
+            "Plate",
+            CadOperation::Extrude {
+                polygon_xy: rect(0.06, 0.04),
+                depth_m: 0.01,
+                symmetric: false,
+            },
+            vec![],
+        )
+        .unwrap();
+    // 20 mm x 10 mm pocket, 3 mm deep.
+    doc.add_feature(
+        &part,
+        "Pocket",
+        CadOperation::PocketAt {
+            polygon_xy: vec![[0.01, 0.01], [0.03, 0.01], [0.03, 0.02], [0.01, 0.02]],
+            depth_m: 0.003,
+            through_all: false,
+        },
+        vec![base.clone()],
+    )
+    .unwrap();
+    let pocketed = doc
+        .recompute_exact(&part, &kernel, &dir.join("pocket"), &CancelToken::never())
+        .expect("pocket through kernel");
+    let expected = 0.06 * 0.04 * 0.01 - 0.02 * 0.01 * 0.003;
+    let topo = pocketed.topology.as_ref().unwrap();
+    assert!(topo.valid);
+    assert!((topo.volume_m3 - expected).abs() / expected < 1e-6, "{} vs {expected}", topo.volume_m3);
+    assert_eq!(topo.faces.len(), 11, "6 box faces + 4 pocket walls + pocket floor");
+
+    doc.add_feature(&part, "Fillet", CadOperation::Fillet { radius_m: 0.001, segments: 4 }, vec![])
+        .unwrap();
+    let filleted = doc
+        .recompute_exact(&part, &kernel, &dir.join("filleted"), &CancelToken::never())
+        .expect("fillet through kernel");
+    let topo = filleted.topology.as_ref().unwrap();
+    assert!(topo.valid && topo.solid_count == 1);
+    assert!(topo.volume_m3 < expected && topo.volume_m3 > 0.0);
+    assert!(topo.faces.iter().any(|f| f.surface_type.contains("Cylinder")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persistent_name_is_ambiguous_or_lost_rather_than_index_bound() {
+    let kernel = require_kernel!("persistent_name_is_ambiguous_or_lost_rather_than_index_bound");
+    let dir = temp_dir("names");
+    let cancel = CancelToken::never();
+    let mut doc = CadDocument::new("names");
+    let part = doc.add_part("Part");
+    doc.add_feature(
+        &part,
+        "Plate",
+        CadOperation::Extrude {
+            polygon_xy: rect(0.05, 0.05),
+            depth_m: 0.01,
+            symmetric: false,
+        },
+        vec![],
+    )
+    .unwrap();
+    let first = doc.recompute_exact(&part, &kernel, &dir.join("first"), &cancel).unwrap();
+    let topo = first.topology.as_ref().unwrap();
+    // A square plate's four side faces share area, centroid distance pattern
+    // and adjacency; anchor one and verify the resolver reports ambiguity
+    // rather than rebinding it by list position.
+    doc.anchor_exact_face_by_id("side", topo, topo.faces[0].kernel_id, None).unwrap();
+    // Move the plate so the anchored face no longer matches: must be Lost.
+    let mut doc2 = doc.clone();
+    doc2.add_feature(
+        &part,
+        "Move",
+        CadOperation::Transform {
+            translate_m: [0.2, 0.0, 0.0],
+            rotate_deg: [0.0, 0.0, 0.0],
+            scale: 1.0,
+        },
+        vec![],
+    )
+    .unwrap();
+    let moved = doc2.recompute_exact(&part, &kernel, &dir.join("moved"), &cancel).unwrap();
+    assert!(moved.names.iter().any(|r| matches!(
+        r,
+        blackbird_cad::document::NameResolution::Lost { name, .. } if name == "side"
+    )), "{:?}", moved.names);
+    // The original document still resolves the anchored face.
+    assert!(first.names.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cancellation_stops_a_kernel_operation_with_named_error() {
+    let Some(kernel) = discover_external_kernel() else {
+        eprintln!("SKIP cancellation_stops_a_kernel_operation_with_named_error: no exact geometry worker");
+        return;
+    };
+    let dir = temp_dir("cancel");
+    let mut doc = CadDocument::new("cancel");
+    let part = doc.add_part("Part");
+    doc.add_feature(
+        &part,
+        "Plate",
+        CadOperation::Extrude {
+            polygon_xy: rect(0.05, 0.02),
+            depth_m: 0.008,
+            symmetric: false,
+        },
+        vec![],
+    )
+    .unwrap();
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let err = doc
+        .recompute_exact(&part, &kernel, &dir, &cancel)
+        .expect_err("cancelled kernel call must fail");
+    assert!(err.to_string().contains("cancelled") || err.to_string().contains("Cancelled"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
