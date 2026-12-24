@@ -1,0 +1,11 @@
+{
+  "initial_size_m": 0.006,
+  "refinement_factor": 1.5,
+  "levels": 3,
+  "min_size_m": 0.001,
+  "max_size_m": 0.02,
+  "element_family": "tet4",
+  "max_elements": 250000,
+  "displacement_tol_percent": 2.0,
+  "stress_tol_percent": 5.0
+}
