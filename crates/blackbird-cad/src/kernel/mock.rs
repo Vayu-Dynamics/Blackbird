@@ -33,6 +33,13 @@ fn all_capabilities() -> KernelCapabilities {
         step_export: true,
         tessellation: true,
         measurement: true,
+        extrude_profile: true,
+        pocket: true,
+        hole: true,
+        transform: true,
+        mirror: true,
+        pattern: true,
+        topology: false,
         formats: vec!["step_ap214".into(), "stl".into()],
     }
 }
@@ -80,6 +87,12 @@ impl MockKernel {
             "fillet" => caps.fillet = false,
             "chamfer" => caps.chamfer = false,
             "shell" => caps.shell = false,
+            "extrude_profile" => caps.extrude_profile = false,
+            "pocket" => caps.pocket = false,
+            "hole" => caps.hole = false,
+            "transform_solid" => caps.transform = false,
+            "mirror_solid" => caps.mirror = false,
+            "linear_pattern_solid" => caps.pattern = false,
             "tessellate" => caps.tessellation = false,
             "measure" => caps.measurement = false,
             _ => {
@@ -177,6 +190,7 @@ fn response_stub(request: &GeometryRequest) -> GeometryResponse {
         output_tessellation: None,
         tessellation_triangles: None,
         measured: None,
+        topology: None,
         error: None,
     }
 }
@@ -255,7 +269,13 @@ impl GeometryKernel for MockKernel {
             GeometryOperation::Boolean { .. }
             | GeometryOperation::Fillet { .. }
             | GeometryOperation::Chamfer { .. }
-            | GeometryOperation::Shell { .. } => {
+            | GeometryOperation::Shell { .. }
+            | GeometryOperation::ExtrudeProfile { .. }
+            | GeometryOperation::Pocket { .. }
+            | GeometryOperation::Hole { .. }
+            | GeometryOperation::TransformSolid { .. }
+            | GeometryOperation::MirrorSolid { .. }
+            | GeometryOperation::LinearPatternSolid { .. } => {
                 response.output_step = request.output.step_path.clone();
             }
             GeometryOperation::Tessellate { .. } => {
@@ -342,6 +362,7 @@ mod tests {
             GeometryOperation::Fillet {
                 input_step: "C:/bb-test/in.step".into(),
                 radius_m: 0.01,
+                edge_ids: None,
             },
         );
         request.output = OutputSpec {
