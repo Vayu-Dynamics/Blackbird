@@ -112,6 +112,10 @@ pub enum CadOperation {
     Hole { diameter_m: f64, depth_m: f64 },
     CutExtrude { polygon_xy: Vec<[f64; 2]>, depth_m: f64 },
     Pocket { width_m: f64, depth_m: f64 },
+    /// Sketch-profile pocket on the top face of the previous solid (exact kernel only).
+    PocketAt { polygon_xy: Vec<[f64; 2]>, depth_m: f64, through_all: bool },
+    /// Cylindrical hole on the top face of the previous solid (exact kernel only).
+    HoleAt { center_xy_m: [f64; 2], diameter_m: f64, depth_m: f64, through_all: bool },
     Groove { radius_m: f64, width_m: f64 },
     Slot { length_m: f64, width_m: f64 },
     Rib { thickness_m: f64, height_m: f64 },
@@ -154,6 +158,8 @@ impl CadOperation {
             Self::Hole { .. } => "hole",
             Self::CutExtrude { .. } => "cut_extrude",
             Self::Pocket { .. } => "pocket",
+            Self::PocketAt { .. } => "pocket_at",
+            Self::HoleAt { .. } => "hole_at",
             Self::Groove { .. } => "groove",
             Self::Slot { .. } => "slot",
             Self::Rib { .. } => "rib",
@@ -203,6 +209,8 @@ impl CadOperation {
             | Self::Hole { .. }
             | Self::CutExtrude { .. }
             | Self::Pocket { .. }
+            | Self::PocketAt { .. }
+            | Self::HoleAt { .. }
             | Self::Groove { .. }
             | Self::Slot { .. }
             | Self::Rib { .. }
@@ -223,7 +231,11 @@ impl CadOperation {
             }
             Self::CutExtrude { .. }
             | Self::Pocket { .. }
-            | Self::Hole { .. }
+            | Self::PocketAt { .. }
+            | Self::Hole {
+                ..
+            }
+            | Self::HoleAt { .. }
             | Self::Groove { .. }
             | Self::Slot { .. }
             | Self::Rib { .. } => "cutting features require the exact geometry kernel worker",
@@ -431,6 +443,52 @@ impl CadOperation {
                 }
                 Ok(())
             }
+            Self::PocketAt {
+                polygon_xy,
+                depth_m,
+                through_all,
+            } => {
+                if polygon_xy.len() < 3 {
+                    return Err(DocumentError::InvalidFeatureParameter {
+                        feature: feature.to_string(),
+                        field: "polygon_xy".into(),
+                        message: format!(
+                            "a closed profile needs at least 3 points, got {}",
+                            polygon_xy.len()
+                        ),
+                    });
+                }
+                if polygon_xy.iter().flatten().any(|v| !v.is_finite()) {
+                    return Err(DocumentError::InvalidFeatureParameter {
+                        feature: feature.to_string(),
+                        field: "polygon_xy".into(),
+                        message: "profile coordinates must be finite".into(),
+                    });
+                }
+                if !*through_all {
+                    pos(feature, "depth_m", *depth_m)?;
+                }
+                Ok(())
+            }
+            Self::HoleAt {
+                center_xy_m,
+                diameter_m,
+                depth_m,
+                through_all,
+            } => {
+                if center_xy_m.iter().any(|v| !v.is_finite()) {
+                    return Err(DocumentError::InvalidFeatureParameter {
+                        feature: feature.to_string(),
+                        field: "center_xy_m".into(),
+                        message: "must be finite".into(),
+                    });
+                }
+                pos(feature, "diameter_m", *diameter_m)?;
+                if !*through_all {
+                    pos(feature, "depth_m", *depth_m)?;
+                }
+                Ok(())
+            }
             // Design-only operations still validate the fields they carry so a
             // malformed request is refused for the right reason after the
             // design-only refusal is reported by recompute.
@@ -588,7 +646,7 @@ impl PartDocument {
         Ok(())
     }
 
-    fn active_limit(&self) -> Result<usize, DocumentError> {
+    pub(crate) fn active_limit(&self) -> Result<usize, DocumentError> {
         match self.rollback_index {
             None => Ok(self.features.len()),
             Some(i) if i <= self.features.len() => Ok(i),
@@ -860,6 +918,11 @@ pub struct CadDocument {
     pub active_part: Option<String>,
     #[serde(default)]
     pub topological_names: TopologicalNameStore,
+    /// Material, mesh, boundary-condition and result configuration attached
+    /// to the CAD model. Absent in old documents; serialized only when present
+    /// so old document hashes do not move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engineering: Option<crate::document_kernel::EngineeringModel>,
     pub next_serial: u64,
     #[serde(skip)]
     undo_stack: Vec<CadDocumentState>,
@@ -872,6 +935,7 @@ struct CadDocumentState {
     parts: Vec<PartDocument>,
     active_part: Option<String>,
     topological_names: TopologicalNameStore,
+    engineering: Option<crate::document_kernel::EngineeringModel>,
     next_serial: u64,
 }
 
@@ -883,6 +947,7 @@ impl CadDocument {
             parts: Vec::new(),
             active_part: None,
             topological_names: TopologicalNameStore::default(),
+            engineering: None,
             next_serial: 1,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -900,6 +965,7 @@ impl CadDocument {
             parts: self.parts.clone(),
             active_part: self.active_part.clone(),
             topological_names: self.topological_names.clone(),
+            engineering: self.engineering.clone(),
             next_serial: self.next_serial,
         }
     }
@@ -917,6 +983,7 @@ impl CadDocument {
         self.parts = state.parts;
         self.active_part = state.active_part;
         self.topological_names = state.topological_names;
+        self.engineering = state.engineering;
         self.next_serial = state.next_serial;
     }
 
@@ -961,7 +1028,43 @@ impl CadDocument {
                 return Err(DocumentError::UnknownPart(active.clone()));
             }
         }
+        if let Some(engineering) = &self.engineering {
+            engineering.validate()?;
+        }
         Ok(())
+    }
+
+    /// Attaches or replaces the engineering configuration (material, mesh,
+    /// boundary conditions, result reference). Undoable; validated before
+    /// mutation so a refused configuration leaves the document untouched.
+    pub fn set_engineering_model(
+        &mut self,
+        engineering: crate::document_kernel::EngineeringModel,
+    ) -> Result<(), DocumentError> {
+        engineering.validate()?;
+        self.push_undo();
+        self.engineering = Some(engineering);
+        Ok(())
+    }
+
+    /// Anchors a persistent face name to an exact-kernel face signature.
+    pub fn anchor_kernel_face(
+        &mut self,
+        name: &str,
+        face: &crate::kernel::KernelFace,
+        feature_id: Option<String>,
+    ) -> Result<(), DocumentError> {
+        let topology_face = TopologyFace {
+            rebuild_id: format!("F{}", face.kernel_id),
+            known_name: None,
+            area_m2: face.area_m2,
+            centroid_m: face.centroid_m,
+            normal: face.normal,
+            adjacent_faces: face.adjacent_face_ids.len(),
+            feature_id,
+        };
+        self.push_undo();
+        self.topological_names.anchor_face(name, &topology_face)
     }
 
     /// SHA-256 over the canonical serialized document (undo stacks excluded).
