@@ -2119,8 +2119,15 @@ impl BlackbirdApp {
     /// sets the scene and UI state from it, and logs the load report.
     /// No solve is run.
     fn open_project_file(&mut self, path: &Path) {
-        match Project::load(path) {
+        match Project::load_with_recovery(path) {
             Ok(report) => {
+                if report.recovered_from_backup {
+                    self.logs.push(format!(
+                        "Recovered project {} from backup {} (the main file was missing or corrupt).",
+                        path.display(),
+                        Project::backup_path(path).display()
+                    ));
+                }
                 let project = report.project;
                 let hash = project.scene_hash().unwrap_or_else(|_| "?".to_string());
                 self.stop_live_mode();

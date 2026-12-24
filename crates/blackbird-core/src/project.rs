@@ -64,6 +64,9 @@ pub struct Project {
 pub struct ProjectLoadReport {
     pub project: Project,
     pub missing_runs: Vec<String>,
+    /// True when `load_with_recovery` had to fall back to `<project>.bak`
+    /// because the main file was missing or unreadable/corrupt.
+    pub recovered_from_backup: bool,
 }
 
 #[derive(Debug, Error)]
@@ -141,6 +144,24 @@ impl Default for ProjectSettings {
     }
 }
 
+/// Sibling path with an extra suffix (`project.json` -> `project.json.tmp-123`).
+fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("project"));
+    name.push(".");
+    name.push(suffix);
+    let mut out = path.to_path_buf();
+    out.set_file_name(name);
+    out
+}
+
+/// Rolling backup path beside the project file (`project.json.bak`).
+fn backup_path(path: &Path) -> PathBuf {
+    sibling_with_suffix(path, "bak")
+}
+
 impl Project {
     pub fn new(project_name: &str, scene: CaseScene) -> Self {
         Self {
@@ -168,8 +189,33 @@ impl Project {
         std::fs::create_dir_all(&parent_dir)?;
         std::fs::create_dir_all(parent_dir.join("runs"))?;
         let contents = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, contents)?;
-        Ok(())
+        // Atomic save: write a sibling temp file, sync it, keep the previous
+        // file as `<name>.bak`, then rename over the target. A crash or I/O
+        // error leaves the previous valid project (and its backup) intact.
+        let tmp = sibling_with_suffix(path, &format!("tmp-{}", std::process::id()));
+        let backup = backup_path(path);
+        let write_result = (|| -> Result<(), ProjectError> {
+            {
+                use std::io::Write;
+                let mut file = std::fs::File::create(&tmp)?;
+                file.write_all(contents.as_bytes())?;
+                file.sync_all()?;
+            }
+            if path.exists() {
+                std::fs::copy(path, &backup)?;
+            }
+            std::fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        write_result
+    }
+
+    /// Path of the rolling backup a `save` keeps beside the project file.
+    pub fn backup_path(path: &Path) -> PathBuf {
+        backup_path(path)
     }
 
     pub fn load(path: &Path) -> Result<ProjectLoadReport, ProjectError> {
@@ -229,7 +275,31 @@ impl Project {
         Ok(ProjectLoadReport {
             project,
             missing_runs,
+            recovered_from_backup: false,
         })
+    }
+
+    /// Load a project; if the main file is missing or corrupt and a sibling
+    /// `<project>.bak` loads cleanly, return the backup with
+    /// `recovered_from_backup = true`. The strict `load` is never weakened:
+    /// corruption of the main file is still an error there.
+    pub fn load_with_recovery(path: &Path) -> Result<ProjectLoadReport, ProjectError> {
+        match Self::load(path) {
+            Ok(report) => Ok(report),
+            Err(primary) => {
+                let backup = backup_path(path);
+                if !backup.is_file() {
+                    return Err(primary);
+                }
+                match Self::load(&backup) {
+                    Ok(mut report) => {
+                        report.recovered_from_backup = true;
+                        Ok(report)
+                    }
+                    Err(_) => Err(primary),
+                }
+            }
+        }
     }
 
     pub fn summary(&self, missing_runs: &[String]) -> Result<serde_json::Value, ProjectError> {
@@ -549,6 +619,82 @@ mod tests {
         );
         assert_eq!(parsed["project_name"].as_str(), Some("first-flight"));
 
+        std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn save_is_atomic_keeps_a_backup_and_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "blackbird_project_test_{}_{}",
+            std::process::id(),
+            "save_is_atomic_keeps_a_backup"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let scene = CaseScene::first_flight_naca0012_scene().expect("first-flight scene");
+        let mut project = Project::new("first-flight", scene);
+        let path = dir.join("project.blackbird.json");
+        project.save(&path).expect("save v1");
+        project.project_name = "second".to_string();
+        project.save(&path).expect("save v2");
+
+        let main = std::fs::read_to_string(&path).expect("main exists");
+        let backup = std::fs::read_to_string(Project::backup_path(&path)).expect("backup exists");
+        assert!(main.contains("\"second\""));
+        assert!(backup.contains("\"first-flight\""));
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn failed_save_leaves_previous_project_unchanged() {
+        let dir = std::env::temp_dir().join(format!(
+            "blackbird_project_test_{}_{}",
+            std::process::id(),
+            "failed_save_leaves_previous_project_unchanged"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let scene = CaseScene::first_flight_naca0012_scene().expect("first-flight scene");
+        let project = Project::new("first-flight", scene.clone());
+        let path = dir.join("project.blackbird.json");
+        project.save(&path).expect("save valid project");
+        let before = std::fs::read_to_string(&path).expect("read saved");
+
+        let bad = Project::new("   ", scene);
+        assert!(bad.save(&path).is_err());
+        let after = std::fs::read_to_string(&path).expect("still readable");
+        assert_eq!(before, after, "a refused save must not touch the file");
+        std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn corrupt_main_load_is_strict_and_recovery_uses_the_backup() {
+        let dir = std::env::temp_dir().join(format!(
+            "blackbird_project_test_{}_{}",
+            std::process::id(),
+            "corrupt_main_recovery"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let scene = CaseScene::first_flight_naca0012_scene().expect("first-flight scene");
+        let mut project = Project::new("first-flight", scene);
+        let path = dir.join("project.blackbird.json");
+        project.save(&path).expect("save v1");
+        project.project_name = "second".to_string();
+        project.save(&path).expect("save v2");
+        std::fs::write(&path, "{ not json").expect("corrupt main");
+
+        assert!(Project::load(&path).is_err(), "strict load must refuse corrupt JSON");
+        let recovered = Project::load_with_recovery(&path).expect("backup recovers");
+        assert!(recovered.recovered_from_backup);
+        assert_eq!(recovered.project.project_name, "first-flight");
         std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
     }
 }
