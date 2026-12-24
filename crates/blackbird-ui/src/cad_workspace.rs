@@ -134,6 +134,140 @@ pub fn workspace_descriptors() -> Vec<WorkspaceDescriptor> {
     ]
 }
 
+/// Analysis freshness state displayed in the CAD/CAE GUI so stale results
+/// are never presented as belonging to modified geometry or loads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum AnalysisStatus {
+    NoAnalysis,
+    Current {
+        geometry_hash: String,
+        setup_hash: String,
+    },
+    Stale {
+        reason: String,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
+impl Default for AnalysisStatus {
+    fn default() -> Self {
+        Self::NoAnalysis
+    }
+}
+
+impl AnalysisStatus {
+    /// Transitions `Current` -> `Stale` whenever geometry or setup hashes change.
+    pub fn invalidate_if_changed(&mut self, geometry_hash: &str, setup_hash: &str) {
+        if let Self::Current {
+            geometry_hash: old_g,
+            setup_hash: old_s,
+        } = self
+        {
+            if old_g != geometry_hash {
+                *self = Self::Stale {
+                    reason: "Geometry changed since last analysis; recompute required.".into(),
+                };
+            } else if old_s != setup_hash {
+                *self = Self::Stale {
+                    reason: "Material, mesh, or boundary conditions changed since last analysis.".into(),
+                };
+            }
+        }
+    }
+
+    pub fn is_stale(&self) -> bool {
+        matches!(self, Self::Stale { .. })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopologyEntityKind {
+    Face,
+    Edge,
+    Vertex,
+    Body,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionResolveStatus {
+    Resolved,
+    Ambiguous,
+    Lost,
+}
+
+/// Persistent engineering selection attached to a CAD document name
+/// (e.g., `FixedSupport_01`, `LoadFace_01`, `PressureFace_01`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistentSelection {
+    pub name: String,
+    pub kind: TopologyEntityKind,
+    pub kernel_id: Option<String>,
+    pub status: SelectionResolveStatus,
+}
+
+/// Headless-testable viewport topology selection state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CadTopologySelectionState {
+    pub active_items: Vec<(TopologyEntityKind, String)>,
+    pub named_selections: Vec<PersistentSelection>,
+}
+
+impl CadTopologySelectionState {
+    pub fn select(&mut self, kind: TopologyEntityKind, kernel_id: impl Into<String>, multi: bool) {
+        let id = kernel_id.into();
+        if !multi {
+            self.active_items.clear();
+        }
+        if !self.active_items.iter().any(|(k, i)| *k == kind && i == &id) {
+            self.active_items.push((kind, id));
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.active_items.clear();
+    }
+
+    /// Assign a persistent engineering name to the currently selected entity.
+    pub fn assign_name(&mut self, name: impl Into<String>) -> Result<(), String> {
+        let n = name.into();
+        if n.trim().is_empty() {
+            return Err("persistent selection name must not be empty".into());
+        }
+        let Some((kind, id)) = self.active_items.first().cloned() else {
+            return Err("select a topology entity before assigning a persistent name".into());
+        };
+        if let Some(existing) = self.named_selections.iter_mut().find(|s| s.name == n) {
+            existing.kind = kind;
+            existing.kernel_id = Some(id);
+            existing.status = SelectionResolveStatus::Resolved;
+        } else {
+            self.named_selections.push(PersistentSelection {
+                name: n,
+                kind,
+                kernel_id: Some(id),
+                status: SelectionResolveStatus::Resolved,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn mark_resolution(&mut self, name: &str, status: SelectionResolveStatus) -> bool {
+        if let Some(sel) = self.named_selections.iter_mut().find(|s| s.name == name) {
+            sel.status = status;
+            if status != SelectionResolveStatus::Resolved {
+                sel.kernel_id = None;
+            }
+            return true;
+        }
+        false
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct StructuralResultViewState {
@@ -306,5 +440,40 @@ mod tests {
         .is_err());
         let unknown = r#"{"schema_version":"bb-ui-workspace/1","active":"part_design","bogus":true}"#;
         assert!(WorkspaceState::from_json_str(unknown).is_err());
+    }
+
+    #[test]
+    fn analysis_status_detects_stale_geometry_and_setup() {
+        let mut status = AnalysisStatus::Current {
+            geometry_hash: "g1".into(),
+            setup_hash: "s1".into(),
+        };
+        status.invalidate_if_changed("g1", "s1");
+        assert!(!status.is_stale());
+        status.invalidate_if_changed("g2", "s1");
+        assert!(status.is_stale());
+
+        let mut status2 = AnalysisStatus::Current {
+            geometry_hash: "g1".into(),
+            setup_hash: "s1".into(),
+        };
+        status2.invalidate_if_changed("g1", "s2");
+        assert!(status2.is_stale());
+    }
+
+    #[test]
+    fn topology_selection_assigns_and_tracks_resolution() {
+        let mut sel = CadTopologySelectionState::default();
+        assert!(sel.assign_name("FixedSupport_01").is_err());
+        sel.select(TopologyEntityKind::Face, "F0", false);
+        sel.select(TopologyEntityKind::Face, "F3", true);
+        assert_eq!(sel.active_items.len(), 2);
+        sel.assign_name("FixedSupport_01").unwrap();
+        assert_eq!(sel.named_selections[0].status, SelectionResolveStatus::Resolved);
+        assert!(sel.mark_resolution("FixedSupport_01", SelectionResolveStatus::Lost));
+        assert_eq!(sel.named_selections[0].status, SelectionResolveStatus::Lost);
+        assert!(sel.named_selections[0].kernel_id.is_none());
+        sel.clear();
+        assert!(sel.active_items.is_empty());
     }
 }
