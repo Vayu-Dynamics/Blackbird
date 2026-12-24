@@ -164,6 +164,7 @@ pub enum ActionId {
     SaveProject,
     Preferences,
     MaterialsLibrary,
+    CadBracketWorkbench,
     NamedSelections,
     TestSelection,
     WorkbenchStudio,
@@ -273,6 +274,7 @@ pub fn default_actions() -> Vec<ActionDef> {
         ActionDef { id: ActionId::CommandPalette, label: "Command Palette", category: ActionCategory::View, icon: icons::PALETTE, shortcut: "Ctrl+K", workspace: None },
         // Model
         ActionDef { id: ActionId::MaterialsLibrary, label: "Materials Library…", category: ActionCategory::Model, icon: "", shortcut: "", workspace: None },
+        ActionDef { id: ActionId::CadBracketWorkbench, label: "CAD/CAE Bracket Workbench…", category: ActionCategory::Model, icon: "", shortcut: "", workspace: None },
         ActionDef { id: ActionId::WorkbenchStudio, label: "Workbench Studio…", category: ActionCategory::Model, icon: "", shortcut: "", workspace: None },
         // Mesh
         ActionDef { id: ActionId::NamedSelections, label: "Named Selections…", category: ActionCategory::Mesh, icon: "", shortcut: "", workspace: Some(Workspace::Mesh) },
