@@ -207,6 +207,14 @@ pub enum ExtHostError {
         remedy: String,
     },
 
+    /// An extension still has a call in flight, so unloading or reloading it
+    /// now would tear down a backend mid-answer. Wait for the call to finish.
+    #[error(
+        "extension `{id}` has {active} call(s) in flight: wait for the call to finish before \
+         unloading or reloading it"
+    )]
+    Busy { id: String, active: usize },
+
     #[error(
         "this scene pins extension `{id}`, which cannot be satisfied: {reason}"
     )]

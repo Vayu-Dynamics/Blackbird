@@ -327,6 +327,11 @@ pub struct ExtensionRegistry {
     rejected: Vec<(PathBuf, String)>,
     builtin_invoker: Option<BuiltinInvoker>,
     generation: u64,
+    /// Calls currently in flight per extension id. `unload` and `reload`
+    /// refuse with `Busy` while a count is nonzero instead of tearing down a
+    /// backend that is still answering; the counter is decremented when
+    /// `call_layer` returns, on both success and error.
+    active_calls: BTreeMap<String, usize>,
 }
 
 /// What `boot` did, for a caller's JSON.
@@ -443,6 +448,7 @@ impl ExtensionRegistry {
             rejected: Vec::new(),
             builtin_invoker: None,
             generation: 1,
+            active_calls: BTreeMap::new(),
         };
         // `builtins` is on by default. A `core-only` build turns it off, which
         // is what `Mods.md` §5 gate 4 asks for: a binary with no first-party
@@ -471,6 +477,15 @@ impl ExtensionRegistry {
         let mut registry = Self::new(project_root);
         registry.slots.clear();
         registry
+    }
+
+    /// Number of calls currently in flight on extension `id`.
+    ///
+    /// A caller sees 0 outside an `invoke` call; the count exists so that a
+    /// lifecycle change reaching the registry mid-call can be refused rather
+    /// than racing the backend.
+    pub fn active_calls(&self, id: &str) -> usize {
+        self.active_calls.get(id).copied().unwrap_or(0)
     }
 
     pub fn project_root(&self) -> &Path {
@@ -1055,6 +1070,13 @@ impl ExtensionRegistry {
         if !self.entries.contains_key(id) {
             return Err(self.unknown_extension(id));
         }
+        let active = self.active_calls(id);
+        if active > 0 {
+            return Err(ExtHostError::Busy {
+                id: id.to_string(),
+                active,
+            });
+        }
         let entry = self.entries.get_mut(id).expect("checked above");
         if entry.state != ExtensionState::Loaded {
             return Err(ExtHostError::BadState {
@@ -1096,6 +1118,13 @@ impl ExtensionRegistry {
     /// extension. A pinned `.rn` edited by hand is refused here naming both
     /// digests and leaves the loaded module answering.
     pub fn reload(&mut self, id: &str) -> Result<(), ExtHostError> {
+        let active = self.active_calls(id);
+        if active > 0 {
+            return Err(ExtHostError::Busy {
+                id: id.to_string(),
+                active,
+            });
+        }
         self.refresh_manifest(id)?;
         let entry = self.entries.get(id).expect("refresh_manifest checked the id");
         let manifest = entry.manifest.clone();
@@ -1557,30 +1586,44 @@ impl ExtensionRegistry {
             .and_then(|e| e.manifest.vram_budget_mb)
             .map(|mb| mb.saturating_mul(1024 * 1024))
             .unwrap_or(crate::DEFAULT_VRAM_BUDGET_BYTES);
-        let Some(entry) = self.entries.get_mut(ext_id) else {
+        if !self.entries.contains_key(ext_id) {
             return Err(ExtHostError::Invoke {
                 address: decl_id.to_string(),
                 reason: format!("extension `{ext_id}` is no longer loaded"),
             });
-        };
-        let Some(backend) = entry.backend.as_mut() else {
-            return Err(ExtHostError::Invoke {
-                address: decl_id.to_string(),
-                reason: format!("extension `{ext_id}` has no running backend"),
-            });
-        };
-        let mut ctx = InvokeContext {
-            extension_id: ext_id,
-            capability: decl_id,
-            cancel,
-            vram_limit_bytes,
-            logs: Vec::new(),
-        };
-        let out = backend.invoke(decl_id, args_json, &mut ctx);
-        for line in ctx.logs {
-            tracing::info!(ext = %ext_id, "{line}");
         }
-        out
+        // Mark the call in flight before borrowing the backend, so an unload
+        // or reload reaching the registry while this extension answers is
+        // refused with `Busy` instead of tearing down a backend mid-call.
+        *self.active_calls.entry(ext_id.to_string()).or_insert(0) += 1;
+        let result = (|| -> Result<Vec<u8>, ExtHostError> {
+            let entry = self.entries.get_mut(ext_id).expect("checked above");
+            let Some(backend) = entry.backend.as_mut() else {
+                return Err(ExtHostError::Invoke {
+                    address: decl_id.to_string(),
+                    reason: format!("extension `{ext_id}` has no running backend"),
+                });
+            };
+            let mut ctx = InvokeContext {
+                extension_id: ext_id,
+                capability: decl_id,
+                cancel,
+                vram_limit_bytes,
+                logs: Vec::new(),
+            };
+            let out = backend.invoke(decl_id, args_json, &mut ctx);
+            for line in ctx.logs {
+                tracing::info!(ext = %ext_id, "{line}");
+            }
+            out
+        })();
+        if let Some(count) = self.active_calls.get_mut(ext_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.active_calls.remove(ext_id);
+            }
+        }
+        result
     }
 
     /// `ext list`.
@@ -1885,4 +1928,97 @@ fn user_home() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A minimal declarative extension (`data_connector` add) in a fresh root.
+    fn busy_fixture(name: &str) -> (PathBuf, String) {
+        let root = std::env::temp_dir().join(format!(
+            "blackbird_ext_busy_{}_{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("extensions").join("user.busy");
+        std::fs::create_dir_all(&dir).expect("create extension dir");
+        let id = "user.busy";
+        let manifest = format!(
+            r#"{{
+  "schema_version": "0.1.0",
+  "abi_version": 1,
+  "id": "{id}",
+  "name": "{id}",
+  "version": "0.1.0",
+  "description": "busy-guard fixture",
+  "backend": "declarative",
+  "entry": "pack.json",
+  "capabilities": [ {{"kind":"data_connector","id":"{id}.answer","mode":"add",
+                     "priority":0,"description":"fixture answer"}} ],
+  "license": "MIT OR Apache-2.0"
+}}"#
+        );
+        std::fs::write(dir.join("extension.json"), manifest).expect("write manifest");
+        std::fs::write(
+            dir.join("pack.json"),
+            format!(r#"{{"capabilities":{{"{id}.answer": {{"ok": true}}}}}}"#),
+        )
+        .expect("write pack");
+        (root, id.to_string())
+    }
+
+    #[test]
+    fn unload_and_reload_refuse_while_a_call_is_in_flight() {
+        let (root, id) = busy_fixture("refuse");
+        let mut registry = ExtensionRegistry::new(&root);
+        registry.set_profile(BootProfile::CoreOnly);
+        registry.discover();
+        registry.load(&id).expect("fixture loads");
+        assert_eq!(registry.active_calls(&id), 0);
+
+        // Simulate a call in flight on this extension.
+        *registry.active_calls.entry(id.clone()).or_insert(0) += 1;
+        let err = registry.unload(&id).expect_err("unload must refuse while busy");
+        assert!(
+            matches!(&err, ExtHostError::Busy { id: busy_id, active: 1 } if busy_id == &id),
+            "expected Busy naming the extension and count, got {err:?}"
+        );
+        let err = registry
+            .reload(&id)
+            .expect_err("reload must refuse while busy");
+        assert!(matches!(err, ExtHostError::Busy { active: 1, .. }), "{err:?}");
+        assert!(
+            registry.list(&[]).iter().any(|e| e.id == id && e.state == ExtensionState::Loaded),
+            "the busy extension must still be loaded after both refusals"
+        );
+
+        // A completed call decrements the counter and the lifecycle proceeds.
+        if let Some(count) = registry.active_calls.get_mut(&id) {
+            *count = 0;
+            registry.active_calls.remove(&id);
+        }
+        registry.unload(&id).expect("unload succeeds once the call finished");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_in_flight_counter_is_cleared_after_success_and_after_error() {
+        let (root, id) = busy_fixture("cleared");
+        let mut registry = ExtensionRegistry::new(&root);
+        registry.set_profile(BootProfile::CoreOnly);
+        registry.discover();
+        registry.load(&id).expect("fixture loads");
+        let cancel = CancelToken::new();
+        let ok = registry
+            .invoke("data_connector:user.busy.answer", b"{}", &cancel)
+            .expect("fixture answers");
+        assert!(String::from_utf8_lossy(&ok).contains("ok"));
+        assert_eq!(registry.active_calls(&id), 0, "success must release the lease");
+        let err = registry.invoke("data_connector:user.busy.missing", b"{}", &cancel);
+        assert!(err.is_err(), "unknown capability must error");
+        assert_eq!(registry.active_calls(&id), 0, "error must release the lease");
+        registry.unload(&id).expect("unload after calls");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
