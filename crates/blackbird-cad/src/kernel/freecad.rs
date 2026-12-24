@@ -36,6 +36,15 @@ pub fn freecad_capabilities() -> KernelCapabilities {
         step_export: true,
         tessellation: true,
         measurement: true,
+        // The FreeCAD driver does not yet implement these operations; a live
+        // probe must not claim them.
+        extrude_profile: false,
+        pocket: false,
+        hole: false,
+        transform: false,
+        mirror: false,
+        pattern: false,
+        topology: false,
         formats: vec![
             "step_ap214".to_string(),
             "step_ap242".to_string(),
