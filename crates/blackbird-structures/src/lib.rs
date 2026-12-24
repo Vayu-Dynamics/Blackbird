@@ -24,9 +24,11 @@ pub mod postprocess;
 pub mod preflight;
 pub mod recover;
 pub mod solve;
+pub mod step_mesh;
 pub mod thermal;
 pub mod verify;
 pub mod volmesh;
+pub mod workflow;
 
 pub use material::{
     Appearance, MATERIAL_SHIFT_MAX_ABS_K, MaterialError, MaterialRecord, TemperatureShift,
@@ -60,3 +62,10 @@ pub use recover::{
 };
 pub use verify::{StructGateResult, StructVerificationReport, run_structures_verification};
 pub use volmesh::{generate_volume_mesh, generate_volume_mesh_from_file};
+pub use step_mesh::{
+    generate_volume_mesh_from_step, map_cad_faces_to_surface_groups, FaceMeshBinding, StepVolumeMesh,
+};
+pub use workflow::{
+    build_bracket_document, run_structural_workflow, BracketModel, WorkflowError, WorkflowReport,
+    WorkflowResults, WORKFLOW_RESULTS_SCHEMA,
+};
