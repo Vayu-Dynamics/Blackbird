@@ -26,7 +26,7 @@ not met).
 | 7 | Docs sync: `docs/ARCHITECTURE.md` rewritten (21 crates), README, `Mods.md`, `docs/CI_PIPELINE.md`, `docs/VALIDATION_GATES.md` status | done-built | commit `b1e49cc` |
 | 8 | Profiling + performance report: `scripts/profile.ps1`, `docs/PERFORMANCE_REPORT.md` with measured wall times, binary sizes, and explicit null peak working set | done-verified locally; memory unmeasured | commit `c8e8710`; profile run exit 0 |
 | 9 | Security audit: `docs/SECURITY_AUDIT.md` | done-built (document review, not a pen test) | this commit |
-| 10 | Status + readiness docs, final CI check | this commit; CI pending at commit time | see below |
+| 10 | Status + readiness docs, final CI check | done-verified | this commit; CI green on `c100435` (run 51624699571, all jobs success, mod-lifecycle skipped) |
 
 ## Validation gates (honest)
 
@@ -59,7 +59,4 @@ not met).
 
 - Runs for `3aa93ff` … `2b58128` were **cancelled** (superseded by the next
   push, `cancel-in-progress: true`), so they are not evidence of green.
-- The run for `b1e49cc` was observed `in_progress` at 2026-12-24; the final
-  tip includes only docs plus `scripts/profile.ps1` on top of it. Check the
-  repository's Actions tab for the latest completed run before treating CI as
-  green. (Per `docs/CI_PIPELINE.md`, a cancelled run is not evidence.)
+- The run for `c100435` (run 51624699571) **completed success** on 2026-12-24: all 20 required jobs passed (tests across both OS and all six crate groups, clippy, verify, and alpha package on Windows and Linux), and the `release gate summary` job passed. The gated `mod lifecycle + wasmtime` job was skipped by design. Earlier phase commits were cancelled by subsequent pushes and are not counted as evidence (per `docs/CI_PIPELINE.md`, a cancelled run is not evidence).

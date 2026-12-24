@@ -40,9 +40,10 @@ GUI has no visual-regression oracle.
    7.3%, resolution-limited). Do not quote these as validated.
 2. **Formatting debt**: `cargo fmt --check` not enforced; 180 files diverge
    (TC-1).
-3. **CI verdict**: early Phase pushes were cancelled by later pushes; the
-   final tip's CI run must be confirmed green in Actions before cutting a
-   release (policy: `docs/CI_PIPELINE.md`). Local checks passed per phase.
+3. **CI verdict**: the final tip's CI run (`c100435`, run 51624699571)
+   **completed success** on 2026-12-24 with every required job green;
+   mod-lifecycle was skipped by design. Earlier phase pushes were cancelled
+   by later pushes and are not counted (policy: `docs/CI_PIPELINE.md`).
 4. **GUI** was smoke-checked headlessly (`--version`/`--help`, packaged
    staged binary) and has unit-tested helpers, but visual/pixel behaviour is
    not automatically verified.
@@ -67,8 +68,8 @@ GUI has no visual-regression oracle.
       `docs/VALIDATION_GATES.md`, `docs/PERFORMANCE_REPORT.md`,
       `docs/SECURITY_AUDIT.md`, `docs/IMPLEMENTATION_STATUS.md`, this file,
       `docs/audits/*`)
-- [ ] Final green CI run observed on tip (pending at commit time)
-- [ ] Linux package script confirmed by CI `ubuntu-latest` leg
+- [x] Final green CI run observed on tip (`c100435`, run 51624699571: all jobs success; mod-lifecycle skipped by design)
+- [x] Linux package script confirmed by CI `ubuntu-latest` leg (alpha package ubuntu-latest green)
 - [ ] S2/S3/S4 accuracy gates (explicitly out of scope; remain RED)
 - [ ] Formatting gate adopted (deferred)
 
