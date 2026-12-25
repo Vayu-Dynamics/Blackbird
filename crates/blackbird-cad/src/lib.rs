@@ -47,37 +47,37 @@ pub mod kernel;
 pub mod mates;
 pub mod mesh_pipeline;
 pub mod selection;
-pub mod sketch_feature;
 pub mod sketch;
 pub mod sketch_advanced;
 pub mod sketch_editor;
+pub mod sketch_feature;
 pub mod step;
 pub mod step_brep;
 pub mod topological_rebind;
 pub mod vehicles;
+pub use assembly::{build_aircraft, AircraftBuildReport, AircraftComponentReport};
 pub use inspect_render::{inspect_mesh, render_mesh_png, MeshInspection, RenderOptions};
 pub use kernel::{
     discover_external_kernel, BooleanOp, ExternalDriver, ExternalKernel, ExternalKernelConfig,
     GeometryKernel, GeometryOperation, GeometryRequest, GeometryResponse, KernelCapabilities,
     KernelEdge, KernelError, KernelFace, KernelHealth, KernelInfo, KernelProbe, KernelTopology,
-    MeasuredProperties, MockKernel, OutputSpec, PROTOCOL_ID, RequestLimits,
+    MeasuredProperties, MockKernel, OutputSpec, RequestLimits, PROTOCOL_ID,
 };
-pub use assembly::{AircraftBuildReport, AircraftComponentReport, build_aircraft};
 pub use step::{write_step_ap214, write_step_ap214_parts};
 pub use step_brep::{
-    BrepEditOp, StepConverter, build_brep_edit_script, build_step_export_script, edit_brep_external,
-    export_step_external, import_step_external, validate_step_header,
+    build_brep_edit_script, build_step_export_script, edit_brep_external, export_step_external,
+    import_step_external, validate_step_header, BrepEditOp, StepConverter,
 };
 pub use vehicles::{
-    AirplaneParams, BlueprintCanopy, BlueprintParams, ControlRange, DroneParams, EngineParams,
-    FuselageStation, RotorParams, SurfaceStation, VehiclePart, blueprint_expected_bbox,
-    build_airplane, build_blueprint_airplane, build_drone, build_drone_mesh, build_rotor_blades, mass_by_material,
+    bbox_gate, blueprint_expected_bbox, build_airplane, build_blueprint_airplane, build_drone,
+    build_drone_mesh, build_rotor_blades, drone_mass_estimate, mass_by_material,
     station_table_wing_area, vehicle_report, vehicle_report_with_kind, write_parts_stl_and_reload,
-    write_vehicle_glb, write_vehicle_output, PartMassRow, VehicleReport, BboxRow,
-    BboxGate, DroneMassComponent, DroneMassEstimate, bbox_gate, drone_mass_estimate,
-    DRONE_DEFAULT_SHELL_THICKNESS_M, DRONE_DEFAULT_BATTERY_MASS_KG,
-    DRONE_DEFAULT_FLIGHT_CONTROLLER_MASS_KG, DRONE_DEFAULT_ESC_MASS_KG,
-    DRONE_DEFAULT_MOTOR_MASS_KG, VEHICLE_BBOX_TOLERANCE_M,
+    write_vehicle_glb, write_vehicle_output, AirplaneParams, BboxGate, BboxRow, BlueprintCanopy,
+    BlueprintParams, ControlRange, DroneMassComponent, DroneMassEstimate, DroneParams,
+    EngineParams, FuselageStation, PartMassRow, RotorParams, SurfaceStation, VehiclePart,
+    VehicleReport, DRONE_DEFAULT_BATTERY_MASS_KG, DRONE_DEFAULT_ESC_MASS_KG,
+    DRONE_DEFAULT_FLIGHT_CONTROLLER_MASS_KG, DRONE_DEFAULT_MOTOR_MASS_KG,
+    DRONE_DEFAULT_SHELL_THICKNESS_M, VEHICLE_BBOX_TOLERANCE_M,
 };
 
 #[derive(Debug, Error)]
@@ -363,10 +363,7 @@ impl PlyType {
 
 enum PlyProperty {
     Scalar { name: String, ty: PlyType },
-    List {
-        count_ty: PlyType,
-        item_ty: PlyType,
-    },
+    List { count_ty: PlyType, item_ty: PlyType },
 }
 
 struct PlyElement {
@@ -408,10 +405,12 @@ fn parse_ply(path: &Path, raw: &[u8]) -> Result<RawMesh, CadError> {
                     if parts.len() < 5 {
                         return Err(parse_err(path, format!("bad PLY list property '{line}'")));
                     }
-                    let count_ty = PlyType::from_name(parts[2])
-                        .ok_or_else(|| parse_err(path, format!("unknown PLY type '{}'", parts[2])))?;
-                    let item_ty = PlyType::from_name(parts[3])
-                        .ok_or_else(|| parse_err(path, format!("unknown PLY type '{}'", parts[3])))?;
+                    let count_ty = PlyType::from_name(parts[2]).ok_or_else(|| {
+                        parse_err(path, format!("unknown PLY type '{}'", parts[2]))
+                    })?;
+                    let item_ty = PlyType::from_name(parts[3]).ok_or_else(|| {
+                        parse_err(path, format!("unknown PLY type '{}'", parts[3]))
+                    })?;
                     el.properties.push(PlyProperty::List { count_ty, item_ty });
                 } else {
                     let ty = PlyType::from_name(parts[1]).ok_or_else(|| {
@@ -453,27 +452,29 @@ fn parse_ply(path: &Path, raw: &[u8]) -> Result<RawMesh, CadError> {
                 for prop in &el.properties {
                     match prop {
                         PlyProperty::Scalar { .. } => {
-                            let tok = tokens
-                                .get(pos)
-                                .ok_or_else(|| parse_err(path, "PLY ascii row has too few values"))?;
-                            scalars.push(tok.parse::<f64>().map_err(|_| {
-                                parse_err(path, format!("bad PLY number '{tok}'"))
-                            })?);
+                            let tok = tokens.get(pos).ok_or_else(|| {
+                                parse_err(path, "PLY ascii row has too few values")
+                            })?;
+                            scalars.push(
+                                tok.parse::<f64>().map_err(|_| {
+                                    parse_err(path, format!("bad PLY number '{tok}'"))
+                                })?,
+                            );
                             pos += 1;
                         }
                         PlyProperty::List { .. } => {
-                            let tok = tokens
-                                .get(pos)
-                                .ok_or_else(|| parse_err(path, "PLY ascii row has too few values"))?;
+                            let tok = tokens.get(pos).ok_or_else(|| {
+                                parse_err(path, "PLY ascii row has too few values")
+                            })?;
                             let n: usize = tok.parse().map_err(|_| {
                                 parse_err(path, format!("bad PLY list count '{tok}'"))
                             })?;
                             let mut items = Vec::with_capacity(n);
                             for _ in 0..n {
                                 pos += 1;
-                                let tok = tokens
-                                    .get(pos)
-                                    .ok_or_else(|| parse_err(path, "PLY ascii list is truncated"))?;
+                                let tok = tokens.get(pos).ok_or_else(|| {
+                                    parse_err(path, "PLY ascii list is truncated")
+                                })?;
                                 items.push(tok.parse::<i64>().map_err(|_| {
                                     parse_err(path, format!("bad PLY number '{tok}'"))
                                 })?);
@@ -507,7 +508,9 @@ fn parse_ply(path: &Path, raw: &[u8]) -> Result<RawMesh, CadError> {
                             let mut items = Vec::with_capacity(n as usize);
                             for _ in 0..n as usize {
                                 let v = read_binary_scalar(body, &mut pos, *item_ty, little)
-                                    .ok_or_else(|| parse_err(path, "PLY binary body ended early"))?;
+                                    .ok_or_else(|| {
+                                        parse_err(path, "PLY binary body ended early")
+                                    })?;
                                 items.push(v as i64);
                             }
                             lists.push(items);
@@ -518,10 +521,7 @@ fn parse_ply(path: &Path, raw: &[u8]) -> Result<RawMesh, CadError> {
             })?;
         }
         other => {
-            return Err(parse_err(
-                path,
-                format!("unsupported PLY format '{other}'"),
-            ));
+            return Err(parse_err(path, format!("unsupported PLY format '{other}'")));
         }
     }
     Ok(mesh)
@@ -616,12 +616,12 @@ fn ply_row_to_mesh(
             for &i in indices.iter() {
                 match usize::try_from(i) {
                     Ok(v) => idx.push(v),
-                    Err(_) => {
-                        return Err(parse_err(
-                            path,
-  format!("PLY face has a negative vertex index ({i}); PLY indices are unsigned"),
-                        ))
-                    }
+                    Err(_) => return Err(parse_err(
+                        path,
+                        format!(
+                            "PLY face has a negative vertex index ({i}); PLY indices are unsigned"
+                        ),
+                    )),
                 }
             }
             for w in 1..idx.len() - 1 {
@@ -649,9 +649,9 @@ fn parse_obj(path: &Path, raw: &[u8]) -> Result<RawMesh, CadError> {
                 let mut coords = [0.0f64; 3];
                 let mut n = 0usize;
                 for tok in rest.split_whitespace().take(3) {
-                    coords[n] = tok.parse::<f64>().map_err(|_| {
-                        parse_err(path, format!("bad OBJ vertex number '{tok}'"))
-                    })?;
+                    coords[n] = tok
+                        .parse::<f64>()
+                        .map_err(|_| parse_err(path, format!("bad OBJ vertex number '{tok}'")))?;
                     n += 1;
                 }
                 if n < 3 {
@@ -668,13 +668,17 @@ fn parse_obj(path: &Path, raw: &[u8]) -> Result<RawMesh, CadError> {
                     if head.is_empty() {
                         return Err(parse_err(path, format!("bad OBJ face index '{tok}'")));
                     }
-                    let raw_idx: i64 = head.parse().map_err(|_| {
-                        parse_err(path, format!("bad OBJ face index '{tok}'"))
-                    })?;
+                    let raw_idx: i64 = head
+                        .parse()
+                        .map_err(|_| parse_err(path, format!("bad OBJ face index '{tok}'")))?;
                     let resolved = if raw_idx > 0 {
                         (raw_idx - 1) as usize
                     } else if raw_idx < 0 {
-                        match mesh.vertices.len().checked_sub(raw_idx.unsigned_abs() as usize) {
+                        match mesh
+                            .vertices
+                            .len()
+                            .checked_sub(raw_idx.unsigned_abs() as usize)
+                        {
                             Some(v) => v,
                             None => {
                                 return Err(parse_err(
@@ -689,10 +693,7 @@ fn parse_obj(path: &Path, raw: &[u8]) -> Result<RawMesh, CadError> {
                     idx.push(resolved);
                 }
                 if idx.len() < 3 {
-                    return Err(parse_err(
-                        path,
-                        "OBJ face has fewer than 3 vertices",
-                    ));
+                    return Err(parse_err(path, "OBJ face has fewer than 3 vertices"));
                 }
                 for w in 1..idx.len() - 1 {
                     mesh.triangles.push([idx[0], idx[w], idx[w + 1]]);
@@ -718,8 +719,7 @@ fn parse_3mf(path: &Path, raw: &[u8]) -> Result<RawMesh, CadError> {
 }
 
 fn u16le(b: &[u8], at: usize) -> Option<u16> {
-    b.get(at..at + 2)
-        .map(|s| u16::from_le_bytes([s[0], s[1]]))
+    b.get(at..at + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
 }
 fn u32le(b: &[u8], at: usize) -> Option<u32> {
     b.get(at..at + 4)
@@ -744,7 +744,10 @@ fn zip_model_entry(path: &Path, raw: &[u8]) -> Result<(String, Vec<u8>), CadErro
         .checked_add(cd_size)
         .ok_or_else(|| parse_err(path, "3MF central directory offset overflow"))?;
     if cd_end > raw.len() {
-        return Err(parse_err(path, "3MF central directory runs past end of file"));
+        return Err(parse_err(
+            path,
+            "3MF central directory runs past end of file",
+        ));
     }
 
     // Walk the central directory; the first name ending in ".model" wins.
@@ -766,8 +769,8 @@ fn zip_model_entry(path: &Path, raw: &[u8]) -> Result<(String, Vec<u8>), CadErro
             break Some((name, method, comp_size, local_offset));
         }
     };
-    let (name, method, comp_size, local_offset) = entry
-        .ok_or_else(|| parse_err(path, "3MF package has no model part"))?;
+    let (name, method, comp_size, local_offset) =
+        entry.ok_or_else(|| parse_err(path, "3MF package has no model part"))?;
 
     // Local header: PK\x03\x04, name len at +26, extra len at +28.
     if raw.get(local_offset..local_offset + 4) != Some(b"PK\x03\x04") {
@@ -867,7 +870,10 @@ fn parse_3mf_model_xml(path: &Path, xml: &str) -> Result<RawMesh, CadError> {
         let mut m = [0.0; 12];
         for (slot, part) in m.iter_mut().zip(&parts) {
             *slot = part.parse::<f64>().map_err(|_| {
-                parse_err(path, format!("3MF {owner} transform is not a number: '{part}'"))
+                parse_err(
+                    path,
+                    format!("3MF {owner} transform is not a number: '{part}'"),
+                )
             })?;
             if !slot.is_finite() {
                 return Err(parse_err(
@@ -891,9 +897,13 @@ fn parse_3mf_model_xml(path: &Path, xml: &str) -> Result<RawMesh, CadError> {
         let mut m = [0.0; 12];
         for col in 0..3 {
             for row in 0..3 {
-                m[row * 3 + col] = (0..3).map(|k| inner[row * 3 + k] * outer[k * 3 + col]).sum();
+                m[row * 3 + col] = (0..3)
+                    .map(|k| inner[row * 3 + k] * outer[k * 3 + col])
+                    .sum();
             }
-            m[9 + col] = (0..3).map(|k| inner[9 + k] * outer[k * 3 + col]).sum::<f64>()
+            m[9 + col] = (0..3)
+                .map(|k| inner[9 + k] * outer[k * 3 + col])
+                .sum::<f64>()
                 + outer[9 + col];
         }
         m
@@ -935,7 +945,10 @@ fn parse_3mf_model_xml(path: &Path, xml: &str) -> Result<RawMesh, CadError> {
                     .ok_or_else(|| parse_err(path, "3MF <object> is missing 'id' attribute"))?
                     .to_string();
                 if objects.iter().any(|(existing, _)| *existing == id) {
-                    return Err(parse_err(path, format!("3MF object id '{id}' is defined twice")));
+                    return Err(parse_err(
+                        path,
+                        format!("3MF object id '{id}' is defined twice"),
+                    ));
                 }
                 objects.push((id, Object3mf::default()));
                 current = Some(objects.len() - 1);
@@ -1047,9 +1060,8 @@ fn parse_3mf_model_xml(path: &Path, xml: &str) -> Result<RawMesh, CadError> {
     }
 
     if items.is_empty() {
-        mesh.notes.push(
-            "3MF model has no <build> items; every object was merged as stored".to_string(),
-        );
+        mesh.notes
+            .push("3MF model has no <build> items; every object was merged as stored".to_string());
         for (id, _) in &objects {
             place(path, &objects, id, &IDENTITY, &mut Vec::new(), &mut mesh)?;
         }
@@ -1241,18 +1253,16 @@ fn fix_orientation(triangles: &mut [[usize; 3]], repairs: &mut Vec<String>) {
         }
     }
     if flipped > 0 {
-        repairs.push(format!("flipped {flipped} triangles to match neighbour winding"));
+        repairs.push(format!(
+            "flipped {flipped} triangles to match neighbour winding"
+        ));
     }
 }
 
 /// Fan-fills each boundary loop of at most `max_edges` edges from the
 /// loop's first point. Larger loops are left open and reported by
 /// validation.
-fn fill_small_holes(
-    triangles: &mut Vec<[usize; 3]>,
-    max_edges: usize,
-    repairs: &mut Vec<String>,
-) {
+fn fill_small_holes(triangles: &mut Vec<[usize; 3]>, max_edges: usize, repairs: &mut Vec<String>) {
     let counts = undirected_edge_counts(triangles);
     let mut next: HashMap<usize, Vec<usize>> = HashMap::new();
     for tri in triangles.iter() {
@@ -1445,7 +1455,9 @@ fn validate_mesh(
     }
 
     if signed_vol <= 0.0 || !signed_vol.is_finite() {
-        errors.push(format!("mesh volume must be positive and finite (got {signed_vol})"));
+        errors.push(format!(
+            "mesh volume must be positive and finite (got {signed_vol})"
+        ));
     }
 
     let center_of_mass_m = if signed_vol > 0.0 {
@@ -1493,7 +1505,11 @@ fn validate_mesh(
 }
 
 fn edge_key(u: usize, v: usize) -> (usize, usize) {
-    if u < v { (u, v) } else { (v, u) }
+    if u < v {
+        (u, v)
+    } else {
+        (v, u)
+    }
 }
 
 /// Undirected edge use counts, for boundary and manifold checks.
@@ -1501,8 +1517,7 @@ fn undirected_edge_counts(triangles: &[[usize; 3]]) -> HashMap<(usize, usize), u
     let mut map: HashMap<(usize, usize), usize> = HashMap::new();
     for tri in triangles {
         for k in 0..3 {
-            *map.entry(edge_key(tri[k], tri[(k + 1) % 3]))
-                .or_insert(0) += 1;
+            *map.entry(edge_key(tri[k], tri[(k + 1) % 3])).or_insert(0) += 1;
         }
     }
     map
@@ -1706,20 +1721,48 @@ pub enum NoseShape {
     Ogive,
 }
 
-fn default_rocket_length_m() -> f64 { 1.0 }
-fn default_rocket_body_diameter_m() -> f64 { 0.1 }
-fn default_rocket_nose_length_m() -> f64 { 0.2 }
-fn default_rocket_nose_stations() -> usize { 10 }
-fn default_rocket_body_axial_stations() -> usize { 8 }
-fn default_rocket_radial_points() -> usize { 24 }
-fn default_rocket_fin_count() -> usize { 4 }
-fn default_rocket_fin_root_chord_m() -> f64 { 0.15 }
-fn default_rocket_fin_tip_chord_m() -> f64 { 0.075 }
-fn default_rocket_fin_span_m() -> f64 { 0.08 }
-fn default_rocket_fin_thickness_m() -> f64 { 0.004 }
-fn default_rocket_motor_mount_length_m() -> f64 { 0.25 }
-fn default_rocket_motor_mount_outer_diameter_m() -> f64 { 0.06 }
-fn default_rocket_motor_mount_inner_diameter_m() -> f64 { 0.05 }
+fn default_rocket_length_m() -> f64 {
+    1.0
+}
+fn default_rocket_body_diameter_m() -> f64 {
+    0.1
+}
+fn default_rocket_nose_length_m() -> f64 {
+    0.2
+}
+fn default_rocket_nose_stations() -> usize {
+    10
+}
+fn default_rocket_body_axial_stations() -> usize {
+    8
+}
+fn default_rocket_radial_points() -> usize {
+    24
+}
+fn default_rocket_fin_count() -> usize {
+    4
+}
+fn default_rocket_fin_root_chord_m() -> f64 {
+    0.15
+}
+fn default_rocket_fin_tip_chord_m() -> f64 {
+    0.075
+}
+fn default_rocket_fin_span_m() -> f64 {
+    0.08
+}
+fn default_rocket_fin_thickness_m() -> f64 {
+    0.004
+}
+fn default_rocket_motor_mount_length_m() -> f64 {
+    0.25
+}
+fn default_rocket_motor_mount_outer_diameter_m() -> f64 {
+    0.06
+}
+fn default_rocket_motor_mount_inner_diameter_m() -> f64 {
+    0.05
+}
 
 /// Numbers for a parametric rocket body. Every field defaults to the
 /// `Default` value below, so partial params JSON (an agent editing one
@@ -1878,8 +1921,14 @@ impl RocketParams {
             )));
         }
         need_finite_positive("motor_mount_length_m", self.motor_mount_length_m)?;
-        need_finite_positive("motor_mount_outer_diameter_m", self.motor_mount_outer_diameter_m)?;
-        need_finite_positive("motor_mount_inner_diameter_m", self.motor_mount_inner_diameter_m)?;
+        need_finite_positive(
+            "motor_mount_outer_diameter_m",
+            self.motor_mount_outer_diameter_m,
+        )?;
+        need_finite_positive(
+            "motor_mount_inner_diameter_m",
+            self.motor_mount_inner_diameter_m,
+        )?;
         if self.motor_mount_length_m > body_tube_length {
             return Err(CadError::InvalidBody(format!(
                 "motor_mount_length_m ({}) must not exceed the body tube length ({body_tube_length})",
@@ -1911,8 +1960,7 @@ pub const BARROWMAN_NOSE_CP_FRACTION_CONICAL: f64 = 2.0 / 3.0;
 pub const BARROWMAN_NOSE_CP_FRACTION_OGIVE: f64 = 0.466;
 /// Honest label carried by every Barrowman result: an engineering estimate,
 /// not a validated aero result, and unrelated to the S2/S3/S4 gates.
-pub const BARROWMAN_LABEL: &str =
-    "Barrowman estimate (not validated aero; S2/S3/S4 unchanged)";
+pub const BARROWMAN_LABEL: &str = "Barrowman estimate (not validated aero; S2/S3/S4 unchanged)";
 
 /// Barrowman centre of pressure for a rocket body (nose + fin set).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2128,9 +2176,8 @@ impl WingParams {
         if let Some(spec) = &self.airfoil {
             match spec {
                 WingAirfoilSpec::Naca4 { code } => {
-                    Airfoil::naca4(code, self.chord_points.max(4)).map_err(|e| {
-                        CadError::InvalidBody(format!("airfoil: {e}"))
-                    })?;
+                    Airfoil::naca4(code, self.chord_points.max(4))
+                        .map_err(|e| CadError::InvalidBody(format!("airfoil: {e}")))?;
                 }
                 WingAirfoilSpec::UiucDat { path } => {
                     if path.trim().is_empty() {
@@ -2218,7 +2265,6 @@ impl NacelleParams {
         Ok(())
     }
 }
-
 
 /// End treatments for a lofted ring body.
 #[derive(Clone, Copy)]
@@ -2320,17 +2366,11 @@ fn loft(rings: &[Vec<[f64; 3]>], start: EndCap, end: EndCap) -> RawMesh {
 /// Resolves the wing section through the core airfoil code. `None` is the
 /// backward-compatible symmetric NACA 00XX section from `thickness_ratio`.
 fn wing_airfoil(params: &WingParams) -> Result<Airfoil, CadError> {
-    let map_err = |e: blackbird_core::airfoil::AirfoilError| {
-        CadError::InvalidBody(format!("airfoil: {e}"))
-    };
+    let map_err =
+        |e: blackbird_core::airfoil::AirfoilError| CadError::InvalidBody(format!("airfoil: {e}"));
     match &params.airfoil {
-        None => Airfoil::naca4_params(
-            0.0,
-            0.0,
-            params.thickness_ratio,
-            params.chord_points,
-        )
-        .map_err(map_err),
+        None => Airfoil::naca4_params(0.0, 0.0, params.thickness_ratio, params.chord_points)
+            .map_err(map_err),
         Some(WingAirfoilSpec::Naca4 { code }) => {
             Airfoil::naca4(code, params.chord_points).map_err(map_err)
         }
@@ -2340,9 +2380,8 @@ fn wing_airfoil(params: &WingParams) -> Result<Airfoil, CadError> {
                     "airfoil: could not read UIUC .dat file '{path}': {e}"
                 ))
             })?;
-            Airfoil::from_uiuc_dat(&content).map_err(|e| {
-                CadError::InvalidBody(format!("airfoil: '{path}': {e}"))
-            })
+            Airfoil::from_uiuc_dat(&content)
+                .map_err(|e| CadError::InvalidBody(format!("airfoil: '{path}': {e}")))
         }
         Some(WingAirfoilSpec::Cst {
             upper_weights,
@@ -2354,9 +2393,7 @@ fn wing_airfoil(params: &WingParams) -> Result<Airfoil, CadError> {
                 lower_weights: lower_weights.clone(),
                 dz_te: *dz_te,
             };
-            let points = cst
-                .to_coordinates(params.chord_points)
-                .map_err(map_err)?;
+            let points = cst.to_coordinates(params.chord_points).map_err(map_err)?;
             Ok(Airfoil {
                 name: "CST".to_string(),
                 points,
@@ -2537,8 +2574,7 @@ fn rocket_nose_radius(shape: NoseShape, body_radius: f64, nose_length: f64, x: f
     match shape {
         NoseShape::Conical => body_radius * x / nose_length,
         NoseShape::Ogive => {
-            let rho = (body_radius * body_radius + nose_length * nose_length)
-                / (2.0 * body_radius);
+            let rho = (body_radius * body_radius + nose_length * nose_length) / (2.0 * body_radius);
             let dx = nose_length - x;
             // sqrt domain guard at the tip (x = nose_length would be a
             // caller error); the sampled stations are strictly inside.
@@ -2643,24 +2679,15 @@ pub fn build_rocket(params: &RocketParams) -> Result<ValidatedMesh, CadError> {
     let mut rings: Vec<Vec<[f64; 3]>> = Vec::new();
     for i in 1..=params.nose_stations {
         let x = params.nose_length_m * i as f64 / params.nose_stations as f64;
-        let radius = rocket_nose_radius(
-            params.nose_shape,
-            body_radius,
-            params.nose_length_m,
-            x,
-        );
+        let radius = rocket_nose_radius(params.nose_shape, body_radius, params.nose_length_m, x);
         rings.push(circle_ring(x, radius, nr));
     }
     for i in 1..=params.body_axial_stations {
-        let x = params.nose_length_m
-            + body_tube_length * i as f64 / params.body_axial_stations as f64;
+        let x =
+            params.nose_length_m + body_tube_length * i as f64 / params.body_axial_stations as f64;
         rings.push(circle_ring(x, body_radius, nr));
     }
-    let mut raw = loft(
-        &rings,
-        EndCap::Apex([0.0, 0.0, 0.0]),
-        EndCap::Fan,
-    );
+    let mut raw = loft(&rings, EndCap::Apex([0.0, 0.0, 0.0]), EndCap::Fan);
     append_raw_mesh(&mut raw, build_rocket_fins(params, body_radius));
     append_raw_mesh(&mut raw, build_rocket_motor_mount(params));
     validate_generated("rocket", params, raw)
@@ -2687,10 +2714,7 @@ pub fn build_nacelle(params: &NacelleParams) -> Result<ValidatedMesh, CadError> 
     let half_gap = 0.5 * (params.outer_radius_m - params.inner_radius_m);
     for k in 1..4 {
         let phi = -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * k as f64 / 4.0;
-        profile.push((
-            -half_gap * phi.cos(),
-            r_mid + half_gap * phi.sin(),
-        ));
+        profile.push((-half_gap * phi.cos(), r_mid + half_gap * phi.sin()));
     }
     let mut rings: Vec<Vec<[f64; 3]>> = Vec::with_capacity(profile.len());
     for &(x, r) in &profile {
@@ -2719,7 +2743,9 @@ pub fn build_nacelle(params: &NacelleParams) -> Result<ValidatedMesh, CadError> 
 /// hash (up to a SHA-256 collision).
 fn generated_hash<P: Serialize>(kind: &str, params: &P) -> Result<String, CadError> {
     let params_json = serde_json::to_vec(params).map_err(|e| {
-        CadError::InvalidBody(format!("could not read {kind} parameters for the hash: {e}"))
+        CadError::InvalidBody(format!(
+            "could not read {kind} parameters for the hash: {e}"
+        ))
     })?;
     let mut hasher = Sha256::new();
     hasher.update(kind.as_bytes());
@@ -2768,7 +2794,11 @@ pub fn facet_normal(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f32; 3] {
     ];
     let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
     if len > 0.0 && len.is_finite() {
-        [(n[0] / len) as f32, (n[1] / len) as f32, (n[2] / len) as f32]
+        [
+            (n[0] / len) as f32,
+            (n[1] / len) as f32,
+            (n[2] / len) as f32,
+        ]
     } else {
         [0.0, 0.0, 0.0]
     }
@@ -2817,11 +2847,9 @@ pub fn write_stl(path: &Path, mesh: &ValidatedMesh) -> Result<(), CadError> {
         path: path.display().to_string(),
         source,
     })?;
-    stl_io::write_stl(&mut file, triangles.iter()).map_err(|e| {
-        CadError::Io {
-            path: path.display().to_string(),
-            source: std::io::Error::other(e.to_string()),
-        }
+    stl_io::write_stl(&mut file, triangles.iter()).map_err(|e| CadError::Io {
+        path: path.display().to_string(),
+        source: std::io::Error::other(e.to_string()),
     })
 }
 
@@ -2882,7 +2910,6 @@ pub fn build_and_write_body(
     Ok(built)
 }
 
-
 /// Signed volume of a validated mesh (test helper for transform
 /// checks). Positive means outward winding is preserved.
 #[cfg(test)]
@@ -2890,7 +2917,10 @@ pub(crate) fn signed_volume_for_test(mesh: &ValidatedMesh) -> f64 {
     compute_signed_volume_and_com(&mesh.vertices_m, &mesh.triangles).0
 }
 
-fn compute_signed_volume_and_com(vertices: &[[f64; 3]], triangles: &[[usize; 3]]) -> (f64, [f64; 3]) {
+fn compute_signed_volume_and_com(
+    vertices: &[[f64; 3]],
+    triangles: &[[usize; 3]],
+) -> (f64, [f64; 3]) {
     let mut vol6 = 0.0_f64;
     let mut com_num = [0.0_f64; 3];
     for tri in triangles {
@@ -2908,7 +2938,10 @@ fn compute_signed_volume_and_com(vertices: &[[f64; 3]], triangles: &[[usize; 3]]
             com_num[k] += v6 * 0.25 * (a[k] + b[k] + c[k]);
         }
     }
-    (vol6 / 6.0, [com_num[0] / 6.0, com_num[1] / 6.0, com_num[2] / 6.0])
+    (
+        vol6 / 6.0,
+        [com_num[0] / 6.0, com_num[1] / 6.0, com_num[2] / 6.0],
+    )
 }
 
 #[cfg(test)]
@@ -2921,13 +2954,25 @@ mod tests {
         // read from the ring start that follows, and the resulting triangles
         // were in range but connected the wrong vertices. The loft now returns
         // an empty mesh with the reason, which validation refuses.
-        let ring_a = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
+        let ring_a = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
         let ring_b = vec![[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0]];
         let raw = loft(&[ring_a.clone(), ring_b], EndCap::Fan, EndCap::Fan);
-        assert!(raw.vertices.is_empty(), "a mismatched loft must build nothing");
+        assert!(
+            raw.vertices.is_empty(),
+            "a mismatched loft must build nothing"
+        );
         assert!(raw.triangles.is_empty());
         assert_eq!(raw.notes.len(), 1, "{:?}", raw.notes);
-        assert!(raw.notes[0].contains("ring 1 has 3 points"), "{}", raw.notes[0]);
+        assert!(
+            raw.notes[0].contains("ring 1 has 3 points"),
+            "{}",
+            raw.notes[0]
+        );
         assert!(raw.notes[0].contains("ring 0 has 4"), "{}", raw.notes[0]);
 
         // Equal rings still loft, and give 4 quad strips per gap plus the caps.
@@ -2952,20 +2997,34 @@ mod tests {
     ];
     // Outward-facing winding for a unit cube.
     const CUBE_TRIANGLES: [[usize; 3]; 12] = [
-        [0, 2, 1], [0, 3, 2],
-        [4, 5, 6], [4, 6, 7],
-        [0, 1, 5], [0, 5, 4],
-        [2, 3, 7], [2, 7, 6],
-        [0, 4, 7], [0, 7, 3],
-        [1, 2, 6], [1, 6, 5],
+        [0, 2, 1],
+        [0, 3, 2],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 1, 5],
+        [0, 5, 4],
+        [2, 3, 7],
+        [2, 7, 6],
+        [0, 4, 7],
+        [0, 7, 3],
+        [1, 2, 6],
+        [1, 6, 5],
     ];
 
     fn assert_valid_cube(res: &ValidatedMesh) {
-        assert!(res.report.valid_for_solver, "errors: {:?}", res.report.errors);
+        assert!(
+            res.report.valid_for_solver,
+            "errors: {:?}",
+            res.report.errors
+        );
         assert!(res.report.watertight);
         assert_eq!(res.report.triangle_count, 12);
         assert_eq!(res.report.vertex_count, 8);
-        assert!((res.report.volume_m3 - 1.0).abs() < 1e-6, "volume {}", res.report.volume_m3);
+        assert!(
+            (res.report.volume_m3 - 1.0).abs() < 1e-6,
+            "volume {}",
+            res.report.volume_m3
+        );
         for k in 0..3 {
             assert!((res.report.center_of_mass_m[k] - 0.5).abs() < 1e-9);
         }
@@ -2974,7 +3033,6 @@ mod tests {
     fn temp_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("blackbird_test_{name}"))
     }
-
 
     /// The CAD wing lofts the same planform the VLM solves.
     ///
@@ -2985,7 +3043,10 @@ mod tests {
     /// passes for a chevron, so this checks both ends and that they are level.
     #[test]
     fn a_swept_wing_lofts_both_tips_aft_and_a_dihedral_wing_raises_them() {
-        let params = WingParams { sweep_deg: 30.0, ..WingParams::default() };
+        let params = WingParams {
+            sweep_deg: 30.0,
+            ..WingParams::default()
+        };
 
         // The leading-edge x of the ring at span station `y`: the ring's first
         // point is the shared leading-edge point of the section.
@@ -3012,7 +3073,11 @@ mod tests {
 
         let half = params.span_m * 0.5;
         let swept = build_wing(&params).unwrap();
-        assert!(swept.report.valid_for_solver, "errors: {:?}", swept.report.errors);
+        assert!(
+            swept.report.valid_for_solver,
+            "errors: {:?}",
+            swept.report.errors
+        );
         let (root_le, root_te) = le_at(&swept, 0.0);
         let (left_le, left_te) = le_at(&swept, -half);
         let (right_le, right_te) = le_at(&swept, half);
@@ -3045,9 +3110,16 @@ mod tests {
         assert!(left_le[2].abs() < 1e-12 && right_le[2].abs() < 1e-12);
 
         // Dihedral raises both tips by the same amount.
-        let d = WingParams { dihedral_deg: 5.0, ..WingParams::default() };
+        let d = WingParams {
+            dihedral_deg: 5.0,
+            ..WingParams::default()
+        };
         let raised = build_wing(&d).unwrap();
-        assert!(raised.report.valid_for_solver, "errors: {:?}", raised.report.errors);
+        assert!(
+            raised.report.valid_for_solver,
+            "errors: {:?}",
+            raised.report.errors
+        );
         let expected_z = half * d.dihedral_deg.to_radians().tan();
         let z_at = |mesh: &ValidatedMesh, y_target: f64| -> f64 {
             let ring_len = 2 * d.chord_points - 2;
@@ -3066,7 +3138,10 @@ mod tests {
             }
             best
         };
-        assert!(z_at(&raised, 0.0).abs() < 1e-12, "root must stay on the datum");
+        assert!(
+            z_at(&raised, 0.0).abs() < 1e-12,
+            "root must stay on the datum"
+        );
         assert!(
             (z_at(&raised, half) - expected_z).abs() < 1e-6,
             "right tip z = {}, expected {expected_z}",
@@ -3088,10 +3163,16 @@ mod tests {
         }
 
         // A planform that cannot be lofted is refused by name.
-        let bad = WingParams { sweep_deg: f64::NAN, ..WingParams::default() };
+        let bad = WingParams {
+            sweep_deg: f64::NAN,
+            ..WingParams::default()
+        };
         let err = build_wing(&bad).expect_err("a NaN sweep is not a wing");
         assert!(format!("{err}").contains("sweep_deg"), "{err}");
-        let bad = WingParams { dihedral_deg: 95.0, ..WingParams::default() };
+        let bad = WingParams {
+            dihedral_deg: 95.0,
+            ..WingParams::default()
+        };
         let err = build_wing(&bad).expect_err("a 95 deg dihedral is not a loft");
         assert!(format!("{err}").contains("dihedral_deg"), "{err}");
     }
@@ -3100,7 +3181,11 @@ mod tests {
     fn generated_wing_validates_with_no_hand_editing() {
         let params = WingParams::default();
         let res = build_wing(&params).unwrap();
-        assert!(res.report.valid_for_solver, "errors: {:?}", res.report.errors);
+        assert!(
+            res.report.valid_for_solver,
+            "errors: {:?}",
+            res.report.errors
+        );
         assert!(res.report.watertight);
         assert_eq!(res.report.non_manifold_edges, 0);
         assert_eq!(res.report.boundary_edges, 0);
@@ -3112,11 +3197,7 @@ mod tests {
         let t = params.thickness_ratio;
         let cr = params.root_chord_m;
         let ct = params.tip_chord_m;
-        let expected = area_fraction
-            * t
-            * params.span_m
-            * (cr * cr + cr * ct + ct * ct)
-            / 3.0;
+        let expected = area_fraction * t * params.span_m * (cr * cr + cr * ct + ct * ct) / 3.0;
         assert!(
             (res.report.volume_m3 - expected).abs() / expected < 0.03,
             "wing volume {} vs expected {}",
@@ -3144,7 +3225,11 @@ mod tests {
             ..WingParams::default()
         };
         let res = build_wing(&params).unwrap();
-        assert!(res.report.valid_for_solver, "errors: {:?}", res.report.errors);
+        assert!(
+            res.report.valid_for_solver,
+            "errors: {:?}",
+            res.report.errors
+        );
         assert!(res.report.watertight);
         assert_eq!(res.report.boundary_edges, 0);
         assert_eq!(res.report.non_manifold_edges, 0);
@@ -3197,8 +3282,16 @@ mod tests {
         };
         let symmetric = wing("0012");
         let cambered = wing("2412");
-        assert!(cambered.report.valid_for_solver, "{:?}", cambered.report.errors);
-        assert!(symmetric.report.valid_for_solver, "{:?}", symmetric.report.errors);
+        assert!(
+            cambered.report.valid_for_solver,
+            "{:?}",
+            cambered.report.errors
+        );
+        assert!(
+            symmetric.report.valid_for_solver,
+            "{:?}",
+            symmetric.report.errors
+        );
 
         // 2 % camber on a 1.5 m root chord lifts the section by ~0.03 m.
         let max_rise = cambered.report.bbox_max_m[2] - symmetric.report.bbox_max_m[2];
@@ -3233,7 +3326,11 @@ mod tests {
             ..WingParams::default()
         })
         .unwrap();
-        assert!(twisted.report.valid_for_solver, "{:?}", twisted.report.errors);
+        assert!(
+            twisted.report.valid_for_solver,
+            "{:?}",
+            twisted.report.errors
+        );
         assert!(!twisted.report.normals_auto_flipped);
         assert!(signed_volume_for_test(&twisted) > 0.0);
         assert_ne!(flat.report.sha256, twisted.report.sha256);
@@ -3250,10 +3347,7 @@ mod tests {
         let twisted_z = tip_le_z(&twisted);
         // Quarter-chord rotation: LE is 0.25 * tip_chord ahead of the pivot.
         let expected = 0.25 * WingParams::default().tip_chord_m * 5.0_f64.to_radians().sin();
-        assert!(
-            (flat_z - 0.0).abs() < 1e-9,
-            "untwisted tip LE z {flat_z}"
-        );
+        assert!((flat_z - 0.0).abs() < 1e-9, "untwisted tip LE z {flat_z}");
         assert!(
             (twisted_z - expected).abs() < 1e-6,
             "twisted tip LE z {twisted_z} vs expected {expected}"
@@ -3266,7 +3360,11 @@ mod tests {
             ..WingParams::default()
         })
         .unwrap();
-        assert!(root_twist.report.valid_for_solver, "{:?}", root_twist.report.errors);
+        assert!(
+            root_twist.report.valid_for_solver,
+            "{:?}",
+            root_twist.report.errors
+        );
         let root_le_z = root_twist
             .vertices_m
             .iter()
@@ -3286,11 +3384,28 @@ mod tests {
     #[test]
     fn bad_wing_airfoil_specs_are_refused_by_name() {
         for (spec, needle) in [
-            (WingAirfoilSpec::Naca4 { code: "ab12".to_string() }, "NACA 4-digit"),
-            (WingAirfoilSpec::Naca4 { code: "241".to_string() }, "NACA 4-digit"),
-            (WingAirfoilSpec::Naca4 { code: "0000".to_string() }, "thickness ratio"),
             (
-                WingAirfoilSpec::UiucDat { path: String::new() },
+                WingAirfoilSpec::Naca4 {
+                    code: "ab12".to_string(),
+                },
+                "NACA 4-digit",
+            ),
+            (
+                WingAirfoilSpec::Naca4 {
+                    code: "241".to_string(),
+                },
+                "NACA 4-digit",
+            ),
+            (
+                WingAirfoilSpec::Naca4 {
+                    code: "0000".to_string(),
+                },
+                "thickness ratio",
+            ),
+            (
+                WingAirfoilSpec::UiucDat {
+                    path: String::new(),
+                },
                 "uiuc_dat path",
             ),
             (
@@ -3332,7 +3447,10 @@ mod tests {
             ..WingParams::default()
         })
         .expect_err("a missing .dat file must refuse");
-        assert!(format!("{err}").contains("could not read UIUC .dat"), "{err}");
+        assert!(
+            format!("{err}").contains("could not read UIUC .dat"),
+            "{err}"
+        );
 
         let bad_dat = temp_path("bad_airfoil_xyz.dat");
         std::fs::write(&bad_dat, "only a name\n").unwrap();
@@ -3366,7 +3484,11 @@ mod tests {
         })
         .unwrap();
         let _ = std::fs::remove_file(&dat_path);
-        assert!(from_dat.report.valid_for_solver, "{:?}", from_dat.report.errors);
+        assert!(
+            from_dat.report.valid_for_solver,
+            "{:?}",
+            from_dat.report.errors
+        );
         assert!(from_dat.report.watertight);
         assert!(!from_dat.report.normals_auto_flipped);
         assert!(signed_volume_for_test(&from_dat) > 0.0);
@@ -3381,7 +3503,11 @@ mod tests {
             ..WingParams::default()
         })
         .unwrap();
-        assert!(from_cst.report.valid_for_solver, "{:?}", from_cst.report.errors);
+        assert!(
+            from_cst.report.valid_for_solver,
+            "{:?}",
+            from_cst.report.errors
+        );
         assert!(from_cst.report.watertight);
         assert!(!from_cst.report.normals_auto_flipped);
         assert!(signed_volume_for_test(&from_cst) > 0.0);
@@ -3392,7 +3518,11 @@ mod tests {
     #[test]
     fn generated_fuselage_and_nacelle_validate() {
         let fuse = build_fuselage(&FuselageParams::default()).unwrap();
-        assert!(fuse.report.valid_for_solver, "errors: {:?}", fuse.report.errors);
+        assert!(
+            fuse.report.valid_for_solver,
+            "errors: {:?}",
+            fuse.report.errors
+        );
         assert!(fuse.report.watertight);
         assert_eq!(fuse.report.boundary_edges, 0);
         assert_eq!(fuse.report.non_manifold_edges, 0);
@@ -3401,7 +3531,11 @@ mod tests {
         assert!((fuse.report.bbox_max_m[0] - fuse.report.bbox_min_m[0] - 6.0).abs() < 0.6);
 
         let nac = build_nacelle(&NacelleParams::default()).unwrap();
-        assert!(nac.report.valid_for_solver, "errors: {:?}", nac.report.errors);
+        assert!(
+            nac.report.valid_for_solver,
+            "errors: {:?}",
+            nac.report.errors
+        );
         assert!(nac.report.watertight);
         assert_eq!(nac.report.boundary_edges, 0);
         assert_eq!(nac.report.non_manifold_edges, 0);
@@ -3426,7 +3560,10 @@ mod tests {
         };
         let wing_b = build_wing(&wing_params).unwrap();
         assert_eq!(wing_a.report.sha256, wing_a2.report.sha256);
-        assert_ne!(wing_a.report.sha256, wing_b.report.sha256, "wing hash ignores span");
+        assert_ne!(
+            wing_a.report.sha256, wing_b.report.sha256,
+            "wing hash ignores span"
+        );
 
         let fuse_a = build_fuselage(&FuselageParams::default()).unwrap();
         let fuse_params = FuselageParams {
@@ -3434,7 +3571,10 @@ mod tests {
             ..Default::default()
         };
         let fuse_b = build_fuselage(&fuse_params).unwrap();
-        assert_ne!(fuse_a.report.sha256, fuse_b.report.sha256, "fuselage hash ignores radius");
+        assert_ne!(
+            fuse_a.report.sha256, fuse_b.report.sha256,
+            "fuselage hash ignores radius"
+        );
 
         let nac_a = build_nacelle(&NacelleParams::default()).unwrap();
         let nac_params = NacelleParams {
@@ -3442,7 +3582,10 @@ mod tests {
             ..Default::default()
         };
         let nac_b = build_nacelle(&nac_params).unwrap();
-        assert_ne!(nac_a.report.sha256, nac_b.report.sha256, "nacelle hash ignores inner radius");
+        assert_ne!(
+            nac_a.report.sha256, nac_b.report.sha256,
+            "nacelle hash ignores inner radius"
+        );
 
         // Different kinds with default numbers also differ.
         assert_ne!(wing_a.report.sha256, fuse_a.report.sha256);
@@ -3456,11 +3599,14 @@ mod tests {
         let path = temp_path("wing_gen.stl");
         write_stl(&path, &built).unwrap();
         let reloaded = load_and_validate_mesh(&path, CadUnits::Meters).unwrap();
-        assert!(reloaded.report.valid_for_solver, "errors: {:?}", reloaded.report.errors);
+        assert!(
+            reloaded.report.valid_for_solver,
+            "errors: {:?}",
+            reloaded.report.errors
+        );
         assert!(reloaded.report.watertight);
         assert!(
-            (reloaded.report.volume_m3 - built.report.volume_m3).abs()
-                / built.report.volume_m3
+            (reloaded.report.volume_m3 - built.report.volume_m3).abs() / built.report.volume_m3
                 < 0.01,
             "revalidated volume {} vs built {}",
             reloaded.report.volume_m3,
@@ -3485,7 +3631,10 @@ mod tests {
         for (face, tri) in mesh.faces.iter().zip(built.triangles.iter()) {
             let n = face.normal;
             let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-            assert!((len - 1.0).abs() < 1e-5, "facet normal must be unit length, got {n:?}");
+            assert!(
+                (len - 1.0).abs() < 1e-5,
+                "facet normal must be unit length, got {n:?}"
+            );
             // And it must agree with the winding, not just be unit: the
             // dot product with the cross product of the same triangle.
             let expected = facet_normal(
@@ -3494,7 +3643,10 @@ mod tests {
                 built.vertices_m[tri[2]],
             );
             let dot = n[0] * expected[0] + n[1] * expected[1] + n[2] * expected[2];
-            assert!(dot > 0.99, "facet normal {n:?} disagrees with winding {expected:?}");
+            assert!(
+                dot > 0.99,
+                "facet normal {n:?} disagrees with winding {expected:?}"
+            );
         }
         let _ = std::fs::remove_file(&path);
     }
@@ -3508,7 +3660,10 @@ mod tests {
         // floored length pointing somewhere the triangle does not face.
         let flipped = facet_normal([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
         assert_eq!(flipped, [0.0, 0.0, -1.0]);
-        assert_eq!(facet_normal([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]), [0.0, 0.0, 0.0]);
+        assert_eq!(
+            facet_normal([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]),
+            [0.0, 0.0, 0.0]
+        );
     }
 
     #[test]
@@ -3554,9 +3709,16 @@ mod tests {
         std::fs::write(&path, &text).unwrap();
         let res = load_and_validate_mesh(&path, CadUnits::Meters).unwrap();
         assert!(!res.report.valid_for_solver);
-        assert_eq!(res.report.degenerate_triangles, 1, "report: {:?}", res.report);
+        assert_eq!(
+            res.report.degenerate_triangles, 1,
+            "report: {:?}",
+            res.report
+        );
         assert!(
-            res.report.errors.iter().any(|e| e.contains("found 1 degenerate triangles")),
+            res.report
+                .errors
+                .iter()
+                .any(|e| e.contains("found 1 degenerate triangles")),
             "errors: {:?}",
             res.report.errors
         );
@@ -3581,7 +3743,10 @@ mod tests {
         let res = load_and_validate_mesh(&path, CadUnits::Meters).unwrap();
         assert!(!res.report.valid_for_solver);
         assert!(
-            res.report.errors.iter().any(|e| e.contains("non-finite vertex coordinates")),
+            res.report
+                .errors
+                .iter()
+                .any(|e| e.contains("non-finite vertex coordinates")),
             "errors: {:?}",
             res.report.errors
         );
@@ -3635,7 +3800,10 @@ mod tests {
         assert!(!res.report.valid_for_solver);
         assert_eq!(res.report.non_manifold_edges, 3, "report: {:?}", res.report);
         assert!(
-            res.report.errors.iter().any(|e| e.contains("non_manifold_edges=3")),
+            res.report
+                .errors
+                .iter()
+                .any(|e| e.contains("non_manifold_edges=3")),
             "errors: {:?}",
             res.report.errors
         );
@@ -3645,10 +3813,19 @@ mod tests {
     #[test]
     fn build_and_write_body_writes_report_next_to_stl() {
         let path = temp_path("nac_gen.stl");
-        let res = build_and_write_body("nacelle", &serde_json::to_value(NacelleParams::default()).unwrap(), &path).unwrap();
+        let res = build_and_write_body(
+            "nacelle",
+            &serde_json::to_value(NacelleParams::default()).unwrap(),
+            &path,
+        )
+        .unwrap();
         assert!(res.report.valid_for_solver);
         let report_path = path.with_extension("validation.json");
-        assert!(report_path.exists(), "report missing at {}", report_path.display());
+        assert!(
+            report_path.exists(),
+            "report missing at {}",
+            report_path.display()
+        );
         let text = std::fs::read_to_string(&report_path).unwrap();
         let parsed: CadValidationReport = serde_json::from_str(&text).unwrap();
         assert!(parsed.valid_for_solver);
@@ -3667,7 +3844,10 @@ mod tests {
             max_radius_m: -1.0,
             ..Default::default()
         };
-        assert!(matches!(build_fuselage(&bad), Err(CadError::InvalidBody(_))));
+        assert!(matches!(
+            build_fuselage(&bad),
+            Err(CadError::InvalidBody(_))
+        ));
 
         let mut bad = NacelleParams::default();
         bad.inner_radius_m = bad.outer_radius_m;
@@ -3679,7 +3859,12 @@ mod tests {
             assert!(build_and_write_body(kind, &serde_json::json!({"span_m": -1.0}), &p).is_err());
             assert!(!p.exists());
         }
-        assert!(build_and_write_body("rocket", &serde_json::to_value(WingParams::default()).unwrap(), &temp_path("x.stl")).is_err());
+        assert!(build_and_write_body(
+            "rocket",
+            &serde_json::to_value(WingParams::default()).unwrap(),
+            &temp_path("x.stl")
+        )
+        .is_err());
     }
 
     #[test]
@@ -3760,24 +3945,24 @@ mod tests {
         // so the failure surfaced from validation as "index
         // 18446744073709551615 is out of range" and never mentioned the file's
         // actual `-3`.
-  let path = temp_path("cube_neg.ply");
+        let path = temp_path("cube_neg.ply");
         let mut text = String::from(
-   "ply\nformat ascii 1.0\nelement vertex 8\n\
+            "ply\nformat ascii 1.0\nelement vertex 8\n\
              property float x\nproperty float y\nproperty float z\n\
   element face 1\nproperty list uchar int vertex_indices\nend_header\n",
         );
         for v in &CUBE_VERTICES {
-  text.push_str(&format!("{} {} {}\n", v[0], v[1], v[2]));
+            text.push_str(&format!("{} {} {}\n", v[0], v[1], v[2]));
         }
-  text.push_str("3 -3 1 2\n");
+        text.push_str("3 -3 1 2\n");
         std::fs::write(&path, text).unwrap();
         let err = load_and_validate_mesh(&path, CadUnits::Meters)
-  .expect_err("a negative PLY index must be refused");
+            .expect_err("a negative PLY index must be refused");
         let msg = err.to_string();
-  assert!(msg.contains("-3"), "message must name the value: {msg}");
+        assert!(msg.contains("-3"), "message must name the value: {msg}");
         assert!(
-  !msg.contains("18446744073709551615"),
-   "message must not report the synthetic usize::MAX: {msg}"
+            !msg.contains("18446744073709551615"),
+            "message must not report the synthetic usize::MAX: {msg}"
         );
         let _ = std::fs::remove_file(&path);
     }
@@ -3833,17 +4018,13 @@ mod tests {
             let res = load_and_validate_mesh(&path, CadUnits::Meters).unwrap();
             assert_valid_cube(&res);
             assert!(
-                !res.report
-                    .warnings
-                    .iter()
-                    .any(|w| w.contains("transform")),
+                !res.report.warnings.iter().any(|w| w.contains("transform")),
                 "an untransformed item needs no transform note: {:?}",
                 res.report.warnings
             );
             let _ = std::fs::remove_file(&path);
         }
     }
-
 
     fn cube_object_xml(id: u32) -> String {
         let mut vertices_xml = String::new();
@@ -3886,7 +4067,11 @@ mod tests {
         );
         let res = load_3mf_model("cube_transformed", &model).unwrap();
         assert!(res.report.valid_for_solver, "{:?}", res.report.errors);
-        assert!((res.report.volume_m3 - 2.0).abs() < 1e-9, "{}", res.report.volume_m3);
+        assert!(
+            (res.report.volume_m3 - 2.0).abs() < 1e-9,
+            "{}",
+            res.report.volume_m3
+        );
         assert_eq!(res.report.bbox_min_m, [10.0, 0.0, 0.0]);
         assert_eq!(res.report.bbox_max_m, [12.0, 1.0, 1.0]);
         assert!(
@@ -3914,7 +4099,11 @@ mod tests {
         let res = load_3mf_model("two_cubes", &model).unwrap();
         assert!(res.report.valid_for_solver, "{:?}", res.report.errors);
         assert_eq!(res.report.vertex_count, 16);
-        assert!((res.report.volume_m3 - 2.0).abs() < 1e-9, "{}", res.report.volume_m3);
+        assert!(
+            (res.report.volume_m3 - 2.0).abs() < 1e-9,
+            "{}",
+            res.report.volume_m3
+        );
         assert_eq!(res.report.bbox_max_m[0], 6.0);
     }
 
@@ -3947,7 +4136,11 @@ mod tests {
         );
         let res = load_3mf_model("mirrored_cube", &model).unwrap();
         assert!(res.report.valid_for_solver, "{:?}", res.report.errors);
-        assert!((res.report.volume_m3 - 1.0).abs() < 1e-9, "{}", res.report.volume_m3);
+        assert!(
+            (res.report.volume_m3 - 1.0).abs() < 1e-9,
+            "{}",
+            res.report.volume_m3
+        );
         assert_eq!(res.report.bbox_min_m[0], -1.0);
         assert!(!res.report.normals_auto_flipped);
     }
@@ -4018,8 +4211,8 @@ mod tests {
         assert!(!plain.report.valid_for_solver);
         assert!(plain.report.repairs.is_empty());
 
-        let fixed = load_and_repair_mesh(&path, CadUnits::Meters, RepairOptions::small_fixes())
-            .unwrap();
+        let fixed =
+            load_and_repair_mesh(&path, CadUnits::Meters, RepairOptions::small_fixes()).unwrap();
         assert_valid_cube(&fixed);
         assert!(
             fixed.report.repairs.iter().any(|r| r.contains("duplicate")),
@@ -4095,10 +4288,7 @@ mod tests {
         let res = load_and_validate_mesh(&path, CadUnits::Meters).unwrap();
         assert!(!res.report.valid_for_solver);
         assert!(
-            res.report
-                .errors
-                .iter()
-                .any(|e| e.contains("outside 0..8")),
+            res.report.errors.iter().any(|e| e.contains("outside 0..8")),
             "errors: {:?}",
             res.report.errors
         );
@@ -4120,7 +4310,12 @@ mod tests {
         let path = temp_path("cube_mm.obj");
         let mut text = String::new();
         for v in &CUBE_VERTICES {
-            text.push_str(&format!("v {} {} {}\n", v[0] * 1000.0, v[1] * 1000.0, v[2] * 1000.0));
+            text.push_str(&format!(
+                "v {} {} {}\n",
+                v[0] * 1000.0,
+                v[1] * 1000.0,
+                v[2] * 1000.0
+            ));
         }
         for t in &CUBE_TRIANGLES {
             text.push_str(&format!("f {} {} {}\n", t[0] + 1, t[1] + 1, t[2] + 1));
@@ -4272,10 +4467,7 @@ mod tests {
         let body = nose_volume + std::f64::consts::PI * body_r * body_r * body_len;
         let fin_t = p.fin_thickness_m;
         let fin_radial_height = p.fin_span_m + fin_t;
-        let fin_vol = fin_t
-            * 0.5
-            * (p.fin_root_chord_m + p.fin_tip_chord_m)
-            * fin_radial_height;
+        let fin_vol = fin_t * 0.5 * (p.fin_root_chord_m + p.fin_tip_chord_m) * fin_radial_height;
         let r_out = 0.5 * p.motor_mount_outer_diameter_m;
         let r_in = 0.5 * p.motor_mount_inner_diameter_m;
         let motor = std::f64::consts::PI * (r_out * r_out - r_in * r_in) * p.motor_mount_length_m;
@@ -4291,7 +4483,11 @@ mod tests {
     fn a_rocket_body_is_watertight_outward_and_matches_analytic_volume() {
         let p = RocketParams::default();
         let res = build_rocket(&p).unwrap();
-        assert!(res.report.valid_for_solver, "errors: {:?}", res.report.errors);
+        assert!(
+            res.report.valid_for_solver,
+            "errors: {:?}",
+            res.report.errors
+        );
         assert!(res.report.watertight);
         assert_eq!(res.report.boundary_edges, 0);
         assert_eq!(res.report.non_manifold_edges, 0);
@@ -4341,7 +4537,11 @@ mod tests {
             ..base.clone()
         };
         let res = build_rocket(&p).unwrap();
-        assert!(res.report.valid_for_solver, "errors: {:?}", res.report.errors);
+        assert!(
+            res.report.valid_for_solver,
+            "errors: {:?}",
+            res.report.errors
+        );
         assert!(res.report.watertight);
         assert!(!res.report.normals_auto_flipped, "outward winding expected");
         assert!(res.report.repairs.is_empty(), "{:?}", res.report.repairs);
@@ -4368,7 +4568,11 @@ mod tests {
 
         // Length is exact for the ogive too.
         let length = res.report.bbox_max_m[0] - res.report.bbox_min_m[0];
-        assert!((length - p.length_m).abs() < 1e-9, "{length} vs {}", p.length_m);
+        assert!(
+            (length - p.length_m).abs() < 1e-9,
+            "{length} vs {}",
+            p.length_m
+        );
     }
 
     #[test]
@@ -4385,9 +4589,16 @@ mod tests {
             assert!(m.report.watertight, "{label}");
             assert_eq!(m.report.non_manifold_edges, 0, "{label}");
             assert!(!m.report.normals_auto_flipped, "{label}: outward winding");
-            assert!(m.report.repairs.is_empty(), "{label}: {:?}", m.report.repairs);
+            assert!(
+                m.report.repairs.is_empty(),
+                "{label}: {:?}",
+                m.report.repairs
+            );
             let length = m.report.bbox_max_m[0] - m.report.bbox_min_m[0];
-            assert!((length - four.length_m).abs() < 1e-9, "{label}: length {length}");
+            assert!(
+                (length - four.length_m).abs() < 1e-9,
+                "{label}: length {length}"
+            );
         }
         let fin_t = four.fin_thickness_m;
         let fin_vol = fin_t
@@ -4458,11 +4669,17 @@ mod tests {
     fn rocket_invalid_parameters_are_refused_by_field_name() {
         let cases: Vec<(RocketParams, &str)> = vec![
             (
-                RocketParams { length_m: 0.0, ..Default::default() },
+                RocketParams {
+                    length_m: 0.0,
+                    ..Default::default()
+                },
                 "length_m",
             ),
             (
-                RocketParams { nose_length_m: 1.2, ..Default::default() },
+                RocketParams {
+                    nose_length_m: 1.2,
+                    ..Default::default()
+                },
                 "nose_length_m",
             ),
             (
@@ -4474,31 +4691,52 @@ mod tests {
                 "tangent ogive",
             ),
             (
-                RocketParams { fin_count: 5, ..Default::default() },
+                RocketParams {
+                    fin_count: 5,
+                    ..Default::default()
+                },
                 "fin_count",
             ),
             (
-                RocketParams { fin_count: 2, ..Default::default() },
+                RocketParams {
+                    fin_count: 2,
+                    ..Default::default()
+                },
                 "fin_count",
             ),
             (
-                RocketParams { fin_tip_chord_m: 0.2, ..Default::default() },
+                RocketParams {
+                    fin_tip_chord_m: 0.2,
+                    ..Default::default()
+                },
                 "fin_tip_chord_m",
             ),
             (
-                RocketParams { fin_span_m: -0.01, ..Default::default() },
+                RocketParams {
+                    fin_span_m: -0.01,
+                    ..Default::default()
+                },
                 "fin_span_m",
             ),
             (
-                RocketParams { fin_thickness_m: 0.06, ..Default::default() },
+                RocketParams {
+                    fin_thickness_m: 0.06,
+                    ..Default::default()
+                },
                 "fin_thickness_m",
             ),
             (
-                RocketParams { fin_root_chord_m: 0.95, ..Default::default() },
+                RocketParams {
+                    fin_root_chord_m: 0.95,
+                    ..Default::default()
+                },
                 "fin_root_chord_m",
             ),
             (
-                RocketParams { motor_mount_outer_diameter_m: 0.1, ..Default::default() },
+                RocketParams {
+                    motor_mount_outer_diameter_m: 0.1,
+                    ..Default::default()
+                },
                 "motor_mount_outer_diameter_m",
             ),
             (
@@ -4509,11 +4747,17 @@ mod tests {
                 "motor_mount_inner_diameter_m",
             ),
             (
-                RocketParams { motor_mount_length_m: 0.9, ..Default::default() },
+                RocketParams {
+                    motor_mount_length_m: 0.9,
+                    ..Default::default()
+                },
                 "motor_mount_length_m",
             ),
             (
-                RocketParams { radial_points: 5, ..Default::default() },
+                RocketParams {
+                    radial_points: 5,
+                    ..Default::default()
+                },
                 "radial_points",
             ),
         ];
