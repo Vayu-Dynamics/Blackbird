@@ -336,10 +336,7 @@ mod tests {
 
     #[test]
     fn driver_script_embeds_request_and_response_paths_safely() {
-        let script = freecad_driver_script(
-            "C:\\tmp\\a'b\\request.json",
-            "/tmp/bb/resp.json",
-        );
+        let script = freecad_driver_script("C:\\tmp\\a'b\\request.json", "/tmp/bb/resp.json");
         assert!(script.contains("REQUEST_PATH = 'C:\\\\tmp\\\\a\\'b\\\\request.json'"));
         assert!(script.contains("RESPONSE_PATH = '/tmp/bb/resp.json'"));
         assert!(script.contains("PROTOCOL = 'bb-geom/1'"));
