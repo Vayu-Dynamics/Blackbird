@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::element::{
-    BeamSection, ElementError, bar2_stiffness_3d, beam2_stiffness_3d, hex8_stiffness_3d,
-    tet4_stiffness_and_b, tri3_shell_stiffness,
+    bar2_stiffness_3d, beam2_stiffness_3d, hex8_stiffness_3d, tet4_stiffness_and_b,
+    tri3_shell_stiffness, BeamSection, ElementError,
 };
 use crate::material::{MaterialError, MaterialRecord};
 use crate::mesh::{ElementKind, StructMesh};
@@ -233,7 +233,8 @@ pub fn assemble_static_system(
                     .ok_or(AssembleError::MissingSection("bar_area_m2"))?;
                 let n0 = elem.nodes[0];
                 let n1 = elem.nodes[1];
-                let (ke, len, _) = bar2_stiffness_3d(mesh.nodes[n0], mesh.nodes[n1], el.e_pa, area)?;
+                let (ke, len, _) =
+                    bar2_stiffness_3d(mesh.nodes[n0], mesh.nodes[n1], el.e_pa, area)?;
                 elem_volumes[eidx] = area * len;
                 let map = [
                     n0 * dof_per_node,
@@ -317,7 +318,9 @@ pub fn assemble_static_system(
                 }
                 scatter_ke(&mut k_global, n_dof, &map, &ke);
             }
-            ElementKind::Quad4 => return Err(AssembleError::UnsupportedElement(ElementKind::Quad4)),
+            ElementKind::Quad4 => {
+                return Err(AssembleError::UnsupportedElement(ElementKind::Quad4))
+            }
         }
     }
 
@@ -326,7 +329,12 @@ pub fn assemble_static_system(
         if load.node >= mesh.nodes.len() {
             return Err(AssembleError::NodeOutOfBounds(load.node));
         }
-        if !load.force.iter().chain(load.moment.iter()).all(|v| v.is_finite()) {
+        if !load
+            .force
+            .iter()
+            .chain(load.moment.iter())
+            .all(|v| v.is_finite())
+        {
             return Err(AssembleError::InvalidLoad(format!(
                 "point load on node {} must be finite, got force {:?} moment {:?}",
                 load.node, load.force, load.moment
@@ -430,7 +438,13 @@ pub fn assemble_static_system(
                 fp.element_id, fp.pressure_pa
             )));
         }
-        apply_tri3_pressure(&mesh.nodes, elem, fp.pressure_pa, dof_per_node, &mut f_global);
+        apply_tri3_pressure(
+            &mesh.nodes,
+            elem,
+            fp.pressure_pa,
+            dof_per_node,
+            &mut f_global,
+        );
     }
 
     // One-way mapped aero pressure field onto Tri3 shells
@@ -442,11 +456,9 @@ pub fn assemble_static_system(
                     .to_string(),
             ));
         }
-        if let Some(bad) = aero
-            .points
-            .iter()
-            .position(|pt| !pt.pressure_pa.is_finite() || !pt.position_m.iter().all(|c| c.is_finite()))
-        {
+        if let Some(bad) = aero.points.iter().position(|pt| {
+            !pt.pressure_pa.is_finite() || !pt.position_m.iter().all(|c| c.is_finite())
+        }) {
             return Err(AssembleError::InvalidLoad(format!(
                 "aero_field point {bad} is not finite (position {:?}, pressure {} Pa)",
                 aero.points[bad].position_m, aero.points[bad].pressure_pa
@@ -596,7 +608,12 @@ fn apply_tri3_pressure(
     }
 }
 
-fn scatter_ke<const M: usize>(k_global: &mut [f64], n_dof: usize, map: &[usize; M], ke: &[[f64; M]; M]) {
+fn scatter_ke<const M: usize>(
+    k_global: &mut [f64],
+    n_dof: usize,
+    map: &[usize; M],
+    ke: &[[f64; M]; M],
+) {
     for i in 0..M {
         let gi = map[i];
         for j in 0..M {
@@ -642,9 +659,25 @@ mod tests {
             beam_section: Some(sec),
             shell_thickness_m: None,
         };
-        let bcs: Vec<DirichletBc> = (0..6).map(|dof| DirichletBc { node: 0, dof, value: 0.0 }).collect();
+        let bcs: Vec<DirichletBc> = (0..6)
+            .map(|dof| DirichletBc {
+                node: 0,
+                dof,
+                value: 0.0,
+            })
+            .collect();
         let sys = assemble_static_system(
-            &mesh, &material(), &sections, &bcs, &[], &[], &beam_loads, &[], None, None, None,
+            &mesh,
+            &material(),
+            &sections,
+            &bcs,
+            &[],
+            &[],
+            &beam_loads,
+            &[],
+            None,
+            None,
+            None,
         )
         .unwrap();
         solve_linear_system(&sys).unwrap().displacements
@@ -693,7 +726,8 @@ mod tests {
 
     /// A uniform axial load splits qL/2 per node and gives `q L^2 / (2 E A)`.
     #[test]
-    fn uniform_axial_load_matches_the_bar_closed_form() {        let q = 1000.0_f64;
+    fn uniform_axial_load_matches_the_bar_closed_form() {
+        let q = 1000.0_f64;
         let disp = cantilever(vec![DistributedBeamLoad {
             element_id: 0,
             force_per_m: [q, 0.0, 0.0],
@@ -719,11 +753,7 @@ mod tests {
         let p = 1200.0_f64;
         // A right triangle in the z = 0 plane with legs 0.4 and 0.3 (area 0.06).
         let mesh = StructMesh {
-            nodes: vec![
-                [0.0, 0.0, 0.0],
-                [0.4, 0.0, 0.0],
-                [0.0, 0.3, 0.0],
-            ],
+            nodes: vec![[0.0, 0.0, 0.0], [0.4, 0.0, 0.0], [0.0, 0.3, 0.0]],
             elements: vec![ElementRecord {
                 id: 0,
                 kind: ElementKind::Tri3,
@@ -779,8 +809,16 @@ mod tests {
             }
         }
         // Normal is +z, magnitude 0.4 * 0.3 = 0.12 (twice the area 0.06).
-        assert!((total[0]).abs() < 1e-12, "no in-plane force, got {}", total[0]);
-        assert!((total[1]).abs() < 1e-12, "no in-plane force, got {}", total[1]);
+        assert!(
+            (total[0]).abs() < 1e-12,
+            "no in-plane force, got {}",
+            total[0]
+        );
+        assert!(
+            (total[1]).abs() < 1e-12,
+            "no in-plane force, got {}",
+            total[1]
+        );
         let expected = p * 0.06;
         assert!(
             (total[2] - expected).abs() / expected < 1e-12,
@@ -895,7 +933,13 @@ mod tests {
             node_sets: Default::default(),
             element_sets: Default::default(),
         };
-        let bcs: Vec<DirichletBc> = (0..3).map(|dof| DirichletBc { node: 0, dof, value: 0.0 }).collect();
+        let bcs: Vec<DirichletBc> = (0..3)
+            .map(|dof| DirichletBc {
+                node: 0,
+                dof,
+                value: 0.0,
+            })
+            .collect();
         let err = assemble_static_system(
             &mesh,
             &material(),
@@ -903,7 +947,10 @@ mod tests {
             &bcs,
             &[],
             &[],
-            &[DistributedBeamLoad { element_id: 0, force_per_m: [0.0, -1.0, 0.0] }],
+            &[DistributedBeamLoad {
+                element_id: 0,
+                force_per_m: [0.0, -1.0, 0.0],
+            }],
             &[],
             None,
             None,
@@ -1009,7 +1056,10 @@ mod tests {
             None,
         )
         .unwrap_err();
-        assert!(matches!(err, AssembleError::LoadOnWrongElement { .. }), "{err}");
+        assert!(
+            matches!(err, AssembleError::LoadOnWrongElement { .. }),
+            "{err}"
+        );
 
         let bar_mesh = StructMesh {
             elements: vec![ElementRecord {
