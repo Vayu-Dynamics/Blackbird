@@ -95,11 +95,12 @@ pub fn estimate_structural_dofs(
             reason: "mesh has no nodes".into(),
         });
     }
-    let dof_total = nodes
-        .checked_mul(request.dof_per_node)
-        .ok_or_else(|| DofEstimateError::Refused {
-            reason: "DOF count overflowed usize".into(),
-        })?;
+    let dof_total =
+        nodes
+            .checked_mul(request.dof_per_node)
+            .ok_or_else(|| DofEstimateError::Refused {
+                reason: "DOF count overflowed usize".into(),
+            })?;
     if constrained_dofs > dof_total {
         return Err(DofEstimateError::InvalidInput {
             field: "constrained_dofs",
