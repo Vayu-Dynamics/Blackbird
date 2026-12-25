@@ -8,9 +8,9 @@
 use std::path::PathBuf;
 
 use blackbird_cad::document::{CadDocument, CadOperation};
+use blackbird_cad::kernel::discover_external_kernel;
 use blackbird_cad::sketch_advanced::{AdvancedConstraint, SketchProfile};
 use blackbird_cad::sketch_editor::SketchEditor;
-use blackbird_cad::kernel::discover_external_kernel;
 use blackbird_core::cancel::CancelToken;
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -67,10 +67,21 @@ fn sketch_extrude_has_exact_prism_volume_and_six_faces() {
     assert_eq!(topo.solid_count, 1);
     assert_eq!(topo.faces.len(), 6);
     let expected = 0.05 * 0.02 * 0.008;
-    assert!((topo.volume_m3 - expected).abs() / expected < 1e-6, "{}", topo.volume_m3);
-    assert!((topo.bbox_max_m[2] - 0.008).abs() < 1e-7, "{}", topo.bbox_max_m[2]);
+    assert!(
+        (topo.volume_m3 - expected).abs() / expected < 1e-6,
+        "{}",
+        topo.volume_m3
+    );
+    assert!(
+        (topo.bbox_max_m[2] - 0.008).abs() < 1e-7,
+        "{}",
+        topo.bbox_max_m[2]
+    );
     assert_eq!(report.statuses.len(), 1);
-    assert_eq!(report.statuses[0].kernel_operation.as_deref(), Some("extrude_profile"));
+    assert_eq!(
+        report.statuses[0].kernel_operation.as_deref(),
+        Some("extrude_profile")
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -110,18 +121,37 @@ fn pocket_cut_and_fillet_are_exact() {
     let expected = 0.06 * 0.04 * 0.01 - 0.02 * 0.01 * 0.003;
     let topo = pocketed.topology.as_ref().unwrap();
     assert!(topo.valid);
-    assert!((topo.volume_m3 - expected).abs() / expected < 1e-6, "{} vs {expected}", topo.volume_m3);
-    assert_eq!(topo.faces.len(), 11, "6 box faces + 4 pocket walls + pocket floor");
+    assert!(
+        (topo.volume_m3 - expected).abs() / expected < 1e-6,
+        "{} vs {expected}",
+        topo.volume_m3
+    );
+    assert_eq!(
+        topo.faces.len(),
+        11,
+        "6 box faces + 4 pocket walls + pocket floor"
+    );
 
-    doc.add_feature(&part, "Fillet", CadOperation::Fillet { radius_m: 0.001, segments: 4 }, vec![])
-        .unwrap();
+    doc.add_feature(
+        &part,
+        "Fillet",
+        CadOperation::Fillet {
+            radius_m: 0.001,
+            segments: 4,
+        },
+        vec![],
+    )
+    .unwrap();
     let filleted = doc
         .recompute_exact(&part, &kernel, &dir.join("filleted"), &CancelToken::never())
         .expect("fillet through kernel");
     let topo = filleted.topology.as_ref().unwrap();
     assert!(topo.valid && topo.solid_count == 1);
     assert!(topo.volume_m3 < expected && topo.volume_m3 > 0.0);
-    assert!(topo.faces.iter().any(|f| f.surface_type.contains("Cylinder")));
+    assert!(topo
+        .faces
+        .iter()
+        .any(|f| f.surface_type.contains("Cylinder")));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -143,12 +173,15 @@ fn persistent_name_is_ambiguous_or_lost_rather_than_index_bound() {
         vec![],
     )
     .unwrap();
-    let first = doc.recompute_exact(&part, &kernel, &dir.join("first"), &cancel).unwrap();
+    let first = doc
+        .recompute_exact(&part, &kernel, &dir.join("first"), &cancel)
+        .unwrap();
     let topo = first.topology.as_ref().unwrap();
     // A square plate's four side faces share area, centroid distance pattern
     // and adjacency; anchor one and verify the resolver reports ambiguity
     // rather than rebinding it by list position.
-    doc.anchor_exact_face_by_id("side", topo, topo.faces[0].kernel_id, None).unwrap();
+    doc.anchor_exact_face_by_id("side", topo, topo.faces[0].kernel_id, None)
+        .unwrap();
     // Move the plate so the anchored face no longer matches: must be Lost.
     let mut doc2 = doc.clone();
     doc2.add_feature(
@@ -162,11 +195,17 @@ fn persistent_name_is_ambiguous_or_lost_rather_than_index_bound() {
         vec![],
     )
     .unwrap();
-    let moved = doc2.recompute_exact(&part, &kernel, &dir.join("moved"), &cancel).unwrap();
-    assert!(moved.names.iter().any(|r| matches!(
-        r,
-        blackbird_cad::document::NameResolution::Lost { name, .. } if name == "side"
-    )), "{:?}", moved.names);
+    let moved = doc2
+        .recompute_exact(&part, &kernel, &dir.join("moved"), &cancel)
+        .unwrap();
+    assert!(
+        moved.names.iter().any(|r| matches!(
+            r,
+            blackbird_cad::document::NameResolution::Lost { name, .. } if name == "side"
+        )),
+        "{:?}",
+        moved.names
+    );
     // The original document still resolves the anchored face.
     assert!(first.names.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
@@ -175,7 +214,9 @@ fn persistent_name_is_ambiguous_or_lost_rather_than_index_bound() {
 #[test]
 fn cancellation_stops_a_kernel_operation_with_named_error() {
     let Some(kernel) = discover_external_kernel() else {
-        eprintln!("SKIP cancellation_stops_a_kernel_operation_with_named_error: no exact geometry worker");
+        eprintln!(
+            "SKIP cancellation_stops_a_kernel_operation_with_named_error: no exact geometry worker"
+        );
         return;
     };
     let dir = temp_dir("cancel");
@@ -197,7 +238,10 @@ fn cancellation_stops_a_kernel_operation_with_named_error() {
     let err = doc
         .recompute_exact(&part, &kernel, &dir, &cancel)
         .expect_err("cancelled kernel call must fail");
-    assert!(err.to_string().contains("cancelled") || err.to_string().contains("Cancelled"), "{err}");
+    assert!(
+        err.to_string().contains("cancelled") || err.to_string().contains("Cancelled"),
+        "{err}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -237,7 +281,10 @@ fn curved_wire_extrude_and_pocket_are_exact() {
         topo.volume_m3
     );
     assert_eq!(topo.faces.len(), 3, "top, bottom and cylindrical side");
-    assert!(topo.faces.iter().any(|f| f.surface_type.contains("Cylinder")));
+    assert!(topo
+        .faces
+        .iter()
+        .any(|f| f.surface_type.contains("Cylinder")));
     assert_eq!(
         report.statuses[0].kernel_operation.as_deref(),
         Some("extrude_wire")
@@ -252,14 +299,20 @@ fn curved_wire_extrude_and_pocket_are_exact() {
         "Stadium",
         CadOperation::ExtrudeWire {
             segments: vec![
-                WireSegment::Line { start: [0.0, 0.0], end: [0.02, 0.0] },
+                WireSegment::Line {
+                    start: [0.0, 0.0],
+                    end: [0.02, 0.0],
+                },
                 WireSegment::Arc {
                     center: [0.02, 0.01],
                     radius_m: 0.01,
                     start_deg: -90.0,
                     end_deg: 90.0,
                 },
-                WireSegment::Line { start: [0.02, 0.02], end: [0.0, 0.02] },
+                WireSegment::Line {
+                    start: [0.02, 0.02],
+                    end: [0.0, 0.02],
+                },
                 WireSegment::Arc {
                     center: [0.0, 0.01],
                     radius_m: 0.01,
@@ -325,7 +378,10 @@ fn curved_wire_extrude_and_pocket_are_exact() {
         "{} vs {expected}",
         topo.volume_m3
     );
-    assert!(topo.faces.iter().any(|f| f.surface_type.contains("Cylinder")));
+    assert!(topo
+        .faces
+        .iter()
+        .any(|f| f.surface_type.contains("Cylinder")));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -339,10 +395,18 @@ fn sketch_profile_extrudes_to_exact_solid_through_editor_bridge() {
     ed.add_rectangle([0.0, 0.0], [0.03, 0.015]).unwrap();
     ed.set_point_fixed(0, true).unwrap();
     let w = ed
-        .add_constraint(AdvancedConstraint::DistanceX { a: 0, b: 1, value_m: 0.03 })
+        .add_constraint(AdvancedConstraint::DistanceX {
+            a: 0,
+            b: 1,
+            value_m: 0.03,
+        })
         .unwrap();
     let h = ed
-        .add_constraint(AdvancedConstraint::DistanceY { a: 1, b: 2, value_m: 0.015 })
+        .add_constraint(AdvancedConstraint::DistanceY {
+            a: 1,
+            b: 2,
+            value_m: 0.015,
+        })
         .unwrap();
     let rep = ed.solve().unwrap();
     assert_eq!(rep.status, "fully-constrained", "{rep:?}");
