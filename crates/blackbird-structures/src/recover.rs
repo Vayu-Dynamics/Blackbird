@@ -4,23 +4,22 @@
 
 use std::path::Path;
 
-use blackbird_core::scene::{CURRENT_SCHEMA_VERSION, sha256_hex};
+use blackbird_core::scene::{sha256_hex, CURRENT_SCHEMA_VERSION};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::assemble::{
-    AeroPressureField, AssembleError, CentrifugalLoad, ConstraintPreset, DirichletBc,
-    DistributedBeamLoad, FacePressureLoad, PointLoad, SectionConfig, assemble_static_system,
-    mesh_dof_per_node,
+    assemble_static_system, mesh_dof_per_node, AeroPressureField, AssembleError, CentrifugalLoad,
+    ConstraintPreset, DirichletBc, DistributedBeamLoad, FacePressureLoad, PointLoad, SectionConfig,
 };
 use crate::element::{
-    ElementError, bar2_recover_axial, beam2_recover_max_stress, hex8_recover_center_stress,
-    stress_invariants, tet4_recover_stress, tri3_shell_recover_stress,
+    bar2_recover_axial, beam2_recover_max_stress, hex8_recover_center_stress, stress_invariants,
+    tet4_recover_stress, tri3_shell_recover_stress, ElementError,
 };
-use crate::material::{MaterialError, load_material};
+use crate::material::{load_material, MaterialError};
 use crate::mesh::{ElementKind, MeshError, StructMesh};
 use crate::preflight::preflight_struct_scene;
-use crate::solve::{SolveError, solve_linear_system};
+use crate::solve::{solve_linear_system, SolveError};
 
 #[derive(Debug, Error)]
 pub enum RecoverError {
@@ -486,11 +485,7 @@ pub fn run_struct_scene(
 
 /// Exports structural mesh, nodal displacements, and element von Mises stress
 /// to an ASCII Legacy VTK (`UNSTRUCTURED_GRID`) file for ParaView.
-pub fn export_struct_vtk_legacy(
-    mesh: &StructMesh,
-    results: &StructResults,
-    title: &str,
-) -> String {
+pub fn export_struct_vtk_legacy(mesh: &StructMesh, results: &StructResults, title: &str) -> String {
     use std::fmt::Write;
     let mut out = String::new();
     let _ = writeln!(out, "# vtk DataFile Version 3.0");
