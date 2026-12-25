@@ -8,7 +8,7 @@ use blackbird_core::scene::sha256_hex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::material::{MaterialError, load_material};
+use crate::material::{load_material, MaterialError};
 
 #[derive(Debug, Error)]
 pub enum FractureError {
