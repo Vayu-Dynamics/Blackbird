@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::document::{
-    resolve_topological_names, CadDocument, CadFeature, CadOperation, DocumentError,
-    EvaluatedShape, NameResolution, TopologyFace,
+    resolve_edge_names, resolve_topological_names, CadDocument, CadFeature, CadOperation,
+    DocumentError, EvaluatedShape, NameResolution, TopologyEdge, TopologyFace,
 };
 use crate::kernel::{
     BooleanOp, GeometryKernel, GeometryOperation, GeometryRequest, KernelError, KernelFace,
@@ -484,6 +484,24 @@ impl CadDocument {
             .collect()
     }
 
+    /// Returns the exact-kernel edges as document topological edges for
+    /// persistent edge-name matching. Rebuild ids are `E<kernel_id>`.
+    pub fn kernel_edges_as_topology(topology: &KernelTopology) -> Vec<TopologyEdge> {
+        topology
+            .edges
+            .iter()
+            .map(|edge| TopologyEdge {
+                rebuild_id: format!("E{}", edge.kernel_id),
+                curve_type: edge.curve_type.clone(),
+                length_m: edge.length_m,
+                midpoint_m: edge.midpoint_m,
+                tangent: edge.tangent,
+                adjacent_faces: edge.face_ids.len(),
+                feature_id: None,
+            })
+            .collect()
+    }
+
     /// Recomputes one part through the exact geometry kernel.
     ///
     /// `out_dir` holds the generated STEP, tessellation and per-feature
@@ -886,7 +904,9 @@ impl CadDocument {
             .collect::<String>();
 
         let topo_faces = Self::kernel_faces_as_topology(&topology);
-        let names = resolve_topological_names(&self.topological_names, &topo_faces);
+        let mut names = resolve_topological_names(&self.topological_names, &topo_faces);
+        let topo_edges = Self::kernel_edges_as_topology(&topology);
+        names.extend(resolve_edge_names(&self.topological_names, &topo_edges));
 
         Ok(ExactRecomputeReport {
             part_id: part.id.clone(),
@@ -920,6 +940,27 @@ impl CadDocument {
                 reason: format!("kernel face id {kernel_face_id} is not in the topology"),
             })?;
         self.anchor_kernel_face(name, face, feature_id)
+    }
+
+    /// Anchors a persistent edge name to the exact-kernel edge with the
+    /// given kernel edge id. Returns an error when that id is not present in
+    /// the topology; never anchors by edge-list position.
+    pub fn anchor_exact_edge_by_id(
+        &mut self,
+        name: &str,
+        topology: &KernelTopology,
+        kernel_edge_id: usize,
+        feature_id: Option<String>,
+    ) -> Result<(), DocumentError> {
+        let edge = topology
+            .edges
+            .iter()
+            .find(|e| e.kernel_id == kernel_edge_id)
+            .ok_or_else(|| DocumentError::TopologyNameLost {
+                name: name.to_string(),
+                reason: format!("kernel edge id {kernel_edge_id} is not in the topology"),
+            })?;
+        self.anchor_kernel_edge(name, edge, feature_id)
     }
 }
 
@@ -975,5 +1016,112 @@ fn exact_err(feature: &str, error: &KernelError) -> DocumentError {
     DocumentError::Evaluation {
         feature: feature.to_string(),
         message: format!("exact geometry kernel: {error}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup_with(face_loads: Vec<FaceLoadSpec>) -> StructuralSetup {
+        StructuralSetup {
+            fixed_face_names: vec!["FixedSupport_01".into()],
+            force_face_name: None,
+            force_direction: default_force_direction(),
+            force_magnitude_n: 0.0,
+            face_loads,
+        }
+    }
+
+    #[test]
+    fn face_load_specs_validate_kind_value_and_units() {
+        // Valid construction for every kind.
+        let ok = setup_with(vec![
+            FaceLoadSpec::total_force("LoadFace_01", [0.0, -100.0, 0.0]),
+            FaceLoadSpec::uniform_pressure("TopFace", 2500.0),
+            FaceLoadSpec::traction("SideFace", [0.0, -50.0, 0.0]),
+        ]);
+        ok.validate().unwrap();
+
+        // Superposition: two loads on the same face are allowed.
+        let superposed = setup_with(vec![
+            FaceLoadSpec::total_force("LoadFace_01", [0.0, -100.0, 0.0]),
+            FaceLoadSpec::uniform_pressure("LoadFace_01", 1200.0),
+        ]);
+        superposed.validate().unwrap();
+
+        // Missing value for the declared kind.
+        let missing = setup_with(vec![FaceLoadSpec {
+            face_name: "LoadFace_01".into(),
+            kind: SurfaceLoadKind::UniformPressure,
+            total_force_n: None,
+            pressure_pa: None,
+            traction_pa: None,
+        }]);
+        let err = missing.validate().unwrap_err().to_string();
+        assert!(err.contains("pressure_pa"), "{err}");
+        assert!(err.contains("structural.face_loads[0]"), "{err}");
+
+        // Carrying a field that belongs to a different kind.
+        let mismatched = setup_with(vec![FaceLoadSpec {
+            face_name: "LoadFace_01".into(),
+            kind: SurfaceLoadKind::TotalForce,
+            total_force_n: Some([0.0, -10.0, 0.0]),
+            pressure_pa: Some(5.0),
+            traction_pa: None,
+        }]);
+        let err = mismatched.validate().unwrap_err().to_string();
+        assert!(err.contains("pressure_pa"), "{err}");
+
+        // Zero pressure is refused rather than silently ignored.
+        let zero = setup_with(vec![FaceLoadSpec::uniform_pressure("TopFace", 0.0)]);
+        assert!(zero.validate().unwrap_err().to_string().contains("non-zero"));
+
+        // Zero total force is refused by name.
+        let zero_force = setup_with(vec![FaceLoadSpec::total_force("F", [0.0, 0.0, 0.0])]);
+        assert!(zero_force.validate().unwrap_err().to_string().contains("non-zero"));
+
+        // Non-finite components are refused.
+        let nan = setup_with(vec![FaceLoadSpec::traction("F", [0.0, f64::NAN, 0.0])]);
+        assert!(nan.validate().unwrap_err().to_string().contains("finite"));
+
+        // Empty face name is refused.
+        let empty = setup_with(vec![FaceLoadSpec::total_force("  ", [0.0, -1.0, 0.0])]);
+        assert!(empty.validate().unwrap_err().to_string().contains("face_name"));
+    }
+
+    #[test]
+    fn face_load_specs_round_trip_and_old_setup_json_parses_without_face_loads() {
+        let setup = setup_with(vec![
+            FaceLoadSpec::uniform_pressure("TopFace", 1500.0),
+            FaceLoadSpec::traction("SideFace", [0.0, -25.0, 0.0]),
+        ]);
+        let json = serde_json::to_string(&setup).unwrap();
+        let back: StructuralSetup = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, setup);
+        // The kind tag is snake_case and the load carries its unit field.
+        assert!(json.contains("\"kind\":\"uniform_pressure\""), "{json}");
+        assert!(json.contains("\"pressure_pa\":1500.0"), "{json}");
+
+        // Old document JSON without face_loads parses with an empty vector.
+        let old = r#"{
+            "fixed_face_names": ["FixedSupport_01"],
+            "force_face_name": "LoadFace_01",
+            "force_direction": [0.0, -1.0, 0.0],
+            "force_magnitude_n": 150.0
+        }"#;
+        let parsed: StructuralSetup = serde_json::from_str(old).unwrap();
+        assert!(parsed.face_loads.is_empty());
+        parsed.validate().unwrap();
+        // An empty vector is omitted on serialize so old hashes do not move.
+        let reserialized = serde_json::to_string(&parsed).unwrap();
+        assert!(!reserialized.contains("face_loads"), "{reserialized}");
+
+        // Unknown fields are still refused.
+        let unknown = r#"{
+            "fixed_face_names": [],
+            "face_loads": [{"face_name":"F","kind":"uniform_pressure","pressure_pa":1.0,"bogus":2}]
+        }"#;
+        assert!(serde_json::from_str::<StructuralSetup>(unknown).is_err());
     }
 }
