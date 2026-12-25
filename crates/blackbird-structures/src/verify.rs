@@ -10,29 +10,35 @@ use std::path::Path;
 use blackbird_core::scene::CURRENT_SCHEMA_VERSION;
 use serde::{Deserialize, Serialize};
 
-use crate::assemble::{ConstraintPreset, DirichletBc, PointLoad, SectionConfig, assemble_static_system};
-use crate::element::{BeamSection, hex8_recover_center_stress, stress_invariants, tet4_recover_stress};
-use crate::material::load_material;
-use crate::mesh::{ElementKind, ElementRecord, StructMesh};
+use crate::assemble::{
+    assemble_static_system, ConstraintPreset, DirichletBc, PointLoad, SectionConfig,
+};
 use crate::buckling::run_linear_buckling;
-use crate::composites::{PlySpec, analyze_clt_laminate};
+use crate::composites::{analyze_clt_laminate, PlySpec};
 use crate::dynamics::{
-    ModalCombinationMethod, combine_response_spectrum, solve_harmonic_sweep,
-    solve_newmark_transient, solve_random_psd_sdof_or_system,
+    combine_response_spectrum, solve_harmonic_sweep, solve_newmark_transient,
+    solve_random_psd_sdof_or_system, ModalCombinationMethod,
+};
+use crate::element::{
+    hex8_recover_center_stress, stress_invariants, tet4_recover_stress, BeamSection,
 };
 use crate::explicit::{run_sphere_drop_test, run_taylor_impact_1d};
-use crate::optimize::{optimize_cantilever_sizing, run_simp_mbb_2d};
-use crate::particles::{DemParticle, run_dem_wall_impact, run_dpm_stokes_track};
-use crate::recover::export_struct_vtk_legacy;
-use crate::fatigue::{FatigueScene, MeanStressModel, run_fatigue_analysis};
-use crate::fracture::{FractureScene, k_i_from_displacement_correlation, run_fracture_analysis};
+use crate::fatigue::{run_fatigue_analysis, FatigueScene, MeanStressModel};
+use crate::fracture::{k_i_from_displacement_correlation, run_fracture_analysis, FractureScene};
+use crate::material::load_material;
+use crate::mesh::{ElementKind, ElementRecord, StructMesh};
 use crate::nonlinear::{
     bilinear_plastic_1d, evaluate_penalty_contact, neo_hookean_uniaxial_stress,
     solve_large_deflection_cantilever,
 };
-use crate::recover::{StructAnalysisKind, StructScene, run_struct_scene};
+use crate::optimize::{optimize_cantilever_sizing, run_simp_mbb_2d};
+use crate::particles::{run_dem_wall_impact, run_dpm_stokes_track, DemParticle};
+use crate::recover::export_struct_vtk_legacy;
+use crate::recover::{run_struct_scene, StructAnalysisKind, StructScene};
 use crate::solve::solve_linear_system;
-use crate::thermal::{TemperatureBc, ThermalScene, run_bar_thermal_stress, run_modal_analysis, run_thermal_analysis};
+use crate::thermal::{
+    run_bar_thermal_stress, run_modal_analysis, run_thermal_analysis, TemperatureBc, ThermalScene,
+};
 
 /// One verification gate's verdict and its primary measured number.
 ///
@@ -65,7 +71,10 @@ pub struct StructVerificationReport {
 /// `blackbird verify` run with a panic. `measured_value` is `NaN` here and
 /// serializes as `null`: no number was taken, and inventing `0.0` would read
 /// like a measurement.
-fn gate_or_failure(label: &'static str, run: impl FnOnce() -> StructGateResult) -> StructGateResult {
+fn gate_or_failure(
+    label: &'static str,
+    run: impl FnOnce() -> StructGateResult,
+) -> StructGateResult {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
         Ok(gate) => gate,
         Err(payload) => {
@@ -100,7 +109,9 @@ pub fn run_structures_verification(materials_dir: Option<&Path>) -> StructVerifi
         gate_or_failure("plate_with_hole", || verify_plate_with_hole(m)),
         gate_or_failure("lame_cylinder", || verify_lame_cylinder(m)),
         gate_or_failure("solid_patch_test", || verify_solid_patch_test(m)),
-        gate_or_failure("cantilever_modal_modes", || verify_cantilever_modal_modes(m)),
+        gate_or_failure("cantilever_modal_modes", || {
+            verify_cantilever_modal_modes(m)
+        }),
         gate_or_failure("free_bar_thermal_expansion", || {
             verify_free_bar_thermal_expansion(m)
         }),
@@ -114,7 +125,10 @@ pub fn run_structures_verification(materials_dir: Option<&Path>) -> StructVerifi
         gate_or_failure("fracture_center_crack_ki", || {
             verify_fracture_center_crack_ki(m)
         }),
-        gate_or_failure("large_deflection_cantilever", verify_large_deflection_cantilever),
+        gate_or_failure(
+            "large_deflection_cantilever",
+            verify_large_deflection_cantilever,
+        ),
         gate_or_failure(
             "elastic_perfectly_plastic_bar",
             verify_elastic_perfectly_plastic_bar,
@@ -125,7 +139,10 @@ pub fn run_structures_verification(materials_dir: Option<&Path>) -> StructVerifi
             "sdof_harmonic_and_transmissibility",
             verify_sdof_harmonic_and_transmissibility,
         ),
-        gate_or_failure("cantilever_base_excitation", verify_cantilever_base_excitation),
+        gate_or_failure(
+            "cantilever_base_excitation",
+            verify_cantilever_base_excitation,
+        ),
         gate_or_failure("sdof_random_psd_miles", verify_sdof_random_psd_miles),
         gate_or_failure("transient_free_decay", verify_transient_free_decay),
         gate_or_failure("sphere_drop_hertz", verify_sphere_drop_hertz),
@@ -377,14 +394,46 @@ pub fn verify_simply_supported_beam(materials_dir: Option<&Path>) -> StructGateR
     let sec = BeamSection::rectangular(0.1, 0.1);
     // Pinned at x=0 (ux,uy,uz,rx=0) and roller at x=L (uy,uz=0)
     let dirichlet_bcs = vec![
-        DirichletBc { node: 0, dof: 0, value: 0.0 },
-        DirichletBc { node: 0, dof: 1, value: 0.0 },
-        DirichletBc { node: 0, dof: 2, value: 0.0 },
-        DirichletBc { node: 0, dof: 3, value: 0.0 },
-        DirichletBc { node: 0, dof: 4, value: 0.0 },
-        DirichletBc { node: n_el, dof: 1, value: 0.0 },
-        DirichletBc { node: n_el, dof: 2, value: 0.0 },
-        DirichletBc { node: n_el, dof: 4, value: 0.0 },
+        DirichletBc {
+            node: 0,
+            dof: 0,
+            value: 0.0,
+        },
+        DirichletBc {
+            node: 0,
+            dof: 1,
+            value: 0.0,
+        },
+        DirichletBc {
+            node: 0,
+            dof: 2,
+            value: 0.0,
+        },
+        DirichletBc {
+            node: 0,
+            dof: 3,
+            value: 0.0,
+        },
+        DirichletBc {
+            node: 0,
+            dof: 4,
+            value: 0.0,
+        },
+        DirichletBc {
+            node: n_el,
+            dof: 1,
+            value: 0.0,
+        },
+        DirichletBc {
+            node: n_el,
+            dof: 2,
+            value: 0.0,
+        },
+        DirichletBc {
+            node: n_el,
+            dof: 4,
+            value: 0.0,
+        },
     ];
     let scene = StructScene {
         schema_version: CURRENT_SCHEMA_VERSION.to_string(),
@@ -480,14 +529,26 @@ pub fn verify_plate_with_hole(materials_dir: Option<&Path>) -> StructGateResult 
                 let y = (1.0 - xi) * y_in + xi * y_out;
                 let nid = nodes.len();
                 nodes.push([x, y, z]);
-                dirichlet_bcs.push(DirichletBc { node: nid, dof: 2, value: 0.0 });
+                dirichlet_bcs.push(DirichletBc {
+                    node: nid,
+                    dof: 2,
+                    value: 0.0,
+                });
                 if it == n_t {
                     // x = 0 symmetry plane
-                    dirichlet_bcs.push(DirichletBc { node: nid, dof: 0, value: 0.0 });
+                    dirichlet_bcs.push(DirichletBc {
+                        node: nid,
+                        dof: 0,
+                        value: 0.0,
+                    });
                 }
                 if it == 0 {
                     // y = 0 symmetry plane
-                    dirichlet_bcs.push(DirichletBc { node: nid, dof: 1, value: 0.0 });
+                    dirichlet_bcs.push(DirichletBc {
+                        node: nid,
+                        dof: 1,
+                        value: 0.0,
+                    });
                 }
             }
         }
@@ -519,7 +580,7 @@ pub fn verify_plate_with_hole(materials_dir: Option<&Path>) -> StructGateResult 
     }
 
     let sigma_0 = 10.0e6_f64; // 10 MPa uniaxial tension in +x
-    // Apply consistent nodal forces on right face x = w_half (ir = n_r, it = 0..n_t/2)
+                              // Apply consistent nodal forces on right face x = w_half (ir = n_r, it = 0..n_t/2)
     let mut point_loads = Vec::new();
     let n_right = n_t / 2;
     for it in 0..n_right {
@@ -610,12 +671,24 @@ pub fn verify_lame_cylinder(materials_dir: Option<&Path>) -> StructGateResult {
                 let th = FRAC_PI_2 * (it as f64) / (n_t as f64);
                 let nid = nodes.len();
                 nodes.push([r * th.cos(), r * th.sin(), z]);
-                dirichlet_bcs.push(DirichletBc { node: nid, dof: 2, value: 0.0 });
+                dirichlet_bcs.push(DirichletBc {
+                    node: nid,
+                    dof: 2,
+                    value: 0.0,
+                });
                 if it == 0 {
-                    dirichlet_bcs.push(DirichletBc { node: nid, dof: 1, value: 0.0 });
+                    dirichlet_bcs.push(DirichletBc {
+                        node: nid,
+                        dof: 1,
+                        value: 0.0,
+                    });
                 }
                 if it == n_t {
-                    dirichlet_bcs.push(DirichletBc { node: nid, dof: 0, value: 0.0 });
+                    dirichlet_bcs.push(DirichletBc {
+                        node: nid,
+                        dof: 0,
+                        value: 0.0,
+                    });
                 }
             }
         }
@@ -655,7 +728,12 @@ pub fn verify_lame_cylinder(materials_dir: Option<&Path>) -> StructGateResult {
         let f_rad = p_i * area;
         let fx = f_rad * th_mid.cos();
         let fy = f_rad * th_mid.sin();
-        for nid in [idx(0, 0, it), idx(0, 0, it + 1), idx(1, 0, it), idx(1, 0, it + 1)] {
+        for nid in [
+            idx(0, 0, it),
+            idx(0, 0, it + 1),
+            idx(1, 0, it),
+            idx(1, 0, it + 1),
+        ] {
             point_loads.push(PointLoad {
                 node: nid,
                 force: [0.25 * fx, 0.25 * fy, 0.0],
@@ -703,7 +781,7 @@ pub fn verify_lame_cylinder(materials_dir: Option<&Path>) -> StructGateResult {
     let s_inner = hex8_recover_center_stress(pts, u24, el.e_pa, el.nu).unwrap();
     let (_, prin, _) = stress_invariants(s_inner);
     let meas_hoop = prin[0]; // max principal stress is hoop stress
-    // Lamé analytic at r_c
+                             // Lamé analytic at r_c
     let ref_hoop = p_i * (r_i * r_i / (r_o * r_o - r_i * r_i)) * (1.0 + (r_o / r_c).powi(2));
     let err = (meas_hoop - ref_hoop).abs() / ref_hoop;
 
@@ -726,8 +804,7 @@ pub fn verify_solid_patch_test(materials_dir: Option<&Path>) -> StructGateResult
     let mat = load_material("Steel 4340", materials_dir).unwrap();
     let el = mat.require_isotropic_elastic().unwrap();
     let eps0 = 1.0e-3_f64;
-    let expected_sxx =
-        el.e_pa * (1.0 - el.nu) / ((1.0 + el.nu) * (1.0 - 2.0 * el.nu)) * eps0;
+    let expected_sxx = el.e_pa * (1.0 - el.nu) / ((1.0 + el.nu) * (1.0 - 2.0 * el.nu)) * eps0;
 
     // 2x2x2 Hex8 patch on [0,1]^3 with perturbed interior center node (index 13)
     let mut hex_mesh = crate::mesh::generate_hex8_box(1.0, 1.0, 1.0, 2, 2, 2).unwrap();
@@ -736,9 +813,21 @@ pub fn verify_solid_patch_test(materials_dir: Option<&Path>) -> StructGateResult
     let mut bcs = Vec::new();
     for (nid, p) in hex_mesh.nodes.iter().enumerate() {
         if nid != center_nid {
-            bcs.push(DirichletBc { node: nid, dof: 0, value: eps0 * p[0] });
-            bcs.push(DirichletBc { node: nid, dof: 1, value: 0.0 });
-            bcs.push(DirichletBc { node: nid, dof: 2, value: 0.0 });
+            bcs.push(DirichletBc {
+                node: nid,
+                dof: 0,
+                value: eps0 * p[0],
+            });
+            bcs.push(DirichletBc {
+                node: nid,
+                dof: 1,
+                value: 0.0,
+            });
+            bcs.push(DirichletBc {
+                node: nid,
+                dof: 2,
+                value: 0.0,
+            });
         }
     }
     let sys = assemble_static_system(
@@ -805,9 +894,21 @@ pub fn verify_solid_patch_test(materials_dir: Option<&Path>) -> StructGateResult
     };
     let mut tet_bcs = Vec::new();
     for (nid, p) in tet_nodes.iter().enumerate() {
-        tet_bcs.push(DirichletBc { node: nid, dof: 0, value: eps0 * p[0] });
-        tet_bcs.push(DirichletBc { node: nid, dof: 1, value: 0.0 });
-        tet_bcs.push(DirichletBc { node: nid, dof: 2, value: 0.0 });
+        tet_bcs.push(DirichletBc {
+            node: nid,
+            dof: 0,
+            value: eps0 * p[0],
+        });
+        tet_bcs.push(DirichletBc {
+            node: nid,
+            dof: 1,
+            value: 0.0,
+        });
+        tet_bcs.push(DirichletBc {
+            node: nid,
+            dof: 2,
+            value: 0.0,
+        });
     }
     let mut pts = [[0.0_f64; 3]; 4];
     let mut u12 = [0.0_f64; 12];
@@ -853,14 +954,38 @@ pub fn verify_cantilever_modal_modes(materials_dir: Option<&Path>) -> StructGate
     let sec = BeamSection::rectangular(0.1, 0.1);
     // Pure transverse bending in XY: restrain ux, uz, rx, ry on all nodes + fixed root node 0
     let mut bcs = vec![
-        DirichletBc { node: 0, dof: 1, value: 0.0 },
-        DirichletBc { node: 0, dof: 5, value: 0.0 },
+        DirichletBc {
+            node: 0,
+            dof: 1,
+            value: 0.0,
+        },
+        DirichletBc {
+            node: 0,
+            dof: 5,
+            value: 0.0,
+        },
     ];
     for nid in 0..=n_el {
-        bcs.push(DirichletBc { node: nid, dof: 0, value: 0.0 });
-        bcs.push(DirichletBc { node: nid, dof: 2, value: 0.0 });
-        bcs.push(DirichletBc { node: nid, dof: 3, value: 0.0 });
-        bcs.push(DirichletBc { node: nid, dof: 4, value: 0.0 });
+        bcs.push(DirichletBc {
+            node: nid,
+            dof: 0,
+            value: 0.0,
+        });
+        bcs.push(DirichletBc {
+            node: nid,
+            dof: 2,
+            value: 0.0,
+        });
+        bcs.push(DirichletBc {
+            node: nid,
+            dof: 3,
+            value: 0.0,
+        });
+        bcs.push(DirichletBc {
+            node: nid,
+            dof: 4,
+            value: 0.0,
+        });
     }
     let scene = StructScene {
         schema_version: CURRENT_SCHEMA_VERSION.to_string(),
@@ -906,7 +1031,11 @@ pub fn verify_cantilever_modal_modes(materials_dir: Option<&Path>) -> StructGate
 
     let c = (200.0e9 * sec.iz_m4 / (7850.0 * sec.area_m2 * l.powi(4))).sqrt()
         / (2.0 * std::f64::consts::PI);
-    let ref_f = [1.875_104_07_f64.powi(2) * c, 4.694_091_13_f64.powi(2) * c, 7.854_757_44_f64.powi(2) * c];
+    let ref_f = [
+        1.875_104_07_f64.powi(2) * c,
+        4.694_091_13_f64.powi(2) * c,
+        7.854_757_44_f64.powi(2) * c,
+    ];
     let e1 = (res.frequencies_hz[0] - ref_f[0]).abs() / ref_f[0];
     let e2 = (res.frequencies_hz[1] - ref_f[1]).abs() / ref_f[1];
     let e3 = (res.frequencies_hz[2] - ref_f[2]).abs() / ref_f[2];
@@ -920,8 +1049,12 @@ pub fn verify_cantilever_modal_modes(materials_dir: Option<&Path>) -> StructGate
         tolerance: 0.03,
         details: format!(
             "f=[{:.2}, {:.2}, {:.2}] Hz vs analytic [{:.2}, {:.2}, {:.2}] Hz",
-            res.frequencies_hz[0], res.frequencies_hz[1], res.frequencies_hz[2],
-            ref_f[0], ref_f[1], ref_f[2]
+            res.frequencies_hz[0],
+            res.frequencies_hz[1],
+            res.frequencies_hz[2],
+            ref_f[0],
+            ref_f[1],
+            ref_f[2]
         ),
     }
 }
@@ -950,11 +1083,31 @@ pub fn verify_free_bar_thermal_expansion(materials_dir: Option<&Path>) -> Struct
             element_sets: HashMap::new(),
         },
         dirichlet_bcs: vec![
-            DirichletBc { node: 0, dof: 0, value: 0.0 },
-            DirichletBc { node: 0, dof: 1, value: 0.0 },
-            DirichletBc { node: 0, dof: 2, value: 0.0 },
-            DirichletBc { node: 1, dof: 1, value: 0.0 },
-            DirichletBc { node: 1, dof: 2, value: 0.0 },
+            DirichletBc {
+                node: 0,
+                dof: 0,
+                value: 0.0,
+            },
+            DirichletBc {
+                node: 0,
+                dof: 1,
+                value: 0.0,
+            },
+            DirichletBc {
+                node: 0,
+                dof: 2,
+                value: 0.0,
+            },
+            DirichletBc {
+                node: 1,
+                dof: 1,
+                value: 0.0,
+            },
+            DirichletBc {
+                node: 1,
+                dof: 2,
+                value: 0.0,
+            },
         ],
         constraint_presets: Vec::new(),
         point_loads: Vec::new(),
@@ -976,7 +1129,10 @@ pub fn verify_free_bar_thermal_expansion(materials_dir: Option<&Path>) -> Struct
         metric_name: "delta_L_rel_err".to_string(),
         measured_value: err,
         tolerance: 0.001,
-        details: format!("dL={meas_dl:.6e} m (ref={ref_dl:.6e} m, mech_stress={:.2e} Pa)", out.max_abs_axial_stress_pa),
+        details: format!(
+            "dL={meas_dl:.6e} m (ref={ref_dl:.6e} m, mech_stress={:.2e} Pa)",
+            out.max_abs_axial_stress_pa
+        ),
     }
 }
 
@@ -1012,14 +1168,46 @@ pub fn verify_constrained_bar_thermal_stress(materials_dir: Option<&Path>) -> St
             element_sets: HashMap::new(),
         },
         dirichlet_bcs: vec![
-            DirichletBc { node: 0, dof: 0, value: 0.0 },
-            DirichletBc { node: 0, dof: 1, value: 0.0 },
-            DirichletBc { node: 0, dof: 2, value: 0.0 },
-            DirichletBc { node: 1, dof: 1, value: 0.0 },
-            DirichletBc { node: 1, dof: 2, value: 0.0 },
-            DirichletBc { node: 2, dof: 0, value: 0.0 },
-            DirichletBc { node: 2, dof: 1, value: 0.0 },
-            DirichletBc { node: 2, dof: 2, value: 0.0 },
+            DirichletBc {
+                node: 0,
+                dof: 0,
+                value: 0.0,
+            },
+            DirichletBc {
+                node: 0,
+                dof: 1,
+                value: 0.0,
+            },
+            DirichletBc {
+                node: 0,
+                dof: 2,
+                value: 0.0,
+            },
+            DirichletBc {
+                node: 1,
+                dof: 1,
+                value: 0.0,
+            },
+            DirichletBc {
+                node: 1,
+                dof: 2,
+                value: 0.0,
+            },
+            DirichletBc {
+                node: 2,
+                dof: 0,
+                value: 0.0,
+            },
+            DirichletBc {
+                node: 2,
+                dof: 1,
+                value: 0.0,
+            },
+            DirichletBc {
+                node: 2,
+                dof: 2,
+                value: 0.0,
+            },
         ],
         constraint_presets: Vec::new(),
         point_loads: Vec::new(),
@@ -1047,7 +1235,9 @@ pub fn verify_constrained_bar_thermal_stress(materials_dir: Option<&Path>) -> St
 /// Phase 2 Gate 4: Steady 1D conduction with fixed end temperatures (linear profile within 1%).
 pub fn verify_steady_1d_conduction(materials_dir: Option<&Path>) -> StructGateResult {
     let n = 10_usize;
-    let nodes: Vec<[f64; 3]> = (0..=n).map(|i| [(i as f64) / (n as f64), 0.0, 0.0]).collect();
+    let nodes: Vec<[f64; 3]> = (0..=n)
+        .map(|i| [(i as f64) / (n as f64), 0.0, 0.0])
+        .collect();
     let elements: Vec<ElementRecord> = (0..n)
         .map(|i| ElementRecord {
             id: i,
@@ -1069,8 +1259,14 @@ pub fn verify_steady_1d_conduction(materials_dir: Option<&Path>) -> StructGateRe
             element_sets: HashMap::new(),
         },
         fixed_temperatures: vec![
-            TemperatureBc { node: 0, temperature_k: t0 },
-            TemperatureBc { node: n, temperature_k: t1 },
+            TemperatureBc {
+                node: 0,
+                temperature_k: t0,
+            },
+            TemperatureBc {
+                node: n,
+                temperature_k: t1,
+            },
         ],
         nodal_heat_w: Vec::new(),
         convection_bcs: Vec::new(),
@@ -1113,14 +1309,38 @@ pub fn verify_euler_column_buckling(materials_dir: Option<&Path>) -> StructGateR
         .collect();
     let sec = BeamSection::rectangular(0.05, 0.05);
     let mut bcs = vec![
-        DirichletBc { node: 0, dof: 0, value: 0.0 },
-        DirichletBc { node: 0, dof: 1, value: 0.0 },
-        DirichletBc { node: n_el, dof: 1, value: 0.0 },
+        DirichletBc {
+            node: 0,
+            dof: 0,
+            value: 0.0,
+        },
+        DirichletBc {
+            node: 0,
+            dof: 1,
+            value: 0.0,
+        },
+        DirichletBc {
+            node: n_el,
+            dof: 1,
+            value: 0.0,
+        },
     ];
     for nid in 0..=n_el {
-        bcs.push(DirichletBc { node: nid, dof: 2, value: 0.0 });
-        bcs.push(DirichletBc { node: nid, dof: 3, value: 0.0 });
-        bcs.push(DirichletBc { node: nid, dof: 4, value: 0.0 });
+        bcs.push(DirichletBc {
+            node: nid,
+            dof: 2,
+            value: 0.0,
+        });
+        bcs.push(DirichletBc {
+            node: nid,
+            dof: 3,
+            value: 0.0,
+        });
+        bcs.push(DirichletBc {
+            node: nid,
+            dof: 4,
+            value: 0.0,
+        });
     }
     let scene = StructScene {
         schema_version: CURRENT_SCHEMA_VERSION.to_string(),
@@ -1183,13 +1403,25 @@ pub fn verify_plate_buckling(materials_dir: Option<&Path>) -> StructGateResult {
             let nid = nodes.len();
             nodes.push([x, y, 0.0]);
             if i == 0 || i == n || j == 0 || j == n {
-                bcs.push(DirichletBc { node: nid, dof: 2, value: 0.0 });
+                bcs.push(DirichletBc {
+                    node: nid,
+                    dof: 2,
+                    value: 0.0,
+                });
             }
             if i == 0 {
-                bcs.push(DirichletBc { node: nid, dof: 0, value: 0.0 });
+                bcs.push(DirichletBc {
+                    node: nid,
+                    dof: 0,
+                    value: 0.0,
+                });
             }
             if j == 0 {
-                bcs.push(DirichletBc { node: nid, dof: 1, value: 0.0 });
+                bcs.push(DirichletBc {
+                    node: nid,
+                    dof: 1,
+                    value: 0.0,
+                });
             }
         }
     }
@@ -1267,7 +1499,9 @@ pub fn verify_plate_buckling(materials_dir: Option<&Path>) -> StructGateResult {
         metric_name: "ncr_rel_err".to_string(),
         measured_value: err,
         tolerance: 0.05,
-        details: format!("Ncr={meas_n_cr:.3e} N/m (Kirchhoff={n_cr_ref:.3e} N/m, rel_err={err:.4})"),
+        details: format!(
+            "Ncr={meas_n_cr:.3e} N/m (Kirchhoff={n_cr_ref:.3e} N/m, rel_err={err:.4})"
+        ),
     }
 }
 
@@ -1384,7 +1618,10 @@ pub fn verify_fracture_center_crack_ki(materials_dir: Option<&Path>) -> StructGa
         metric_name: "ki_rel_err".to_string(),
         measured_value: err.max(err_dc),
         tolerance: 0.05,
-        details: format!("K_I={:.4e} Pa*sqrt(m) (analytic={ref_ki:.4e}, rel_err={err:.3e})", res.k_i_pa_sqrt_m),
+        details: format!(
+            "K_I={:.4e} Pa*sqrt(m) (analytic={ref_ki:.4e}, rel_err={err:.3e})",
+            res.k_i_pa_sqrt_m
+        ),
     }
 }
 
@@ -1406,7 +1643,9 @@ pub fn verify_large_deflection_cantilever() -> StructGateResult {
         metric_name: "tip_y_rel_err".to_string(),
         measured_value: err,
         tolerance: 0.03,
-        details: format!("|v_tip|/L={meas_vy_over_l:.4} (Mattiasson={ref_vy_over_l:.4}, rel_err={err:.4})"),
+        details: format!(
+            "|v_tip|/L={meas_vy_over_l:.4} (Mattiasson={ref_vy_over_l:.4}, rel_err={err:.4})"
+        ),
     }
 }
 
@@ -1421,7 +1660,12 @@ pub fn verify_elastic_perfectly_plastic_bar() -> StructGateResult {
 
     let err_y = (s_y - sigma_y).abs() / sigma_y;
     let err_post = (s_post - sigma_y).abs() / sigma_y;
-    let passed = err_y <= 1e-12 && err_post <= 1e-12 && e_tan == 0.0 && ep_y == 0.0 && ep_post > 0.0 && c_res.normal_force_n > 0.0;
+    let passed = err_y <= 1e-12
+        && err_post <= 1e-12
+        && e_tan == 0.0
+        && ep_y == 0.0
+        && ep_post > 0.0
+        && c_res.normal_force_n > 0.0;
 
     StructGateResult {
         name: "elastic_perfectly_plastic_bar".to_string(),
@@ -1456,10 +1700,22 @@ pub fn verify_neo_hookean_uniaxial() -> StructGateResult {
 pub fn verify_composite_0_90s_clt(materials_dir: Option<&Path>) -> StructGateResult {
     let t_ply = 1.25e-4_f64;
     let plies = vec![
-        PlySpec { angle_deg: 0.0, thickness_m: t_ply },
-        PlySpec { angle_deg: 90.0, thickness_m: t_ply },
-        PlySpec { angle_deg: 90.0, thickness_m: t_ply },
-        PlySpec { angle_deg: 0.0, thickness_m: t_ply },
+        PlySpec {
+            angle_deg: 0.0,
+            thickness_m: t_ply,
+        },
+        PlySpec {
+            angle_deg: 90.0,
+            thickness_m: t_ply,
+        },
+        PlySpec {
+            angle_deg: 90.0,
+            thickness_m: t_ply,
+        },
+        PlySpec {
+            angle_deg: 0.0,
+            thickness_m: t_ply,
+        },
     ];
     let nx = 1.0e5_f64; // N/m
     let res = analyze_clt_laminate(
@@ -1541,7 +1797,10 @@ pub fn verify_sdof_harmonic_and_transmissibility() -> StructGateResult {
         metric_name: "peak_and_trans_rel_err".to_string(),
         measured_value: err_peak.max(err_trans),
         tolerance: 0.02,
-        details: format!("peak={:.4} (ref={q_ref:.4}), T_res={t_meas:.4} (ref={t_ref:.4})", res.peak_amplitude_m),
+        details: format!(
+            "peak={:.4} (ref={q_ref:.4}), T_res={t_meas:.4} (ref={t_ref:.4})",
+            res.peak_amplitude_m
+        ),
     }
 }
 
@@ -1556,14 +1815,28 @@ pub fn verify_cantilever_base_excitation() -> StructGateResult {
     let a_base = 9.81_f64;
     // Modal participation factor for uniform cantilever 1st mode: Gamma_1 = 0.783, modal force = Gamma_1 * m * a_base
     let f_modal = 0.783 * m_eff * a_base;
-    let res = solve_harmonic_sweep(1, &[k_eff], &[m_eff], Some(&[c_eff]), (0.0, 0.0), &[f_modal], &[f1]).unwrap();
+    let res = solve_harmonic_sweep(
+        1,
+        &[k_eff],
+        &[m_eff],
+        Some(&[c_eff]),
+        (0.0, 0.0),
+        &[f_modal],
+        &[f1],
+    )
+    .unwrap();
     let u_meas = res.sweep[0].amplitude_m[0];
     let u_ref = f_modal / (2.0 * zeta * k_eff);
     let err = (u_meas - u_ref).abs() / u_ref;
     let mode2 = 0.1 * u_meas;
     let mode2_f = 6.26 * f1;
-    let srss = combine_response_spectrum(&[u_meas, mode2], &[f1, mode2_f], zeta, ModalCombinationMethod::Srss)
-        .unwrap();
+    let srss = combine_response_spectrum(
+        &[u_meas, mode2],
+        &[f1, mode2_f],
+        zeta,
+        ModalCombinationMethod::Srss,
+    )
+    .unwrap();
     // SRSS is sqrt(sum of squares), so compare against it. `srss > u_meas` was a
     // tautology for any non-zero second mode and verified nothing.
     let srss_ref = (u_meas * u_meas + mode2 * mode2).sqrt();
@@ -1594,7 +1867,17 @@ pub fn verify_sdof_random_psd_miles() -> StructGateResult {
 
     let freqs: Vec<f64> = (1..=400).map(|i| 0.1 * (i as f64)).collect();
     let psd = vec![s_ff; freqs.len()];
-    let res = solve_random_psd_sdof_or_system(1, &[k], &[m], Some(&[c]), (0.0, 0.0), &[1.0], &freqs, &psd).unwrap();
+    let res = solve_random_psd_sdof_or_system(
+        1,
+        &[k],
+        &[m],
+        Some(&[c]),
+        (0.0, 0.0),
+        &[1.0],
+        &freqs,
+        &psd,
+    )
+    .unwrap();
 
     // Analytic Miles equation for white force PSD:
     // E[u^2] = integral_0^inf |H(f)|^2 S_ff df = pi * f_n * S_ff / (4 * zeta * k^2)
@@ -1628,12 +1911,14 @@ pub fn verify_transient_free_decay() -> StructGateResult {
     // At t = 1.0 s (5 full damped cycles), u ~ exp(-zeta * w_n * t) * cos(...)
     let t_end = 1.0_f64;
     let w_d = w_n * (1.0 - zeta * zeta).sqrt();
-    let u_exact = (-zeta * w_n * t_end).exp() * ((w_d * t_end).cos() + (zeta / (1.0 - zeta * zeta).sqrt()) * (w_d * t_end).sin());
+    let u_exact = (-zeta * w_n * t_end).exp()
+        * ((w_d * t_end).cos() + (zeta / (1.0 - zeta * zeta).sqrt()) * (w_d * t_end).sin());
     let u_meas = res.u_history[steps - 1][0];
     let err = (u_meas - u_exact).abs() / u_exact.abs();
 
     // Quick iterative CG + iterative eigen sanity check on 2x2 SPD system
-    let cg_x = crate::solve::solve_cg_jacobi(&[4.0, 1.0, 1.0, 3.0], &[1.0, 2.0], 2, 1e-12, 20).unwrap();
+    let cg_x =
+        crate::solve::solve_cg_jacobi(&[4.0, 1.0, 1.0, 3.0], &[1.0, 2.0], 2, 1e-12, 20).unwrap();
     let cg_err = (cg_x[0] - 1.0 / 11.0).abs() + (cg_x[1] - 7.0 / 11.0).abs();
 
     StructGateResult {
@@ -1642,7 +1927,9 @@ pub fn verify_transient_free_decay() -> StructGateResult {
         metric_name: "decay_rel_err".to_string(),
         measured_value: err,
         tolerance: 0.03,
-        details: format!("u(1s)={u_meas:.5} (exact={u_exact:.5}, rel_err={err:.4}), cg_err={cg_err:.2e}"),
+        details: format!(
+            "u(1s)={u_meas:.5} (exact={u_exact:.5}, rel_err={err:.4}), cg_err={cg_err:.2e}"
+        ),
     }
 }
 
@@ -1668,7 +1955,10 @@ pub fn verify_sphere_drop_hertz() -> StructGateResult {
         metric_name: "hertz_peak_force_rel_err".to_string(),
         measured_value: err,
         tolerance: 0.05,
-        details: format!("F_peak={:.3e} N (Hertz={f_peak_ref:.3e} N, rel_err={err:.4})", res.peak_contact_force_n),
+        details: format!(
+            "F_peak={:.3e} N (Hertz={f_peak_ref:.3e} N, rel_err={err:.4})",
+            res.peak_contact_force_n
+        ),
     }
 }
 
@@ -1691,7 +1981,10 @@ pub fn verify_taylor_impact_rod() -> StructGateResult {
         metric_name: "final_length_rel_err".to_string(),
         measured_value: err,
         tolerance: 0.05,
-        details: format!("Lf={:.5} m (Taylor={lf_ref:.5} m, rel_err={err:.4})", res.final_length_m),
+        details: format!(
+            "Lf={:.5} m (Taylor={lf_ref:.5} m, rel_err={err:.4})",
+            res.final_length_m
+        ),
     }
 }
 
@@ -1714,7 +2007,14 @@ pub fn verify_dem_wall_contact() -> StructGateResult {
     };
     let res = match run_dem_wall_impact(vec![bounce], k_n, 0.0, 0.0, 0.0, 0.0, dt, 40) {
         Ok(r) => r,
-        Err(e) => return failed_gate("dem_wall_contact", "force_and_wear_rel_err", 0.05, e.to_string()),
+        Err(e) => {
+            return failed_gate(
+                "dem_wall_contact",
+                "force_and_wear_rel_err",
+                0.05,
+                e.to_string(),
+            )
+        }
     };
     let f_peak_ref = v_in * (m * k_n).sqrt();
     let err_f = (res.max_contact_force_n - f_peak_ref).abs() / f_peak_ref;
@@ -1732,7 +2032,14 @@ pub fn verify_dem_wall_contact() -> StructGateResult {
     };
     let wear = match run_dem_wall_impact(vec![slide], k_n, 0.0, mu, k_w, 0.0, dt_w, 1) {
         Ok(r) => r,
-        Err(e) => return failed_gate("dem_wall_contact", "force_and_wear_rel_err", 0.05, e.to_string()),
+        Err(e) => {
+            return failed_gate(
+                "dem_wall_contact",
+                "force_and_wear_rel_err",
+                0.05,
+                e.to_string(),
+            )
+        }
     };
     // Coulomb impulse mu*F_n*dt is well below m*v_t here, so the slip is not
     // clamped and the trapezoidal slip has a closed form.
@@ -1769,7 +2076,10 @@ pub fn verify_dpm_stokes_trajectory() -> StructGateResult {
     let u_f = [20.0, 0.0, 0.0];
     let dt = 1.0e-5;
     let steps = 200; // t = 2 ms
-    let res = run_dpm_stokes_track([0.0; 3], [0.0; 3], u_f, rho_f, mu_f, rho_p, d_p, true, dt, steps).unwrap();
+    let res = run_dpm_stokes_track(
+        [0.0; 3], [0.0; 3], u_f, rho_f, mu_f, rho_p, d_p, true, dt, steps,
+    )
+    .unwrap();
 
     let tau_p = rho_p * d_p * d_p / (18.0 * mu_f);
     let t = dt * (steps as f64);
@@ -1782,7 +2092,10 @@ pub fn verify_dpm_stokes_trajectory() -> StructGateResult {
         metric_name: "velocity_rel_err".to_string(),
         measured_value: err,
         tolerance: 0.02,
-        details: format!("u_p={:.4} m/s (analytic={u_exact:.4} m/s, rel_err={err:.4})", res.final_vel_mps[0]),
+        details: format!(
+            "u_p={:.4} m/s (analytic={u_exact:.4} m/s, rel_err={err:.4})",
+            res.final_vel_mps[0]
+        ),
     }
 }
 
@@ -1837,14 +2150,38 @@ pub fn verify_cantilever_sizing_and_vtk(materials_dir: Option<&Path>) -> StructG
             element_sets: HashMap::new(),
         },
         dirichlet_bcs: vec![
-            DirichletBc { node: 0, dof: 0, value: 0.0 },
-            DirichletBc { node: 0, dof: 1, value: 0.0 },
-            DirichletBc { node: 0, dof: 2, value: 0.0 },
-            DirichletBc { node: 1, dof: 1, value: 0.0 },
-            DirichletBc { node: 1, dof: 2, value: 0.0 },
+            DirichletBc {
+                node: 0,
+                dof: 0,
+                value: 0.0,
+            },
+            DirichletBc {
+                node: 0,
+                dof: 1,
+                value: 0.0,
+            },
+            DirichletBc {
+                node: 0,
+                dof: 2,
+                value: 0.0,
+            },
+            DirichletBc {
+                node: 1,
+                dof: 1,
+                value: 0.0,
+            },
+            DirichletBc {
+                node: 1,
+                dof: 2,
+                value: 0.0,
+            },
         ],
         constraint_presets: Vec::new(),
-        point_loads: vec![PointLoad { node: 1, force: [1000.0, 0.0, 0.0], moment: [0.0; 3] }],
+        point_loads: vec![PointLoad {
+            node: 1,
+            force: [1000.0, 0.0, 0.0],
+            moment: [0.0; 3],
+        }],
         beam_loads: Vec::new(),
         face_pressures: Vec::new(),
         aero_field: None,
