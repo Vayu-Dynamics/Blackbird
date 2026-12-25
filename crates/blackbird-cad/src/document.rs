@@ -963,14 +963,101 @@ pub struct FaceAnchor {
     pub adjacent_faces: usize,
     #[serde(default)]
     pub feature_id: Option<String>,
+    /// Rebind generation: incremented each time a rebuild refreshes this
+    /// anchor's geometry. Zero for an anchor that has never been rebound.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub generation: u64,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+/// An edge as reported by a rebuild, used for geometry-anchored persistent
+/// edge naming (curve type, length, midpoint, tangent, adjacent faces).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TopologyEdge {
+    pub rebuild_id: String,
+    pub curve_type: String,
+    pub length_m: f64,
+    pub midpoint_m: [f64; 3],
+    pub tangent: [f64; 3],
+    #[serde(default)]
+    pub adjacent_faces: usize,
+    #[serde(default)]
+    pub feature_id: Option<String>,
+}
+
+/// A vertex as reported by a rebuild, used for persistent vertex naming.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TopologyVertex {
+    pub rebuild_id: String,
+    pub position_m: [f64; 3],
+    #[serde(default)]
+    pub adjacent_edges: usize,
+    #[serde(default)]
+    pub adjacent_faces: usize,
+    #[serde(default)]
+    pub feature_id: Option<String>,
+}
+
+/// Persistent edge anchor: curve type, length, midpoint, tangent and
+/// adjacency, plus the feature that created it and a rebind generation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeAnchor {
+    pub name: String,
+    pub curve_type: String,
+    pub length_m: f64,
+    pub midpoint_m: [f64; 3],
+    pub tangent: [f64; 3],
+    pub adjacent_faces: usize,
+    #[serde(default)]
+    pub feature_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub generation: u64,
+}
+
+/// Persistent vertex anchor: position and adjacency, plus feature origin and
+/// rebind generation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct VertexAnchor {
+    pub name: String,
+    pub position_m: [f64; 3],
+    pub adjacent_edges: usize,
+    pub adjacent_faces: usize,
+    #[serde(default)]
+    pub feature_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub generation: u64,
 }
 
 /// Persistent names live in the document, keyed by name -> geometry anchor.
+/// Face anchors keep their original `anchors` map so existing documents parse
+/// and hash unchanged; edge and vertex anchors are additive and omitted when
+/// empty.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct TopologicalNameStore {
     #[serde(default)]
     pub anchors: BTreeMap<String, FaceAnchor>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub edge_anchors: BTreeMap<String, EdgeAnchor>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vertex_anchors: BTreeMap<String, VertexAnchor>,
+}
+
+fn ensure_finite_named(name: &str, field: &str, v: [f64; 3]) -> Result<(), DocumentError> {
+    for (axis, c) in v.iter().enumerate() {
+        if !c.is_finite() {
+            return Err(DocumentError::TopologyNameLost {
+                name: name.to_string(),
+                reason: format!("{field}[{axis}] must be finite, got {c}"),
+            });
+        }
+    }
+    Ok(())
 }
 
 impl TopologicalNameStore {
@@ -982,6 +1069,15 @@ impl TopologicalNameStore {
                 reason: "name must not be empty".into(),
             });
         }
+        if self.edge_anchors.contains_key(&name) || self.vertex_anchors.contains_key(&name) {
+            return Err(DocumentError::TopologyNameLost {
+                name,
+                reason: "name is already used by an edge or vertex anchor".into(),
+            });
+        }
+        ensure_finite_named(&name, "area_m2", [face.area_m2, 0.0, 0.0])?;
+        ensure_finite_named(&name, "centroid_m", face.centroid_m)?;
+        ensure_finite_named(&name, "normal", face.normal)?;
         self.anchors.insert(
             name.clone(),
             FaceAnchor {
@@ -991,6 +1087,85 @@ impl TopologicalNameStore {
                 normal: face.normal,
                 adjacent_faces: face.adjacent_faces,
                 feature_id: face.feature_id.clone(),
+                generation: 0,
+            },
+        );
+        Ok(())
+    }
+
+    /// Anchors a persistent edge name to an edge signature. Refuses an empty
+    /// or duplicate name and non-finite geometry by name.
+    pub fn anchor_edge(&mut self, name: impl Into<String>, edge: &TopologyEdge) -> Result<(), DocumentError> {
+        let name = name.into();
+        if name.trim().is_empty() {
+            return Err(DocumentError::TopologyNameLost {
+                name,
+                reason: "name must not be empty".into(),
+            });
+        }
+        if self.anchors.contains_key(&name) || self.vertex_anchors.contains_key(&name) {
+            return Err(DocumentError::TopologyNameLost {
+                name,
+                reason: "name is already used by a face or vertex anchor; names are unique across faces, edges and vertices".into(),
+            });
+        }
+        if edge.curve_type.trim().is_empty() {
+            return Err(DocumentError::TopologyNameLost {
+                name,
+                reason: "edge curve_type must not be empty".into(),
+            });
+        }
+        ensure_finite_named(&name, "length_m", [edge.length_m, 0.0, 0.0])?;
+        if edge.length_m <= 0.0 {
+            return Err(DocumentError::TopologyNameLost {
+                name,
+                reason: format!("edge length_m must be positive, got {}", edge.length_m),
+            });
+        }
+        ensure_finite_named(&name, "midpoint_m", edge.midpoint_m)?;
+        ensure_finite_named(&name, "tangent", edge.tangent)?;
+        self.edge_anchors.insert(
+            name.clone(),
+            EdgeAnchor {
+                name,
+                curve_type: edge.curve_type.clone(),
+                length_m: edge.length_m,
+                midpoint_m: edge.midpoint_m,
+                tangent: edge.tangent,
+                adjacent_faces: edge.adjacent_faces,
+                feature_id: edge.feature_id.clone(),
+                generation: 0,
+            },
+        );
+        Ok(())
+    }
+
+    /// Anchors a persistent vertex name to a vertex signature. Refuses an
+    /// empty or duplicate name and non-finite position by name.
+    pub fn anchor_vertex(&mut self, name: impl Into<String>, vertex: &TopologyVertex) -> Result<(), DocumentError> {
+        let name = name.into();
+        if name.trim().is_empty() {
+            return Err(DocumentError::TopologyNameLost {
+                name,
+                reason: "name must not be empty".into(),
+            });
+        }
+        if self.anchors.contains_key(&name) || self.edge_anchors.contains_key(&name) {
+            return Err(DocumentError::TopologyNameLost {
+                name,
+                reason: "name is already used by a face or edge anchor; names are unique across faces, edges and vertices".into(),
+            });
+        }
+        ensure_finite_named(&name, "position_m", vertex.position_m)?;
+        self.vertex_anchors.insert(
+            name.clone(),
+            VertexAnchor {
+                name,
+                position_m: vertex.position_m,
+                adjacent_edges: vertex.adjacent_edges,
+                adjacent_faces: vertex.adjacent_faces,
+                feature_id: vertex.feature_id.clone(),
+                generation: 0,
             },
         );
         Ok(())
@@ -1015,44 +1190,165 @@ pub const NAME_CENTROID_ABS_TOL_M: f64 = 1e-3;
 pub const NAME_NORMAL_ABS_TOL: f64 = 0.02;
 const AMBIGUITY_MARGIN: f64 = 0.15;
 
+/// Geometric thresholds for matching a rebuilt edge to an edge anchor.
+pub const NAME_EDGE_LENGTH_REL_TOL: f64 = 0.05;
+pub const NAME_EDGE_MIDPOINT_ABS_TOL_M: f64 = 1e-3;
+pub const NAME_EDGE_TANGENT_ABS_TOL: f64 = 0.02;
+/// Geometric tolerance for matching a rebuilt vertex to a vertex anchor.
+pub const NAME_VERTEX_POS_ABS_TOL_M: f64 = 1e-3;
+
+fn max_abs_diff(a: [f64; 3], b: [f64; 3]) -> f64 {
+    (0..3).map(|i| (a[i] - b[i]).abs()).fold(0.0_f64, f64::max)
+}
+
+fn feature_origin_score(face_feature: &Option<String>, anchor_feature: &Option<String>) -> f64 {
+    match (face_feature, anchor_feature) {
+        (Some(a), Some(b)) => {
+            if a == b {
+                0.0
+            } else {
+                1.0
+            }
+        }
+        (None, None) => 0.0,
+        _ => 1.0,
+    }
+}
+
 fn face_distance(anchor: &FaceAnchor, face: &TopologyFace) -> Option<f64> {
-    if face.area_m2 <= 0.0 || anchor.area_m2 <= 0.0 {
+    if !face.area_m2.is_finite()
+        || !anchor.area_m2.is_finite()
+        || face.area_m2 <= 0.0
+        || anchor.area_m2 <= 0.0
+        || face.centroid_m.iter().any(|v| !v.is_finite())
+        || anchor.centroid_m.iter().any(|v| !v.is_finite())
+        || face.normal.iter().any(|v| !v.is_finite())
+        || anchor.normal.iter().any(|v| !v.is_finite())
+    {
         return None;
     }
     let area_rel = (face.area_m2 - anchor.area_m2).abs() / anchor.area_m2.max(face.area_m2);
     if area_rel > NAME_AREA_REL_TOL {
         return None;
     }
-    let centroid = (0..3)
-        .map(|i| (face.centroid_m[i] - anchor.centroid_m[i]).abs())
-        .fold(0.0_f64, f64::max);
+    let centroid = max_abs_diff(face.centroid_m, anchor.centroid_m);
     if centroid > NAME_CENTROID_ABS_TOL_M {
         return None;
     }
-    let normal = (0..3)
-        .map(|i| (face.normal[i] - anchor.normal[i]).abs())
-        .fold(0.0_f64, f64::max);
+    let normal = max_abs_diff(face.normal, anchor.normal);
     if normal > NAME_NORMAL_ABS_TOL {
         return None;
     }
     if face.adjacent_faces != anchor.adjacent_faces {
         return None;
     }
-    let feature = match (&face.feature_id, &anchor.feature_id) {
-        (Some(a), Some(b)) => Some(if a == b { 0.0 } else { 1.0 }),
-        (None, None) => Some(0.0),
-        _ => Some(1.0),
-    }?;
+    let feature = feature_origin_score(&face.feature_id, &anchor.feature_id);
     Some(area_rel * 4.0 + centroid / NAME_CENTROID_ABS_TOL_M * 0.1 + normal * 2.0 + feature)
 }
 
-/// Resolves every stored anchor against a rebuild's faces. Resolution uses
-/// multiple candidates and refuses ambiguous matches; an unmatched anchor is
-/// `Lost`, never silently rebound by list position.
+fn edge_distance(anchor: &EdgeAnchor, edge: &TopologyEdge) -> Option<f64> {
+    if !edge.length_m.is_finite()
+        || !anchor.length_m.is_finite()
+        || edge.length_m <= 0.0
+        || anchor.length_m <= 0.0
+        || edge.midpoint_m.iter().any(|v| !v.is_finite())
+        || anchor.midpoint_m.iter().any(|v| !v.is_finite())
+        || edge.tangent.iter().any(|v| !v.is_finite())
+        || anchor.tangent.iter().any(|v| !v.is_finite())
+    {
+        return None;
+    }
+    if edge.curve_type != anchor.curve_type {
+        return None;
+    }
+    let length_rel = (edge.length_m - anchor.length_m).abs()
+        / anchor.length_m.max(edge.length_m);
+    if length_rel > NAME_EDGE_LENGTH_REL_TOL {
+        return None;
+    }
+    let midpoint = max_abs_diff(edge.midpoint_m, anchor.midpoint_m);
+    if midpoint > NAME_EDGE_MIDPOINT_ABS_TOL_M {
+        return None;
+    }
+    let tangent = max_abs_diff(edge.tangent, anchor.tangent);
+    if tangent > NAME_EDGE_TANGENT_ABS_TOL {
+        return None;
+    }
+    if edge.adjacent_faces != anchor.adjacent_faces {
+        return None;
+    }
+    let feature = feature_origin_score(&edge.feature_id, &anchor.feature_id);
+    Some(
+        length_rel * 4.0
+            + midpoint / NAME_EDGE_MIDPOINT_ABS_TOL_M * 0.1
+            + tangent * 2.0
+            + feature,
+    )
+}
+
+fn vertex_distance(anchor: &VertexAnchor, vertex: &TopologyVertex) -> Option<f64> {
+    if vertex.position_m.iter().any(|v| !v.is_finite())
+        || anchor.position_m.iter().any(|v| !v.is_finite())
+    {
+        return None;
+    }
+    let dist = max_abs_diff(vertex.position_m, anchor.position_m);
+    if dist > NAME_VERTEX_POS_ABS_TOL_M {
+        return None;
+    }
+    if vertex.adjacent_edges != anchor.adjacent_edges
+        || vertex.adjacent_faces != anchor.adjacent_faces
+    {
+        return None;
+    }
+    let feature = feature_origin_score(&vertex.feature_id, &anchor.feature_id);
+    Some(dist / NAME_VERTEX_POS_ABS_TOL_M * 0.1 + feature)
+}
+
+fn resolve_scored(
+    name: &str,
+    scored: &mut Vec<(usize, f64)>,
+    rebuild_ids: &[String],
+) -> NameResolution {
+    scored.sort_by(|a, b| a.1.total_cmp(&b.1));
+    match scored.as_slice() {
+        [] => NameResolution::Lost {
+            name: name.to_string(),
+            reason: "no rebuilt entity matches the stored geometry anchor".into(),
+        },
+        [(index, score)] => NameResolution::Resolved {
+            name: name.to_string(),
+            rebuild_id: rebuild_ids[*index].clone(),
+            score: *score,
+        },
+        [(first_index, first_score), (second_index, second_score), ..] => {
+            if second_score - first_score < AMBIGUITY_MARGIN {
+                NameResolution::Ambiguous {
+                    name: name.to_string(),
+                    candidates: vec![
+                        rebuild_ids[*first_index].clone(),
+                        rebuild_ids[*second_index].clone(),
+                    ],
+                }
+            } else {
+                NameResolution::Resolved {
+                    name: name.to_string(),
+                    rebuild_id: rebuild_ids[*first_index].clone(),
+                    score: *first_score,
+                }
+            }
+        }
+    }
+}
+
+/// Resolves every stored face anchor against a rebuild's faces. Resolution
+/// uses multiple candidates and refuses ambiguous matches; an unmatched
+/// anchor is `Lost`, never silently rebound by list position.
 pub fn resolve_topological_names(
     store: &TopologicalNameStore,
     faces: &[TopologyFace],
 ) -> Vec<NameResolution> {
+    let rebuild_ids: Vec<String> = faces.iter().map(|f| f.rebuild_id.clone()).collect();
     let mut results = Vec::with_capacity(store.anchors.len());
     for (name, anchor) in &store.anchors {
         let mut scored: Vec<(usize, f64)> = faces
@@ -1060,36 +1356,72 @@ pub fn resolve_topological_names(
             .enumerate()
             .filter_map(|(i, face)| face_distance(anchor, face).map(|score| (i, score)))
             .collect();
-        scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-        match scored.as_slice() {
-            [] => results.push(NameResolution::Lost {
-                name: name.clone(),
+        let matched = scored.len();
+        let resolution = resolve_scored(name, &mut scored, &rebuild_ids);
+        results.push(match (resolution, matched) {
+            (NameResolution::Lost { name, .. }, 0) => NameResolution::Lost {
+                name,
                 reason: "no rebuilt face matches the stored area, centroid, normal and adjacency"
                     .into(),
-            }),
-            [(index, score)] => results.push(NameResolution::Resolved {
-                name: name.clone(),
-                rebuild_id: faces[*index].rebuild_id.clone(),
-                score: *score,
-            }),
-            [(first_index, first_score), (second_index, second_score), ..] => {
-                if second_score - first_score < AMBIGUITY_MARGIN {
-                    results.push(NameResolution::Ambiguous {
-                        name: name.clone(),
-                        candidates: vec![
-                            faces[*first_index].rebuild_id.clone(),
-                            faces[*second_index].rebuild_id.clone(),
-                        ],
-                    });
-                } else {
-                    results.push(NameResolution::Resolved {
-                        name: name.clone(),
-                        rebuild_id: faces[*first_index].rebuild_id.clone(),
-                        score: *first_score,
-                    });
-                }
-            }
-        }
+            },
+            (other, _) => other,
+        });
+    }
+    results
+}
+
+/// Resolves stored edge anchors against a rebuild's edges by curve type,
+/// length, midpoint, tangent, adjacency and feature origin. A parameter
+/// change that moves an edge past tolerance reports `Lost`, never a rebind.
+pub fn resolve_edge_names(
+    store: &TopologicalNameStore,
+    edges: &[TopologyEdge],
+) -> Vec<NameResolution> {
+    let rebuild_ids: Vec<String> = edges.iter().map(|e| e.rebuild_id.clone()).collect();
+    let mut results = Vec::with_capacity(store.edge_anchors.len());
+    for (name, anchor) in &store.edge_anchors {
+        let mut scored: Vec<(usize, f64)> = edges
+            .iter()
+            .enumerate()
+            .filter_map(|(i, edge)| edge_distance(anchor, edge).map(|score| (i, score)))
+            .collect();
+        let matched = scored.len();
+        let resolution = resolve_scored(name, &mut scored, &rebuild_ids);
+        results.push(match (resolution, matched) {
+            (NameResolution::Lost { name, .. }, 0) => NameResolution::Lost {
+                name,
+                reason: "no rebuilt edge matches the stored curve type, length, midpoint, tangent and adjacency"
+                    .into(),
+            },
+            (other, _) => other,
+        });
+    }
+    results
+}
+
+/// Resolves stored vertex anchors against a rebuild's vertices by position,
+/// adjacency and feature origin.
+pub fn resolve_vertex_names(
+    store: &TopologicalNameStore,
+    vertices: &[TopologyVertex],
+) -> Vec<NameResolution> {
+    let rebuild_ids: Vec<String> = vertices.iter().map(|v| v.rebuild_id.clone()).collect();
+    let mut results = Vec::with_capacity(store.vertex_anchors.len());
+    for (name, anchor) in &store.vertex_anchors {
+        let mut scored: Vec<(usize, f64)> = vertices
+            .iter()
+            .enumerate()
+            .filter_map(|(i, vertex)| vertex_distance(anchor, vertex).map(|score| (i, score)))
+            .collect();
+        let matched = scored.len();
+        let resolution = resolve_scored(name, &mut scored, &rebuild_ids);
+        results.push(match (resolution, matched) {
+            (NameResolution::Lost { name, .. }, 0) => NameResolution::Lost {
+                name,
+                reason: "no rebuilt vertex matches the stored position and adjacency".into(),
+            },
+            (other, _) => other,
+        });
     }
     results
 }
@@ -1156,7 +1488,7 @@ impl CadDocument {
         }
     }
 
-    fn push_undo(&mut self) {
+    pub(crate) fn push_undo(&mut self) {
         self.undo_stack.push(self.snapshot());
         self.redo_stack.clear();
         const MAX_UNDO: usize = 128;
@@ -1251,6 +1583,39 @@ impl CadDocument {
         };
         self.push_undo();
         self.topological_names.anchor_face(name, &topology_face)
+    }
+
+    /// Anchors a persistent edge name to an exact-kernel edge signature.
+    /// The rebuild id stored is `E<kernel_id>`; names are unique across
+    /// faces, edges and vertices.
+    pub fn anchor_kernel_edge(
+        &mut self,
+        name: &str,
+        edge: &crate::kernel::KernelEdge,
+        feature_id: Option<String>,
+    ) -> Result<(), DocumentError> {
+        let topology_edge = TopologyEdge {
+            rebuild_id: format!("E{}", edge.kernel_id),
+            curve_type: edge.curve_type.clone(),
+            length_m: edge.length_m,
+            midpoint_m: edge.midpoint_m,
+            tangent: edge.tangent,
+            adjacent_faces: edge.face_ids.len(),
+            feature_id,
+        };
+        self.push_undo();
+        self.topological_names.anchor_edge(name, &topology_edge)
+    }
+
+    /// Anchors a persistent vertex name to a vertex signature. Refuses an
+    /// empty or duplicate name and non-finite position by name.
+    pub fn anchor_topology_vertex(
+        &mut self,
+        name: &str,
+        vertex: &TopologyVertex,
+    ) -> Result<(), DocumentError> {
+        self.push_undo();
+        self.topological_names.anchor_vertex(name, vertex)
     }
 
     /// SHA-256 over the canonical serialized document (undo stacks excluded).
@@ -2199,6 +2564,48 @@ mod tests {
             back.topological_names.anchors["bottom"].area_m2,
             doc.topological_names.anchors["bottom"].area_m2
         );
+    }
+
+    #[test]
+    fn edge_and_vertex_anchor_apis_and_document_round_trip() {
+        let (mut doc, _, _) = doc_with_box();
+        let edge = crate::kernel::KernelEdge {
+            kernel_id: 5,
+            curve_type: "line".into(),
+            length_m: 2.0,
+            midpoint_m: [1.0, 0.0, 0.0],
+            tangent: [1.0, 0.0, 0.0],
+            face_ids: vec![1, 2],
+        };
+        doc.anchor_kernel_edge("bottom_edge", &edge, Some("feature-0001".into()))
+            .unwrap();
+        let vertex = TopologyVertex {
+            rebuild_id: "V5".into(),
+            position_m: [0.0, 0.0, 0.0],
+            adjacent_edges: 3,
+            adjacent_faces: 3,
+            feature_id: Some("feature-0001".into()),
+        };
+        doc.anchor_topology_vertex("corner", &vertex).unwrap();
+
+        // Names are unique across faces, edges and vertices.
+        let f = face("Face1", 1.0, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], 4);
+        assert!(doc.topological_names.anchor_face("bottom_edge", &f).is_err());
+        assert!(doc.topological_names.anchor_face("corner", &f).is_err());
+
+        let json = doc.save_json().unwrap();
+        let back = CadDocument::load_json(&json).unwrap();
+        assert_eq!(back.topological_names.edge_anchors.len(), 1);
+        assert_eq!(back.topological_names.vertex_anchors.len(), 1);
+        let back_edge = &back.topological_names.edge_anchors["bottom_edge"];
+        assert_eq!(back_edge.curve_type, "line");
+        assert_eq!(back_edge.length_m, 2.0);
+        assert_eq!(back_edge.adjacent_faces, 2);
+        assert_eq!(back_edge.feature_id.as_deref(), Some("feature-0001"));
+        assert_eq!(back_edge.generation, 0);
+        assert_eq!(back.topological_names.vertex_anchors["corner"].position_m, [0.0, 0.0, 0.0]);
+        // Additive fields keep the original face anchor map key name.
+        assert!(json.contains("\"anchors\""), "{json}");
     }
 
     #[test]
