@@ -199,8 +199,8 @@ pub fn assess_convergence(
         relative_change(previous.max_displacement_m, finest.max_displacement_m);
     let stress_change_percent = relative_change(previous.max_von_mises_pa, finest.max_von_mises_pa);
 
-    let mut converged =
-        displacement_change_percent <= criterion_percent && stress_change_percent <= criterion_percent;
+    let mut converged = displacement_change_percent <= criterion_percent
+        && stress_change_percent <= criterion_percent;
     let mut notes: Vec<String> = Vec::new();
 
     if n >= 3 {
@@ -313,7 +313,11 @@ mod tests {
         ];
         let report = assess_convergence(&growing, 50.0).unwrap();
         assert_eq!(report.status, ConvergenceStatus::NotConverged);
-        assert!(report.note.contains("not shown to converge"), "{}", report.note);
+        assert!(
+            report.note.contains("not shown to converge"),
+            "{}",
+            report.note
+        );
         assert!(report.observed_order_displacement.is_none());
 
         let reversing = vec![
@@ -348,9 +352,17 @@ mod tests {
             ConvergenceError::EmptyLabel { index: 0 }
         );
 
-        let bad_disp = vec![sample("coarse", 1_000, 1.0, 1.0), sample("fine", 2_000, -0.5, 0.9)];
+        let bad_disp = vec![
+            sample("coarse", 1_000, 1.0, 1.0),
+            sample("fine", 2_000, -0.5, 0.9),
+        ];
         match assess_convergence(&bad_disp, 1.0).unwrap_err() {
-            ConvergenceError::BadValue { index, label, field, value } => {
+            ConvergenceError::BadValue {
+                index,
+                label,
+                field,
+                value,
+            } => {
                 assert_eq!(index, 1);
                 assert_eq!(label, "fine");
                 assert_eq!(field, "max_displacement_m");
@@ -359,9 +371,18 @@ mod tests {
             other => panic!("expected BadValue, got {other:?}"),
         }
 
-        let coarsened = vec![sample("coarse", 8_000, 1.0, 1.0), sample("fine", 1_000, 0.9, 0.9)];
+        let coarsened = vec![
+            sample("coarse", 8_000, 1.0, 1.0),
+            sample("fine", 1_000, 0.9, 0.9),
+        ];
         match assess_convergence(&coarsened, 1.0).unwrap_err() {
-            ConvergenceError::NotRefining { index, field, value, previous, .. } => {
+            ConvergenceError::NotRefining {
+                index,
+                field,
+                value,
+                previous,
+                ..
+            } => {
                 assert_eq!(index, 1);
                 assert_eq!(field, "element_count");
                 assert_eq!(value, 1_000);
