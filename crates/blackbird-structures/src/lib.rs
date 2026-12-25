@@ -77,6 +77,7 @@ pub use verify::{run_structures_verification, StructGateResult, StructVerificati
 pub use volmesh::{generate_volume_mesh, generate_volume_mesh_from_file};
 pub use workflow::{
     build_bracket_document, build_l_bracket_document, build_l_bracket_document_preview,
-    run_structural_workflow, BracketModel, LBracketParams, WorkflowError, WorkflowReport,
-    WorkflowResults, WORKFLOW_RESULTS_SCHEMA,
+    run_structural_workflow, run_structural_workflow_with_ledger, BracketModel, LBracketParams,
+    WorkflowError, WorkflowReport, WorkflowResults, WorkflowStage, WorkflowStageError,
+    WORKFLOW_RESULTS_SCHEMA,
 };
