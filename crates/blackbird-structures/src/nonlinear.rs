@@ -3,13 +3,13 @@
 //! penalty contact (frictionless + Coulomb).
 
 use blackbird_core::scene::sha256_hex;
-use faer::Mat;
 use faer::prelude::Solve;
+use faer::Mat;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::buckling::beam2_geometric_stiffness_3d;
-use crate::element::{BeamSection, beam2_stiffness_3d};
+use crate::element::{beam2_stiffness_3d, BeamSection};
 
 #[derive(Debug, Error)]
 pub enum NonlinearError {
@@ -60,7 +60,9 @@ pub fn evaluate_penalty_contact(
         ("mu_friction", mu_friction),
     ] {
         if !value.is_finite() {
-            return Err(NonlinearError::InvalidParam(format!("{name} = {value} must be finite")));
+            return Err(NonlinearError::InvalidParam(format!(
+                "{name} = {value} must be finite"
+            )));
         }
     }
     if k_normal <= 0.0 {
@@ -139,7 +141,9 @@ pub fn solve_large_deflection_cantilever(
         ));
     }
     if !(e_pa.is_finite() && e_pa > 0.0) {
-        return Err(NonlinearError::InvalidParam(format!("e_pa = {e_pa} must be finite and positive")));
+        return Err(NonlinearError::InvalidParam(format!(
+            "e_pa = {e_pa} must be finite and positive"
+        )));
     }
     if !(nu.is_finite() && nu > -1.0 && nu < 0.5) {
         return Err(NonlinearError::InvalidParam(format!(
@@ -147,7 +151,9 @@ pub fn solve_large_deflection_cantilever(
         )));
     }
     if !fy_tip_n.is_finite() {
-        return Err(NonlinearError::InvalidParam("fy_tip_n must be finite".into()));
+        return Err(NonlinearError::InvalidParam(
+            "fy_tip_n must be finite".into(),
+        ));
     }
     let n_nodes = n_el + 1;
     let n_dof = n_nodes * 3; // planar [ux, uy, rz] per node
@@ -207,7 +213,14 @@ pub fn solve_large_deflection_cantilever(
                     n_ax * sn - v_sh * cs,
                     m2,
                 ];
-                let map = [e * 3, e * 3 + 1, e * 3 + 2, (e + 1) * 3, (e + 1) * 3 + 1, (e + 1) * 3 + 2];
+                let map = [
+                    e * 3,
+                    e * 3 + 1,
+                    e * 3 + 2,
+                    (e + 1) * 3,
+                    (e + 1) * 3 + 1,
+                    (e + 1) * 3 + 2,
+                ];
                 for i in 0..6 {
                     fint[map[i]] += fe[i];
                 }
@@ -224,7 +237,8 @@ pub fn solve_large_deflection_cantilever(
                 let p_idx = [0_usize, 1, 5, 6, 7, 11];
                 for i in 0..6 {
                     for j in 0..6 {
-                        kt[map[i] * n_dof + map[j]] += ke3d[p_idx[i]][p_idx[j]] + kg3d[p_idx[i]][p_idx[j]];
+                        kt[map[i] * n_dof + map[j]] +=
+                            ke3d[p_idx[i]][p_idx[j]] + kg3d[p_idx[i]][p_idx[j]];
                     }
                 }
             }
@@ -299,10 +313,14 @@ pub fn bilinear_plastic_1d(
     e_tan_pa: f64,
 ) -> Result<(f64, f64, f64), NonlinearError> {
     if !strain.is_finite() {
-        return Err(NonlinearError::InvalidParam(format!("strain = {strain} must be finite")));
+        return Err(NonlinearError::InvalidParam(format!(
+            "strain = {strain} must be finite"
+        )));
     }
     if !(e_pa.is_finite() && e_pa > 0.0) {
-        return Err(NonlinearError::InvalidParam(format!("e_pa = {e_pa} must be finite and positive")));
+        return Err(NonlinearError::InvalidParam(format!(
+            "e_pa = {e_pa} must be finite and positive"
+        )));
     }
     if !(sigma_y_pa.is_finite() && sigma_y_pa > 0.0) {
         return Err(NonlinearError::InvalidParam(format!(
@@ -454,7 +472,10 @@ mod tests {
         let v_fine = fine.tip_y_m.abs();
         let spread = (v_coarse - v_fine).abs() / v_fine;
         assert!(spread < 0.02, "coarse/fine tip spread {spread}");
-        assert!((v_fine - 0.66996).abs() / 0.66996 < 0.03, "v_fine/L = {v_fine}");
+        assert!(
+            (v_fine - 0.66996).abs() / 0.66996 < 0.03,
+            "v_fine/L = {v_fine}"
+        );
         // Large deflection shortens the horizontal projection.
         assert!(fine.tip_x_m < 1.0 - 0.1, "tip_x = {}", fine.tip_x_m);
     }
