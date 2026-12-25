@@ -263,10 +263,7 @@ impl StressStrainCurve {
     /// `samples` is the number of points on the drawn curve. The sweep is
     /// power-spaced so the knee is resolved, and the peak is always included
     /// exactly so the chart shows the catalogue number, not a sample near it.
-    pub fn from_material(
-        material: &MaterialRecord,
-        samples: usize,
-    ) -> Result<Self, MaterialError> {
+    pub fn from_material(material: &MaterialRecord, samples: usize) -> Result<Self, MaterialError> {
         let elastic = material
             .elastic
             .ok_or_else(|| MaterialError::ConstitutiveFit {
@@ -277,17 +274,18 @@ impl StressStrainCurve {
                     material.name
                 ),
             })?;
-        let strength = material
-            .strength
-            .as_ref()
-            .ok_or_else(|| MaterialError::ConstitutiveFit {
-                field: "strength",
-                message: format!(
-                    "material '{}' has no isotropic strength block, so it has no \
+        let strength =
+            material
+                .strength
+                .as_ref()
+                .ok_or_else(|| MaterialError::ConstitutiveFit {
+                    field: "strength",
+                    message: format!(
+                        "material '{}' has no isotropic strength block, so it has no \
                      uniaxial stress-strain curve",
-                    material.name
-                ),
-            })?;
+                        material.name
+                    ),
+                })?;
         Self::from_numbers(
             elastic.e_pa,
             strength.yield_pa,
@@ -407,8 +405,7 @@ impl StressStrainCurve {
             let branch = if eps_eng > strain_at_ultimate && reaches_catalogue_ultimate {
                 CurveBranch::Necking
             } else if eps_eng == 0.0
-                || (eps_eng > 0.0
-                    && stress_pa / eps_eng >= e_pa * (1.0 - ELASTIC_SECANT_TOLERANCE))
+                || (eps_eng > 0.0 && stress_pa / eps_eng >= e_pa * (1.0 - ELASTIC_SECANT_TOLERANCE))
             {
                 CurveBranch::Elastic
             } else {
@@ -689,7 +686,11 @@ mod tests {
         let c = al7075();
         let pts = c.chart_points();
         let last = *pts.last().unwrap();
-        assert!((last.0 - 11.0).abs() < 1.0e-9, "fracture strain percent {}", last.0);
+        assert!(
+            (last.0 - 11.0).abs() < 1.0e-9,
+            "fracture strain percent {}",
+            last.0
+        );
         assert!(pts[0] == (0.0, 0.0), "the curve starts at the origin");
         let s = c.strain_at_stress(503e6).expect("yield is reached");
         // 0.2% offset yield: the engineering strain there is exp(sigma/E+0.002)-1.
