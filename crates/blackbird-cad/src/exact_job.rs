@@ -23,6 +23,7 @@ use crate::kernel::GeometryKernel;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum ExactJobStatus {
     Running,
     Completed { report: ExactRecomputeReport },
@@ -36,6 +37,7 @@ impl ExactJobStatus {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Inner {
     Running,
     Completed(ExactRecomputeReport),
