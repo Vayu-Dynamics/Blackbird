@@ -150,7 +150,10 @@ pub fn render_mesh_png(mesh: &ValidatedMesh, opts: &RenderOptions) -> Result<Vec
     let mut zbuf = vec![f64::NEG_INFINITY; w * h];
 
     // Camera basis: eye direction from azimuth/elevation, up = +Y.
-    let (az, el) = (opts.azimuth_deg.to_radians(), opts.elevation_deg.to_radians());
+    let (az, el) = (
+        opts.azimuth_deg.to_radians(),
+        opts.elevation_deg.to_radians(),
+    );
     let eye = [az.cos() * el.cos(), el.sin(), az.sin() * el.cos()];
     let fwd = [-eye[0], -eye[1], -eye[2]];
     let right_raw = cross(fwd, normalize(opts.up_axis));
@@ -371,13 +374,20 @@ mod tests {
             );
         }
         // Span is the wing's largest dimension.
-        assert!(insp.dimensions_m[1] > insp.dimensions_m[0], "span along Y is largest");
+        assert!(
+            insp.dimensions_m[1] > insp.dimensions_m[0],
+            "span along Y is largest"
+        );
     }
 
     #[test]
     fn render_is_deterministic_png_with_model_pixels() {
         let mesh = build_rocket(&RocketParams::default()).expect("default rocket builds");
-        let opts = RenderOptions { width: 320, height: 240, ..Default::default() };
+        let opts = RenderOptions {
+            width: 320,
+            height: 240,
+            ..Default::default()
+        };
         let png1 = render_mesh_png(&mesh, &opts).unwrap();
         let png2 = render_mesh_png(&mesh, &opts).unwrap();
         assert_eq!(png1, png2, "same mesh + options = identical PNG");
@@ -387,14 +397,24 @@ mod tests {
         assert_eq!(u32::from_be_bytes(png1[20..24].try_into().unwrap()), 240);
         // Not just sky: many distinct byte values from shading.
         let distinct: std::collections::HashSet<u8> = png1.iter().copied().collect();
-        assert!(distinct.len() > 40, "render looks blank: {} values", distinct.len());
+        assert!(
+            distinct.len() > 40,
+            "render looks blank: {} values",
+            distinct.len()
+        );
     }
 
     #[test]
     fn render_refuses_bad_size_and_empty_mesh_by_name() {
         let mesh = build_wing(&WingParams::default()).unwrap();
-        let bad = RenderOptions { width: 0, ..Default::default() };
-        assert!(render_mesh_png(&mesh, &bad).unwrap_err().to_string().contains("render:"));
+        let bad = RenderOptions {
+            width: 0,
+            ..Default::default()
+        };
+        assert!(render_mesh_png(&mesh, &bad)
+            .unwrap_err()
+            .to_string()
+            .contains("render:"));
         let empty = ValidatedMesh {
             vertices_m: Vec::new(),
             triangles: Vec::new(),
