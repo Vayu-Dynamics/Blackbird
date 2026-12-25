@@ -12,7 +12,9 @@ pub const MATERIAL_EXT_SCHEMA_VERSION: &str = "bb-material-ext/1";
 
 #[derive(Debug, Error)]
 pub enum MaterialV2Error {
-    #[error("material extension schema_version '{found}' is not supported (expected '{expected}')")]
+    #[error(
+        "material extension schema_version '{found}' is not supported (expected '{expected}')"
+    )]
     UnsupportedSchema { found: String, expected: String },
     #[error("material extension JSON error: {0}")]
     Json(#[from] serde_json::Error),
@@ -203,9 +205,7 @@ pub fn engineering_to_true_plastic(
         if plastic_strain < -1e-12 {
             return Err(MaterialV2Error::CurveConversion {
                 index,
-                reason: format!(
-                    "point lies before yield: plastic strain {plastic_strain:.3e} < 0"
-                ),
+                reason: format!("point lies before yield: plastic strain {plastic_strain:.3e} < 0"),
             });
         }
         out.push(TruePlasticPoint {
@@ -283,7 +283,11 @@ impl MaterialExtension {
 
     /// Looks up one named temperature table at a temperature, refusing
     /// extrapolation.
-    pub fn lookup_temperature(&self, property: &str, temperature_k: f64) -> Result<f64, MaterialV2Error> {
+    pub fn lookup_temperature(
+        &self,
+        property: &str,
+        temperature_k: f64,
+    ) -> Result<f64, MaterialV2Error> {
         let table = self
             .temperature_tables
             .iter()
@@ -368,7 +372,10 @@ mod tests {
             engineering_stress_pa: 1e6,
         }];
         let err = engineering_to_true_plastic(&elastic, 110e9).unwrap_err();
-        assert!(matches!(err, MaterialV2Error::CurveConversion { index: 0, .. }));
+        assert!(matches!(
+            err,
+            MaterialV2Error::CurveConversion { index: 0, .. }
+        ));
     }
 
     #[test]
