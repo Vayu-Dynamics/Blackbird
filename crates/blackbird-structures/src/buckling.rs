@@ -8,13 +8,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::assemble::{
-    AssembleError, assemble_static_system, expand_constraint_presets, mesh_dof_per_node,
+    assemble_static_system, expand_constraint_presets, mesh_dof_per_node, AssembleError,
 };
-use crate::element::{ElementError, beam2_stiffness_3d};
-use crate::material::{MaterialError, load_material};
+use crate::element::{beam2_stiffness_3d, ElementError};
+use crate::material::{load_material, MaterialError};
 use crate::mesh::ElementKind;
 use crate::recover::StructScene;
-use crate::solve::{DENSE_EIGEN_MAX_DOF, SolveError, solve_linear_system};
+use crate::solve::{solve_linear_system, SolveError, DENSE_EIGEN_MAX_DOF};
 
 #[derive(Debug, Error)]
 pub enum BucklingError {
@@ -60,10 +60,12 @@ pub fn beam2_geometric_stiffness_3d(
     } else {
         [0.0, 1.0, 0.0]
     };
-    let ey = norm3_v(cross3_v(ref_v, ex))
-        .ok_or_else(|| ElementError::DegenerateGeometry("beam reference frame is singular".into()))?;
-    let ez = norm3_v(cross3_v(ex, ey))
-        .ok_or_else(|| ElementError::DegenerateGeometry("beam reference frame is singular".into()))?;
+    let ey = norm3_v(cross3_v(ref_v, ex)).ok_or_else(|| {
+        ElementError::DegenerateGeometry("beam reference frame is singular".into())
+    })?;
+    let ez = norm3_v(cross3_v(ex, ey)).ok_or_else(|| {
+        ElementError::DegenerateGeometry("beam reference frame is singular".into())
+    })?;
     let r = [ex, ey, ez];
 
     let fac = n_axial / (30.0 * l);
@@ -171,8 +173,13 @@ pub fn run_linear_buckling(
                     .ok_or(AssembleError::MissingSection("beam_section"))?;
                 let n0 = elem.nodes[0];
                 let n1 = elem.nodes[1];
-                let (_ke, len, r) =
-                    beam2_stiffness_3d(scene.mesh.nodes[n0], scene.mesh.nodes[n1], el.e_pa, el.nu, bsec)?;
+                let (_ke, len, r) = beam2_stiffness_3d(
+                    scene.mesh.nodes[n0],
+                    scene.mesh.nodes[n1],
+                    el.e_pa,
+                    el.nu,
+                    bsec,
+                )?;
                 let mut u0 = [0.0; 3];
                 let mut u1 = [0.0; 3];
                 for d in 0..3 {
@@ -183,7 +190,11 @@ pub fn run_linear_buckling(
                     + (u1[1] - u0[1]) * r[0][1]
                     + (u1[2] - u0[2]) * r[0][2];
                 let n_axial = el.e_pa * bsec.area_m2 * du_ax / len;
-                let kg = beam2_geometric_stiffness_3d(scene.mesh.nodes[n0], scene.mesh.nodes[n1], n_axial)?;
+                let kg = beam2_geometric_stiffness_3d(
+                    scene.mesh.nodes[n0],
+                    scene.mesh.nodes[n1],
+                    n_axial,
+                )?;
                 let mut map = [0_usize; 12];
                 for d in 0..6 {
                     map[d] = n0 * 6 + d;
@@ -251,7 +262,8 @@ pub fn run_linear_buckling(
                 for a in 0..3 {
                     for bb in 0..3 {
                         let gval = area
-                            * ((b[a] * b[bb] * nxx + c[a] * c[bb] * nyy
+                            * ((b[a] * b[bb] * nxx
+                                + c[a] * c[bb] * nyy
                                 + (b[a] * c[bb] + c[a] * b[bb]) * nxy)
                                 / (area2 * area2));
                         let na = elem.nodes[a];
@@ -279,7 +291,10 @@ pub fn run_linear_buckling(
     }
 
     let mut all_bcs = scene.dirichlet_bcs.clone();
-    all_bcs.extend(expand_constraint_presets(&scene.constraint_presets, dof_per_node));
+    all_bcs.extend(expand_constraint_presets(
+        &scene.constraint_presets,
+        dof_per_node,
+    ));
     let mut is_constrained = vec![false; n_dof];
     for bc in &all_bcs {
         let gdof = bc.node * dof_per_node + bc.dof;
@@ -293,7 +308,9 @@ pub fn run_linear_buckling(
         return Err(BucklingError::Solve(SolveError::NoFreeDofs));
     }
     if nf > DENSE_EIGEN_MAX_DOF {
-        return Err(BucklingError::Solve(SolveError::DenseEigenLimitExceeded(nf)));
+        return Err(BucklingError::Solve(SolveError::DenseEigenLimitExceeded(
+            nf,
+        )));
     }
 
     // Solve (-Kg_ff) * phi = mu * K_ff * phi where lambda = 1 / mu
