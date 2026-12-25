@@ -71,7 +71,11 @@ fn vnormalize(a: [f64; 3]) -> Option<[f64; 3]> {
 }
 
 fn canon_zero(x: f64) -> f64 {
-    if x == 0.0 { 0.0 } else { x }
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
 }
 
 fn perr(path: &Path, message: impl Into<String>) -> CadError {
@@ -155,7 +159,9 @@ struct EntityWriter {
 
 impl EntityWriter {
     fn new() -> Self {
-        Self { lines: vec![String::new()] }
+        Self {
+            lines: vec![String::new()],
+        }
     }
     fn reserve(&mut self) -> usize {
         self.lines.push(String::new());
@@ -181,7 +187,9 @@ fn direction_id(w: &mut EntityWriter, cache: &mut DirectionCache, v: [f64; 3]) -
     }
     let id = w.emit(format!(
         "DIRECTION('',({},{},{}))",
-        fmt_real(v[0]), fmt_real(v[1]), fmt_real(v[2])
+        fmt_real(v[0]),
+        fmt_real(v[1]),
+        fmt_real(v[2])
     ));
     cache.insert(key, id);
     id
@@ -242,7 +250,10 @@ pub fn write_step_ap214_parts(
     parts: &[(String, &ValidatedMesh)],
 ) -> Result<(), CadError> {
     let refuse = |msg: String| {
-        CadError::InvalidBody(format!("refusing to write STEP '{}': {msg}", path.display()))
+        CadError::InvalidBody(format!(
+            "refusing to write STEP '{}': {msg}",
+            path.display()
+        ))
     };
     if parts.is_empty() {
         return Err(refuse(
@@ -288,7 +299,9 @@ pub fn write_step_ap214_parts(
                 }
             }
             if tri[0] == tri[1] || tri[1] == tri[2] || tri[2] == tri[0] {
-                return Err(refuse(format!("part '{label}': degenerate triangle {tri:?}")));
+                return Err(refuse(format!(
+                    "part '{label}': degenerate triangle {tri:?}"
+                )));
             }
             let (a, b, c) = (verts_mm[tri[0]], verts_mm[tri[1]], verts_mm[tri[2]]);
             let normal = vnormalize(vcross(vsub(b, a), vsub(c, a)))
@@ -339,9 +352,18 @@ pub fn write_step_ap214_parts(
     let id_closed_shells: Vec<usize> = (0..prepared.len()).map(|_| w.reserve()).collect();
 
     let mut dir_cache: DirectionCache = HashMap::new();
-    dir_cache.insert((0.0f64.to_bits(), 0.0f64.to_bits(), 1.0f64.to_bits()), id_dir_z_global);
-    dir_cache.insert((1.0f64.to_bits(), 0.0f64.to_bits(), 0.0f64.to_bits()), id_dir_x_global);
-    w.set(id_origin_point, "CARTESIAN_POINT('',(0.,0.,0.))".to_string());
+    dir_cache.insert(
+        (0.0f64.to_bits(), 0.0f64.to_bits(), 1.0f64.to_bits()),
+        id_dir_z_global,
+    );
+    dir_cache.insert(
+        (1.0f64.to_bits(), 0.0f64.to_bits(), 0.0f64.to_bits()),
+        id_dir_x_global,
+    );
+    w.set(
+        id_origin_point,
+        "CARTESIAN_POINT('',(0.,0.,0.))".to_string(),
+    );
     w.set(id_dir_z_global, "DIRECTION('',(0.,0.,1.))".to_string());
     w.set(id_dir_x_global, "DIRECTION('',(1.,0.,0.))".to_string());
     w.set(
@@ -361,7 +383,9 @@ pub fn write_step_ap214_parts(
         for v in verts_mm {
             let cart = w.emit(format!(
                 "CARTESIAN_POINT('',({},{},{}))",
-                fmt_real(v[0]), fmt_real(v[1]), fmt_real(v[2])
+                fmt_real(v[0]),
+                fmt_real(v[1]),
+                fmt_real(v[2])
             ));
             let vp = w.emit(format!("VERTEX_POINT('',#{cart})"));
             cart_ids.push(cart);
@@ -371,7 +395,10 @@ pub fn write_step_ap214_parts(
         let mut edge_curve_ids: BTreeMap<(usize, usize), usize> = BTreeMap::new();
         for &(a, b) in part.edges.keys() {
             let unit = vnormalize(vsub(verts_mm[b], verts_mm[a])).ok_or_else(|| {
-                refuse(format!("part '{}': edge {a}-{b} has zero length", part.name))
+                refuse(format!(
+                    "part '{}': edge {a}-{b} has zero length",
+                    part.name
+                ))
             })?;
             let dir = direction_id(&mut w, &mut dir_cache, unit);
             let vector = w.emit(format!("VECTOR('',#{dir},1.)"));
@@ -633,13 +660,34 @@ fn tokenize_step(text: &str, path: &Path) -> Result<Vec<Token>, CadError> {
             return Err(perr(path, "unexpected '/' in STEP file"));
         }
         match c {
-            ';' => { tokens.push(Token::Semi); i += 1; }
-            ',' => { tokens.push(Token::Comma); i += 1; }
-            '(' => { tokens.push(Token::LParen); i += 1; }
-            ')' => { tokens.push(Token::RParen); i += 1; }
-            '=' => { tokens.push(Token::Eq); i += 1; }
-            '*' => { tokens.push(Token::Star); i += 1; }
-            '$' => { tokens.push(Token::Dollar); i += 1; }
+            ';' => {
+                tokens.push(Token::Semi);
+                i += 1;
+            }
+            ',' => {
+                tokens.push(Token::Comma);
+                i += 1;
+            }
+            '(' => {
+                tokens.push(Token::LParen);
+                i += 1;
+            }
+            ')' => {
+                tokens.push(Token::RParen);
+                i += 1;
+            }
+            '=' => {
+                tokens.push(Token::Eq);
+                i += 1;
+            }
+            '*' => {
+                tokens.push(Token::Star);
+                i += 1;
+            }
+            '$' => {
+                tokens.push(Token::Dollar);
+                i += 1;
+            }
             '#' => {
                 i += 1;
                 let start = i;
@@ -647,10 +695,14 @@ fn tokenize_step(text: &str, path: &Path) -> Result<Vec<Token>, CadError> {
                     i += 1;
                 }
                 if i == start {
-                    return Err(perr(path, "'#' in STEP file is not followed by an entity id"));
+                    return Err(perr(
+                        path,
+                        "'#' in STEP file is not followed by an entity id",
+                    ));
                 }
                 let digits: String = chars[start..i].iter().collect();
-                let id = digits.parse::<usize>()
+                let id = digits
+                    .parse::<usize>()
                     .map_err(|_| perr(path, format!("bad entity id '#{digits}' in STEP file")))?;
                 tokens.push(Token::Hash(id));
             }
@@ -689,18 +741,26 @@ fn tokenize_step(text: &str, path: &Path) -> Result<Vec<Token>, CadError> {
                     if i == start || i >= chars.len() || chars[i] != '.' {
                         return Err(perr(path, "malformed enumeration literal in STEP file"));
                     }
-                    let name: String = chars[start..i].iter().collect::<String>().to_ascii_uppercase();
+                    let name: String = chars[start..i]
+                        .iter()
+                        .collect::<String>()
+                        .to_ascii_uppercase();
                     i += 1;
                     tokens.push(Token::Enum(name));
                 }
             }
             '-' | '+' => {
                 let is_number = (i + 1 < chars.len() && chars[i + 1].is_ascii_digit())
-                    || (i + 2 < chars.len() && chars[i + 1] == '.' && chars[i + 2].is_ascii_digit());
+                    || (i + 2 < chars.len()
+                        && chars[i + 1] == '.'
+                        && chars[i + 2].is_ascii_digit());
                 if is_number {
                     tokens.push(parse_number_token(&chars, &mut i, path)?);
                 } else {
-                    return Err(perr(path, format!("unexpected '{c}' outside an identifier in STEP file")));
+                    return Err(perr(
+                        path,
+                        format!("unexpected '{c}' outside an identifier in STEP file"),
+                    ));
                 }
             }
             c if c.is_ascii_digit() => {
@@ -708,14 +768,22 @@ fn tokenize_step(text: &str, path: &Path) -> Result<Vec<Token>, CadError> {
             }
             c if c.is_alphabetic() || c == '_' => {
                 let start = i;
-                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '-') {
+                while i < chars.len()
+                    && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '-')
+                {
                     i += 1;
                 }
-                let ident: String = chars[start..i].iter().collect::<String>().to_ascii_uppercase();
+                let ident: String = chars[start..i]
+                    .iter()
+                    .collect::<String>()
+                    .to_ascii_uppercase();
                 tokens.push(Token::Ident(ident));
             }
             other => {
-                return Err(perr(path, format!("unexpected character '{other}' in STEP file")));
+                return Err(perr(
+                    path,
+                    format!("unexpected character '{other}' in STEP file"),
+                ));
             }
         }
     }
@@ -736,15 +804,22 @@ impl ParsedFile {
         self.entities.get(&id)
     }
     fn has(&self, id: usize, type_name: &str) -> bool {
-        self.subs(id).is_some_and(|subs| subs.iter().any(|(name, _)| name == type_name))
+        self.subs(id)
+            .is_some_and(|subs| subs.iter().any(|(name, _)| name == type_name))
     }
     fn first_type(&self, id: usize) -> Option<String> {
-        self.subs(id).and_then(|subs| subs.first()).map(|(name, _)| name.clone())
+        self.subs(id)
+            .and_then(|subs| subs.first())
+            .map(|(name, _)| name.clone())
     }
 }
 
 fn find_sub<'a>(parsed: &'a ParsedFile, id: usize, type_name: &str) -> Option<&'a Vec<Value>> {
-    parsed.subs(id)?.iter().find(|(name, _)| name == type_name).map(|(_, args)| args)
+    parsed
+        .subs(id)?
+        .iter()
+        .find(|(name, _)| name == type_name)
+        .map(|(_, args)| args)
 }
 
 struct TokenParser {
@@ -766,13 +841,19 @@ impl TokenParser {
     fn expect_ident(&mut self, path: &Path, what: &str) -> Result<String, CadError> {
         match self.bump() {
             Some(Token::Ident(name)) => Ok(name),
-            other => Err(perr(path, format!("expected {what} in STEP file, found {other:?}"))),
+            other => Err(perr(
+                path,
+                format!("expected {what} in STEP file, found {other:?}"),
+            )),
         }
     }
     fn expect_token(&mut self, expected: &Token, path: &Path, what: &str) -> Result<(), CadError> {
         match self.bump() {
             Some(ref tok) if tok == expected => Ok(()),
-            other => Err(perr(path, format!("expected {what} ({expected:?}) in STEP file, found {other:?}"))),
+            other => Err(perr(
+                path,
+                format!("expected {what} ({expected:?}) in STEP file, found {other:?}"),
+            )),
         }
     }
     fn parse_sequence(&mut self, path: &Path) -> Result<Vec<Value>, CadError> {
@@ -787,7 +868,10 @@ impl TokenParser {
                 Some(Token::Comma) => {}
                 Some(Token::RParen) => break,
                 other => {
-                    return Err(perr(path, format!("expected ',' or ')' in STEP value list, found {other:?}")));
+                    return Err(perr(
+                        path,
+                        format!("expected ',' or ')' in STEP value list, found {other:?}"),
+                    ));
                 }
             }
         }
@@ -804,15 +888,25 @@ impl TokenParser {
             Some(Token::Dollar) => Ok(Value::Omitted),
             Some(Token::LParen) => Ok(Value::List(self.parse_sequence(path)?)),
             Some(Token::Ident(name)) => {
-                self.expect_token(&Token::LParen, path, &format!("'(' after typed value {name}"))?;
+                self.expect_token(
+                    &Token::LParen,
+                    path,
+                    &format!("'(' after typed value {name}"),
+                )?;
                 let args = self.parse_sequence(path)?;
                 Ok(Value::Typed(name, args))
             }
-            other => Err(perr(path, format!("unexpected token {other:?} where a STEP value was expected"))),
+            other => Err(perr(
+                path,
+                format!("unexpected token {other:?} where a STEP value was expected"),
+            )),
         }
     }
     fn parse_instances(&mut self, path: &Path) -> Result<ParsedFile, CadError> {
-        let mut parsed = ParsedFile { entities: HashMap::new(), order: Vec::new() };
+        let mut parsed = ParsedFile {
+            entities: HashMap::new(),
+            order: Vec::new(),
+        };
         loop {
             let mut found_data = false;
             while self.pos < self.tokens.len() {
@@ -831,14 +925,19 @@ impl TokenParser {
             }
             loop {
                 match self.peek() {
-                    None => return Err(perr(path, "STEP file ends inside DATA section (no ENDSEC)")),
+                    None => {
+                        return Err(perr(path, "STEP file ends inside DATA section (no ENDSEC)"))
+                    }
                     Some(Token::Ident(name)) if name == "ENDSEC" => {
                         self.bump();
                         break;
                     }
                     Some(Token::Hash(_)) => {}
                     other => {
-                        return Err(perr(path, format!("expected '#id' or ENDSEC in DATA section, found {other:?}")));
+                        return Err(perr(
+                            path,
+                            format!("expected '#id' or ENDSEC in DATA section, found {other:?}"),
+                        ));
                     }
                 }
                 let id = match self.bump() {
@@ -851,9 +950,15 @@ impl TokenParser {
                     self.bump();
                     while !matches!(self.peek(), Some(Token::RParen)) {
                         if self.peek().is_none() {
-                            return Err(perr(path, format!("unterminated complex instance #{id} in STEP file")));
+                            return Err(perr(
+                                path,
+                                format!("unterminated complex instance #{id} in STEP file"),
+                            ));
                         }
-                        let type_name = self.expect_ident(path, &format!("entity type in complex instance #{id}"))?;
+                        let type_name = self.expect_ident(
+                            path,
+                            &format!("entity type in complex instance #{id}"),
+                        )?;
                         self.expect_token(&Token::LParen, path, &format!("'(' after {type_name}"))?;
                         let args = self.parse_sequence(path)?;
                         subs.push((type_name, args));
@@ -867,7 +972,10 @@ impl TokenParser {
                 }
                 self.expect_token(&Token::Semi, path, &format!("';' after instance #{id}"))?;
                 if parsed.entities.insert(id, subs).is_some() {
-                    return Err(perr(path, format!("duplicate entity id #{id} in STEP file")));
+                    return Err(perr(
+                        path,
+                        format!("duplicate entity id #{id} in STEP file"),
+                    ));
                 }
                 parsed.order.push(id);
             }
@@ -911,47 +1019,84 @@ fn bool_at(args: &[Value], idx: usize, default: bool) -> bool {
 
 fn list_refs_at(args: &[Value], idx: usize) -> Vec<usize> {
     match args.get(idx) {
-        Some(Value::List(items)) => items.iter().filter_map(|item| match item {
-            Value::Ref(id) => Some(*id),
-            _ => None,
-        }).collect(),
+        Some(Value::List(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::Ref(id) => Some(*id),
+                _ => None,
+            })
+            .collect(),
         _ => Vec::new(),
     }
 }
 
 fn cartesian_point(parsed: &ParsedFile, id: usize, path: &Path) -> Result<[f64; 3], CadError> {
-    let args = find_sub(parsed, id, "CARTESIAN_POINT")
-        .ok_or_else(|| perr(path, format!("entity #{id} is not a CARTESIAN_POINT in STEP file")))?;
+    let args = find_sub(parsed, id, "CARTESIAN_POINT").ok_or_else(|| {
+        perr(
+            path,
+            format!("entity #{id} is not a CARTESIAN_POINT in STEP file"),
+        )
+    })?;
     let coords = match args.get(1) {
         Some(Value::List(items)) => items,
-        _ => return Err(perr(path, format!("CARTESIAN_POINT #{id} has no coordinate list"))),
+        _ => {
+            return Err(perr(
+                path,
+                format!("CARTESIAN_POINT #{id} has no coordinate list"),
+            ))
+        }
     };
     if coords.len() < 2 || coords.len() > 3 {
-        return Err(perr(path, format!("CARTESIAN_POINT #{id} has {} coordinates (expected 2 or 3)", coords.len())));
+        return Err(perr(
+            path,
+            format!(
+                "CARTESIAN_POINT #{id} has {} coordinates (expected 2 or 3)",
+                coords.len()
+            ),
+        ));
     }
     let mut out = [0.0; 3];
     for (slot, item) in out.iter_mut().zip(coords.iter()) {
-        *slot = numeric_value(item).ok_or_else(|| perr(path, format!("CARTESIAN_POINT #{id} has a non-numeric coordinate")))?;
+        *slot = numeric_value(item).ok_or_else(|| {
+            perr(
+                path,
+                format!("CARTESIAN_POINT #{id} has a non-numeric coordinate"),
+            )
+        })?;
     }
     Ok(out)
 }
 
 fn direction_vec(parsed: &ParsedFile, id: usize, path: &Path) -> Result<[f64; 3], CadError> {
-    let args = find_sub(parsed, id, "DIRECTION")
-        .ok_or_else(|| perr(path, format!("entity #{id} is not a DIRECTION in STEP file")))?;
+    let args = find_sub(parsed, id, "DIRECTION").ok_or_else(|| {
+        perr(
+            path,
+            format!("entity #{id} is not a DIRECTION in STEP file"),
+        )
+    })?;
     let coords = match args.get(1) {
         Some(Value::List(items)) => items,
-        _ => return Err(perr(path, format!("DIRECTION #{id} has no coordinate list"))),
+        _ => {
+            return Err(perr(
+                path,
+                format!("DIRECTION #{id} has no coordinate list"),
+            ))
+        }
     };
     let mut out = [0.0; 3];
     for (slot, item) in out.iter_mut().zip(coords.iter()) {
-        *slot = numeric_value(item).ok_or_else(|| perr(path, format!("DIRECTION #{id} has a non-numeric component")))?;
+        *slot = numeric_value(item)
+            .ok_or_else(|| perr(path, format!("DIRECTION #{id} has a non-numeric component")))?;
     }
     vnormalize(out).ok_or_else(|| perr(path, format!("DIRECTION #{id} is a zero vector")))
 }
 
 fn arbitrary_perpendicular(z: [f64; 3]) -> [f64; 3] {
-    let seed = if z[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let seed = if z[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
     vnormalize(vsub(seed, vscale(z, vdot(seed, z)))).unwrap_or([0.0, 0.0, 1.0])
 }
 
@@ -966,7 +1111,12 @@ struct Axis2 {
 fn axis2_placement(parsed: &ParsedFile, id: usize, path: &Path) -> Result<Axis2, CadError> {
     let args = find_sub(parsed, id, "AXIS2_PLACEMENT_3D")
         .or_else(|| find_sub(parsed, id, "AXIS2_PLACEMENT_2D"))
-        .ok_or_else(|| perr(path, format!("entity #{id} is not an AXIS2_PLACEMENT_3D in STEP file")))?;
+        .ok_or_else(|| {
+            perr(
+                path,
+                format!("entity #{id} is not an AXIS2_PLACEMENT_3D in STEP file"),
+            )
+        })?;
     let origin = match ref_at(args, 1) {
         Some(point_id) => cartesian_point(parsed, point_id, path)?,
         None => [0.0; 3],
@@ -999,7 +1149,10 @@ fn vertex_coord(parsed: &ParsedFile, vertex_id: usize, path: &Path) -> Result<[f
             }
         }
     }
-    Err(perr(path, format!("vertex #{vertex_id} in STEP file has no CARTESIAN_POINT")))
+    Err(perr(
+        path,
+        format!("vertex #{vertex_id} in STEP file has no CARTESIAN_POINT"),
+    ))
 }
 
 // ---------------------------------------------------------------------
@@ -1040,35 +1193,69 @@ fn length_unit_scale(
     visited: &mut HashSet<usize>,
 ) -> Result<f64, CadError> {
     if depth > 8 || !visited.insert(id) {
-        return Err(perr(path, format!("cyclic or overly deep LENGTH_UNIT definition at #{id}")));
+        return Err(perr(
+            path,
+            format!("cyclic or overly deep LENGTH_UNIT definition at #{id}"),
+        ));
     }
     if let Some(args) = find_sub(parsed, id, "SI_UNIT") {
         let unit_name = match args.get(1) {
             Some(Value::Enum(s)) => s.clone(),
             Some(Value::Str(s)) => s.to_ascii_uppercase(),
-            _ => return Err(perr(path, format!("SI_UNIT #{id} has no unit name in STEP file"))),
+            _ => {
+                return Err(perr(
+                    path,
+                    format!("SI_UNIT #{id} has no unit name in STEP file"),
+                ))
+            }
         };
         if unit_name != "METRE" {
             return Err(perr(path, format!("unsupported STEP length unit '{unit_name}' (#{id}); only METRE-based units are supported")));
         }
         return Ok(match args.first() {
             None | Some(Value::Omitted) | Some(Value::Star) => 1.0,
-            Some(Value::Enum(prefix)) => si_prefix_factor(prefix)
-                .ok_or_else(|| perr(path, format!("unsupported SI prefix '{prefix}' on LENGTH_UNIT #{id}")))?,
+            Some(Value::Enum(prefix)) => si_prefix_factor(prefix).ok_or_else(|| {
+                perr(
+                    path,
+                    format!("unsupported SI prefix '{prefix}' on LENGTH_UNIT #{id}"),
+                )
+            })?,
             Some(Value::Str(s)) if s.is_empty() => 1.0,
-            other => return Err(perr(path, format!("unsupported SI prefix {other:?} on LENGTH_UNIT #{id}"))),
+            other => {
+                return Err(perr(
+                    path,
+                    format!("unsupported SI prefix {other:?} on LENGTH_UNIT #{id}"),
+                ))
+            }
         });
     }
     if let Some(args) = find_sub(parsed, id, "CONVERSION_BASED_UNIT") {
-        let measure_id = ref_at(args, 2)
-            .ok_or_else(|| perr(path, format!("CONVERSION_BASED_UNIT #{id} has no conversion factor reference")))?;
+        let measure_id = ref_at(args, 2).ok_or_else(|| {
+            perr(
+                path,
+                format!("CONVERSION_BASED_UNIT #{id} has no conversion factor reference"),
+            )
+        })?;
         let measure_args = find_sub(parsed, measure_id, "MEASURE_WITH_UNIT")
             .or_else(|| find_sub(parsed, measure_id, "UNCERTAINTY_MEASURE_WITH_UNIT"))
-            .ok_or_else(|| perr(path, format!("conversion factor #{measure_id} is not a MEASURE_WITH_UNIT")))?;
-        let value = numeric_at(measure_args, 0)
-            .ok_or_else(|| perr(path, format!("MEASURE_WITH_UNIT #{measure_id} has no numeric value")))?;
-        let base_id = ref_at(measure_args, 1)
-            .ok_or_else(|| perr(path, format!("MEASURE_WITH_UNIT #{measure_id} has no unit reference")))?;
+            .ok_or_else(|| {
+                perr(
+                    path,
+                    format!("conversion factor #{measure_id} is not a MEASURE_WITH_UNIT"),
+                )
+            })?;
+        let value = numeric_at(measure_args, 0).ok_or_else(|| {
+            perr(
+                path,
+                format!("MEASURE_WITH_UNIT #{measure_id} has no numeric value"),
+            )
+        })?;
+        let base_id = ref_at(measure_args, 1).ok_or_else(|| {
+            perr(
+                path,
+                format!("MEASURE_WITH_UNIT #{measure_id} has no unit reference"),
+            )
+        })?;
         let base = length_unit_scale(parsed, base_id, path, depth + 1, visited)?;
         return Ok(value * base);
     }
@@ -1086,7 +1273,9 @@ fn resolve_length_scale(parsed: &ParsedFile, path: &Path) -> Result<f64, CadErro
     for &id in &parsed.order {
         if let Some(args) = find_sub(parsed, id, "ADVANCED_BREP_SHAPE_REPRESENTATION") {
             if let Some(context_id) = ref_at(args, 2) {
-                if let Some(unit_args) = find_sub(parsed, context_id, "GLOBAL_UNIT_ASSIGNED_CONTEXT") {
+                if let Some(unit_args) =
+                    find_sub(parsed, context_id, "GLOBAL_UNIT_ASSIGNED_CONTEXT")
+                {
                     for unit_id in list_refs_at(unit_args, 0) {
                         if parsed.has(unit_id, "LENGTH_UNIT") {
                             candidates.push(unit_id);
@@ -1122,7 +1311,12 @@ struct VertexPool {
 
 impl VertexPool {
     fn new(scale: f64) -> Self {
-        Self { vertices: Vec::new(), grid: HashMap::new(), scale, eps: 1e-7 }
+        Self {
+            vertices: Vec::new(),
+            grid: HashMap::new(),
+            scale,
+            eps: 1e-7,
+        }
     }
     fn cell_of(&self, p: [f64; 3]) -> (i64, i64, i64) {
         (
@@ -1176,8 +1370,17 @@ impl VertexPool {
 #[derive(Debug, Clone)]
 enum CurveKind {
     Line,
-    Circle { axis: Axis2, radius: f64, sign: f64 },
-    Ellipse { axis: Axis2, semi_major: f64, semi_minor: f64, sign: f64 },
+    Circle {
+        axis: Axis2,
+        radius: f64,
+        sign: f64,
+    },
+    Ellipse {
+        axis: Axis2,
+        semi_major: f64,
+        semi_minor: f64,
+        sign: f64,
+    },
 }
 
 fn resolve_curve_inner(
@@ -1188,42 +1391,67 @@ fn resolve_curve_inner(
     depth: usize,
 ) -> Result<CurveKind, CadError> {
     if depth > 16 {
-        return Err(perr(path, format!("edge curve definition at #{id} is nested too deeply in STEP file")));
+        return Err(perr(
+            path,
+            format!("edge curve definition at #{id} is nested too deeply in STEP file"),
+        ));
     }
     if let Some(args) = find_sub(parsed, id, "SURFACE_CURVE") {
-        let master = ref_at(args, 1).ok_or_else(|| perr(path, format!("SURFACE_CURVE #{id} has no master curve")))?;
+        let master = ref_at(args, 1)
+            .ok_or_else(|| perr(path, format!("SURFACE_CURVE #{id} has no master curve")))?;
         return resolve_curve_inner(parsed, master, sign, path, depth + 1);
     }
     if let Some(args) = find_sub(parsed, id, "ORIENTED_CURVE") {
-        let curve = ref_at(args, 1).ok_or_else(|| perr(path, format!("ORIENTED_CURVE #{id} has no curve reference")))?;
+        let curve = ref_at(args, 1)
+            .ok_or_else(|| perr(path, format!("ORIENTED_CURVE #{id} has no curve reference")))?;
         let flip = if bool_at(args, 2, true) { 1.0 } else { -1.0 };
         return resolve_curve_inner(parsed, curve, sign * flip, path, depth + 1);
     }
     if let Some(args) = find_sub(parsed, id, "TRIMMED_CURVE") {
-        let basis = ref_at(args, 1).ok_or_else(|| perr(path, format!("TRIMMED_CURVE #{id} has no basis curve")))?;
+        let basis = ref_at(args, 1)
+            .ok_or_else(|| perr(path, format!("TRIMMED_CURVE #{id} has no basis curve")))?;
         return resolve_curve_inner(parsed, basis, sign, path, depth + 1);
     }
     if parsed.has(id, "LINE") {
         return Ok(CurveKind::Line);
     }
     if let Some(args) = find_sub(parsed, id, "CIRCLE") {
-        let axis_id = ref_at(args, 1).ok_or_else(|| perr(path, format!("CIRCLE #{id} has no AXIS2_PLACEMENT_3D")))?;
-        let radius = numeric_at(args, 2).ok_or_else(|| perr(path, format!("CIRCLE #{id} has no radius")))?;
+        let axis_id = ref_at(args, 1)
+            .ok_or_else(|| perr(path, format!("CIRCLE #{id} has no AXIS2_PLACEMENT_3D")))?;
+        let radius =
+            numeric_at(args, 2).ok_or_else(|| perr(path, format!("CIRCLE #{id} has no radius")))?;
         if radius <= 0.0 || !radius.is_finite() {
-            return Err(perr(path, format!("CIRCLE #{id} has invalid radius {radius}")));
+            return Err(perr(
+                path,
+                format!("CIRCLE #{id} has invalid radius {radius}"),
+            ));
         }
-        return Ok(CurveKind::Circle { axis: axis2_placement(parsed, axis_id, path)?, radius, sign });
+        return Ok(CurveKind::Circle {
+            axis: axis2_placement(parsed, axis_id, path)?,
+            radius,
+            sign,
+        });
     }
     if let Some(args) = find_sub(parsed, id, "ELLIPSE") {
-        let axis_id = ref_at(args, 1).ok_or_else(|| perr(path, format!("ELLIPSE #{id} has no AXIS2_PLACEMENT_3D")))?;
-        let semi_major = numeric_at(args, 2).ok_or_else(|| perr(path, format!("ELLIPSE #{id} has no semi-axis 1")))?;
-        let semi_minor = numeric_at(args, 3).ok_or_else(|| perr(path, format!("ELLIPSE #{id} has no semi-axis 2")))?;
+        let axis_id = ref_at(args, 1)
+            .ok_or_else(|| perr(path, format!("ELLIPSE #{id} has no AXIS2_PLACEMENT_3D")))?;
+        let semi_major = numeric_at(args, 2)
+            .ok_or_else(|| perr(path, format!("ELLIPSE #{id} has no semi-axis 1")))?;
+        let semi_minor = numeric_at(args, 3)
+            .ok_or_else(|| perr(path, format!("ELLIPSE #{id} has no semi-axis 2")))?;
         if semi_major <= 0.0 || semi_minor <= 0.0 {
             return Err(perr(path, format!("ELLIPSE #{id} has invalid semi-axes")));
         }
-        return Ok(CurveKind::Ellipse { axis: axis2_placement(parsed, axis_id, path)?, semi_major, semi_minor, sign });
+        return Ok(CurveKind::Ellipse {
+            axis: axis2_placement(parsed, axis_id, path)?,
+            semi_major,
+            semi_minor,
+            sign,
+        });
     }
-    let type_name = parsed.first_type(id).unwrap_or_else(|| "<missing>".to_string());
+    let type_name = parsed
+        .first_type(id)
+        .unwrap_or_else(|| "<missing>".to_string());
     Err(perr(
         path,
         format!(
@@ -1251,10 +1479,18 @@ fn expand_edge(
     oriented_edge_id: usize,
     path: &Path,
 ) -> Result<Vec<[f64; 3]>, CadError> {
-    let oe_args = find_sub(parsed, oriented_edge_id, "ORIENTED_EDGE")
-        .ok_or_else(|| perr(path, format!("entity #{oriented_edge_id} is not an ORIENTED_EDGE in STEP file")))?;
-    let edge_id = ref_at(oe_args, 3)
-        .ok_or_else(|| perr(path, format!("ORIENTED_EDGE #{oriented_edge_id} has no EDGE_CURVE reference")))?;
+    let oe_args = find_sub(parsed, oriented_edge_id, "ORIENTED_EDGE").ok_or_else(|| {
+        perr(
+            path,
+            format!("entity #{oriented_edge_id} is not an ORIENTED_EDGE in STEP file"),
+        )
+    })?;
+    let edge_id = ref_at(oe_args, 3).ok_or_else(|| {
+        perr(
+            path,
+            format!("ORIENTED_EDGE #{oriented_edge_id} has no EDGE_CURVE reference"),
+        )
+    })?;
     let oriented_forward = bool_at(oe_args, 4, true);
     let edge_args = find_sub(parsed, edge_id, "EDGE_CURVE").ok_or_else(|| {
         perr(
@@ -1265,9 +1501,12 @@ fn expand_edge(
             ),
         )
     })?;
-    let start_vertex = ref_at(edge_args, 1).ok_or_else(|| perr(path, format!("EDGE_CURVE #{edge_id} has no start vertex")))?;
-    let end_vertex = ref_at(edge_args, 2).ok_or_else(|| perr(path, format!("EDGE_CURVE #{edge_id} has no end vertex")))?;
-    let geom_id = ref_at(edge_args, 3).ok_or_else(|| perr(path, format!("EDGE_CURVE #{edge_id} has no geometry")))?;
+    let start_vertex = ref_at(edge_args, 1)
+        .ok_or_else(|| perr(path, format!("EDGE_CURVE #{edge_id} has no start vertex")))?;
+    let end_vertex = ref_at(edge_args, 2)
+        .ok_or_else(|| perr(path, format!("EDGE_CURVE #{edge_id} has no end vertex")))?;
+    let geom_id = ref_at(edge_args, 3)
+        .ok_or_else(|| perr(path, format!("EDGE_CURVE #{edge_id} has no geometry")))?;
     let same_sense = bool_at(edge_args, 4, true);
 
     let start_coord = vertex_coord(parsed, start_vertex, path)?;
@@ -1283,8 +1522,8 @@ fn expand_edge(
     // edge traverses the edge backwards. This matters for arcs:
     // a reversed arc must be swept the short way back along the
     // same portion of the circle, not the long way around.
-    let travel_sign = (if same_sense { 1.0 } else { -1.0 })
-        * (if oriented_forward { 1.0 } else { -1.0 });
+    let travel_sign =
+        (if same_sense { 1.0 } else { -1.0 }) * (if oriented_forward { 1.0 } else { -1.0 });
     let curve = resolve_curve_inner(parsed, geom_id, travel_sign, path, 0)?;
     match curve {
         CurveKind::Line => Ok(vec![trav_start, trav_end]),
@@ -1312,7 +1551,12 @@ fn expand_edge(
             }
             Ok(points)
         }
-        CurveKind::Ellipse { axis, semi_major, semi_minor, sign } => {
+        CurveKind::Ellipse {
+            axis,
+            semi_major,
+            semi_minor,
+            sign,
+        } => {
             let theta_of = |p: [f64; 3]| {
                 let d = vsub(p, axis.origin);
                 f64::atan2(vdot(d, axis.y) / semi_minor, vdot(d, axis.x) / semi_major)
@@ -1342,18 +1586,31 @@ fn expand_edge(
     }
 }
 
-fn loop_points(parsed: &ParsedFile, loop_id: usize, path: &Path) -> Result<Vec<[f64; 3]>, CadError> {
-    let args = find_sub(parsed, loop_id, "EDGE_LOOP")
-        .ok_or_else(|| perr(path, format!("entity #{loop_id} is not an EDGE_LOOP in STEP file")))?;
+fn loop_points(
+    parsed: &ParsedFile,
+    loop_id: usize,
+    path: &Path,
+) -> Result<Vec<[f64; 3]>, CadError> {
+    let args = find_sub(parsed, loop_id, "EDGE_LOOP").ok_or_else(|| {
+        perr(
+            path,
+            format!("entity #{loop_id} is not an EDGE_LOOP in STEP file"),
+        )
+    })?;
     let oriented_edges = list_refs_at(args, 1);
     if oriented_edges.is_empty() {
-        return Err(perr(path, format!("EDGE_LOOP #{loop_id} has no oriented edges")));
+        return Err(perr(
+            path,
+            format!("EDGE_LOOP #{loop_id} has no oriented edges"),
+        ));
     }
     let mut points: Vec<[f64; 3]> = Vec::new();
     for &oe_id in &oriented_edges {
         let expanded = expand_edge(parsed, oe_id, path)?;
         for &p in expanded[..expanded.len().saturating_sub(1)].iter() {
-            let duplicate = points.last().is_some_and(|last: &[f64; 3]| vlen(vsub(*last, p)) < 1e-12);
+            let duplicate = points
+                .last()
+                .is_some_and(|last: &[f64; 3]| vlen(vsub(*last, p)) < 1e-12);
             if !duplicate {
                 points.push(p);
             }
@@ -1375,9 +1632,17 @@ struct BoundInfo {
 fn bound_info(parsed: &ParsedFile, bound_id: usize, path: &Path) -> Result<BoundInfo, CadError> {
     for (type_name, is_outer) in [("FACE_OUTER_BOUND", true), ("FACE_BOUND", false)] {
         if let Some(args) = find_sub(parsed, bound_id, type_name) {
-            let loop_id = ref_at(args, 1)
-                .ok_or_else(|| perr(path, format!("{type_name} #{bound_id} has no EDGE_LOOP reference")))?;
-            return Ok(BoundInfo { loop_id, orientation: bool_at(args, 2, true), is_outer });
+            let loop_id = ref_at(args, 1).ok_or_else(|| {
+                perr(
+                    path,
+                    format!("{type_name} #{bound_id} has no EDGE_LOOP reference"),
+                )
+            })?;
+            return Ok(BoundInfo {
+                loop_id,
+                orientation: bool_at(args, 2, true),
+                is_outer,
+            });
         }
     }
     Err(perr(
@@ -1428,14 +1693,17 @@ fn cylindrical_strip_triangles(
         theta = match prev_raw {
             None => raw,
             Some(prev) => {
-                let delta = (raw - prev + std::f64::consts::PI).rem_euclid(two_pi)
-                    - std::f64::consts::PI;
+                let delta =
+                    (raw - prev + std::f64::consts::PI).rem_euclid(two_pi) - std::f64::consts::PI;
                 theta + delta
             }
         };
         prev_raw = Some(raw);
         let idx = pool.insert_file(p);
-        if params.last().is_some_and(|&(_, _, last_idx)| last_idx == idx) {
+        if params
+            .last()
+            .is_some_and(|&(_, _, last_idx)| last_idx == idx)
+        {
             continue;
         }
         params.push((theta, vdot(rel, axis.z), idx));
@@ -1560,12 +1828,21 @@ fn process_face(
         })?;
     let bound_ids = list_refs_at(face_args, 1);
     if bound_ids.is_empty() {
-        return Err(perr(path, format!("ADVANCED_FACE #{face_id} has no bounds")));
+        return Err(perr(
+            path,
+            format!("ADVANCED_FACE #{face_id} has no bounds"),
+        ));
     }
-    let surface_id = ref_at(face_args, 2)
-        .ok_or_else(|| perr(path, format!("ADVANCED_FACE #{face_id} has no surface reference")))?;
+    let surface_id = ref_at(face_args, 2).ok_or_else(|| {
+        perr(
+            path,
+            format!("ADVANCED_FACE #{face_id} has no surface reference"),
+        )
+    })?;
     let face_same_sense = bool_at(face_args, 3, true);
-    let surface_type = parsed.first_type(surface_id).unwrap_or_else(|| "<missing>".to_string());
+    let surface_type = parsed
+        .first_type(surface_id)
+        .unwrap_or_else(|| "<missing>".to_string());
 
     if surface_type != "PLANE" && surface_type != "CYLINDRICAL_SURFACE" {
         return Err(perr(
@@ -1589,7 +1866,10 @@ fn process_face(
             ),
         ));
     }
-    let bound = bound_infos.iter().find(|b| b.is_outer).unwrap_or(&bound_infos[0]);
+    let bound = bound_infos
+        .iter()
+        .find(|b| b.is_outer)
+        .unwrap_or(&bound_infos[0]);
 
     let mut loop_file_points = loop_points(parsed, bound.loop_id, path)?;
     if !bound.orientation {
@@ -1617,9 +1897,18 @@ fn process_face(
         .subs(surface_id)
         .and_then(|subs| subs.iter().find(|(name, _)| name == &surface_type))
         .map(|(_, args)| args.clone())
-        .ok_or_else(|| perr(path, format!("surface #{surface_id} ({surface_type}) has no arguments")))?;
-    let axis_id = ref_at(&surface_args, 1)
-        .ok_or_else(|| perr(path, format!("{surface_type} #{surface_id} has no AXIS2_PLACEMENT_3D")))?;
+        .ok_or_else(|| {
+            perr(
+                path,
+                format!("surface #{surface_id} ({surface_type}) has no arguments"),
+            )
+        })?;
+    let axis_id = ref_at(&surface_args, 1).ok_or_else(|| {
+        perr(
+            path,
+            format!("{surface_type} #{surface_id} has no AXIS2_PLACEMENT_3D"),
+        )
+    })?;
     let axis = axis2_placement(parsed, axis_id, path)?;
 
     if surface_type == "PLANE" {
@@ -1639,10 +1928,17 @@ fn process_face(
     // (including full tubes) are triangulated as a quad strip
     // between their arc chains; anything else falls back to a fan
     // from a point on the surface at the loop's mean angle.
-    let radius = numeric_at(&surface_args, 2)
-        .ok_or_else(|| perr(path, format!("CYLINDRICAL_SURFACE #{surface_id} has no radius")))?;
+    let radius = numeric_at(&surface_args, 2).ok_or_else(|| {
+        perr(
+            path,
+            format!("CYLINDRICAL_SURFACE #{surface_id} has no radius"),
+        )
+    })?;
     if radius <= 0.0 || !radius.is_finite() {
-        return Err(perr(path, format!("CYLINDRICAL_SURFACE #{surface_id} has invalid radius {radius}")));
+        return Err(perr(
+            path,
+            format!("CYLINDRICAL_SURFACE #{surface_id} has invalid radius {radius}"),
+        ));
     }
     if let Some(strip) = cylindrical_strip_triangles(&loop_file_points, pool, &axis, radius) {
         triangles.extend(strip);
@@ -1727,10 +2023,20 @@ pub(crate) fn parse_step(path: &Path, raw_bytes: &[u8]) -> Result<RawMesh, CadEr
     for &manifold_id in &manifold_ids {
         let shell_id = find_sub(&parsed, manifold_id, "MANIFOLD_SOLID_BREP")
             .and_then(|args| ref_at(args, 1))
-            .ok_or_else(|| perr(path, format!("MANIFOLD_SOLID_BREP #{manifold_id} has no CLOSED_SHELL reference")))?;
+            .ok_or_else(|| {
+                perr(
+                    path,
+                    format!("MANIFOLD_SOLID_BREP #{manifold_id} has no CLOSED_SHELL reference"),
+                )
+            })?;
         let face_ids = find_sub(&parsed, shell_id, "CLOSED_SHELL")
             .map(|args| list_refs_at(args, 1))
-            .ok_or_else(|| perr(path, format!("entity #{shell_id} is not a CLOSED_SHELL in STEP file")))?;
+            .ok_or_else(|| {
+                perr(
+                    path,
+                    format!("entity #{shell_id} is not a CLOSED_SHELL in STEP file"),
+                )
+            })?;
         if face_ids.is_empty() {
             return Err(perr(path, format!("CLOSED_SHELL #{shell_id} has no faces")));
         }
@@ -1741,7 +2047,10 @@ pub(crate) fn parse_step(path: &Path, raw_bytes: &[u8]) -> Result<RawMesh, CadEr
     }
 
     if triangles.is_empty() {
-        return Err(perr(path, "STEP file produced no triangles (no tessellatable ADVANCED_FACE found)"));
+        return Err(perr(
+            path,
+            "STEP file produced no triangles (no tessellatable ADVANCED_FACE found)",
+        ));
     }
 
     Ok(RawMesh {
