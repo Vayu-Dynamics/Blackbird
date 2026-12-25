@@ -59,7 +59,9 @@ pub enum AssemblyError {
         field: &'static str,
         reason: String,
     },
-    #[error("mate '{mate}' names component index {index}, but the assembly has {count} component(s)")]
+    #[error(
+        "mate '{mate}' names component index {index}, but the assembly has {count} component(s)"
+    )]
     ComponentOutOfRange {
         mate: String,
         index: usize,
@@ -526,15 +528,11 @@ impl MateKind {
                     limit.validate(mate_id)?;
                 }
             }
-            Self::Parallel {
-                axis_a, axis_b, ..
-            } => {
+            Self::Parallel { axis_a, axis_b, .. } => {
                 nonzero_vec("axis_a", *axis_a)?;
                 nonzero_vec("axis_b", *axis_b)?;
             }
-            Self::Perpendicular {
-                axis_a, axis_b, ..
-            } => {
+            Self::Perpendicular { axis_a, axis_b, .. } => {
                 nonzero_vec("axis_a", *axis_a)?;
                 nonzero_vec("axis_b", *axis_b)?;
             }
@@ -858,8 +856,7 @@ impl AssemblyDocument {
     /// and returns DOF/over-constraint diagnostics.
     pub fn solve(&mut self) -> Result<MateSolveReport, AssemblyError> {
         self.validate()?;
-        let transforms: Vec<RigidTransform> =
-            self.components.iter().map(|c| c.transform).collect();
+        let transforms: Vec<RigidTransform> = self.components.iter().map(|c| c.transform).collect();
 
         let mut grounded = vec![false; self.components.len()];
         for (i, comp) in self.components.iter().enumerate() {
@@ -885,12 +882,8 @@ impl AssemblyDocument {
             });
         }
 
-        let active_mates: Vec<&AssemblyMate> =
-            self.mates.iter().filter(|m| m.enabled).collect();
-        let equation_count: usize = active_mates
-            .iter()
-            .map(|m| m.kind.equation_count())
-            .sum();
+        let active_mates: Vec<&AssemblyMate> = self.mates.iter().filter(|m| m.enabled).collect();
+        let equation_count: usize = active_mates.iter().map(|m| m.kind.equation_count()).sum();
         if equation_count > MAX_SOLVER_EQUATIONS {
             return Err(AssemblyError::SolverTooLarge {
                 reason: format!(
@@ -1039,9 +1032,8 @@ impl AssemblyDocument {
             ));
         }
         if grounded.iter().filter(|&&g| g).count() == 0 {
-            warnings.push(
-                "no component is grounded; the assembly has free rigid-body motion".into(),
-            );
+            warnings
+                .push("no component is grounded; the assembly has free rigid-body motion".into());
         }
         warnings.extend(self.limit_warnings(&active_mates, &self.components));
 
@@ -1125,7 +1117,7 @@ impl AssemblyDocument {
                 for axis in 0..3 {
                     let overlap = (boxes[i].1[axis].min(boxes[j].1[axis])
                         - boxes[i].0[axis].max(boxes[j].0[axis]))
-                        .max(0.0);
+                    .max(0.0);
                     volume *= overlap;
                 }
                 if volume > 1e-12 {
@@ -1520,8 +1512,8 @@ fn mate_residuals(
         }
         MateKind::Screw { a, b, pitch_m } => {
             let delta_z = transforms[b].translation_m[2] - transforms[a].translation_m[2];
-            let lead = pitch_m * transforms[a].rotation_deg[2].to_radians()
-                / (2.0 * std::f64::consts::PI);
+            let lead =
+                pitch_m * transforms[a].rotation_deg[2].to_radians() / (2.0 * std::f64::consts::PI);
             out.push(delta_z - lead);
         }
         MateKind::Universal {
@@ -1693,7 +1685,10 @@ mod tests {
         ));
         doc.components[b].parent = Some(doc.components[a].id.clone());
         doc.components[a].parent = Some(doc.components[b].id.clone());
-        assert!(matches!(doc.validate(), Err(AssemblyError::HierarchyCycle(_))));
+        assert!(matches!(
+            doc.validate(),
+            Err(AssemblyError::HierarchyCycle(_))
+        ));
     }
 
     #[test]
@@ -1743,7 +1738,10 @@ mod tests {
         assert!(solved.converged, "{solved:?}");
         // a at x=0, anchor_a - anchor_b = 2 => b at x = -2.
         assert!((doc2.components[b].transform.translation_m[0] + 2.0).abs() < 1e-6);
-        assert_eq!(solved.dof, 5, "one translation constrained, five DOF remain");
+        assert_eq!(
+            solved.dof, 5,
+            "one translation constrained, five DOF remain"
+        );
     }
 
     #[test]
@@ -1813,12 +1811,7 @@ mod tests {
             translation_m: [0.0, 0.0, 0.0],
             rotation_deg: [0.0, 0.0, 15.0],
         };
-        doc.add_mate(MateKind::Gear {
-            a,
-            b,
-            ratio: 2.0,
-        })
-        .unwrap();
+        doc.add_mate(MateKind::Gear { a, b, ratio: 2.0 }).unwrap();
         let report = doc.solve().unwrap();
         assert!(report.converged, "{report:?}");
         assert!(doc.components[b].transform.rotation_deg[2].abs() < 1e-6);
@@ -1888,8 +1881,7 @@ mod tests {
             .add_component("bolt", "B-1", [0.0; 3], [1.0; 3])
             .unwrap();
         doc.components[1].mass_kg = Some(0.02);
-        doc.add_component("nut", "N-1", [0.0; 3], [1.0; 3])
-            .unwrap();
+        doc.add_component("nut", "N-1", [0.0; 3], [1.0; 3]).unwrap();
         let bom = doc.bill_of_materials().unwrap();
         assert_eq!(bom.rows.len(), 2);
         let bolt = bom.rows.iter().find(|r| r.part_number == "B-1").unwrap();
@@ -1911,7 +1903,10 @@ mod tests {
         assert_eq!(doc.document_hash(), before);
         let moved = &view.components[b];
         assert!(moved.translation_m[0] > doc.components[b].transform.translation_m[0]);
-        assert_eq!(view.note, "display transforms only; the assembly document is unchanged");
+        assert_eq!(
+            view.note,
+            "display transforms only; the assembly document is unchanged"
+        );
     }
 
     #[test]
@@ -1928,7 +1923,10 @@ mod tests {
                 limit_m: None,
             })
             .unwrap_err();
-        assert!(matches!(err, AssemblyError::InvalidMate { field: "axis", .. }));
+        assert!(matches!(
+            err,
+            AssemblyError::InvalidMate { field: "axis", .. }
+        ));
         let err = doc
             .add_mate(MateKind::Coincident {
                 a,
@@ -1938,7 +1936,10 @@ mod tests {
                 offset_m: 0.0,
             })
             .unwrap_err();
-        assert!(matches!(err, AssemblyError::ComponentOutOfRange { index: 99, .. }));
+        assert!(matches!(
+            err,
+            AssemblyError::ComponentOutOfRange { index: 99, .. }
+        ));
         let err = AssemblyDocument::from_json_str(r#"{"schema_version":"9.0.0","name":"x"}"#)
             .unwrap_err();
         assert!(matches!(err, AssemblyError::UnsupportedSchema { .. }));
