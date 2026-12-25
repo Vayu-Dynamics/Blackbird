@@ -8,7 +8,7 @@ use blackbird_core::scene::sha256_hex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::material::{MaterialError, SnPoint, load_material};
+use crate::material::{load_material, MaterialError, SnPoint};
 
 #[derive(Debug, Error)]
 pub enum FatigueError {
@@ -324,7 +324,9 @@ pub fn run_fatigue_analysis(
         miner_damage_per_block: damage,
         life_blocks,
         life_cycles_equivalent,
-        scatter_band_note: "S-N log-log interpolation; typical metallic fatigue scatter band is +/- 2x on life".to_string(),
+        scatter_band_note:
+            "S-N log-log interpolation; typical metallic fatigue scatter band is +/- 2x on life"
+                .to_string(),
         results_hash,
     })
 }
@@ -352,8 +354,9 @@ mod tests {
         assert!(err.to_string().contains("ultimate strength"), "{err}");
 
         // Just below it the correction is finite and grows steeply.
-        let near = equivalent_reversed_stress(50.0e6, 0.99 * UTS, YS, UTS, MeanStressModel::Goodman)
-            .expect("0.99 S_u is a valid mean");
+        let near =
+            equivalent_reversed_stress(50.0e6, 0.99 * UTS, YS, UTS, MeanStressModel::Goodman)
+                .expect("0.99 S_u is a valid mean");
         assert!((near - 50.0e6 / 0.01).abs() < 1.0, "near {near}");
 
         // Soderberg divides by the yield strength, so it fails earlier.
@@ -381,7 +384,10 @@ mod tests {
         let ger = equivalent_reversed_stress(amp, mean, YS, UTS, MeanStressModel::Gerber)
             .expect("valid Gerber mean");
         assert!(sod > good && good > ger, "S {sod} G {good} Ger {ger}");
-        assert!((good - amp / (1.0 - mean / UTS)).abs() < 1e-6, "Goodman {good}");
+        assert!(
+            (good - amp / (1.0 - mean / UTS)).abs() < 1e-6,
+            "Goodman {good}"
+        );
 
         // A compressive mean is ignored (conservative) and needs no strength.
         assert_eq!(
@@ -398,9 +404,18 @@ mod tests {
     #[test]
     fn sn_interpolation_brackets_a_decreasing_curve_and_never_divides_by_zero() {
         let sn = vec![
-            SnPoint { cycles: 1.0e4, stress_amplitude_pa: 1.5e8 },
-            SnPoint { cycles: 1.0e7, stress_amplitude_pa: 1.0e8 },
-            SnPoint { cycles: 1.0e9, stress_amplitude_pa: 1.0e8 },
+            SnPoint {
+                cycles: 1.0e4,
+                stress_amplitude_pa: 1.5e8,
+            },
+            SnPoint {
+                cycles: 1.0e7,
+                stress_amplitude_pa: 1.0e8,
+            },
+            SnPoint {
+                cycles: 1.0e9,
+                stress_amplitude_pa: 1.0e8,
+            },
         ];
         // Log-log midpoint between 1e4 and 1e7 cycles.
         let mid = sn_cycles_for_stress(&sn, (1.5e8_f64 * 1.0e8).sqrt());
@@ -412,13 +427,28 @@ mod tests {
         assert_eq!(sn_cycles_for_stress(&sn, 1.0e8), 1.0e9);
         // A mid-curve plateau stress still interpolates finitely.
         let mid_plateau = vec![
-            SnPoint { cycles: 1.0e4, stress_amplitude_pa: 1.5e8 },
-            SnPoint { cycles: 1.0e5, stress_amplitude_pa: 1.2e8 },
-            SnPoint { cycles: 1.0e7, stress_amplitude_pa: 1.2e8 },
-            SnPoint { cycles: 1.0e9, stress_amplitude_pa: 1.0e8 },
+            SnPoint {
+                cycles: 1.0e4,
+                stress_amplitude_pa: 1.5e8,
+            },
+            SnPoint {
+                cycles: 1.0e5,
+                stress_amplitude_pa: 1.2e8,
+            },
+            SnPoint {
+                cycles: 1.0e7,
+                stress_amplitude_pa: 1.2e8,
+            },
+            SnPoint {
+                cycles: 1.0e9,
+                stress_amplitude_pa: 1.0e8,
+            },
         ];
         let at_plateau = sn_cycles_for_stress(&mid_plateau, 1.2e8);
-        assert!(at_plateau.is_finite() && at_plateau > 0.0, "plateau life {at_plateau}");
+        assert!(
+            at_plateau.is_finite() && at_plateau > 0.0,
+            "plateau life {at_plateau}"
+        );
         // Undefined inputs do not fall through to a made-up finite life.
         assert!(sn_cycles_for_stress(&sn, f64::NAN).is_nan());
         assert_eq!(sn_cycles_for_stress(&sn, -1.0), f64::INFINITY);
@@ -436,9 +466,11 @@ mod tests {
                 mean_stress_model: MeanStressModel::Goodman,
                 stress_history_pa: history,
             };
-            let err = run_fatigue_analysis(&scene, None).expect_err("non-finite sample must refuse");
+            let err =
+                run_fatigue_analysis(&scene, None).expect_err("non-finite sample must refuse");
             assert!(
-                err.to_string().contains(&format!("stress_history_pa[{}]", i + 1)),
+                err.to_string()
+                    .contains(&format!("stress_history_pa[{}]", i + 1)),
                 "error should name the index: {err}"
             );
         }
@@ -447,11 +479,46 @@ mod tests {
     #[test]
     fn non_physical_inputs_are_refused_by_name() {
         for (amp, mean, y, u, model, what) in [
-            (f64::NAN, 10.0e6, YS, UTS, MeanStressModel::Goodman, "stress amplitude"),
-            (-1.0, 10.0e6, YS, UTS, MeanStressModel::Goodman, "stress amplitude"),
-            (10.0e6, f64::INFINITY, YS, UTS, MeanStressModel::Goodman, "mean stress"),
-            (10.0e6, 10.0e6, YS, 0.0, MeanStressModel::Goodman, "ultimate strength"),
-            (10.0e6, 10.0e6, f64::NAN, UTS, MeanStressModel::Soderberg, "yield strength"),
+            (
+                f64::NAN,
+                10.0e6,
+                YS,
+                UTS,
+                MeanStressModel::Goodman,
+                "stress amplitude",
+            ),
+            (
+                -1.0,
+                10.0e6,
+                YS,
+                UTS,
+                MeanStressModel::Goodman,
+                "stress amplitude",
+            ),
+            (
+                10.0e6,
+                f64::INFINITY,
+                YS,
+                UTS,
+                MeanStressModel::Goodman,
+                "mean stress",
+            ),
+            (
+                10.0e6,
+                10.0e6,
+                YS,
+                0.0,
+                MeanStressModel::Goodman,
+                "ultimate strength",
+            ),
+            (
+                10.0e6,
+                10.0e6,
+                f64::NAN,
+                UTS,
+                MeanStressModel::Soderberg,
+                "yield strength",
+            ),
         ] {
             let err = equivalent_reversed_stress(amp, mean, y, u, model).expect_err(what);
             assert!(
