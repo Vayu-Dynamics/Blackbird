@@ -4,7 +4,7 @@
 //! Single source of truth shared by UI, CLI, MCP and daemon: a
 //! [`LauncherSelection`] (persisted as `launcher.json`) names a profile and
 //! the enabled module ids from the static [`MODULE_REGISTRY`], which mirrors
-//! `docs/MODULE_MAP.md` (78 modules: 57 DONE / 12 PARTIAL / 9 MISSING; the
+//! `docs/MODULE_MAP.md` (78 modules: 58 DONE / 11 PARTIAL / 9 MISSING; the
 //! S2/S3/S4 red gates stay red here too). Dependency closure auto-enables
 //! prerequisites *with a stated reason*; unknown ids are refused by name.
 //!
@@ -108,7 +108,7 @@ pub static MODULE_REGISTRY: &[LauncherModule] = &[
     m("B2", "External Gmsh meshing from scene mesh spec + `MeshReceipt`", Done, "blackbird-structures", None),
     m("B3", "Gmsh `.msh` v2 import into FVM RANS (S1 letter)", Partial, "blackbird-solvers", None),
     m("B4", "CGNS / HDF5 import or conforming export", Missing, "—", None),
-    m("B5", "VTK legacy / VTU result export", Partial, "blackbird-solvers", None),
+    m("B5", "VTK legacy / VTU result export", Done, "blackbird-solvers", None),
     m("B6", "Units contract (never guessed)", Done, "blackbird-cad", None),
     m("B7", "Named selections (F12)", Done, "blackbird-core", None),
     m("C1", "2D panel + integral boundary layer (Drela 1989)", Done, "blackbird-solvers", None),
@@ -665,8 +665,8 @@ mod tests {
     fn registry_mirrors_module_map_counts() {
         assert_eq!(MODULE_REGISTRY.len(), 78);
         let count = |s: ModuleStatus| MODULE_REGISTRY.iter().filter(|m| m.status == s).count();
-        assert_eq!(count(ModuleStatus::Done), 57);
-        assert_eq!(count(ModuleStatus::Partial), 12);
+        assert_eq!(count(ModuleStatus::Done), 58);
+        assert_eq!(count(ModuleStatus::Partial), 11);
         assert_eq!(count(ModuleStatus::Missing), 9);
         // Red gates stay red and partial.
         for id in ["C10", "C11"] {

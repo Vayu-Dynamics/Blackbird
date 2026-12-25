@@ -21,9 +21,9 @@
 _Counts computed from the table below (rows = modules; see §4 for the command)._
 
 - **Modules total**: 78
-- **DONE**: 57  ·  **PARTIAL**: 12  ·  **MISSING**: 9
-- **Strict breadth (DONE / total)**: 73.1% (57 / 78)
-- **Weighted breadth (DONE=1, PARTIAL=0.5, MISSING=0)**: 80.8% (63 / 78) — crossed 80% on 2026-12-24 (A3 glTF import, C5 viscous VLM, F4 parametric beyond wing); C4 AVL multi-surface import 2026-12-25
+- **DONE**: 58  ·  **PARTIAL**: 11  ·  **MISSING**: 9
+- **Strict breadth (DONE / total)**: 74.4% (58 / 78)
+- **Weighted breadth (DONE=1, PARTIAL=0.5, MISSING=0)**: 81.4% (63.5 / 78) — crossed 80% on 2026-12-24 (A3 glTF import, C5 viscous VLM, F4 parametric beyond wing); C4 AVL multi-surface import + B5 VTK/VTU external verification 2026-12-25
 - **Verified accuracy gates currently red**: S2 Ladson RANS drag
   (+45.6 counts vs 5 at 112,640 cells; ~17 h to close), S3 RANS grid study
   (14.86% → 10.80% vs < 3%), S4 GPU-LBM cylinder drag (finest Cd 1.0954,
@@ -61,7 +61,7 @@ breadth works today"); the strict number is the honest "done" count.
 | B2 | External Gmsh meshing from scene mesh spec + `MeshReceipt` | DONE | `blackbird-structures::mesh`, `mesh` CLI | F11; box case 341 nodes / 1140 elements; Gmsh 4.12.1 pinned, version recorded |
 | B3 | Gmsh `.msh` v2 import into FVM RANS (S1 letter) | PARTIAL | `blackbird-solvers::unstructured_rans` | S1 met (BCs by physical-group name); verify fixture is solver-generated; external Gmsh file CLI-only |
 | B4 | CGNS / HDF5 import or conforming export | MISSING | — | deferred by rule (`hdf5` on do-not-take list); `export_cgns_adf*` is explicitly NOT CGNS/ADF-conforming |
-| B5 | VTK legacy / VTU result export | PARTIAL | `blackbird-solvers`, `blackbird-ui` | ASCII `vtk_legacy` (`--vtk-out`), `.vtu` writer/reader; no external-viewer verification |
+| B5 | VTK legacy / VTU result export | DONE | `blackbird-solvers`, `blackbird-ui` | ASCII legacy `UNSTRUCTURED_GRID` (`export_vtk_legacy`, CLI `--vtk-out`; tri/quad/tet/hex, `pressure` scalars + `velocity` vectors) and ASCII `.vtu` writer/reader (hexahedron cells, velocity/density/pressure, `blackbird_dims` FieldData). Spec-conformance gates with independent in-test parsers written from the format specs (header/section order/counts/cell-type table for legacy; XML well-formedness, DataArray type/format/components, offsets, connectivity corner geometry for VTU): `vtk_legacy_2d_export_conforms_to_the_format_specification`, `vtk_legacy_3d_export_conforms_to_the_format_specification`, `vtk_legacy_export_refuses_invalid_inputs_by_name`, `vtu_export_conforms_to_the_vtk_xml_specification`, `vtu_round_trip_recovers_dims_origin_spacing_and_title`, `vtu_export_refuses_invalid_inputs_by_name`. External verification 2026-12-25 (VM): VTK 9.7.3 and meshio 5.3.5 both open the dumped samples with matching points/cells/types/arrays — legacy 2D 91 pts/72 quad (area sum 1.0), legacy 3D 12 pts/1 tet + 1 hex (volume sum 1.16667), `.vtu` 36 pts/12 hex (volume sum 0.072); reproduce with `scripts/verify_vtk_external.py` (dump via `BLACKBIRD_VTK_DUMP_DIR`). Fixes from the audit: unknown cell shapes were silently labelled tetrahedron (now refused by name), `.vtu` cells were VTK_VOXEL (11) in hexahedron corner order, which meshio drops entirely (now hexahedron 12), the VTU reader reported origin 0/spacing 1 regardless of file (now recovered from Points), and invalid inputs (length mismatch, non-finite, zero/negative spacing, XML-breaking titles) refuse by name. Limits: ASCII only (no binary/appended VTU), no VTK mesh import (B3/B4 territory), structures/cluster VTK writers are separate paths not covered by this row |
 | B6 | Units contract (never guessed) | DONE | `blackbird-cad`, `blackbird-cli` | `cad validate --units` required; unit tests |
 | B7 | Named selections (F12) | DONE | `blackbird-core::named_selection` | preflight blockers + `selection` CLI + MCP `selection.list`; gate evidence in `VALIDATION_GATES.md` |
 
@@ -150,9 +150,9 @@ breadth works today"); the strict number is the honest "done" count.
 
 ## 3. What the 80%-by-June-2027 set is
 
-Today the weighted score is **80.8%** (57 DONE, 12 PARTIAL, 9 MISSING out of
+Today the weighted score is **81.4%** (58 DONE, 11 PARTIAL, 9 MISSING out of
 78), crossing the **≥ 80% weighted** line on 2026-12-24 via A3, C5 and F4
-(each PARTIAL→DONE is +0.64%). With the weighted score
+(each PARTIAL→DONE is +0.64%), with C4 and B5 following on 2026-12-25. With the weighted score
 as the planning measure, the shortest honest path to **≥ 80% weighted**
 (while keeping fixed-wing + drone/mechatronics learning as the priority)
 is the following named set — in this order:
@@ -174,8 +174,8 @@ is the following named set — in this order:
 4. **Alpha that a teammate runs**: Windows zip + Linux CI artifact,
    5-minute quickstart, crash-log path (G15), and one teammate actually
    running it (the only thing that turns G15 from PARTIAL to DONE).
-5. **Tests/gates on every PARTIAL item that is code-only** (A3–A5, B3, B5,
-   C9–C11, C18, G5, G8–G9, F4): each needs either a named gate
+5. **Tests/gates on every PARTIAL item that is code-only** (A4–A5, B3,
+   C9–C11, C18, G5, G8–G9): each needs either a named gate
    or an explicit "not needed for alpha" record.
 6. **Keep CI green and under 15 min** on both OS; the CI split is in
    (`ec6454b`), evidence pending on the current run.

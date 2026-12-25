@@ -121,6 +121,13 @@ pub enum UnstructuredRansError {
     /// which would report a modded run as an unmodded one.
     #[error("{0}")]
     Hook(#[from] HookError),
+    /// The legacy VTK result export refused its input by name (B5): a field
+    /// whose length disagrees with the cell count, a non-finite sample, a
+    /// cell shape with no VTK type in this writer, or a node id outside the
+    /// point list. Writing any of those would produce a file an external
+    /// viewer either rejects or, worse, draws as if it were the solve.
+    #[error("VTK legacy export refused: {0}")]
+    VtkExport(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3654,7 +3661,7 @@ pub fn solve_unstructured_rans_cancellable_with_hooks(
     let turbulence_closure = turbulence_closure_name(cfg.model).to_string();
 
     // S6: Legacy VTK export of cell pressures & velocities
-    let vtk_legacy = export_vtk_legacy(mesh, &p, &u, &v, &w);
+    let vtk_legacy = export_vtk_legacy(mesh, &p, &u, &v, &w)?;
     let receipt_note = format!(
         "unstructured_rans ({turbulence_closure}; {n} cells, {} faces, {}D), S2 force and moment integrated from the wall faces, S6 VTK written; the coefficients are measured on this mesh and are not validated against reference data",
         mesh.faces.len(),
@@ -3713,21 +3720,108 @@ fn rans_hook_note(hooks: RansHooks<'_>) -> Option<String> {
     }
 }
 
-fn export_vtk_legacy(
+/// S6/B5: write cell pressure and velocity as an ASCII legacy VTK
+/// `UNSTRUCTURED_GRID` file (Kitware VTK file-format specification: header,
+/// title, `ASCII`, `DATASET`, then `POINTS` / `CELLS` / `CELL_TYPES` /
+/// `CELL_DATA` with `SCALARS pressure` and `VECTORS velocity`).
+///
+/// Cell types follow the specification's table — triangle 5, quad 9,
+/// tetrahedron 10, hexahedron 12 — keyed on the mesh dimension because a
+/// 4-node cell is a quad in 2D but a tetrahedron in 3D. Any other shape
+/// (a 3D prism, a 2D 8-node quad, …) is refused by name: the previous
+/// fallback labelled every unknown shape a tetrahedron, which an external
+/// viewer would draw as a different cell than the solver solved. Field
+/// lengths, node ids and finiteness are likewise checked before a byte is
+/// written, so a refused export never leaves a plausible-looking file.
+/// Values are `double` in scientific notation; the old `float`/`{:.6}`
+/// points collapsed coordinates below a micron to `0.000000`.
+pub fn export_vtk_legacy(
     mesh: &UnstructuredFluidMesh,
     p: &[f64],
     u: &[f64],
     v: &[f64],
     w: &[f64],
-) -> String {
+) -> Result<String, UnstructuredRansError> {
+    let refuse = |msg: String| UnstructuredRansError::VtkExport(msg);
+    if mesh.dimension != 2 && mesh.dimension != 3 {
+        return Err(refuse(format!(
+            "mesh dimension {} is neither 2 nor 3, so no VTK cell type can be chosen",
+            mesh.dimension
+        )));
+    }
+    if mesh.nodes.is_empty() {
+        return Err(refuse("mesh carries no nodes".to_string()));
+    }
+    if mesh.cells.is_empty() {
+        return Err(refuse("mesh carries no cells".to_string()));
+    }
+    for (name, field) in [
+        ("pressure", p),
+        ("velocity u", u),
+        ("velocity v", v),
+        ("velocity w", w),
+    ] {
+        if field.len() != mesh.cells.len() {
+            return Err(refuse(format!(
+                "{name} carries {} values for {} cells",
+                field.len(),
+                mesh.cells.len()
+            )));
+        }
+        if let Some((i, value)) = field.iter().enumerate().find(|(_, x)| !x.is_finite()) {
+            return Err(refuse(format!(
+                "{name} at cell {i} is not finite ({value})"
+            )));
+        }
+    }
+    for (i, nd) in mesh.nodes.iter().enumerate() {
+        if nd.iter().any(|x| !x.is_finite()) {
+            return Err(refuse(format!(
+                "node {i} has a non-finite coordinate {nd:?}"
+            )));
+        }
+    }
+    let mut cell_types = Vec::with_capacity(mesh.cells.len());
+    for (i, c) in mesh.cells.iter().enumerate() {
+        // A 4-node cell is a quad in 2D but a tetrahedron in 3D; the node
+        // count alone cannot tell them apart, so the dimension decides and
+        // anything outside the four supported shapes refuses.
+        let vtk_type = match (mesh.dimension, c.nodes.len()) {
+            (2, 3) => 5,
+            (2, 4) => 9,
+            (3, 4) => 10,
+            (3, 8) => 12,
+            (dim, n) => {
+                return Err(refuse(format!(
+                    "cell {i} is a {n}-node cell in a {dim}D mesh; this writer emits \
+                     triangle/quad in 2D and tetrahedron/hexahedron in 3D only"
+                )))
+            }
+        };
+        for (j, &nid) in c.nodes.iter().enumerate() {
+            if nid >= mesh.nodes.len() {
+                return Err(refuse(format!(
+                    "cell {i} references node {nid}, outside the {} points",
+                    mesh.nodes.len()
+                )));
+            }
+            if c.nodes[..j].contains(&nid) {
+                return Err(refuse(format!(
+                    "cell {i} lists node {nid} twice; a degenerate cell is not a result"
+                )));
+            }
+        }
+        cell_types.push(vtk_type);
+    }
+
     let mut out = String::new();
     let _ = writeln!(
         out,
         "# vtk DataFile Version 3.0\nBlackbird Unstructured RANS\nASCII\nDATASET UNSTRUCTURED_GRID"
     );
-    let _ = writeln!(out, "POINTS {} float", mesh.nodes.len());
+    let _ = writeln!(out, "POINTS {} double", mesh.nodes.len());
     for nd in &mesh.nodes {
-        let _ = writeln!(out, "{:.6} {:.6} {:.6}", nd[0], nd[1], nd[2]);
+        let _ = writeln!(out, "{:.8e} {:.8e} {:.8e}", nd[0], nd[1], nd[2]);
     }
     let total_idx: usize = mesh.cells.iter().map(|c| 1 + c.nodes.len()).sum();
     let _ = writeln!(out, "CELLS {} {}", mesh.cells.len(), total_idx);
@@ -3739,27 +3833,19 @@ fn export_vtk_legacy(
         let _ = writeln!(out);
     }
     let _ = writeln!(out, "CELL_TYPES {}", mesh.cells.len());
-    for c in &mesh.cells {
-        // A 4-node cell is a quad in 2D but a tetrahedron in 3D; the node count
-        // alone cannot tell them apart.
-        let vtk_type = match (mesh.dimension, c.nodes.len()) {
-            (2, 3) => 5,
-            (2, 4) => 9,
-            (_, 8) => 12,
-            _ => 10,
-        };
+    for vtk_type in &cell_types {
         let _ = writeln!(out, "{vtk_type}");
     }
     let _ = writeln!(out, "CELL_DATA {}", mesh.cells.len());
-    let _ = writeln!(out, "SCALARS pressure float 1\nLOOKUP_TABLE default");
+    let _ = writeln!(out, "SCALARS pressure double 1\nLOOKUP_TABLE default");
     for &pv in p {
-        let _ = writeln!(out, "{pv:.6e}");
+        let _ = writeln!(out, "{pv:.8e}");
     }
-    let _ = writeln!(out, "VECTORS velocity float");
+    let _ = writeln!(out, "VECTORS velocity double");
     for i in 0..mesh.cells.len() {
-        let _ = writeln!(out, "{:.6e} {:.6e} {:.6e}", u[i], v[i], w[i]);
+        let _ = writeln!(out, "{:.8e} {:.8e} {:.8e}", u[i], v[i], w[i]);
     }
-    out
+    Ok(out)
 }
 
 /// S3: 3-grid convergence study on coarse/medium/fine Gmsh `.msh` channel meshes.
@@ -3968,6 +4054,458 @@ pub fn run_ladson_grid_study(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- B5: legacy VTK spec-conformance gate ----
+    //
+    // The parser below is written from the Kitware VTK legacy file-format
+    // specification, not from `export_vtk_legacy`: it enforces the four-line
+    // header, the section order, every declared count against the tokens
+    // actually present, the cell-type/node-count table, and no trailing
+    // tokens. A writer deviation (wrong count, mislabelled cell type,
+    // section out of order) fails here even though our own substring checks
+    // would still pass. External-reader verification (VTK 9.7.3 + meshio)
+    // is recorded in docs/MODULE_MAP.md B5 and reproduced by
+    // scripts/verify_vtk_external.py on files dumped via
+    // BLACKBIRD_VTK_DUMP_DIR.
+
+    struct LegacyVtkSpec {
+        title: String,
+        points: Vec<[f64; 3]>,
+        cells: Vec<Vec<usize>>,
+        cell_types: Vec<u32>,
+        scalar_name: String,
+        scalars: Vec<f64>,
+        vector_name: String,
+        vectors: Vec<[f64; 3]>,
+    }
+
+    /// Token cursor for the spec parser above.
+    struct SpecTokens<'a> {
+        body: Vec<&'a str>,
+        pos: usize,
+    }
+
+    impl SpecTokens<'_> {
+        fn peek(&self) -> Option<&&str> {
+            self.body.get(self.pos)
+        }
+        fn next(&mut self, what: &str) -> Result<&str, String> {
+            let tok = self
+                .body
+                .get(self.pos)
+                .copied()
+                .ok_or_else(|| format!("file ends while reading {what}"))?;
+            self.pos += 1;
+            Ok(tok)
+        }
+        fn expect(&mut self, keyword: &str) -> Result<(), String> {
+            let tok = self.next(keyword)?;
+            if tok == keyword {
+                Ok(())
+            } else {
+                Err(format!("expected {keyword}, found {tok:?} (section order)"))
+            }
+        }
+        fn count(&mut self, what: &str) -> Result<usize, String> {
+            self.next(what)?
+                .parse::<usize>()
+                .map_err(|e| format!("{what} count is not a non-negative integer: {e}"))
+        }
+        fn number(&mut self, what: &str) -> Result<f64, String> {
+            let tok = self.next(what)?;
+            let value: f64 = tok
+                .parse()
+                .map_err(|e| format!("{what} token {tok:?} is not a number: {e}"))?;
+            if !value.is_finite() {
+                return Err(format!("{what} token {tok:?} is not finite"));
+            }
+            Ok(value)
+        }
+        fn data_type(&mut self, what: &str) -> Result<(), String> {
+            const DATA_TYPES: [&str; 11] = [
+                "bit",
+                "char",
+                "unsigned_char",
+                "short",
+                "unsigned_short",
+                "int",
+                "unsigned_int",
+                "long",
+                "unsigned_long",
+                "float",
+                "double",
+            ];
+            let tok = self.next(what)?;
+            if DATA_TYPES.contains(&tok) {
+                Ok(())
+            } else {
+                Err(format!("{what} data type {tok:?} is not a VTK data type"))
+            }
+        }
+    }
+
+    fn parse_legacy_vtk_spec(text: &str) -> Result<LegacyVtkSpec, String> {
+        // Specification cell-type table (subset with fixed node counts).
+        fn nodes_for_type(t: u32) -> Option<usize> {
+            Some(match t {
+                1 => 1,  // VTK_VERTEX
+                3 => 2,  // VTK_LINE
+                5 => 3,  // VTK_TRIANGLE
+                9 => 4,  // VTK_QUAD
+                10 => 4, // VTK_TETRA
+                12 => 8, // VTK_HEXAHEDRON
+                13 => 6, // VTK_WEDGE
+                14 => 5, // VTK_PYRAMID
+                _ => return None,
+            })
+        }
+
+        let mut lines = text.lines();
+        let header = lines.next().ok_or("empty file")?;
+        let version = header
+            .strip_prefix("# vtk DataFile Version ")
+            .ok_or_else(|| format!("line 1 is not the VTK header: {header:?}"))?;
+        let mut vparts = version.split('.');
+        let (major, minor) = (vparts.next(), vparts.next());
+        if vparts.next().is_some()
+            || major.is_none_or(|m| m.parse::<u32>().is_err())
+            || minor.is_none_or(|m| m.parse::<u32>().is_err())
+        {
+            return Err(format!("header version {version:?} is not <major>.<minor>"));
+        }
+        let title = lines.next().ok_or("missing title line")?.to_string();
+        if title.len() > 256 {
+            return Err("title exceeds the specification's 256 characters".to_string());
+        }
+        let encoding = lines.next().ok_or("missing ASCII/BINARY line")?;
+        if encoding != "ASCII" && encoding != "BINARY" {
+            return Err(format!("line 3 is {encoding:?}, not ASCII or BINARY"));
+        }
+        if encoding != "ASCII" {
+            return Err("this gate parses the ASCII form the writer emits".to_string());
+        }
+        let dataset = lines.next().ok_or("missing DATASET line")?;
+        if dataset != "DATASET UNSTRUCTURED_GRID" {
+            return Err(format!(
+                "line 4 is {dataset:?}, not DATASET UNSTRUCTURED_GRID"
+            ));
+        }
+
+        let body: Vec<&str> = lines.flat_map(str::split_whitespace).collect();
+        let mut tok = SpecTokens { body, pos: 0 };
+
+        tok.expect("POINTS")?;
+        let n_points = tok.count("POINTS")?;
+        tok.data_type("POINTS")?;
+        let mut points = Vec::with_capacity(n_points);
+        for _ in 0..n_points {
+            points.push([
+                tok.number("POINTS")?,
+                tok.number("POINTS")?,
+                tok.number("POINTS")?,
+            ]);
+        }
+
+        tok.expect("CELLS")?;
+        let n_cells = tok.count("CELLS")?;
+        let declared_size = tok.count("CELLS size")?;
+        let mut cells = Vec::with_capacity(n_cells);
+        let mut actual_size = 0usize;
+        for cell in 0..n_cells {
+            let k = tok.count("cell node count")?;
+            actual_size += 1 + k;
+            let mut ids = Vec::with_capacity(k);
+            for _ in 0..k {
+                let id = tok.count("cell node id")?;
+                if id >= n_points {
+                    return Err(format!("cell {cell} references point {id} of {n_points}"));
+                }
+                ids.push(id);
+            }
+            cells.push(ids);
+        }
+        if actual_size != declared_size {
+            return Err(format!(
+                "CELLS declares size {declared_size} but the cells carry {actual_size} integers"
+            ));
+        }
+
+        tok.expect("CELL_TYPES")?;
+        let n_types = tok.count("CELL_TYPES")?;
+        if n_types != n_cells {
+            return Err(format!(
+                "CELL_TYPES count {n_types} != CELLS count {n_cells}"
+            ));
+        }
+        let mut cell_types = Vec::with_capacity(n_cells);
+        for (cell, ids) in cells.iter().enumerate() {
+            let t: u32 = tok
+                .next("CELL_TYPES")?
+                .parse()
+                .map_err(|e| format!("cell type is not an integer: {e}"))?;
+            match nodes_for_type(t) {
+                Some(k) if k == ids.len() => {}
+                Some(k) => {
+                    return Err(format!(
+                        "cell {cell} has {} nodes but VTK type {t} requires {k}",
+                        ids.len()
+                    ))
+                }
+                None => return Err(format!("cell {cell} type {t} is not a known VTK cell type")),
+            }
+            cell_types.push(t);
+        }
+
+        tok.expect("CELL_DATA")?;
+        let n_cell_data = tok.count("CELL_DATA")?;
+        if n_cell_data != n_cells {
+            return Err(format!(
+                "CELL_DATA count {n_cell_data} != CELLS count {n_cells}"
+            ));
+        }
+        tok.expect("SCALARS")?;
+        let scalar_name = tok.next("SCALARS name")?.to_string();
+        tok.data_type("SCALARS")?;
+        // The optional third SCALARS token is components per tuple.
+        let components = match tok.peek() {
+            Some(head) if head.parse::<usize>().is_ok() => tok.count("SCALARS components")?,
+            _ => 1,
+        };
+        if components == 0 {
+            return Err("SCALARS declares zero components".to_string());
+        }
+        tok.expect("LOOKUP_TABLE")?;
+        let table = tok.next("LOOKUP_TABLE name")?;
+        if table != "default" {
+            return Err(format!("LOOKUP_TABLE {table:?} is not the default table"));
+        }
+        let mut scalars = Vec::with_capacity(n_cells * components);
+        for _ in 0..n_cells * components {
+            scalars.push(tok.number("SCALARS values")?);
+        }
+
+        tok.expect("VECTORS")?;
+        let vector_name = tok.next("VECTORS name")?.to_string();
+        tok.data_type("VECTORS")?;
+        let mut vectors = Vec::with_capacity(n_cells);
+        for _ in 0..n_cells {
+            vectors.push([
+                tok.number("VECTORS")?,
+                tok.number("VECTORS")?,
+                tok.number("VECTORS")?,
+            ]);
+        }
+
+        if tok.pos != tok.body.len() {
+            return Err(format!(
+                "{} trailing tokens after VECTORS, first {:?}",
+                tok.body.len() - tok.pos,
+                tok.body[tok.pos]
+            ));
+        }
+        Ok(LegacyVtkSpec {
+            title,
+            points,
+            cells,
+            cell_types,
+            scalar_name,
+            scalars,
+            vector_name,
+            vectors,
+        })
+    }
+
+    fn dump_vtk_sample(name: &str, text: &str) {
+        if let Ok(dir) = std::env::var("BLACKBIRD_VTK_DUMP_DIR") {
+            let path = std::path::Path::new(&dir).join(name);
+            std::fs::write(&path, text)
+                .unwrap_or_else(|e| panic!("dumping {}: {e}", path.display()));
+        }
+    }
+
+    fn hand_mesh(
+        dimension: u8,
+        nodes: Vec<[f64; 3]>,
+        cells: Vec<Vec<usize>>,
+    ) -> UnstructuredFluidMesh {
+        UnstructuredFluidMesh {
+            nodes,
+            cells: cells
+                .into_iter()
+                .map(|nodes| FvmCell {
+                    nodes,
+                    centroid: [0.0; 3],
+                    volume: 1.0,
+                })
+                .collect(),
+            faces: Vec::new(),
+            physical_names: HashMap::new(),
+            dimension,
+        }
+    }
+
+    #[test]
+    fn vtk_legacy_2d_export_conforms_to_the_format_specification() {
+        let mesh = UnstructuredFluidMesh::from_gmsh_msh2(
+            &UnstructuredFluidMesh::generate_channel_msh2(12, 6, 2.0, 0.5),
+        )
+        .unwrap();
+        let n = mesh.cells.len();
+        let p: Vec<f64> = (0..n).map(|i| 1000.0 + i as f64).collect();
+        let u: Vec<f64> = (0..n).map(|i| 1.0 + 0.01 * i as f64).collect();
+        let v = vec![0.1; n];
+        let w = vec![0.0; n];
+        let text = export_vtk_legacy(&mesh, &p, &u, &v, &w).expect("valid 2D export");
+        dump_vtk_sample("blackbird_rans_2d.vtk", &text);
+        let parsed = parse_legacy_vtk_spec(&text).expect("spec-conforming legacy VTK");
+        assert_eq!(parsed.title, "Blackbird Unstructured RANS");
+        assert_eq!(parsed.points.len(), mesh.nodes.len());
+        for (got, want) in parsed.points.iter().zip(&mesh.nodes) {
+            for axis in 0..3 {
+                assert!(
+                    (got[axis] - want[axis]).abs() < 1e-7,
+                    "point {got:?} vs {want:?}"
+                );
+            }
+        }
+        assert_eq!(parsed.cells.len(), n);
+        assert!(
+            parsed.cell_types.iter().all(|&t| t == 9),
+            "channel cells are quads (VTK type 9): {:?}",
+            parsed.cell_types
+        );
+        assert_eq!(parsed.scalar_name, "pressure");
+        assert_eq!(parsed.vector_name, "velocity");
+        for i in 0..n {
+            assert!((parsed.scalars[i] - p[i]).abs() < 1e-5);
+            assert!((parsed.vectors[i][0] - u[i]).abs() < 1e-7);
+            assert!((parsed.vectors[i][1] - 0.1).abs() < 1e-9);
+            assert_eq!(parsed.vectors[i][2], 0.0);
+        }
+
+        // A triangle beside a quad keeps its own type (5), not the quad's.
+        let mixed = hand_mesh(
+            2,
+            vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [2.0, 0.0, 0.0],
+            ],
+            vec![vec![0, 1, 2, 3], vec![1, 4, 2]],
+        );
+        let text = export_vtk_legacy(&mixed, &[1.0, 2.0], &[3.0, 4.0], &[0.0, 0.0], &[0.0, 0.0])
+            .expect("mixed tri/quad export");
+        let parsed = parse_legacy_vtk_spec(&text).expect("spec-conforming mixed export");
+        assert_eq!(parsed.cell_types, vec![9, 5]);
+    }
+
+    #[test]
+    fn vtk_legacy_3d_export_conforms_to_the_format_specification() {
+        // Unit tetrahedron (volume 1/6) and unit hexahedron (volume 1),
+        // disjoint, in VTK node order.
+        let mesh = hand_mesh(
+            3,
+            vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [2.0, 0.0, 0.0],
+                [3.0, 0.0, 0.0],
+                [3.0, 1.0, 0.0],
+                [2.0, 1.0, 0.0],
+                [2.0, 0.0, 1.0],
+                [3.0, 0.0, 1.0],
+                [3.0, 1.0, 1.0],
+                [2.0, 1.0, 1.0],
+            ],
+            vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7, 8, 9, 10, 11]],
+        );
+        let text = export_vtk_legacy(&mesh, &[10.0, 20.0], &[1.0, 2.0], &[0.0, 0.5], &[0.0, 0.0])
+            .expect("valid 3D export");
+        dump_vtk_sample("blackbird_rans_3d.vtk", &text);
+        let parsed = parse_legacy_vtk_spec(&text).expect("spec-conforming 3D legacy VTK");
+        assert_eq!(parsed.points.len(), 12);
+        assert_eq!(parsed.cell_types, vec![10, 12]);
+        assert_eq!(parsed.scalars, vec![10.0, 20.0]);
+        assert_eq!(parsed.vectors[1], [2.0, 0.5, 0.0]);
+    }
+
+    #[test]
+    fn vtk_legacy_export_refuses_invalid_inputs_by_name() {
+        let mesh = hand_mesh(
+            3,
+            vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            vec![vec![0, 1, 2, 3]],
+        );
+        let ok = export_vtk_legacy(&mesh, &[1.0], &[1.0], &[0.0], &[0.0]);
+        assert!(ok.is_ok(), "{ok:?}");
+
+        let err = export_vtk_legacy(&mesh, &[1.0, 2.0], &[1.0], &[0.0], &[0.0]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("pressure carries 2 values for 1 cells"),
+            "{err}"
+        );
+        let err = export_vtk_legacy(&mesh, &[f64::NAN], &[1.0], &[0.0], &[0.0]).unwrap_err();
+        assert!(
+            err.to_string().contains("pressure at cell 0 is not finite"),
+            "{err}"
+        );
+        let err = export_vtk_legacy(&mesh, &[1.0], &[f64::INFINITY], &[0.0], &[0.0]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("velocity u at cell 0 is not finite"),
+            "{err}"
+        );
+
+        // A 3D prism (6 nodes) and a 2D 8-node cell have no type in this
+        // writer; both were silently labelled tetrahedron before B5.
+        let prism = hand_mesh(
+            3,
+            (0..6).map(|i| [i as f64, 0.0, 0.0]).collect(),
+            vec![vec![0, 1, 2, 3, 4, 5]],
+        );
+        let err = export_vtk_legacy(&prism, &[1.0], &[1.0], &[0.0], &[0.0]).unwrap_err();
+        assert!(
+            err.to_string().contains("6-node cell in a 3D mesh"),
+            "{err}"
+        );
+        let quad8 = hand_mesh(
+            2,
+            (0..8).map(|i| [i as f64, 0.0, 0.0]).collect(),
+            vec![vec![0, 1, 2, 3, 4, 5, 6, 7]],
+        );
+        let err = export_vtk_legacy(&quad8, &[1.0], &[1.0], &[0.0], &[0.0]).unwrap_err();
+        assert!(
+            err.to_string().contains("8-node cell in a 2D mesh"),
+            "{err}"
+        );
+
+        let mut bad_id = mesh.clone();
+        bad_id.cells[0].nodes[3] = 99;
+        let err = export_vtk_legacy(&bad_id, &[1.0], &[1.0], &[0.0], &[0.0]).unwrap_err();
+        assert!(err.to_string().contains("references node 99"), "{err}");
+        let mut dup = mesh.clone();
+        dup.cells[0].nodes[3] = 2;
+        let err = export_vtk_legacy(&dup, &[1.0], &[1.0], &[0.0], &[0.0]).unwrap_err();
+        assert!(err.to_string().contains("lists node 2 twice"), "{err}");
+        let mut bad_node = mesh.clone();
+        bad_node.nodes[0][0] = f64::NAN;
+        let err = export_vtk_legacy(&bad_node, &[1.0], &[1.0], &[0.0], &[0.0]).unwrap_err();
+        assert!(err.to_string().contains("node 0 has a non-finite"), "{err}");
+        let mut bad_dim = mesh;
+        bad_dim.dimension = 4;
+        let err = export_vtk_legacy(&bad_dim, &[1.0], &[1.0], &[0.0], &[0.0]).unwrap_err();
+        assert!(err.to_string().contains("dimension 4"), "{err}");
+    }
 
     fn channel_cfg(model: RansModel) -> UnstructuredRansConfig {
         UnstructuredRansConfig {

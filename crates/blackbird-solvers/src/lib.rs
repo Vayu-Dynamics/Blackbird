@@ -88,8 +88,9 @@ pub use solver_closure::{
 };
 pub use unstructured_rans::{
     GridStudyVerdict, UnstructuredRansConfig, UnstructuredRansError, UnstructuredRansResult,
-    grid_study_verdict, solve_unstructured_rans, solve_unstructured_rans_cancellable,
-    solve_unstructured_rans_cancellable_with_hooks, solve_unstructured_rans_with_hooks,
+    export_vtk_legacy, grid_study_verdict, solve_unstructured_rans,
+    solve_unstructured_rans_cancellable, solve_unstructured_rans_cancellable_with_hooks,
+    solve_unstructured_rans_with_hooks,
 };
 pub use verify::{
     run_airfoil_gates, run_canonical_verification, run_canonical_verification_cases,

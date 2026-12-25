@@ -1644,16 +1644,21 @@ written analyses and stale-doc fixes (2026-12-16)".
   is a human-readable dump explicitly NOT conforming CGNS/ADF;
   `export_cgns_adf_binary` is a fixed-block binary written/read only by
   its own reader (`cgns_adf_binary_round_trips_exactly`); external CGNS
-  reader interop and external-viewer opening are unverified. Legacy ASCII
-  VTK field export exists (`RansResult.vtk_legacy`, CLI `--vtk-out`) and
-  an ASCII `.vtu` writer/reader exists (`blackbird-ui/src/vtu.rs`). A VTK
+  reader interop is unverified. Legacy ASCII VTK field export exists
+  (`export_vtk_legacy`, `RansResult.vtk_legacy`, CLI `--vtk-out`) and an
+  ASCII `.vtu` writer/reader exists (`blackbird-ui/src/vtu.rs`); both are
+  spec-gated by independent in-test parsers and were opened externally by
+  VTK 9.7.3 + meshio 5.3.5 on 2026-12-25 (B5 DONE, `docs/MODULE_MAP.md`;
+  reproduce via `scripts/verify_vtk_external.py`). A VTK
   **mesh** importer is deferred: RANS BCs are matched by Gmsh
   physical-group names and there is no scene BC-type contract yet
   (Section 8: do not invent one), while legacy VTK cells carry no named
   boundary groups.
 - **S6/S7 exact state.** S6: `RansResult.residual_history` (`Vec<f64>`)
-  and `vtk_legacy`; `.vtu` write/read in the UI crate; no CGNS/DPW
-  comparison and no external-viewer verification on this host. S7:
+  and `vtk_legacy`; `.vtu` write/read in the UI crate; written VTK/VTU
+  files verified in external readers (VTK 9.7.3 + meshio 5.3.5,
+  2026-12-25, B5); CGNS/DPW comparison still absent, so S6 as a whole
+  (VTK/CGNS) stays open. S7:
   `gate_note_for` fills `GateNote { mesh_cells, gates_run, gates_skipped,
   reference }` on every receipt (old receipts parse as `gate_note: None`).
   S1's letter is met (Gmsh `.msh` v2 import from a scene; an externally

@@ -3268,6 +3268,27 @@ the solved lattice field.
   solved LBM channel; the file carries `velocity`, `density`, `pressure`.
 - Cluster window: the same solved field through the ADF-shaped dump,
   round-trip **2.909e-14** over 3840 values.
+- **B5 spec + external verification (2026-12-25).** Legacy VTK
+  (`export_vtk_legacy`) and `.vtu` (`vtu.rs`) are gated by independent
+  in-test parsers written from the format specifications, not from the
+  writers: `vtk_legacy_2d/3d_export_conforms_to_the_format_specification`,
+  `vtk_legacy_export_refuses_invalid_inputs_by_name`,
+  `vtu_export_conforms_to_the_vtk_xml_specification`,
+  `vtu_round_trip_recovers_dims_origin_spacing_and_title`,
+  `vtu_export_refuses_invalid_inputs_by_name`. The audit found and fixed:
+  unknown cell shapes silently labelled tetrahedron (now named refusals),
+  `.vtu` cells declared VTK_VOXEL (11) in hexahedron corner order — meshio
+  drops type-11 cells entirely — now hexahedron (12), and a VTU reader
+  that reported origin 0 / spacing 1 whatever the file said (now recovered
+  from the Points lattice; dims travel as `blackbird_dims` FieldData).
+  External readers on the dumped samples (`BLACKBIRD_VTK_DUMP_DIR` +
+  `scripts/verify_vtk_external.py`): **VTK 9.7.3 and meshio 5.3.5 both
+  pass** — legacy 2D 91 points / 72 quad, cell-area sum 1.0; legacy 3D
+  12 points / 1 tetra + 1 hexahedron, volume sum 1.16667; `.vtu`
+  36 points / 12 hexahedron, volume sum 0.072; pressure/velocity (legacy)
+  and velocity/density/pressure (`.vtu`) arrays present with correct
+  tuples/components in both readers. ASCII only; no binary/appended VTU,
+  no VTK import.
 
 ## 8. `blackbird-d` — pass
 
@@ -4393,9 +4414,10 @@ numbers comparison stays deferred rather than faked.
   boundary groups; importing them needs a BC-sidecar design first.
 - **S6/S7 exact state.** S6: `RansResult` carries `residual_history`
   (`Vec<f64>`) and `vtk_legacy`; the CLI writes it with `--vtk-out`;
-  `.vtu` write/read exists in the UI crate. Opening a written file in an
-  external viewer is **not** verified on this host (no viewer here), and
-  there is no CGNS/DPW comparison. S7: `gate_note_for` fills `GateNote {
+  `.vtu` write/read exists in the UI crate. Opening written VTK/VTU files
+  in external readers **is** verified (VTK 9.7.3 + meshio 5.3.5,
+  2026-12-25; §7 B5 note, `scripts/verify_vtk_external.py`); there is
+  still no CGNS/DPW comparison. S7: `gate_note_for` fills `GateNote {
   mesh_cells, gates_run, gates_skipped, reference }` on every receipt
   (e.g. "S2 force and moment integrated from the wall faces", "S6 legacy
   VTK written", the Ladson reference and any unmet gate); old receipts
