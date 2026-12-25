@@ -133,10 +133,14 @@ pub fn format_support_matrix() -> Vec<FormatSupportRow> {
                 "exact B-rep via external kernel/FreeCAD; native writer is tessellated legacy only"
             }
             ExchangeFormat::Stl => "tessellated triangles only; drops names, colours and materials",
-            ExchangeFormat::Obj => "tessellated; keeps object/group names, drops physical materials",
+            ExchangeFormat::Obj => {
+                "tessellated; keeps object/group names, drops physical materials"
+            }
             ExchangeFormat::ThreeMf => "tessellated; preserves names, colours and material groups",
             ExchangeFormat::Glb => "tessellated display mesh; preserves names and PBR appearance",
-            ExchangeFormat::Msh2 => "solver mesh; stores physical groups and identity annotations when present",
+            ExchangeFormat::Msh2 => {
+                "solver mesh; stores physical groups and identity annotations when present"
+            }
             ExchangeFormat::Vtk => "legacy result fields; display data, not a CAD solid",
             ExchangeFormat::Vtu => "XML result fields; display data, not a CAD solid",
         };
@@ -362,10 +366,8 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "blackbird_exchange_{tag}_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("blackbird_exchange_{tag}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
