@@ -12,7 +12,7 @@ use blackbird_cad::document::{CadDocument, CadOperation, DocumentError, NameReso
 use blackbird_cad::kernel::{GeometryKernel, KernelTopology};
 use blackbird_cad::document_kernel::{
     AnalysisRecord, EngineeringModel, ExactRecomputeReport, MeshSettings, StructuralSetup,
-    ENGINEERING_SCHEMA_VERSION,
+    SurfaceLoadKind, ENGINEERING_SCHEMA_VERSION,
 };
 use blackbird_core::cancel::CancelToken;
 use blackbird_core::scene::CURRENT_SCHEMA_VERSION;
@@ -27,8 +27,9 @@ use crate::material::{load_material, MaterialError};
 use crate::mesh::MeshError;
 use crate::recover::{run_struct_scene, RecoverError, StructAnalysisKind, StructRunOutput, StructScene};
 use crate::step_mesh::{
-    generate_volume_mesh_from_step_cancellable, map_cad_faces_to_surface_groups,
-    uniform_face_nodal_forces, FaceMeshBinding, StepVolumeMesh, DEFAULT_MESH_TIMEOUT,
+    generate_volume_mesh_from_step_cancellable, integrate_surface_load,
+    map_cad_faces_to_surface_groups, surface_area, FaceMeshBinding, StepVolumeMesh, SurfaceLoad,
+    DEFAULT_MESH_TIMEOUT,
 };
 
 #[derive(Debug, Error)]
@@ -51,6 +52,8 @@ pub enum WorkflowError {
     EmptyFaceNodes { face: String },
     #[error("force face load direction must be finite and non-zero (got {0:?})")]
     BadLoadDirection([f64; 3]),
+    #[error("surface load on face '{name}' is invalid: {reason}")]
+    InvalidLoad { name: String, reason: String },
     #[error("solution is not in moment equilibrium: residual {residual:?} N*m exceeds tolerance {tolerance:.3e} N*m (reactions {reaction:?} N*m, applied {applied:?} N*m)")]
     NotInMomentEquilibrium {
         residual: [f64; 3],
@@ -309,6 +312,7 @@ pub fn build_l_bracket_document_preview(
             force_face_name: Some("LoadFace_01".into()),
             force_direction: [0.0, -1.0, 0.0],
             force_magnitude_n: params.load_magnitude_n,
+            face_loads: Vec::new(),
         }),
         last_analysis: None,
     })?;
@@ -442,6 +446,7 @@ pub fn build_bracket_document(
             force_face_name: Some("load_end".into()),
             force_direction: [0.0, -1.0, 0.0],
             force_magnitude_n: 120.0,
+            face_loads: Vec::new(),
         }),
         last_analysis: None,
     })?;
@@ -539,10 +544,9 @@ pub fn run_structural_workflow(
             .clone()
             .ok_or(WorkflowError::MissingConfig("a kernel STEP output"))?,
     );
-    let topology: &KernelTopology = exact
-        .topology
-        .as_ref()
-        .ok_or(WorkflowError::MissingConfig("kernel topology"))?;
+    if exact.topology.is_none() {
+        return Err(WorkflowError::MissingConfig("kernel topology"));
+    }
 
     // 2. Real Gmsh volume mesh from the STEP solid.
     let msh_path = out_dir.join("mesh.msh");
@@ -555,6 +559,50 @@ pub fn run_structural_workflow(
         cancel,
         Some(DEFAULT_MESH_TIMEOUT),
     )?;
+
+    run_structural_stages(
+        doc,
+        part_id,
+        engineering,
+        material_name,
+        mesh_settings,
+        structural,
+        exact,
+        volume,
+        out_dir,
+        materials_dir,
+    )
+}
+
+/// Runs the load-mapping, solve, equilibrium, failure and persistence stages
+/// (workflow steps 3-8) on an already recomputed exact shape and volume mesh.
+///
+/// This is the seam used by the in-process mesh-fixture test: it exercises
+/// the real load integration, solver, equilibrium checks and record writing
+/// without an external kernel or mesher. The public
+/// [`run_structural_workflow`] is the only production entry point and always
+/// obtains `exact` and `volume` from the real kernel and Gmsh.
+#[allow(clippy::too_many_arguments)]
+fn run_structural_stages(
+    doc: &mut CadDocument,
+    part_id: &str,
+    engineering: EngineeringModel,
+    material_name: String,
+    mesh_settings: MeshSettings,
+    structural: StructuralSetup,
+    exact: ExactRecomputeReport,
+    volume: StepVolumeMesh,
+    out_dir: &Path,
+    materials_dir: Option<&Path>,
+) -> Result<WorkflowReport, WorkflowError> {
+    std::fs::create_dir_all(out_dir).map_err(|source| WorkflowError::Io {
+        path: out_dir.display().to_string(),
+        source,
+    })?;
+    let topology: &KernelTopology = exact
+        .topology
+        .as_ref()
+        .ok_or(WorkflowError::MissingConfig("kernel topology"))?;
 
     // 3. Map CAD faces to Gmsh surface groups.
     let tolerance = (mesh_settings.global_size_m * 0.05).max(1e-5);
@@ -587,25 +635,12 @@ pub fn run_structural_workflow(
         });
     }
 
-    let mut point_loads: Vec<PointLoad> = Vec::new();
+    // Explicit surface loads. Each load statement names its physical unit:
+    // the legacy force_face_name contributes a TotalForce, and every typed
+    // FaceLoadSpec contributes its own kind. Loads superpose on a shared
+    // face, so two specs on one face add their integrated nodal forces.
+    let mut surface_load_specs: Vec<(String, SurfaceLoad)> = Vec::new();
     if let Some(force_face) = &structural.force_face_name {
-        let face_id = name_to_kernel_face(&exact, force_face)?;
-        resolved_faces.push((force_face.clone(), face_id));
-        let binding = bindings.get(&face_id).ok_or_else(|| WorkflowError::UnresolvedFace {
-            name: force_face.clone(),
-            reason: format!("kernel face {face_id} has no Gmsh surface binding"),
-        })?;
-        let nodes = volume
-            .mesh
-            .node_sets
-            .get(&binding.surface_group)
-            .ok_or_else(|| WorkflowError::UnresolvedFace {
-                name: force_face.clone(),
-                reason: format!("Gmsh surface group '{}' has no node set", binding.surface_group),
-            })?;
-        if nodes.is_empty() {
-            return Err(WorkflowError::EmptyFaceNodes { face: force_face.clone() });
-        }
         let d = structural.force_direction;
         if d.iter().any(|v| !v.is_finite()) {
             return Err(WorkflowError::BadLoadDirection(d));
@@ -619,24 +654,95 @@ pub fn run_structural_workflow(
             d[1] / len * structural.force_magnitude_n,
             d[2] / len * structural.force_magnitude_n,
         ];
+        surface_load_specs.push((force_face.clone(), SurfaceLoad::TotalForce(total)));
+    }
+    for spec in &structural.face_loads {
+        let load = match spec.kind {
+            SurfaceLoadKind::TotalForce => {
+                let v = spec.total_force_n.ok_or_else(|| WorkflowError::InvalidLoad {
+                    name: spec.face_name.clone(),
+                    reason: "kind 'total_force' requires total_force_n in N".into(),
+                })?;
+                SurfaceLoad::TotalForce(v)
+            }
+            SurfaceLoadKind::UniformPressure => {
+                let p = spec.pressure_pa.ok_or_else(|| WorkflowError::InvalidLoad {
+                    name: spec.face_name.clone(),
+                    reason: "kind 'uniform_pressure' requires pressure_pa in Pa".into(),
+                })?;
+                let face_id = name_to_kernel_face(&exact, &spec.face_name)?;
+                let normal = topology
+                    .faces
+                    .iter()
+                    .find(|f| f.kernel_id == face_id)
+                    .map(|f| f.normal)
+                    .ok_or_else(|| WorkflowError::UnresolvedFace {
+                        name: spec.face_name.clone(),
+                        reason: format!("kernel face {face_id} is not in the recomputed topology"),
+                    })?;
+                SurfaceLoad::UniformPressure {
+                    pressure_pa: p,
+                    outward_normal: normal,
+                }
+            }
+            SurfaceLoadKind::Traction => {
+                let t = spec.traction_pa.ok_or_else(|| WorkflowError::InvalidLoad {
+                    name: spec.face_name.clone(),
+                    reason: "kind 'traction' requires traction_pa in Pa (N/m^2)".into(),
+                })?;
+                SurfaceLoad::Traction(t)
+            }
+        };
+        surface_load_specs.push((spec.face_name.clone(), load));
+    }
+
+    let mut point_loads: Vec<PointLoad> = Vec::new();
+    for (load_face, load) in &surface_load_specs {
+        let face_id = name_to_kernel_face(&exact, load_face)?;
+        resolved_faces.push((load_face.clone(), face_id));
+        let binding = bindings
+            .get(&face_id)
+            .ok_or_else(|| WorkflowError::UnresolvedFace {
+                name: load_face.clone(),
+                reason: format!("kernel face {face_id} has no Gmsh surface binding"),
+            })?;
+        let nodes = volume
+            .mesh
+            .node_sets
+            .get(&binding.surface_group)
+            .ok_or_else(|| WorkflowError::UnresolvedFace {
+                name: load_face.clone(),
+                reason: format!(
+                    "Gmsh surface group '{}' has no node set",
+                    binding.surface_group
+                ),
+            })?;
+        if nodes.is_empty() {
+            return Err(WorkflowError::EmptyFaceNodes { face: load_face.clone() });
+        }
+        let empty_tris: Vec<[usize; 3]> = Vec::new();
+        let empty_quads: Vec<[usize; 4]> = Vec::new();
         let triangles = volume
             .surface_triangles
             .get(&binding.surface_group)
-            .ok_or_else(|| {
-                WorkflowError::UnresolvedFace {
-                    name: force_face.clone(),
-                    reason: format!(
-                        "Gmsh surface group '{}' has no Tri3 connectivity for load integration",
-                        binding.surface_group
-                    ),
-                }
-            })?;
-        // Consistent nodal loads: for a constant traction over linear Tri3
-        // boundary elements every vertex receives one third of its incident
-        // triangles' area times the traction. Equal splitting per node would
-        // put the load's resultant at the node average instead of the face
-        // centroid and fabricate a spurious moment.
-        let integrated = uniform_face_nodal_forces(&volume.mesh.nodes, triangles, total)?;
+            .unwrap_or(&empty_tris);
+        let quads = volume
+            .surface_quads
+            .get(&binding.surface_group)
+            .unwrap_or(&empty_quads);
+        if triangles.is_empty() && quads.is_empty() {
+            return Err(WorkflowError::UnresolvedFace {
+                name: load_face.clone(),
+                reason: format!(
+                    "Gmsh surface group '{}' has no Tri3/Quad4 connectivity for load integration",
+                    binding.surface_group
+                ),
+            });
+        }
+        // Consistent nodal integration of the surface load; resultant and
+        // moment follow from the element areas, not from equal node splitting.
+        let area = surface_area(&volume.mesh.nodes, triangles, quads)?;
+        let integrated = integrate_surface_load(&volume.mesh.nodes, triangles, quads, *load)?;
         let mut integrated_total = [0.0_f64; 3];
         for (node, force) in integrated {
             integrated_total[0] += force[0];
@@ -648,14 +754,36 @@ pub fn run_structural_workflow(
                 moment: [0.0; 3],
             });
         }
-        // Guard against a silent mismatch between the triangle set and the
-        // face resultant before the solve starts.
+        let expected = match load {
+            SurfaceLoad::TotalForce(total) => *total,
+            SurfaceLoad::UniformPressure {
+                pressure_pa,
+                outward_normal,
+            } => {
+                let nlen = (outward_normal[0] * outward_normal[0]
+                    + outward_normal[1] * outward_normal[1]
+                    + outward_normal[2] * outward_normal[2])
+                    .sqrt();
+                [
+                    -pressure_pa * outward_normal[0] / nlen * area,
+                    -pressure_pa * outward_normal[1] / nlen * area,
+                    -pressure_pa * outward_normal[2] / nlen * area,
+                ]
+            }
+            SurfaceLoad::Traction(traction) => [
+                traction[0] * area,
+                traction[1] * area,
+                traction[2] * area,
+            ],
+        };
+        // Guard against a silent mismatch between the integrated nodal
+        // forces and the stated physical resultant before the solve starts.
         for d in 0..3 {
-            if (integrated_total[d] - total[d]).abs() > 1.0e-9 * total[d].abs().max(1.0) {
-                return Err(WorkflowError::UnresolvedFace {
-                    name: force_face.clone(),
+            if (integrated_total[d] - expected[d]).abs() > 1.0e-9 * expected[d].abs().max(1.0) {
+                return Err(WorkflowError::InvalidLoad {
+                    name: load_face.clone(),
                     reason: format!(
-                        "integrated face load {integrated_total:?} N does not match requested total {total:?} N"
+                        "integrated face load {integrated_total:?} N does not match expected resultant {expected:?} N"
                     ),
                 });
             }
@@ -788,6 +916,8 @@ pub fn run_structural_workflow(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+    use blackbird_cad::document_kernel::FaceLoadSpec;
 
     #[test]
     fn l_bracket_params_validate_and_match_example_json() {
@@ -829,4 +959,448 @@ mod tests {
         assert_eq!(reloaded.parts[0].features.len(), 3);
         assert_eq!(reloaded.engineering, model.document.engineering);
     }
+
+    fn synthetic_cube_fixture() -> (StepVolumeMesh, ExactRecomputeReport) {
+        use blackbird_cad::kernel::KernelFace;
+        use crate::mesh::{ElementKind, ElementRecord, StructMesh};
+        use crate::step_mesh::SurfaceGroup;
+
+        let nodes = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ];
+        let tets = [
+            [0usize, 1, 2, 6],
+            [0, 2, 3, 6],
+            [0, 3, 7, 6],
+            [0, 7, 4, 6],
+            [0, 4, 5, 6],
+            [0, 5, 1, 6],
+        ];
+        let elements = tets
+            .iter()
+            .enumerate()
+            .map(|(i, t)| ElementRecord {
+                id: i,
+                kind: ElementKind::Tet4,
+                nodes: t.to_vec(),
+                physical_tag: None,
+            })
+            .collect();
+        let faces: [(usize, &str, Vec<usize>, Vec<[usize; 3]>, [f64; 3], [f64; 3]); 6] = [
+            (1, "face_fixed", vec![0, 4, 7, 3], vec![[0, 4, 7], [0, 7, 3]], [0.0, 0.5, 0.5], [-1.0, 0.0, 0.0]),
+            (2, "face_load", vec![1, 2, 5, 6], vec![[1, 2, 6], [1, 6, 5]], [1.0, 0.5, 0.5], [1.0, 0.0, 0.0]),
+            (3, "face_bottom", vec![0, 1, 4, 5], vec![[0, 1, 5], [0, 5, 4]], [0.5, 0.0, 0.5], [0.0, -1.0, 0.0]),
+            (4, "face_top", vec![2, 3, 6, 7], vec![[3, 7, 6], [3, 6, 2]], [0.5, 1.0, 0.5], [0.0, 1.0, 0.0]),
+            (5, "face_front", vec![0, 1, 2, 3], vec![[0, 3, 2], [0, 2, 1]], [0.5, 0.5, 0.0], [0.0, 0.0, -1.0]),
+            (6, "face_back", vec![4, 5, 6, 7], vec![[4, 5, 6], [4, 6, 7]], [0.5, 0.5, 1.0], [0.0, 0.0, 1.0]),
+        ];
+        let mut node_sets = std::collections::HashMap::new();
+        let mut surface_triangles = BTreeMap::new();
+        let mut surface_groups = BTreeMap::new();
+        let mut kernel_faces = Vec::new();
+        for (id, name, mut group_nodes, tris, centroid, normal) in faces {
+            group_nodes.sort_unstable();
+            node_sets.insert(name.to_string(), group_nodes);
+            surface_triangles.insert(name.to_string(), tris);
+            surface_groups.insert(
+                name.to_string(),
+                SurfaceGroup { tag: id, area_m2: 1.0, center_of_mass_m: centroid },
+            );
+            kernel_faces.push(KernelFace {
+                kernel_id: id,
+                surface_type: "plane".into(),
+                area_m2: 1.0,
+                centroid_m: centroid,
+                normal,
+                edge_ids: Vec::new(),
+                adjacent_face_ids: Vec::new(),
+            });
+        }
+        let volume = StepVolumeMesh {
+            mesh: StructMesh {
+                nodes,
+                elements,
+                node_sets,
+                element_sets: std::collections::HashMap::new(),
+            },
+            gmsh_version: "synthetic".into(),
+            surface_groups,
+            surface_triangles,
+            surface_quads: BTreeMap::new(),
+            msh_path: PathBuf::from("synthetic.msh"),
+        };
+        let topology = KernelTopology {
+            valid: true,
+            solid_count: 1,
+            volume_m3: 1.0,
+            area_m2: 6.0,
+            bbox_min_m: [0.0, 0.0, 0.0],
+            bbox_max_m: [1.0, 1.0, 1.0],
+            faces: kernel_faces,
+            edges: Vec::new(),
+        };
+        let exact = ExactRecomputeReport {
+            part_id: "part-0001".into(),
+            statuses: Vec::new(),
+            active_feature_count: 0,
+            shape: None,
+            topology: Some(topology),
+            step_path: Some("synthetic.step".into()),
+            body_hash: None,
+            names: vec![
+                NameResolution::Resolved { name: "FixedSupport_01".into(), rebuild_id: "F1".into(), score: 0.0 },
+                NameResolution::Resolved { name: "LoadFace_01".into(), rebuild_id: "F2".into(), score: 0.0 },
+                NameResolution::Resolved { name: "TopFace".into(), rebuild_id: "F4".into(), score: 0.0 },
+            ],
+            backend: "synthetic".into(),
+        };
+        (volume, exact)
+    }
+
+    fn fixture_engineering(structural: StructuralSetup) -> EngineeringModel {
+        EngineeringModel {
+            schema_version: ENGINEERING_SCHEMA_VERSION.into(),
+            material: Some("Al 7075-T6".into()),
+            mesh: Some(MeshSettings {
+                global_size_m: 0.5,
+                min_size_m: None,
+                max_size_m: None,
+                element_family: "tet4".into(),
+            }),
+            structural: Some(structural),
+            last_analysis: None,
+        }
+    }
+
+    fn fixture_out_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "blackbird_workflow_fixture_{tag}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn in_process_stages_solve_loads_check_equilibrium_and_persist() {
+        use blackbird_cad::document_kernel::FaceLoadSpec;
+
+        let (volume, exact) = synthetic_cube_fixture();
+        let structural = StructuralSetup {
+            fixed_face_names: vec!["FixedSupport_01".into()],
+            force_face_name: Some("LoadFace_01".into()),
+            force_direction: [0.0, -1.0, 0.0],
+            force_magnitude_n: 120.0,
+            face_loads: vec![
+                // Superposed total force on the same face as the legacy load.
+                FaceLoadSpec::total_force("LoadFace_01", [0.0, -30.0, 0.0]),
+                // 1000 Pa compressive on the top face: -p * [0,1,0] * 1 m^2.
+                FaceLoadSpec::uniform_pressure("TopFace", 1000.0),
+            ],
+        };
+        let engineering = fixture_engineering(structural.clone());
+        let mut doc = CadDocument::new("cube-workflow");
+        let out_dir = fixture_out_dir("solve");
+        let materials = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../materials");
+
+        let report = run_structural_stages(
+            &mut doc,
+            "part-0001",
+            engineering,
+            "Al 7075-T6".into(),
+            MeshSettings {
+                global_size_m: 0.5,
+                min_size_m: None,
+                max_size_m: None,
+                element_family: "tet4".into(),
+            },
+            structural.clone(),
+            exact,
+            volume,
+            &out_dir,
+            Some(&materials),
+        )
+        .expect("fixture stages must solve");
+
+        // Applied load sum = legacy 120 N + 30 N + pressure 1000 Pa * 1 m^2.
+        let applied = report.run.results.applied_load_sum_n;
+        assert!((applied[0]).abs() < 1e-6, "{applied:?}");
+        assert!((applied[1] + 1150.0).abs() < 1e-4, "{applied:?}");
+        assert!((applied[2]).abs() < 1e-6, "{applied:?}");
+        // Reactions balance the applied load.
+        let reaction = report.run.results.reaction_sum_n;
+        for d in 0..3 {
+            assert!(
+                (reaction[d] + applied[d]).abs() < 1e-6 * applied[d].abs().max(1.0),
+                "reaction {reaction:?} vs applied {applied:?}"
+            );
+        }
+        // Applied moment about the origin: legacy force at (1,0.5,0.5) and
+        // pressure at (0.5,1,0.5), both along -y.
+        let moment = report.run.results.applied_load_moment_sum_nm;
+        assert!((moment[0] - 575.0).abs() < 1e-4, "moment {moment:?}");
+        assert!((moment[2] + 650.0).abs() < 1e-4, "moment {moment:?}");
+        let reaction_moment = report.run.results.reaction_moment_sum_nm;
+        for d in 0..3 {
+            assert!(
+                (reaction_moment[d] + moment[d]).abs() < 1e-6 * moment[d].abs().max(1.0),
+                "reaction moment {reaction_moment:?} vs applied {moment:?}"
+            );
+        }
+        assert!(report.run.results.max_displacement_m > 0.0);
+
+        // Resolved faces include the fixed face and both loaded faces.
+        let resolved: BTreeSet<String> = report.resolved_faces.iter().map(|(n, _)| n.clone()).collect();
+        assert!(resolved.contains("FixedSupport_01"));
+        assert!(resolved.contains("LoadFace_01"));
+        assert!(resolved.contains("TopFace"));
+
+        // Results file written and reloadable with the integrated nodal loads.
+        let results_path = out_dir.join("results.json");
+        assert!(results_path.exists(), "results.json missing");
+        let saved = WorkflowResults::load(&results_path).expect("results reload");
+        assert_eq!(saved.schema_version, WORKFLOW_RESULTS_SCHEMA);
+        // 4 nodes per loaded face; the legacy 120 N force and the superposed
+        // 30 N total force on LoadFace_01 stay distinct load records (12 total).
+        assert_eq!(saved.scene.point_loads.len(), 12);
+        let total_saved: f64 = saved.scene.point_loads.iter().map(|l| l.force[1]).sum();
+        assert!((total_saved + 1150.0).abs() < 1e-4, "{total_saved}");
+
+        // Analysis record persisted in the engineering model.
+        let eng = doc.engineering.as_ref().expect("engineering persisted");
+        let record = eng.last_analysis.as_ref().expect("last_analysis persisted");
+        assert_eq!(record.material, "Al 7075-T6");
+        assert_eq!(record.node_count, 8);
+        assert_eq!(record.element_count, 6);
+        assert_eq!(record.applied_load_sum_n, applied);
+        assert_eq!(record.reaction_sum_n, reaction);
+        assert!(record.results_path.is_some());
+        assert_eq!(eng.structural.as_ref().unwrap(), &structural);
+    }
+
+    #[test]
+    fn in_process_stages_refuse_malformed_or_unresolved_loads_by_name() {
+        use blackbird_cad::document_kernel::FaceLoadSpec;
+
+        let materials = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../materials");
+        let base_mesh = MeshSettings {
+            global_size_m: 0.5,
+            min_size_m: None,
+            max_size_m: None,
+            element_family: "tet4".into(),
+        };
+
+        // Missing value for a declared kind (hand-built spec bypassing validate).
+        let structural = StructuralSetup {
+            fixed_face_names: vec!["FixedSupport_01".into()],
+            force_face_name: None,
+            force_direction: [0.0, -1.0, 0.0],
+            force_magnitude_n: 0.0,
+            face_loads: vec![FaceLoadSpec {
+                face_name: "LoadFace_01".into(),
+                kind: SurfaceLoadKind::UniformPressure,
+                total_force_n: None,
+                pressure_pa: None,
+                traction_pa: None,
+            }],
+        };
+        let (volume, exact) = synthetic_cube_fixture();
+        let mut doc = CadDocument::new("cube-refuse");
+        let out_dir = fixture_out_dir("malformed");
+        let err = run_structural_stages(
+            &mut doc,
+            "part-0001",
+            fixture_engineering(structural.clone()),
+            "Al 7075-T6".into(),
+            base_mesh.clone(),
+            structural.clone(),
+            exact,
+            volume,
+            &out_dir,
+            Some(&materials),
+        )
+        .unwrap_err();
+        let msg = format!("{err}");
+        assert!(matches!(err, WorkflowError::InvalidLoad { .. }), "{msg}");
+        assert!(msg.contains("pressure_pa"), "{msg}");
+
+        // Unknown persistent face name.
+        let structural = StructuralSetup {
+            fixed_face_names: vec!["FixedSupport_01".into()],
+            force_face_name: None,
+            force_direction: [0.0, -1.0, 0.0],
+            force_magnitude_n: 0.0,
+            face_loads: vec![FaceLoadSpec::total_force("NoSuchFace", [0.0, -1.0, 0.0])],
+        };
+        let (volume, exact) = synthetic_cube_fixture();
+        let err = run_structural_stages(
+            &mut doc,
+            "part-0001",
+            fixture_engineering(structural.clone()),
+            "Al 7075-T6".into(),
+            base_mesh.clone(),
+            structural.clone(),
+            exact,
+            volume,
+            &out_dir,
+            Some(&materials),
+        )
+        .unwrap_err();
+        let msg = format!("{err}");
+        assert!(matches!(err, WorkflowError::UnresolvedFace { .. }), "{msg}");
+        assert!(msg.contains("NoSuchFace"), "{msg}");
+
+        // Load face has node set and surface group but no Tri3/Quad4 connectivity.
+        let structural = StructuralSetup {
+            fixed_face_names: vec!["FixedSupport_01".into()],
+            force_face_name: None,
+            force_direction: [0.0, -1.0, 0.0],
+            force_magnitude_n: 0.0,
+            face_loads: vec![FaceLoadSpec::total_force("LoadFace_01", [0.0, -1.0, 0.0])],
+        };
+        let (mut volume, exact) = synthetic_cube_fixture();
+        volume.surface_triangles.remove("face_load");
+        let err = run_structural_stages(
+            &mut doc,
+            "part-0001",
+            fixture_engineering(structural.clone()),
+            "Al 7075-T6".into(),
+            base_mesh,
+            structural.clone(),
+            exact,
+            volume,
+            &out_dir,
+            Some(&materials),
+        )
+        .unwrap_err();
+        let msg = format!("{err}");
+        assert!(matches!(err, WorkflowError::UnresolvedFace { .. }), "{msg}");
+        assert!(msg.contains("Tri3/Quad4"), "{msg}");
+    }
+
+    #[test]
+    fn in_process_stages_refuse_lost_ambiguous_and_edge_named_boundary_conditions() {
+        use blackbird_cad::document_kernel::FaceLoadSpec;
+
+        let materials = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../materials");
+        let base_mesh = MeshSettings {
+            global_size_m: 0.5,
+            min_size_m: None,
+            max_size_m: None,
+            element_family: "tet4".into(),
+        };
+        let load_setup = StructuralSetup {
+            fixed_face_names: vec!["FixedSupport_01".into()],
+            force_face_name: Some("LoadFace_01".into()),
+            force_direction: [0.0, -1.0, 0.0],
+            force_magnitude_n: 100.0,
+            face_loads: Vec::new(),
+        };
+
+        // A face name whose resolution is Lost (e.g. the face moved past
+        // tolerance) is refused by name before any solve.
+        let (volume, mut exact) = synthetic_cube_fixture();
+        for r in &mut exact.names {
+            if let NameResolution::Resolved { name, .. } = r {
+                if name == "LoadFace_01" {
+                    *r = NameResolution::Lost {
+                        name: name.clone(),
+                        reason: "face moved past tolerance".into(),
+                    };
+                }
+            }
+        }
+        let mut doc = CadDocument::new("cube-lost");
+        let out_dir = fixture_out_dir("lost");
+        let err = run_structural_stages(
+            &mut doc,
+            "part-0001",
+            fixture_engineering(load_setup.clone()),
+            "Al 7075-T6".into(),
+            base_mesh.clone(),
+            load_setup.clone(),
+            exact,
+            volume,
+            &out_dir,
+            Some(&materials),
+        )
+        .unwrap_err();
+        let msg = format!("{err}");
+        assert!(matches!(err, WorkflowError::UnresolvedFace { .. }), "{msg}");
+        assert!(msg.contains("LoadFace_01"), "{msg}");
+        assert!(msg.contains("face moved past tolerance"), "{msg}");
+
+        // An ambiguous fixed-face name is refused with the candidate list.
+        let (volume, mut exact) = synthetic_cube_fixture();
+        for r in &mut exact.names {
+            if let NameResolution::Resolved { name, .. } = r {
+                if name == "FixedSupport_01" {
+                    *r = NameResolution::Ambiguous {
+                        name: name.clone(),
+                        candidates: vec!["F1".into(), "F2".into()],
+                    };
+                }
+            }
+        }
+        let err = run_structural_stages(
+            &mut doc,
+            "part-0001",
+            fixture_engineering(load_setup.clone()),
+            "Al 7075-T6".into(),
+            base_mesh.clone(),
+            load_setup.clone(),
+            exact,
+            volume,
+            &out_dir,
+            Some(&materials),
+        )
+        .unwrap_err();
+        let msg = format!("{err}");
+        assert!(matches!(err, WorkflowError::UnresolvedFace { .. }), "{msg}");
+        assert!(msg.contains("ambiguous"), "{msg}");
+        assert!(msg.contains("FixedSupport_01"), "{msg}");
+
+        // A persistent edge name resolved to `E<id>` cannot be used as a face
+        // boundary condition; it is refused naming the rebuild id.
+        let (volume, mut exact) = synthetic_cube_fixture();
+        exact.names.push(NameResolution::Resolved {
+            name: "BottomEdge".into(),
+            rebuild_id: "E7".into(),
+            score: 0.0,
+        });
+        let structural = StructuralSetup {
+            fixed_face_names: vec!["FixedSupport_01".into()],
+            force_face_name: None,
+            force_direction: [0.0, -1.0, 0.0],
+            force_magnitude_n: 0.0,
+            face_loads: vec![FaceLoadSpec::total_force("BottomEdge", [0.0, -1.0, 0.0])],
+        };
+        let err = run_structural_stages(
+            &mut doc,
+            "part-0001",
+            fixture_engineering(structural.clone()),
+            "Al 7075-T6".into(),
+            base_mesh,
+            structural,
+            exact,
+            volume,
+            &out_dir,
+            Some(&materials),
+        )
+        .unwrap_err();
+        let msg = format!("{err}");
+        assert!(matches!(err, WorkflowError::UnresolvedFace { .. }), "{msg}");
+        assert!(msg.contains("BottomEdge"), "{msg}");
+        assert!(msg.contains("E7"), "{msg}");
+    }
 }
+
+
