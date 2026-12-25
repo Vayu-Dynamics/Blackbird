@@ -10,8 +10,8 @@
 use std::f64::consts::PI;
 
 use blackbird_core::scene::sha256_hex;
-use faer::Mat;
 use faer::prelude::Solve;
+use faer::Mat;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -32,7 +32,9 @@ fn require_square(name: &str, data: &[f64], n: usize) -> Result<(), DynamicsErro
         )));
     }
     if let Some(idx) = data.iter().position(|v| !v.is_finite()) {
-        return Err(DynamicsError::InvalidInput(format!("{name}[{idx}] is not finite")));
+        return Err(DynamicsError::InvalidInput(format!(
+            "{name}[{idx}] is not finite"
+        )));
     }
     Ok(())
 }
@@ -72,7 +74,9 @@ pub fn solve_harmonic_sweep(
     frequencies_hz: &[f64],
 ) -> Result<HarmonicResult, DynamicsError> {
     if n == 0 || frequencies_hz.is_empty() {
-        return Err(DynamicsError::InvalidInput("n and frequencies_hz must be non-empty".into()));
+        return Err(DynamicsError::InvalidInput(
+            "n and frequencies_hz must be non-empty".into(),
+        ));
     }
     require_square("k_mat", k_mat, n)?;
     require_square("m_mat", m_mat, n)?;
@@ -85,7 +89,10 @@ pub fn solve_harmonic_sweep(
             f_real.len()
         )));
     }
-    if let Some(&f) = frequencies_hz.iter().find(|f| !(f.is_finite() && **f >= 0.0)) {
+    if let Some(&f) = frequencies_hz
+        .iter()
+        .find(|f| !(f.is_finite() && **f >= 0.0))
+    {
         return Err(DynamicsError::InvalidInput(format!(
             "frequency {f} must be finite and non-negative"
         )));
@@ -214,7 +221,11 @@ fn dirlik_range_moment(alpha: f64, gamma: f64, sqrt_m0: f64, slope: f64) -> Opti
     let (n, z_max) = (4000usize, 12.0_f64);
     let dz = z_max / n as f64;
     let narrow_band = alpha <= DIRLIK_MIN_ALPHA;
-    let norm = if narrow_band { 1.0 } else { dirlik_z_integral(alpha, gamma) };
+    let norm = if narrow_band {
+        1.0
+    } else {
+        dirlik_z_integral(alpha, gamma)
+    };
     if !norm.is_finite() || norm <= 0.0 {
         return None;
     }
@@ -419,13 +430,18 @@ pub fn combine_response_spectrum(
             "modal_responses[{idx}] = {r} must be finite and non-negative"
         )));
     }
-    if let Some(&f) = modal_freqs_hz.iter().find(|f| !(f.is_finite() && **f > 0.0)) {
+    if let Some(&f) = modal_freqs_hz
+        .iter()
+        .find(|f| !(f.is_finite() && **f > 0.0))
+    {
         return Err(DynamicsError::InvalidInput(format!(
             "modal frequency {f} must be finite and positive"
         )));
     }
     match method {
-        ModalCombinationMethod::Srss => Ok(modal_responses.iter().map(|r| r * r).sum::<f64>().sqrt()),
+        ModalCombinationMethod::Srss => {
+            Ok(modal_responses.iter().map(|r| r * r).sum::<f64>().sqrt())
+        }
         ModalCombinationMethod::Cqc => {
             if !(damping_ratio.is_finite() && damping_ratio > 0.0 && damping_ratio < 1.0) {
                 return Err(DynamicsError::InvalidInput(format!(
@@ -442,8 +458,7 @@ pub fn combine_response_spectrum(
                         let r = modal_freqs_hz[i].min(modal_freqs_hz[j])
                             / modal_freqs_hz[i].max(modal_freqs_hz[j]);
                         let num = 8.0 * z * z * (1.0 + r) * r.powf(1.5);
-                        let den = (1.0 - r * r).powi(2)
-                            + 4.0 * z * z * r * (1.0 + r).powi(2);
+                        let den = (1.0 - r * r).powi(2) + 4.0 * z * z * r * (1.0 + r).powi(2);
                         num / den
                     };
                     sum += rho_ij * modal_responses[i] * modal_responses[j];
@@ -490,8 +505,15 @@ pub fn solve_newmark_transient(
     require_square("k_mat", k_mat, n)?;
     require_square("m_mat", m_mat, n)?;
     require_square("c_mat", c_mat, n)?;
-    if let Some(&v) = u0.iter().chain(v0).chain(f_history.iter().flatten()).find(|v| !v.is_finite()) {
-        return Err(DynamicsError::InvalidInput(format!("non-finite state or force entry {v}")));
+    if let Some(&v) = u0
+        .iter()
+        .chain(v0)
+        .chain(f_history.iter().flatten())
+        .find(|v| !v.is_finite())
+    {
+        return Err(DynamicsError::InvalidInput(format!(
+            "non-finite state or force entry {v}"
+        )));
     }
     let beta = 0.25_f64;
     let gamma = 0.5_f64;
@@ -601,9 +623,13 @@ mod tests {
         let expected = f0 / ((k - m * w * w).powi(2) + (c * w).powi(2)).sqrt();
         let res = solve_harmonic_sweep(1, &[k], &[m], Some(&[c]), (0.0, 0.0), &[f0], &[f]).unwrap();
         let got = res.sweep[0].amplitude_m[0];
-        assert!((got - expected).abs() / expected < 1e-12, "{got} vs {expected}");
+        assert!(
+            (got - expected).abs() / expected < 1e-12,
+            "{got} vs {expected}"
+        );
         // A pure stiffness force (f = 0) gives the static deflection.
-        let stat = solve_harmonic_sweep(1, &[k], &[m], Some(&[c]), (0.0, 0.0), &[f0], &[0.0]).unwrap();
+        let stat =
+            solve_harmonic_sweep(1, &[k], &[m], Some(&[c]), (0.0, 0.0), &[f0], &[0.0]).unwrap();
         assert!((stat.sweep[0].amplitude_m[0] - f0 / k).abs() < 1e-15);
         assert!((stat.sweep[0].phase_rad[0]).abs() < 1e-15);
     }
@@ -612,13 +638,30 @@ mod tests {
     fn harmonic_rejects_bad_shapes_and_frequencies() {
         let (k, m, c) = sdof(10.0, 0.05, 1.0);
         // k_mat has the wrong length for n = 2.
-        assert!(solve_harmonic_sweep(2, &[k], &[m, 0.0, 0.0, m], Some(&[c]), (0.0, 0.0), &[0.0, 0.0], &[1.0]).is_err());
+        assert!(solve_harmonic_sweep(
+            2,
+            &[k],
+            &[m, 0.0, 0.0, m],
+            Some(&[c]),
+            (0.0, 0.0),
+            &[0.0, 0.0],
+            &[1.0]
+        )
+        .is_err());
         // Force vector length mismatch.
-        assert!(solve_harmonic_sweep(1, &[k], &[m], Some(&[c]), (0.0, 0.0), &[0.0, 0.0], &[1.0]).is_err());
+        assert!(
+            solve_harmonic_sweep(1, &[k], &[m], Some(&[c]), (0.0, 0.0), &[0.0, 0.0], &[1.0])
+                .is_err()
+        );
         // Negative frequency.
-        assert!(solve_harmonic_sweep(1, &[k], &[m], Some(&[c]), (0.0, 0.0), &[1.0], &[-1.0]).is_err());
+        assert!(
+            solve_harmonic_sweep(1, &[k], &[m], Some(&[c]), (0.0, 0.0), &[1.0], &[-1.0]).is_err()
+        );
         // Non-finite matrix entry.
-        assert!(solve_harmonic_sweep(1, &[f64::NAN], &[m], Some(&[c]), (0.0, 0.0), &[1.0], &[1.0]).is_err());
+        assert!(
+            solve_harmonic_sweep(1, &[f64::NAN], &[m], Some(&[c]), (0.0, 0.0), &[1.0], &[1.0])
+                .is_err()
+        );
     }
 
     /// With a zero force the peak is zero, but the reported peak frequency must
@@ -626,7 +669,16 @@ mod tests {
     #[test]
     fn harmonic_zero_force_reports_a_real_frequency() {
         let (k, m, c) = sdof(10.0, 0.05, 1.0);
-        let res = solve_harmonic_sweep(1, &[k], &[m], Some(&[c]), (0.0, 0.0), &[0.0], &[5.0, 10.0, 15.0]).unwrap();
+        let res = solve_harmonic_sweep(
+            1,
+            &[k],
+            &[m],
+            Some(&[c]),
+            (0.0, 0.0),
+            &[0.0],
+            &[5.0, 10.0, 15.0],
+        )
+        .unwrap();
         assert_eq!(res.peak_amplitude_m, 0.0);
         assert_eq!(res.peak_frequency_hz, 5.0);
     }
@@ -648,7 +700,10 @@ mod tests {
             let s = (i as f64 + 0.5) * ds;
             total += dirlik_rainflow_range_pdf(s, m0, m1, m2).unwrap() * ds;
         }
-        assert!((total - 1.0).abs() < 0.02, "Dirlik density integrates to {total}");
+        assert!(
+            (total - 1.0).abs() < 0.02,
+            "Dirlik density integrates to {total}"
+        );
         // Narrow-band limit (alpha -> 0): density stays valid and integrates to 1.
         let (m0n, m1n, m2n) = (1.0_f64, 0.01_f64, 1.0_f64);
         let mut total_n = 0.0;
@@ -656,7 +711,10 @@ mod tests {
             let s = (i as f64 + 0.5) * ds;
             total_n += dirlik_rainflow_range_pdf(s, m0n, m1n, m2n).unwrap_or(0.0) * ds;
         }
-        assert!((total_n - 1.0).abs() < 0.05, "narrow-band density integrates to {total_n}");
+        assert!(
+            (total_n - 1.0).abs() < 0.05,
+            "narrow-band density integrates to {total_n}"
+        );
         // Degenerate moments give None, never NaN.
         assert!(dirlik_rainflow_range_pdf(1.0, 0.0, 1.0, 1.0).is_none());
         assert!(dirlik_from_moments(0.0, 1.0, 1.0, 1.0, 3.0).is_none());
@@ -678,7 +736,8 @@ mod tests {
         // check of the quadrature.
         let (m0, slope) = (1.0_f64, 3.0_f64);
         let sqrt_m0 = m0.sqrt();
-        let expected = 2.0_f64.powf(1.5 * slope) * m0.powf(0.5 * slope) * gamma_fn(1.0 + 0.5 * slope);
+        let expected =
+            2.0_f64.powf(1.5 * slope) * m0.powf(0.5 * slope) * gamma_fn(1.0 + 0.5 * slope);
         let got = dirlik_range_moment(0.0, 1.0e18, sqrt_m0, slope)
             .expect("the Rayleigh limit is integrable");
         assert!(
@@ -731,13 +790,53 @@ mod tests {
         let (k, m, c) = sdof(20.0, 0.04, 2.0);
         let freqs = vec![1.0, 2.0, 3.0];
         // Negative PSD is not a physical input.
-        assert!(solve_random_psd_sdof_or_system(1, &[k], &[m], Some(&[c]), (0.0, 0.0), &[1.0], &freqs, &[1.0, -2.0, 1.0]).is_err());
+        assert!(solve_random_psd_sdof_or_system(
+            1,
+            &[k],
+            &[m],
+            Some(&[c]),
+            (0.0, 0.0),
+            &[1.0],
+            &freqs,
+            &[1.0, -2.0, 1.0]
+        )
+        .is_err());
         // Descending frequencies make the trapezoid meaningless.
-        assert!(solve_random_psd_sdof_or_system(1, &[k], &[m], Some(&[c]), (0.0, 0.0), &[1.0], &[3.0, 2.0, 1.0], &[1.0, 1.0, 1.0]).is_err());
+        assert!(solve_random_psd_sdof_or_system(
+            1,
+            &[k],
+            &[m],
+            Some(&[c]),
+            (0.0, 0.0),
+            &[1.0],
+            &[3.0, 2.0, 1.0],
+            &[1.0, 1.0, 1.0]
+        )
+        .is_err());
         // Load vector length mismatch.
-        assert!(solve_random_psd_sdof_or_system(1, &[k], &[m], Some(&[c]), (0.0, 0.0), &[1.0, 0.0], &freqs, &[1.0, 1.0, 1.0]).is_err());
+        assert!(solve_random_psd_sdof_or_system(
+            1,
+            &[k],
+            &[m],
+            Some(&[c]),
+            (0.0, 0.0),
+            &[1.0, 0.0],
+            &freqs,
+            &[1.0, 1.0, 1.0]
+        )
+        .is_err());
         // A well-formed call still works and the reported m0 matches the RMS^2.
-        let ok = solve_random_psd_sdof_or_system(1, &[k], &[m], Some(&[c]), (0.0, 0.0), &[1.0], &freqs, &[1.0, 1.0, 1.0]).unwrap();
+        let ok = solve_random_psd_sdof_or_system(
+            1,
+            &[k],
+            &[m],
+            Some(&[c]),
+            (0.0, 0.0),
+            &[1.0],
+            &freqs,
+            &[1.0, 1.0, 1.0],
+        )
+        .unwrap();
         assert!((ok.spectral_moments_m0_m1_m2_m4[0] - ok.dof_rms_m[0].powi(2)).abs() < 1e-18);
     }
 
@@ -746,11 +845,32 @@ mod tests {
     ///   rho = 0.2298117..., U = sqrt(1 + 0.25 + 2 rho 0.5) = 1.216474...
     #[test]
     fn cqc_matches_der_kiureghian_and_is_symmetric() {
-        let r1 = combine_response_spectrum(&[1.0, 0.5], &[10.0, 12.0], 0.05, ModalCombinationMethod::Cqc).unwrap();
+        let r1 = combine_response_spectrum(
+            &[1.0, 0.5],
+            &[10.0, 12.0],
+            0.05,
+            ModalCombinationMethod::Cqc,
+        )
+        .unwrap();
         assert!((r1 - 1.216474).abs() < 1e-5, "CQC = {r1}");
-        let r2 = combine_response_spectrum(&[0.5, 1.0], &[12.0, 10.0], 0.05, ModalCombinationMethod::Cqc).unwrap();
-        assert!((r1 - r2).abs() < 1e-14, "CQC is not symmetric in the modes: {r1} vs {r2}");
-        let srss = combine_response_spectrum(&[1.0, 0.5], &[10.0, 12.0], 0.05, ModalCombinationMethod::Srss).unwrap();
+        let r2 = combine_response_spectrum(
+            &[0.5, 1.0],
+            &[12.0, 10.0],
+            0.05,
+            ModalCombinationMethod::Cqc,
+        )
+        .unwrap();
+        assert!(
+            (r1 - r2).abs() < 1e-14,
+            "CQC is not symmetric in the modes: {r1} vs {r2}"
+        );
+        let srss = combine_response_spectrum(
+            &[1.0, 0.5],
+            &[10.0, 12.0],
+            0.05,
+            ModalCombinationMethod::Srss,
+        )
+        .unwrap();
         assert!((srss - 1.25_f64.sqrt()).abs() < 1e-15);
         assert!(r1 > srss, "correlated modes must combine above SRSS");
     }
@@ -758,11 +878,24 @@ mod tests {
     #[test]
     fn cqc_refuses_inputs_that_would_divide_by_zero() {
         // Zero damping: rho is 0/0 for repeated frequencies.
-        assert!(combine_response_spectrum(&[1.0, 1.0], &[10.0, 10.0], 0.0, ModalCombinationMethod::Cqc).is_err());
-        assert!(combine_response_spectrum(&[1.0], &[0.0], 0.05, ModalCombinationMethod::Cqc).is_err());
+        assert!(combine_response_spectrum(
+            &[1.0, 1.0],
+            &[10.0, 10.0],
+            0.0,
+            ModalCombinationMethod::Cqc
+        )
+        .is_err());
+        assert!(
+            combine_response_spectrum(&[1.0], &[0.0], 0.05, ModalCombinationMethod::Cqc).is_err()
+        );
         assert!(combine_response_spectrum(&[], &[], 0.05, ModalCombinationMethod::Srss).is_err());
-        assert!(combine_response_spectrum(&[1.0, 2.0], &[1.0], 0.05, ModalCombinationMethod::Srss).is_err());
-        assert!(combine_response_spectrum(&[-1.0], &[1.0], 0.05, ModalCombinationMethod::Srss).is_err());
+        assert!(
+            combine_response_spectrum(&[1.0, 2.0], &[1.0], 0.05, ModalCombinationMethod::Srss)
+                .is_err()
+        );
+        assert!(
+            combine_response_spectrum(&[-1.0], &[1.0], 0.05, ModalCombinationMethod::Srss).is_err()
+        );
     }
 
     /// Forced SDOF driven off resonance: the steady-state amplitude must match
@@ -779,7 +912,8 @@ mod tests {
         let f_hist: Vec<Vec<f64>> = (0..steps)
             .map(|i| vec![f0 * (w * (i as f64) * dt).sin()])
             .collect();
-        let res = solve_newmark_transient(1, &[k], &[m], &[c], &[0.0], &[0.0], &f_hist, dt).unwrap();
+        let res =
+            solve_newmark_transient(1, &[k], &[m], &[c], &[0.0], &[0.0], &f_hist, dt).unwrap();
         let expected = f0 / ((k - m * w * w).powi(2) + (c * w).powi(2)).sqrt();
         let tail = &res.u_history[steps - 100..];
         let peak = tail.iter().map(|u| u[0].abs()).fold(0.0_f64, f64::max);
@@ -803,7 +937,9 @@ mod tests {
         );
         // Damping resolves it; the same call must then succeed.
         let (k, m, c) = sdof(10.0, 0.05, 1.0);
-        assert!(solve_harmonic_sweep(1, &[k], &[m], Some(&[c]), (0.0, 0.0), &[1.0], &[10.0]).is_ok());
+        assert!(
+            solve_harmonic_sweep(1, &[k], &[m], Some(&[c]), (0.0, 0.0), &[1.0], &[10.0]).is_ok()
+        );
     }
 
     /// Newmark-beta needs an invertible mass matrix to start (initial
@@ -834,12 +970,37 @@ mod tests {
         let (k, m, c) = sdof(5.0, 0.05, 1.0);
         let f_hist = vec![vec![0.0], vec![0.0]];
         // Force row shorter than n.
-        assert!(solve_newmark_transient(2, &[k, 0.0, 0.0, k], &[m, 0.0, 0.0, m], &[c, 0.0, 0.0, c], &[0.0, 0.0], &[0.0, 0.0], &f_hist, 0.01).is_err());
+        assert!(solve_newmark_transient(
+            2,
+            &[k, 0.0, 0.0, k],
+            &[m, 0.0, 0.0, m],
+            &[c, 0.0, 0.0, c],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &f_hist,
+            0.01
+        )
+        .is_err());
         // initial displacement vector length mismatch.
-        assert!(solve_newmark_transient(1, &[k], &[m], &[c], &[0.0, 0.0], &[0.0], &f_hist, 0.01).is_err());
+        assert!(
+            solve_newmark_transient(1, &[k], &[m], &[c], &[0.0, 0.0], &[0.0], &f_hist, 0.01)
+                .is_err()
+        );
         // Non-positive time step.
-        assert!(solve_newmark_transient(1, &[k], &[m], &[c], &[0.0], &[0.0], &f_hist, 0.0).is_err());
+        assert!(
+            solve_newmark_transient(1, &[k], &[m], &[c], &[0.0], &[0.0], &f_hist, 0.0).is_err()
+        );
         // Matrix length mismatch.
-        assert!(solve_newmark_transient(2, &[k], &[m, 0.0, 0.0, m], &[c, 0.0, 0.0, c], &[0.0, 0.0], &[0.0, 0.0], &f_hist, 0.01).is_err());
+        assert!(solve_newmark_transient(
+            2,
+            &[k],
+            &[m, 0.0, 0.0, m],
+            &[c, 0.0, 0.0, c],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &f_hist,
+            0.01
+        )
+        .is_err());
     }
 }
