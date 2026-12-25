@@ -26,7 +26,7 @@ use crate::kernel::GeometryKernel;
 #[allow(clippy::large_enum_variant)]
 pub enum ExactJobStatus {
     Running,
-    Completed { report: ExactRecomputeReport },
+    Completed { report: Box<ExactRecomputeReport> },
     Failed { message: String },
     Cancelled,
 }
@@ -40,7 +40,7 @@ impl ExactJobStatus {
 #[allow(clippy::large_enum_variant)]
 enum Inner {
     Running,
-    Completed(ExactRecomputeReport),
+    Completed(Box<ExactRecomputeReport>),
     Failed(String),
     Cancelled,
 }
@@ -169,7 +169,7 @@ impl ExactJobRunner {
                     document.recompute_exact(&part_id, kernel.as_ref(), &out_dir, &worker_cancel);
                 let mut guard = worker_state.lock().unwrap_or_else(|e| e.into_inner());
                 match result {
-                    Ok(report) => *guard = Inner::Completed(report),
+                    Ok(report) => *guard = Inner::Completed(Box::new(report)),
                     Err(error) => {
                         if worker_cancel.is_cancelled() {
                             *guard = Inner::Cancelled;

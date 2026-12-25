@@ -522,7 +522,15 @@ mod tests {
     use super::*;
 
     fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("bb-scaffold-{}-{name}", std::process::id()));
+        // Unique per call: parallel tests scaffold the same backend names
+        // (e.g. "wasm") and must not delete each other's trees mid-test,
+        // which failed the Windows extensions leg.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "bb-scaffold-{}-{name}-{n}",
+            std::process::id()
+        ));
         std::fs::remove_dir_all(&dir).ok();
         dir
     }

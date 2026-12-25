@@ -517,8 +517,10 @@ mod tests {
                 ..
             }
         ));
-        cfg = MeshStudyConfig::default();
-        cfg.refinement_factor = 1.0;
+        cfg = MeshStudyConfig {
+            refinement_factor: 1.0,
+            ..Default::default()
+        };
         assert!(matches!(
             cfg.validate().unwrap_err(),
             MeshStudyError::InvalidConfig {
