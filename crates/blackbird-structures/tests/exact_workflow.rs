@@ -10,8 +10,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use blackbird_cad::document::CadOperation;
-use blackbird_cad::document_kernel::{EngineeringModel, MeshSettings, StructuralSetup, ENGINEERING_SCHEMA_VERSION};
 use blackbird_cad::document::{CadDocument, NameResolution};
+use blackbird_cad::document_kernel::{
+    EngineeringModel, MeshSettings, StructuralSetup, ENGINEERING_SCHEMA_VERSION,
+};
 use blackbird_cad::kernel::discover_external_kernel;
 use blackbird_core::cancel::CancelToken;
 use blackbird_structures::run_structural_workflow;
@@ -58,7 +60,10 @@ fn rectangle_plate() -> Vec<[f64; 2]> {
     vec![[0.0, 0.0], [0.08, 0.0], [0.08, 0.04], [0.0, 0.04]]
 }
 
-fn find_face(rec: &blackbird_cad::document_kernel::ExactRecomputeReport, pick: impl Fn(&blackbird_cad::KernelFace) -> bool) -> usize {
+fn find_face(
+    rec: &blackbird_cad::document_kernel::ExactRecomputeReport,
+    pick: impl Fn(&blackbird_cad::KernelFace) -> bool,
+) -> usize {
     let topology = rec.topology.as_ref().expect("topology");
     topology
         .faces
@@ -155,15 +160,26 @@ fn exact_bracket_workflow_end_to_end() {
             .names
             .iter()
             .find_map(|r| match r {
-                NameResolution::Resolved { name: n, rebuild_id, .. } if n == name => {
-                    Some(rebuild_id.clone())
-                }
+                NameResolution::Resolved {
+                    name: n,
+                    rebuild_id,
+                    ..
+                } if n == name => Some(rebuild_id.clone()),
                 _ => None,
             })
-            .unwrap_or_else(|| panic!("persistent name '{name}' was not resolved: {:?}", exact.names));
+            .unwrap_or_else(|| {
+                panic!(
+                    "persistent name '{name}' was not resolved: {:?}",
+                    exact.names
+                )
+            });
         assert!(resolved.starts_with('F'));
     }
-    assert_eq!(topo.faces.len(), 7, "five plate faces plus the cylindrical hole face");
+    assert_eq!(
+        topo.faces.len(),
+        7,
+        "five plate faces plus the cylindrical hole face"
+    );
 
     // 4. Material, mesh and structural setup persisted in the document.
     doc.set_engineering_model(EngineeringModel {
@@ -198,7 +214,12 @@ fn exact_bracket_workflow_end_to_end() {
     )
     .expect("workflow with aluminium");
     assert!(!report.mesh.mesh.elements.is_empty());
-    assert!(report.mesh.mesh.elements.iter().all(|e| e.kind == blackbird_structures::ElementKind::Tet4));
+    assert!(report
+        .mesh
+        .mesh
+        .elements
+        .iter()
+        .all(|e| e.kind == blackbird_structures::ElementKind::Tet4));
     assert_eq!(report.face_bindings.len(), topo.faces.len());
     assert!(report.run.results.max_displacement_m > 0.0);
     assert!(report.run.results.max_von_mises_pa > 0.0);
@@ -215,17 +236,32 @@ fn exact_bracket_workflow_end_to_end() {
     // The workflow enforces equilibrium internally; check the recorded sums too.
     let applied = report.run.results.applied_load_sum_n;
     let reaction = report.run.results.reaction_sum_n;
-    assert!((applied[1] + 120.0).abs() < 1e-6, "applied force {applied:?}");
-    assert!((reaction[1] - 120.0).abs() < 1e-3, "reaction force {reaction:?}");
+    assert!(
+        (applied[1] + 120.0).abs() < 1e-6,
+        "applied force {applied:?}"
+    );
+    assert!(
+        (reaction[1] - 120.0).abs() < 1e-3,
+        "reaction force {reaction:?}"
+    );
 
     // 6. Save the document and reload: configuration and result record persist.
     let json = doc.save_json().expect("save document");
     let reloaded = CadDocument::load_json(&json).expect("reload document");
     assert_eq!(reloaded.document_hash(), doc.document_hash());
-    let eng = reloaded.engineering.as_ref().expect("engineering config persisted");
+    let eng = reloaded
+        .engineering
+        .as_ref()
+        .expect("engineering config persisted");
     assert_eq!(eng.material.as_deref(), Some("Al 7075-T6"));
-    let persisted = eng.last_analysis.as_ref().expect("analysis record persisted");
-    assert_eq!(persisted.element_count, report.run.results.element_stresses.len());
+    let persisted = eng
+        .last_analysis
+        .as_ref()
+        .expect("analysis record persisted");
+    assert_eq!(
+        persisted.element_count,
+        report.run.results.element_stresses.len()
+    );
     assert_eq!(persisted.solver, "linear_static");
     assert!(persisted.min_safety_factor_yield.is_some());
 
@@ -281,7 +317,13 @@ fn exact_bracket_workflow_end_to_end() {
 
     // 9. Fillet and chamfer execute through the kernel and leave valid solids.
     for (label, op) in [
-        ("fillet", CadOperation::Fillet { radius_m: 0.0015, segments: 4 }),
+        (
+            "fillet",
+            CadOperation::Fillet {
+                radius_m: 0.0015,
+                segments: 4,
+            },
+        ),
         ("chamfer", CadOperation::Chamfer { distance_m: 0.0015 }),
     ] {
         let mut dress_doc = CadDocument::new(label);
@@ -298,9 +340,7 @@ fn exact_bracket_workflow_end_to_end() {
                 vec![],
             )
             .unwrap();
-        dress_doc
-            .add_feature(&p, label, op, vec![])
-            .unwrap();
+        dress_doc.add_feature(&p, label, op, vec![]).unwrap();
         let dressed = dress_doc
             .recompute_exact(&p, &kernel, &dir.join(format!("cad-{label}")), &cancel)
             .unwrap_or_else(|e| panic!("{label} through kernel failed: {e}"));
@@ -355,7 +395,10 @@ fn failed_exact_operation_keeps_previous_document_and_shape() {
     doc.add_feature(
         &part,
         "ImpossibleFillet",
-        CadOperation::Fillet { radius_m: 0.5, segments: 4 },
+        CadOperation::Fillet {
+            radius_m: 0.5,
+            segments: 4,
+        },
         vec![],
     )
     .unwrap();
@@ -415,13 +458,18 @@ fn unavailable_kernel_is_named_and_never_falls_back() {
 #[test]
 fn boolean_operations_run_through_the_exact_kernel() {
     let Some(kernel) = discover_external_kernel() else {
-        eprintln!("SKIP boolean_operations_run_through_the_exact_kernel: no exact geometry worker found");
+        eprintln!(
+            "SKIP boolean_operations_run_through_the_exact_kernel: no exact geometry worker found"
+        );
         return;
     };
     let dir = temp_dir("boolean");
     let cancel = CancelToken::never();
     for (mode, expected) in [
-        ("union", 0.02 * 0.01 * 0.01 + 0.01 * 0.01 * 0.01 - 0.01 * 0.01 * 0.01),
+        (
+            "union",
+            0.02 * 0.01 * 0.01 + 0.01 * 0.01 * 0.01 - 0.01 * 0.01 * 0.01,
+        ),
         ("cut", 0.02 * 0.01 * 0.01 - 0.01 * 0.01 * 0.01),
         ("intersect", 0.01 * 0.01 * 0.01),
     ] {
@@ -456,7 +504,10 @@ fn boolean_operations_run_through_the_exact_kernel() {
         doc.add_feature(
             &p,
             "Combine",
-            CadOperation::Boolean { mode: mode.into(), tool_feature: tool.clone() },
+            CadOperation::Boolean {
+                mode: mode.into(),
+                tool_feature: tool.clone(),
+            },
             vec![base.clone(), tool.clone()],
         )
         .unwrap();

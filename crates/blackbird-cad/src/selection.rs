@@ -109,7 +109,11 @@ impl SelectionSet {
         if self.items.is_empty() {
             return Err("selection: nothing is selected to name".into());
         }
-        if self.items.iter().any(|item| item.kind != SelectionKind::Face) {
+        if self
+            .items
+            .iter()
+            .any(|item| item.kind != SelectionKind::Face)
+        {
             return Err(
                 "selection: only face selections can carry a persistent topological name".into(),
             );

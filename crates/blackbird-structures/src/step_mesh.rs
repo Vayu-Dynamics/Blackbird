@@ -17,7 +17,7 @@ use blackbird_cad::KernelFace;
 use blackbird_core::cancel::CancelToken;
 use serde::{Deserialize, Serialize};
 
-use crate::mesh::{ElementKind, ElementRecord, MeshError, StructMesh, parse_gmsh_msh2};
+use crate::mesh::{parse_gmsh_msh2, ElementKind, ElementRecord, MeshError, StructMesh};
 
 pub const MESH_PROTOCOL: &str = "bb-mesh/1";
 
@@ -158,7 +158,11 @@ pub fn uniform_face_nodal_forces(
 /// Computes the area vector `0.5 * cross(b - a, c - a)` of one linear
 /// triangle (magnitude = area, direction = right-hand normal), checking node
 /// indices and refusing a degenerate triangle by name.
-fn tri_area_vector(nodes: &[[f64; 3]], tri: [usize; 3], label: &str) -> Result<[f64; 3], MeshError> {
+fn tri_area_vector(
+    nodes: &[[f64; 3]],
+    tri: [usize; 3],
+    label: &str,
+) -> Result<[f64; 3], MeshError> {
     for &nid in &tri {
         if nid >= nodes.len() {
             return Err(MeshError::InvalidMesh(format!(
@@ -222,11 +226,7 @@ pub fn surface_tributary_areas(
             .into_iter()
             .enumerate()
         {
-            let nv = tri_area_vector(
-                nodes,
-                sub,
-                &format!("surface quad {qi} half-triangle {si}"),
-            )?;
+            let nv = tri_area_vector(nodes, sub, &format!("surface quad {qi} half-triangle {si}"))?;
             let area = (nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]).sqrt();
             for &nid in &sub {
                 *areas.entry(nid).or_insert(0.0) += area / 3.0;
@@ -264,26 +264,22 @@ pub enum SurfaceLoad {
     /// element receives `-p * n_out * A_e`; `n_out` is the element normal
     /// oriented to agree with [Self::UniformPressure]'s supplied CAD face
     /// normal, so reversed mesh winding does not change the physical load.
-    UniformPressure { pressure_pa: f64, outward_normal: [f64; 3] },
+    UniformPressure {
+        pressure_pa: f64,
+        outward_normal: [f64; 3],
+    },
     /// Uniform surface traction in pascals [Pa] (N/m²) in global axes. The
     /// integration is orientation-independent: `∫ N^T t dA`.
     Traction([f64; 3]),
 }
 
-fn nodal_from_traction(
-    areas: &BTreeMap<usize, f64>,
-    traction: [f64; 3],
-) -> Vec<(usize, [f64; 3])> {
+fn nodal_from_traction(areas: &BTreeMap<usize, f64>, traction: [f64; 3]) -> Vec<(usize, [f64; 3])> {
     areas
         .iter()
         .map(|(&node, &area)| {
             (
                 node,
-                [
-                    traction[0] * area,
-                    traction[1] * area,
-                    traction[2] * area,
-                ],
+                [traction[0] * area, traction[1] * area, traction[2] * area],
             )
         })
         .collect()
@@ -390,8 +386,14 @@ pub fn integrate_surface_load(
                         )));
                     }
                 }
-                add_sub([quad[0], quad[1], quad[2]], format!("surface quad {qi} half-triangle 0"))?;
-                add_sub([quad[0], quad[2], quad[3]], format!("surface quad {qi} half-triangle 1"))?;
+                add_sub(
+                    [quad[0], quad[1], quad[2]],
+                    format!("surface quad {qi} half-triangle 0"),
+                )?;
+                add_sub(
+                    [quad[0], quad[2], quad[3]],
+                    format!("surface quad {qi} half-triangle 1"),
+                )?;
             }
             Ok(forces.into_iter().collect())
         }
@@ -618,9 +620,8 @@ pub fn generate_volume_mesh_from_step_cancellable(
         path: response_path.display().to_string(),
         source: e,
     })?;
-    let response: WorkerResponse = serde_json::from_str(&response_text).map_err(|e| {
-        MeshError::MshParse(format!("Gmsh worker response is not valid JSON: {e}"))
-    })?;
+    let response: WorkerResponse = serde_json::from_str(&response_text)
+        .map_err(|e| MeshError::MshParse(format!("Gmsh worker response is not valid JSON: {e}")))?;
     if response.protocol != MESH_PROTOCOL {
         return Err(MeshError::MshParse(format!(
             "Gmsh worker protocol '{}' does not match '{MESH_PROTOCOL}'",
@@ -903,7 +904,12 @@ pub fn map_cad_faces_to_surface_groups_with_policy(
                 )));
             }
             [(name, _, score, area_rel, dist), rest @ ..] => {
-                let nodes = volume.mesh.node_sets.get(*name).map(|n| n.len()).unwrap_or(0);
+                let nodes = volume
+                    .mesh
+                    .node_sets
+                    .get(*name)
+                    .map(|n| n.len())
+                    .unwrap_or(0);
                 if nodes == 0 {
                     return Err(MeshError::InvalidMesh(format!(
                         "Gmsh surface group '{name}' has no nodes in the volume mesh"
@@ -911,8 +917,8 @@ pub fn map_cad_faces_to_surface_groups_with_policy(
                 }
                 let candidates_considered = rest.len() + 1;
                 let score_margin = rest.first().map(|(_, _, second, _, _)| second - score);
-                let normalized = 0.5 * (area_rel / policy.area_rel_tol)
-                    + 0.5 * (dist / policy.centroid_tol_m);
+                let normalized =
+                    0.5 * (area_rel / policy.area_rel_tol) + 0.5 * (dist / policy.centroid_tol_m);
                 let confidence = (1.0 - normalized).clamp(0.0, 1.0);
                 bindings.insert(
                     face.kernel_id,
@@ -974,7 +980,9 @@ mod tests {
     #[test]
     fn worker_timeout_and_cancel_are_named_and_reap_the_child() {
         let mut cmd = sleeping_command();
-        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         let mut child = cmd.spawn().expect("start sleeping test process");
         let started = Instant::now();
         let err = wait_for_worker(
@@ -989,11 +997,19 @@ mod tests {
             matches!(&err, MeshError::GmshTimeout { path, .. } if path == "timeout.step"),
             "{err:?}"
         );
-        assert!(started.elapsed() < Duration::from_secs(3), "timeout did not stop promptly");
-        assert!(child.try_wait().unwrap().is_some(), "timed-out worker was not reaped");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout did not stop promptly"
+        );
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "timed-out worker was not reaped"
+        );
 
         let mut cmd = sleeping_command();
-        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         let mut child = cmd.spawn().expect("start sleeping test process");
         let cancel = CancelToken::new();
         cancel.cancel();
@@ -1009,7 +1025,10 @@ mod tests {
             matches!(&err, MeshError::GmshCancelled { path } if path == "cancel.step"),
             "{err:?}"
         );
-        assert!(child.try_wait().unwrap().is_some(), "cancelled worker was not reaped");
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "cancelled worker was not reaped"
+        );
     }
 
     #[test]
@@ -1043,14 +1062,14 @@ mod tests {
             loads.iter().map(|(_, f)| f[2]).sum::<f64>(),
         ];
         for d in 0..3 {
-            assert!((sum[d] - total[d]).abs() < 1e-12, "sum {sum:?} vs {total:?}");
+            assert!(
+                (sum[d] - total[d]).abs() < 1e-12,
+                "sum {sum:?} vs {total:?}"
+            );
         }
         // Resultant moment about z from the y-load: integral x*t_y dA =
         // xbar * F_y with xbar = (1*2/3 + 1.5*7/3)/2.5 = 5/3 m.
-        let moment_z: f64 = loads
-            .iter()
-            .map(|(n, f)| nodes[*n][0] * f[1])
-            .sum::<f64>();
+        let moment_z: f64 = loads.iter().map(|(n, f)| nodes[*n][0] * f[1]).sum::<f64>();
         assert!(
             (moment_z - (-10.0 * 5.0 / 3.0)).abs() < 1e-12,
             "moment {moment_z} vs analytic {}",
@@ -1088,14 +1107,18 @@ mod tests {
         for (tris, quads) in [(tris.as_slice(), &[][..]), (&[][..], quads.as_slice())] {
             let area = surface_area(&nodes, tris, quads).unwrap();
             assert!((area - 12.0).abs() < 1e-12, "area {area}");
-            let loads = integrate_surface_load(&nodes, tris, quads, SurfaceLoad::TotalForce(total)).unwrap();
+            let loads = integrate_surface_load(&nodes, tris, quads, SurfaceLoad::TotalForce(total))
+                .unwrap();
             let sum = [
                 loads.iter().map(|(_, f)| f[0]).sum::<f64>(),
                 loads.iter().map(|(_, f)| f[1]).sum::<f64>(),
                 loads.iter().map(|(_, f)| f[2]).sum::<f64>(),
             ];
             for d in 0..3 {
-                assert!((sum[d] - total[d]).abs() < 1e-12, "sum {sum:?} vs {total:?}");
+                assert!(
+                    (sum[d] - total[d]).abs() < 1e-12,
+                    "sum {sum:?} vs {total:?}"
+                );
             }
             let moment_z: f64 = loads
                 .iter()
@@ -1156,14 +1179,20 @@ mod tests {
             &nodes,
             &forward,
             &[],
-            SurfaceLoad::UniformPressure { pressure_pa: 250.0, outward_normal: hint },
+            SurfaceLoad::UniformPressure {
+                pressure_pa: 250.0,
+                outward_normal: hint,
+            },
         )
         .unwrap();
         let b = integrate_surface_load(
             &nodes,
             &reversed,
             &[],
-            SurfaceLoad::UniformPressure { pressure_pa: 250.0, outward_normal: hint },
+            SurfaceLoad::UniformPressure {
+                pressure_pa: 250.0,
+                outward_normal: hint,
+            },
         )
         .unwrap();
         let map = |v: &Vec<(usize, [f64; 3])>| -> BTreeMap<usize, [f64; 3]> {
@@ -1174,7 +1203,10 @@ mod tests {
         for (node, fa) in &a {
             let fb = b[node];
             for d in 0..3 {
-                assert!((fa[d] - fb[d]).abs() < 1e-12, "node {node} {fa:?} vs {fb:?}");
+                assert!(
+                    (fa[d] - fb[d]).abs() < 1e-12,
+                    "node {node} {fa:?} vs {fb:?}"
+                );
             }
         }
         // Reversing the declared outward normal flips the pressure resultant.
@@ -1182,7 +1214,10 @@ mod tests {
             &nodes,
             &forward,
             &[],
-            SurfaceLoad::UniformPressure { pressure_pa: 250.0, outward_normal: [0.0, 0.0, -1.0] },
+            SurfaceLoad::UniformPressure {
+                pressure_pa: 250.0,
+                outward_normal: [0.0, 0.0, -1.0],
+            },
         )
         .unwrap();
         let sum_z: f64 = flipped.iter().map(|(_, f)| f[2]).sum();
@@ -1214,7 +1249,10 @@ mod tests {
             .map(|(n, f)| nodes[*n][0] * f[1] - nodes[*n][1] * f[0])
             .sum();
         let expected = 1.0 * (t[1] * area) - 1.0 * (t[0] * area);
-        assert!((moment_z - expected).abs() < 1e-9, "moment {moment_z} vs {expected}");
+        assert!(
+            (moment_z - expected).abs() < 1e-9,
+            "moment {moment_z} vs {expected}"
+        );
     }
 
     #[test]
@@ -1237,7 +1275,10 @@ mod tests {
             &nodes,
             &[],
             &quads,
-            SurfaceLoad::UniformPressure { pressure_pa: 80.0, outward_normal: [0.0, 0.0, 1.0] },
+            SurfaceLoad::UniformPressure {
+                pressure_pa: 80.0,
+                outward_normal: [0.0, 0.0, 1.0],
+            },
         )
         .unwrap();
         let sum_z: f64 = loads.iter().map(|(_, f)| f[2]).sum();
@@ -1305,8 +1346,9 @@ mod tests {
     fn malformed_surface_loads_are_refused_by_name() {
         let nodes = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]];
         // Empty element set.
-        let err = integrate_surface_load(&nodes, &[], &[], SurfaceLoad::TotalForce([1.0, 0.0, 0.0]))
-            .unwrap_err();
+        let err =
+            integrate_surface_load(&nodes, &[], &[], SurfaceLoad::TotalForce([1.0, 0.0, 0.0]))
+                .unwrap_err();
         assert!(matches!(err, MeshError::InvalidMesh(_)), "{err:?}");
         // Out-of-range node index.
         let err = integrate_surface_load(
@@ -1342,7 +1384,10 @@ mod tests {
             &nodes,
             &[[0, 1, 2]],
             &[],
-            SurfaceLoad::UniformPressure { pressure_pa: 10.0, outward_normal: [0.0, 0.0, 0.0] },
+            SurfaceLoad::UniformPressure {
+                pressure_pa: 10.0,
+                outward_normal: [0.0, 0.0, 0.0],
+            },
         )
         .unwrap_err();
         assert!(format!("{err}").contains("outward normal"), "{err:?}");
@@ -1350,7 +1395,10 @@ mod tests {
             &nodes,
             &[[0, 1, 2]],
             &[],
-            SurfaceLoad::UniformPressure { pressure_pa: f64::INFINITY, outward_normal: [0.0, 0.0, 1.0] },
+            SurfaceLoad::UniformPressure {
+                pressure_pa: f64::INFINITY,
+                outward_normal: [0.0, 0.0, 1.0],
+            },
         )
         .unwrap_err();
         assert!(format!("{err}").contains("finite"), "{err:?}");
@@ -1364,7 +1412,11 @@ mod tests {
             node_sets.insert((*name).to_string(), (0..*nodes).collect::<Vec<usize>>());
             surface_groups.insert(
                 (*name).to_string(),
-                SurfaceGroup { tag: i + 1, area_m2: *area, center_of_mass_m: *centroid },
+                SurfaceGroup {
+                    tag: i + 1,
+                    area_m2: *area,
+                    center_of_mass_m: *centroid,
+                },
             );
         }
         StepVolumeMesh {
@@ -1418,12 +1470,9 @@ mod tests {
         }
         // The convenience entry point validates its policy too.
         let volume = test_volume_with_groups(&[("face_a", 1.0, [0.0; 3], 4)]);
-        let err = map_cad_faces_to_surface_groups(
-            &[test_face(1, 1.0, [0.0; 3])],
-            &volume,
-            f64::NAN,
-        )
-        .unwrap_err();
+        let err =
+            map_cad_faces_to_surface_groups(&[test_face(1, 1.0, [0.0; 3])], &volume, f64::NAN)
+                .unwrap_err();
         assert!(format!("{err}").contains("centroid_tol_m"), "{err:?}");
     }
 
@@ -1443,7 +1492,11 @@ mod tests {
         let expected_conf = 1.0
             - 0.5 * (expected_area_rel / policy.area_rel_tol)
             - 0.5 * (0.001 / policy.centroid_tol_m);
-        assert!((binding.confidence - expected_conf).abs() < 1e-12, "{} vs {expected_conf}", binding.confidence);
+        assert!(
+            (binding.confidence - expected_conf).abs() < 1e-12,
+            "{} vs {expected_conf}",
+            binding.confidence
+        );
         assert!((0.0..=1.0).contains(&binding.confidence));
         assert_eq!(binding.candidates_considered, 1);
         assert_eq!(binding.score_margin, None);
@@ -1474,14 +1527,23 @@ mod tests {
         let policy = FaceAssociationTolerance::for_length_tolerance(0.01);
         let exact_volume = test_volume_with_groups(&[("g", 1.0, [0.0; 3], 4)]);
         let near_volume = test_volume_with_groups(&[("g", 1.04, [0.0, 0.0, 0.009], 4)]);
-        let exact = map_cad_faces_to_surface_groups_with_policy(&[face.clone()], &exact_volume, &policy)
-            .unwrap()[&1]
-            .clone();
+        let exact =
+            map_cad_faces_to_surface_groups_with_policy(&[face.clone()], &exact_volume, &policy)
+                .unwrap()[&1]
+                .clone();
         let near = map_cad_faces_to_surface_groups_with_policy(&[face], &near_volume, &policy)
             .unwrap()[&1]
             .clone();
-        assert!((exact.confidence - 1.0).abs() < 1e-12, "{}", exact.confidence);
-        assert!(near.confidence > 0.0 && near.confidence < 0.2, "{}", near.confidence);
+        assert!(
+            (exact.confidence - 1.0).abs() < 1e-12,
+            "{}",
+            exact.confidence
+        );
+        assert!(
+            near.confidence > 0.0 && near.confidence < 0.2,
+            "{}",
+            near.confidence
+        );
         assert!(near.area_rel_error > exact.area_rel_error);
         assert!(near.centroid_error_m > exact.centroid_error_m);
     }
@@ -1501,7 +1563,10 @@ mod tests {
         let msg = format!("{err}");
         assert!(msg.contains("CAD face 11"), "{msg}");
         assert!(msg.contains("no matching Gmsh surface group"), "{msg}");
-        assert!(msg.contains("area_rel <=") && msg.contains("centroid <="), "{msg}");
+        assert!(
+            msg.contains("area_rel <=") && msg.contains("centroid <="),
+            "{msg}"
+        );
         assert!(msg.contains("only_group"), "{msg}");
 
         // Tightening the policy turns a matching face into a refusal.
@@ -1523,10 +1588,8 @@ mod tests {
         assert!(format!("{err}").contains("CAD face 12"), "{err:?}");
 
         // Ambiguous: two identical surface groups score the same.
-        let dup_volume = test_volume_with_groups(&[
-            ("g_a", 1.0, [0.0; 3], 4),
-            ("g_b", 1.0, [0.0; 3], 4),
-        ]);
+        let dup_volume =
+            test_volume_with_groups(&[("g_a", 1.0, [0.0; 3], 4), ("g_b", 1.0, [0.0; 3], 4)]);
         let err = map_cad_faces_to_surface_groups_with_policy(
             &[test_face(13, 1.0, [0.0; 3])],
             &dup_volume,
@@ -1580,5 +1643,3 @@ mod tests {
         assert!(msg.contains("no nodes"), "{msg}");
     }
 }
-
-

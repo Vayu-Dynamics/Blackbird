@@ -55,9 +55,11 @@ pub struct RebuildNamingReport {
 
 fn find_resolved<'a>(resolutions: &'a [NameResolution], name: &str) -> Option<&'a str> {
     resolutions.iter().find_map(|resolution| match resolution {
-        NameResolution::Resolved { name: n, rebuild_id, .. } if n == name => {
-            Some(rebuild_id.as_str())
-        }
+        NameResolution::Resolved {
+            name: n,
+            rebuild_id,
+            ..
+        } if n == name => Some(rebuild_id.as_str()),
         _ => None,
     })
 }
@@ -136,7 +138,9 @@ pub fn rebind_topology_after_rebuild(
 
     for resolution in &resolutions {
         match resolution {
-            NameResolution::Resolved { name, rebuild_id, .. } => {
+            NameResolution::Resolved {
+                name, rebuild_id, ..
+            } => {
                 resolved += 1;
                 let Some(face) = faces.iter().find(|f| f.rebuild_id == *rebuild_id) else {
                     continue;
@@ -177,7 +181,9 @@ pub fn rebind_topology_after_rebuild(
     let mut edge_ambiguous_names = Vec::new();
     for resolution in &edge_resolutions {
         match resolution {
-            NameResolution::Resolved { name, rebuild_id, .. } => {
+            NameResolution::Resolved {
+                name, rebuild_id, ..
+            } => {
                 edge_resolved += 1;
                 let Some(edge) = edges.iter().find(|e| e.rebuild_id == *rebuild_id) else {
                     continue;
@@ -220,7 +226,9 @@ pub fn rebind_topology_after_rebuild(
     let mut vertex_ambiguous_names = Vec::new();
     for resolution in &vertex_resolutions {
         match resolution {
-            NameResolution::Resolved { name, rebuild_id, .. } => {
+            NameResolution::Resolved {
+                name, rebuild_id, ..
+            } => {
                 vertex_resolved += 1;
                 let Some(vertex) = vertices.iter().find(|v| v.rebuild_id == *rebuild_id) else {
                     continue;
@@ -329,10 +337,7 @@ mod tests {
             .anchor_edge("bottom_edge", &edge("Edge1", 2.0, [1.0, 0.0, 0.0]))
             .unwrap();
         store
-            .anchor_vertex(
-                "corner",
-                &vertex("Vertex1", [0.0, 0.0, 0.0]),
-            )
+            .anchor_vertex("corner", &vertex("Vertex1", [0.0, 0.0, 0.0]))
             .unwrap();
         store
     }
@@ -343,7 +348,15 @@ mod tests {
         let moved_id = face("FaceZZ", 1.0, [0.0, 0.0, 0.5]);
         let report = rebind_names_after_rebuild(&mut store, &[moved_id]);
         assert!(report.all_resolved());
-        assert_eq!((report.resolved, report.ambiguous, report.lost, report.rebound), (1, 0, 0, 0));
+        assert_eq!(
+            (
+                report.resolved,
+                report.ambiguous,
+                report.lost,
+                report.rebound
+            ),
+            (1, 0, 0, 0)
+        );
         assert_eq!(report.rebuild_id_for("top"), Some("FaceZZ"));
         assert!(matches!(
             report.outcome_for("top"),
@@ -427,13 +440,22 @@ mod tests {
         let mut store = store_with_edge_and_vertex();
         let moved_edge = edge("EdgeX", 2.0, [1.0, 0.0, 0.0]);
         let moved_vertex = vertex("VertexY", [0.0, 0.0, 0.0]);
-        let report =
-            rebind_topology_after_rebuild(&mut store, &[], &[moved_edge], &[moved_vertex]);
+        let report = rebind_topology_after_rebuild(&mut store, &[], &[moved_edge], &[moved_vertex]);
         assert!(report.all_resolved());
-        assert_eq!((report.edge_resolved, report.edge_lost, report.edge_rebound), (1, 0, 0));
+        assert_eq!(
+            (report.edge_resolved, report.edge_lost, report.edge_rebound),
+            (1, 0, 0)
+        );
         assert_eq!(report.edge_rebuild_id_for("bottom_edge"), Some("EdgeX"));
         assert_eq!(store.edge_anchors["bottom_edge"].generation, 0);
-        assert_eq!((report.vertex_resolved, report.vertex_lost, report.vertex_rebound), (1, 0, 0));
+        assert_eq!(
+            (
+                report.vertex_resolved,
+                report.vertex_lost,
+                report.vertex_rebound
+            ),
+            (1, 0, 0)
+        );
         assert_eq!(report.vertex_rebuild_id_for("corner"), Some("VertexY"));
 
         // A small edit within tolerance refreshes the anchor and bumps generation.

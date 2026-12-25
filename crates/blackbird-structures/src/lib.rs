@@ -32,52 +32,49 @@ pub mod verify;
 pub mod volmesh;
 pub mod workflow;
 
-pub use material::{
-    Appearance, MATERIAL_SHIFT_MAX_ABS_K, MaterialError, MaterialRecord, TemperatureShift,
-    list_materials, load_material,
-};
 pub use constitutive::{CurveBranch, StressStrainCurve, StressStrainPoint};
 pub use convergence::{
-    ConvergenceError, ConvergenceReport, ConvergenceSample, ConvergenceStatus,
-    assess_convergence,
+    assess_convergence, ConvergenceError, ConvergenceReport, ConvergenceSample, ConvergenceStatus,
 };
 pub use dof_estimator::{
-    DofEstimate, DofEstimateError, DofEstimateRequest, estimate_structural_dofs,
-    require_dof_budget,
+    estimate_structural_dofs, require_dof_budget, DofEstimate, DofEstimateError, DofEstimateRequest,
 };
 pub use failure::{
-    AllowableProvenance, ElementStressDemand, FailureAssessment, FailureCriterion, FailureError,
-    FailurePolicy, FailureReport, IsotropicAllowables, SafetyFactorBand, assess_failure,
-    assess_laminate_failure, isotropic_allowables, principal_stresses_pa, von_mises_pa,
+    assess_failure, assess_laminate_failure, isotropic_allowables, principal_stresses_pa,
+    von_mises_pa, AllowableProvenance, ElementStressDemand, FailureAssessment, FailureCriterion,
+    FailureError, FailurePolicy, FailureReport, IsotropicAllowables, SafetyFactorBand,
 };
-pub use postprocess::{
-    AveragingPolicy, DeformationScale, DeformationView, ElementProbe, NodeProbe, PostprocessError,
-    PostprocessView, StressDisplayBand, apply_deformation_scale, build_postprocess_view,
-    display_band_for, probe_element, probe_node,
+pub use material::{
+    list_materials, load_material, Appearance, MaterialError, MaterialRecord, TemperatureShift,
+    MATERIAL_SHIFT_MAX_ABS_K,
 };
 pub use mesh::{
-    ElementKind, ElementRecord, MeshError, MeshReceipt, MeshValidationReport, StructMesh,
-    GMSH_PINNED_VERSION, generate_box_geo, generate_hex8_box, generate_mesh, gmsh_version,
-    load_gmsh_msh2, parse_gmsh_msh2, physical_groups_of, run_gmsh_external,
-    verify_physical_groups,
+    generate_box_geo, generate_hex8_box, generate_mesh, gmsh_version, load_gmsh_msh2,
+    parse_gmsh_msh2, physical_groups_of, run_gmsh_external, verify_physical_groups, ElementKind,
+    ElementRecord, MeshError, MeshReceipt, MeshValidationReport, StructMesh, GMSH_PINNED_VERSION,
+};
+pub use mesh_study::{
+    compute_richardson, evaluate_mesh_study_samples, run_mesh_study, MeshStudyConfig,
+    MeshStudyError, MeshStudyLevelResult, MeshStudyReport, RichardsonEstimate, MESH_STUDY_SCHEMA,
+};
+pub use postprocess::{
+    apply_deformation_scale, build_postprocess_view, display_band_for, probe_element, probe_node,
+    AveragingPolicy, DeformationScale, DeformationView, ElementProbe, NodeProbe, PostprocessError,
+    PostprocessView, StressDisplayBand,
 };
 pub use preflight::preflight_struct_scene;
 pub use recover::{
-    RecoverError, StructAnalysisKind, StructReceipt, StructResults, StructRunOutput, StructScene,
-    run_struct_scene,
+    run_struct_scene, RecoverError, StructAnalysisKind, StructReceipt, StructResults,
+    StructRunOutput, StructScene,
 };
-pub use verify::{StructGateResult, StructVerificationReport, run_structures_verification};
-pub use volmesh::{generate_volume_mesh, generate_volume_mesh_from_file};
 pub use step_mesh::{
     generate_volume_mesh_from_step, integrate_surface_load, map_cad_faces_to_surface_groups,
     map_cad_faces_to_surface_groups_with_policy, surface_area, surface_tributary_areas,
     FaceAssociationTolerance, FaceMeshBinding, StepVolumeMesh, SurfaceLoad,
     DEFAULT_FACE_AMBIGUITY_SCORE_GAP, DEFAULT_FACE_AREA_REL_TOL,
 };
-pub use mesh_study::{
-    compute_richardson, evaluate_mesh_study_samples, run_mesh_study, MeshStudyConfig,
-    MeshStudyError, MeshStudyLevelResult, MeshStudyReport, RichardsonEstimate, MESH_STUDY_SCHEMA,
-};
+pub use verify::{run_structures_verification, StructGateResult, StructVerificationReport};
+pub use volmesh::{generate_volume_mesh, generate_volume_mesh_from_file};
 pub use workflow::{
     build_bracket_document, build_l_bracket_document, build_l_bracket_document_preview,
     run_structural_workflow, BracketModel, LBracketParams, WorkflowError, WorkflowReport,

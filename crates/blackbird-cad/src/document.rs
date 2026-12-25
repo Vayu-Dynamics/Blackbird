@@ -54,7 +54,11 @@ pub enum DocumentError {
     #[error("feature '{feature}' appears before its dependency '{dependency}'; features are evaluated in order")]
     DependencyOrder { feature: String, dependency: String },
     #[error("too many features in part '{part}' ({count} > {max})")]
-    TooManyFeatures { part: String, count: usize, max: usize },
+    TooManyFeatures {
+        part: String,
+        count: usize,
+        max: usize,
+    },
     #[error("invalid parameter '{name}': {message}")]
     InvalidParameter { name: String, message: String },
     #[error("feature '{feature}' uses operation '{op}', which is {status}: {detail}")]
@@ -71,7 +75,11 @@ pub enum DocumentError {
         message: String,
     },
     #[error("rollback index {index} is past the end of part '{part}' ({len} feature(s))")]
-    BadRollback { part: String, index: usize, len: usize },
+    BadRollback {
+        part: String,
+        index: usize,
+        len: usize,
+    },
     #[error("nothing to undo")]
     NothingToUndo,
     #[error("nothing to redo")]
@@ -103,7 +111,10 @@ pub enum SupportLevel {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WireSegment {
-    Line { start: [f64; 2], end: [f64; 2] },
+    Line {
+        start: [f64; 2],
+        end: [f64; 2],
+    },
     Arc {
         center: [f64; 2],
         radius_m: f64,
@@ -263,52 +274,162 @@ pub fn validate_wire_segments(
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CadOperation {
     // Primitives
-    Box { width_m: f64, height_m: f64, depth_m: f64 },
-    Cylinder { radius_m: f64, height_m: f64 },
-    Sphere { radius_m: f64 },
-    Cone { bottom_radius_m: f64, top_radius_m: f64, height_m: f64 },
-    Torus { major_radius_m: f64, minor_radius_m: f64 },
-    Wedge { width_m: f64, depth_m: f64, height_m: f64 },
+    Box {
+        width_m: f64,
+        height_m: f64,
+        depth_m: f64,
+    },
+    Cylinder {
+        radius_m: f64,
+        height_m: f64,
+    },
+    Sphere {
+        radius_m: f64,
+    },
+    Cone {
+        bottom_radius_m: f64,
+        top_radius_m: f64,
+        height_m: f64,
+    },
+    Torus {
+        major_radius_m: f64,
+        minor_radius_m: f64,
+    },
+    Wedge {
+        width_m: f64,
+        depth_m: f64,
+        height_m: f64,
+    },
     // Sketch-based features
-    Extrude { polygon_xy: Vec<[f64; 2]>, depth_m: f64, symmetric: bool },
+    Extrude {
+        polygon_xy: Vec<[f64; 2]>,
+        depth_m: f64,
+        symmetric: bool,
+    },
     /// Curved closed-wire profile extruded along +Z (exact kernel only).
-    ExtrudeWire { segments: Vec<WireSegment>, depth_m: f64, symmetric: bool },
-    Revolve { radius_m: f64, height_m: f64, segments: usize },
-    Loft { sections: Vec<Vec<[f64; 3]>> },
-    Sweep { profile_xy: Vec<[f64; 2]>, path_xy: Vec<[f64; 2]> },
-    Hole { diameter_m: f64, depth_m: f64 },
-    CutExtrude { polygon_xy: Vec<[f64; 2]>, depth_m: f64 },
-    Pocket { width_m: f64, depth_m: f64 },
+    ExtrudeWire {
+        segments: Vec<WireSegment>,
+        depth_m: f64,
+        symmetric: bool,
+    },
+    Revolve {
+        radius_m: f64,
+        height_m: f64,
+        segments: usize,
+    },
+    Loft {
+        sections: Vec<Vec<[f64; 3]>>,
+    },
+    Sweep {
+        profile_xy: Vec<[f64; 2]>,
+        path_xy: Vec<[f64; 2]>,
+    },
+    Hole {
+        diameter_m: f64,
+        depth_m: f64,
+    },
+    CutExtrude {
+        polygon_xy: Vec<[f64; 2]>,
+        depth_m: f64,
+    },
+    Pocket {
+        width_m: f64,
+        depth_m: f64,
+    },
     /// Sketch-profile pocket on the top face of the previous solid (exact kernel only).
-    PocketAt { polygon_xy: Vec<[f64; 2]>, depth_m: f64, through_all: bool },
+    PocketAt {
+        polygon_xy: Vec<[f64; 2]>,
+        depth_m: f64,
+        through_all: bool,
+    },
     /// Curved closed-wire pocket on the top face of the previous solid (exact kernel only).
-    PocketWireAt { segments: Vec<WireSegment>, depth_m: f64, through_all: bool },
+    PocketWireAt {
+        segments: Vec<WireSegment>,
+        depth_m: f64,
+        through_all: bool,
+    },
     /// Cylindrical hole on the top face of the previous solid (exact kernel only).
-    HoleAt { center_xy_m: [f64; 2], diameter_m: f64, depth_m: f64, through_all: bool },
-    Groove { radius_m: f64, width_m: f64 },
-    Slot { length_m: f64, width_m: f64 },
-    Rib { thickness_m: f64, height_m: f64 },
-    Draft { angle_deg: f64 },
+    HoleAt {
+        center_xy_m: [f64; 2],
+        diameter_m: f64,
+        depth_m: f64,
+        through_all: bool,
+    },
+    Groove {
+        radius_m: f64,
+        width_m: f64,
+    },
+    Slot {
+        length_m: f64,
+        width_m: f64,
+    },
+    Rib {
+        thickness_m: f64,
+        height_m: f64,
+    },
+    Draft {
+        angle_deg: f64,
+    },
     // Dress-up
-    Fillet { radius_m: f64, segments: usize },
-    Chamfer { distance_m: f64 },
-    Shell { thickness_m: f64 },
+    Fillet {
+        radius_m: f64,
+        segments: usize,
+    },
+    Chamfer {
+        distance_m: f64,
+    },
+    Shell {
+        thickness_m: f64,
+    },
     // Patterns / transforms
-    LinearPattern { count: usize, spacing_x_m: f64 },
-    CircularPattern { count: usize, angle_deg: f64 },
-    Mirror { axis: String },
-    Transform { translate_m: [f64; 3], rotate_deg: [f64; 3], scale: f64 },
+    LinearPattern {
+        count: usize,
+        spacing_x_m: f64,
+    },
+    CircularPattern {
+        count: usize,
+        angle_deg: f64,
+    },
+    Mirror {
+        axis: String,
+    },
+    Transform {
+        translate_m: [f64; 3],
+        rotate_deg: [f64; 3],
+        scale: f64,
+    },
     // Booleans (require an exact kernel worker; never a mesh boolean)
-    Boolean { mode: String, tool_feature: String },
+    Boolean {
+        mode: String,
+        tool_feature: String,
+    },
     // Datums (no solid geometry; recorded for later features)
-    DatumPlane { normal: [f64; 3], offset_m: f64 },
-    DatumAxis { direction: [f64; 3] },
-    DatumPoint { position_m: [f64; 3] },
+    DatumPlane {
+        normal: [f64; 3],
+        offset_m: f64,
+    },
+    DatumAxis {
+        direction: [f64; 3],
+    },
+    DatumPoint {
+        position_m: [f64; 3],
+    },
     // Advanced surface features (design-only)
-    SurfaceExtrude { profile_xy: Vec<[f64; 2]>, depth_m: f64 },
-    SurfaceRevolve { radius_m: f64, height_m: f64 },
-    SurfaceSweep { profile_xy: Vec<[f64; 2]>, path_xy: Vec<[f64; 2]> },
-    SurfaceLoft { sections: Vec<Vec<[f64; 3]>> },
+    SurfaceExtrude {
+        profile_xy: Vec<[f64; 2]>,
+        depth_m: f64,
+    },
+    SurfaceRevolve {
+        radius_m: f64,
+        height_m: f64,
+    },
+    SurfaceSweep {
+        profile_xy: Vec<[f64; 2]>,
+        path_xy: Vec<[f64; 2]>,
+    },
+    SurfaceLoft {
+        sections: Vec<Vec<[f64; 3]>>,
+    },
 }
 
 impl CadOperation {
@@ -449,7 +570,11 @@ impl CadOperation {
             Ok(())
         }
         match self {
-            Self::Box { width_m, height_m, depth_m } => {
+            Self::Box {
+                width_m,
+                height_m,
+                depth_m,
+            } => {
                 pos(feature, "width_m", *width_m)?;
                 pos(feature, "height_m", *height_m)?;
                 pos(feature, "depth_m", *depth_m)
@@ -459,7 +584,11 @@ impl CadOperation {
                 pos(feature, "height_m", *height_m)
             }
             Self::Sphere { radius_m } => pos(feature, "radius_m", *radius_m),
-            Self::Cone { bottom_radius_m, top_radius_m, height_m } => {
+            Self::Cone {
+                bottom_radius_m,
+                top_radius_m,
+                height_m,
+            } => {
                 pos(feature, "bottom_radius_m", *bottom_radius_m)?;
                 pos(feature, "height_m", *height_m)?;
                 if !top_radius_m.is_finite() || *top_radius_m < 0.0 {
@@ -471,7 +600,10 @@ impl CadOperation {
                 }
                 Ok(())
             }
-            Self::Torus { major_radius_m, minor_radius_m } => {
+            Self::Torus {
+                major_radius_m,
+                minor_radius_m,
+            } => {
                 pos(feature, "major_radius_m", *major_radius_m)?;
                 pos(feature, "minor_radius_m", *minor_radius_m)?;
                 if minor_radius_m >= major_radius_m {
@@ -483,12 +615,20 @@ impl CadOperation {
                 }
                 Ok(())
             }
-            Self::Wedge { width_m, depth_m, height_m } => {
+            Self::Wedge {
+                width_m,
+                depth_m,
+                height_m,
+            } => {
                 pos(feature, "width_m", *width_m)?;
                 pos(feature, "depth_m", *depth_m)?;
                 pos(feature, "height_m", *height_m)
             }
-            Self::Extrude { polygon_xy, depth_m, .. } => {
+            Self::Extrude {
+                polygon_xy,
+                depth_m,
+                ..
+            } => {
                 if polygon_xy.len() < 3 {
                     return Err(DocumentError::InvalidFeatureParameter {
                         feature: feature.to_string(),
@@ -498,18 +638,28 @@ impl CadOperation {
                 }
                 pos(feature, "depth_m", *depth_m)
             }
-            Self::ExtrudeWire { segments, depth_m, .. } => {
+            Self::ExtrudeWire {
+                segments, depth_m, ..
+            } => {
                 validate_wire_segments(feature, "segments", segments)?;
                 pos(feature, "depth_m", *depth_m)
             }
-            Self::PocketWireAt { segments, depth_m, through_all } => {
+            Self::PocketWireAt {
+                segments,
+                depth_m,
+                through_all,
+            } => {
                 validate_wire_segments(feature, "segments", segments)?;
                 if !*through_all {
                     pos(feature, "depth_m", *depth_m)?;
                 }
                 Ok(())
             }
-            Self::Revolve { radius_m, height_m, segments } => {
+            Self::Revolve {
+                radius_m,
+                height_m,
+                segments,
+            } => {
                 pos(feature, "radius_m", *radius_m)?;
                 pos(feature, "height_m", *height_m)?;
                 if !(feature_tree::REVOLVE_MIN_SEGMENTS..=feature_tree::REVOLVE_MAX_SEGMENTS)
@@ -575,7 +725,11 @@ impl CadOperation {
                 }
                 finite(feature, "spacing_x_m", *spacing_x_m)
             }
-            Self::Transform { translate_m, rotate_deg, scale } => {
+            Self::Transform {
+                translate_m,
+                rotate_deg,
+                scale,
+            } => {
                 for (i, v) in translate_m.iter().enumerate() {
                     finite(feature, &format!("translate_m[{i}]"), *v)?;
                 }
@@ -617,7 +771,9 @@ impl CadOperation {
                     return Err(DocumentError::InvalidFeatureParameter {
                         feature: feature.to_string(),
                         field: "mode".into(),
-                        message: format!("unknown boolean mode '{mode}'; use union, cut or intersect"),
+                        message: format!(
+                            "unknown boolean mode '{mode}'; use union, cut or intersect"
+                        ),
                     });
                 }
                 if tool_feature.trim().is_empty() {
@@ -1061,7 +1217,11 @@ fn ensure_finite_named(name: &str, field: &str, v: [f64; 3]) -> Result<(), Docum
 }
 
 impl TopologicalNameStore {
-    pub fn anchor_face(&mut self, name: impl Into<String>, face: &TopologyFace) -> Result<(), DocumentError> {
+    pub fn anchor_face(
+        &mut self,
+        name: impl Into<String>,
+        face: &TopologyFace,
+    ) -> Result<(), DocumentError> {
         let name = name.into();
         if name.trim().is_empty() {
             return Err(DocumentError::TopologyNameLost {
@@ -1095,7 +1255,11 @@ impl TopologicalNameStore {
 
     /// Anchors a persistent edge name to an edge signature. Refuses an empty
     /// or duplicate name and non-finite geometry by name.
-    pub fn anchor_edge(&mut self, name: impl Into<String>, edge: &TopologyEdge) -> Result<(), DocumentError> {
+    pub fn anchor_edge(
+        &mut self,
+        name: impl Into<String>,
+        edge: &TopologyEdge,
+    ) -> Result<(), DocumentError> {
         let name = name.into();
         if name.trim().is_empty() {
             return Err(DocumentError::TopologyNameLost {
@@ -1142,7 +1306,11 @@ impl TopologicalNameStore {
 
     /// Anchors a persistent vertex name to a vertex signature. Refuses an
     /// empty or duplicate name and non-finite position by name.
-    pub fn anchor_vertex(&mut self, name: impl Into<String>, vertex: &TopologyVertex) -> Result<(), DocumentError> {
+    pub fn anchor_vertex(
+        &mut self,
+        name: impl Into<String>,
+        vertex: &TopologyVertex,
+    ) -> Result<(), DocumentError> {
         let name = name.into();
         if name.trim().is_empty() {
             return Err(DocumentError::TopologyNameLost {
@@ -1176,9 +1344,19 @@ impl TopologicalNameStore {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum NameResolution {
-    Resolved { name: String, rebuild_id: String, score: f64 },
-    Ambiguous { name: String, candidates: Vec<String> },
-    Lost { name: String, reason: String },
+    Resolved {
+        name: String,
+        rebuild_id: String,
+        score: f64,
+    },
+    Ambiguous {
+        name: String,
+        candidates: Vec<String>,
+    },
+    Lost {
+        name: String,
+        reason: String,
+    },
 }
 
 /// Geometric similarity thresholds for matching a rebuilt face to an anchor.
@@ -1261,8 +1439,7 @@ fn edge_distance(anchor: &EdgeAnchor, edge: &TopologyEdge) -> Option<f64> {
     if edge.curve_type != anchor.curve_type {
         return None;
     }
-    let length_rel = (edge.length_m - anchor.length_m).abs()
-        / anchor.length_m.max(edge.length_m);
+    let length_rel = (edge.length_m - anchor.length_m).abs() / anchor.length_m.max(edge.length_m);
     if length_rel > NAME_EDGE_LENGTH_REL_TOL {
         return None;
     }
@@ -1278,12 +1455,7 @@ fn edge_distance(anchor: &EdgeAnchor, edge: &TopologyEdge) -> Option<f64> {
         return None;
     }
     let feature = feature_origin_score(&edge.feature_id, &anchor.feature_id);
-    Some(
-        length_rel * 4.0
-            + midpoint / NAME_EDGE_MIDPOINT_ABS_TOL_M * 0.1
-            + tangent * 2.0
-            + feature,
-    )
+    Some(length_rel * 4.0 + midpoint / NAME_EDGE_MIDPOINT_ABS_TOL_M * 0.1 + tangent * 2.0 + feature)
 }
 
 fn vertex_distance(anchor: &VertexAnchor, vertex: &TopologyVertex) -> Option<f64> {
@@ -1506,20 +1678,18 @@ impl CadDocument {
     }
 
     pub fn save_json(&self) -> Result<String, DocumentError> {
-        serde_json::to_string_pretty(self)
-            .map_err(|e| DocumentError::InvalidParameter {
-                name: "document".into(),
-                message: format!("could not serialize: {e}"),
-            })
+        serde_json::to_string_pretty(self).map_err(|e| DocumentError::InvalidParameter {
+            name: "document".into(),
+            message: format!("could not serialize: {e}"),
+        })
     }
 
     pub fn load_json(json: &str) -> Result<Self, DocumentError> {
-        let document: Self = serde_json::from_str(json).map_err(|e| {
-            DocumentError::InvalidParameter {
+        let document: Self =
+            serde_json::from_str(json).map_err(|e| DocumentError::InvalidParameter {
                 name: "document".into(),
                 message: format!("could not parse document JSON: {e}"),
-            }
-        })?;
+            })?;
         document.validate()?;
         Ok(document)
     }
@@ -1657,14 +1827,23 @@ impl CadDocument {
     }
 
     /// Attaches imported source geometry without touching the file on disk.
-    pub fn attach_source(&mut self, part_id: &str, source: PartSource) -> Result<(), DocumentError> {
+    pub fn attach_source(
+        &mut self,
+        part_id: &str,
+        source: PartSource,
+    ) -> Result<(), DocumentError> {
         self.push_undo();
         let part = self.part_mut(part_id)?;
         part.source = Some(source);
         Ok(())
     }
 
-    pub fn set_parameter(&mut self, part_id: &str, name: &str, value: f64) -> Result<(), DocumentError> {
+    pub fn set_parameter(
+        &mut self,
+        part_id: &str,
+        name: &str,
+        value: f64,
+    ) -> Result<(), DocumentError> {
         if name.trim().is_empty() {
             return Err(DocumentError::InvalidParameter {
                 name: name.to_string(),
@@ -1721,7 +1900,11 @@ impl CadDocument {
         Ok(feature_id)
     }
 
-    pub fn remove_feature(&mut self, part_id: &str, feature_id: &str) -> Result<CadFeature, DocumentError> {
+    pub fn remove_feature(
+        &mut self,
+        part_id: &str,
+        feature_id: &str,
+    ) -> Result<CadFeature, DocumentError> {
         let index = {
             let part = self.part(part_id)?;
             part.features
@@ -1769,7 +1952,11 @@ impl CadDocument {
         Ok(())
     }
 
-    pub fn set_rollback(&mut self, part_id: &str, index: Option<usize>) -> Result<(), DocumentError> {
+    pub fn set_rollback(
+        &mut self,
+        part_id: &str,
+        index: Option<usize>,
+    ) -> Result<(), DocumentError> {
         let len = self.part(part_id)?.features.len();
         if let Some(i) = index {
             if i > len {
@@ -1785,7 +1972,12 @@ impl CadDocument {
         Ok(())
     }
 
-    pub fn rename_feature(&mut self, part_id: &str, feature_id: &str, name: &str) -> Result<(), DocumentError> {
+    pub fn rename_feature(
+        &mut self,
+        part_id: &str,
+        feature_id: &str,
+        name: &str,
+    ) -> Result<(), DocumentError> {
         self.push_undo();
         let part = self.part_mut(part_id)?;
         let feature = part
@@ -1861,7 +2053,11 @@ impl CadDocument {
                     statuses.push(status(feature, op_name, "datum", None));
                     continue;
                 }
-                CadOperation::Transform { translate_m, rotate_deg, scale } => {
+                CadOperation::Transform {
+                    translate_m,
+                    rotate_deg,
+                    scale,
+                } => {
                     match &mut last_shape {
                         Some(shape) => {
                             shape.transform(*translate_m, *rotate_deg, *scale);
@@ -1871,7 +2067,8 @@ impl CadDocument {
                         None => {
                             return Err(DocumentError::Evaluation {
                                 feature: feature.id.clone(),
-                                message: "transform requires an earlier active solid feature".into(),
+                                message: "transform requires an earlier active solid feature"
+                                    .into(),
                             })
                         }
                     }
@@ -1972,7 +2169,11 @@ fn map_error(feature: &CadFeature, message: impl Into<String>) -> DocumentError 
 /// [`recompute`] — see the `unwrap_or` path below.
 fn map_to_feature_node(feature: &CadFeature) -> Result<FeatureNode, DocumentError> {
     let op = match &feature.op {
-        CadOperation::Box { width_m, height_m, depth_m } => FeatureOp::ExtrudeBox {
+        CadOperation::Box {
+            width_m,
+            height_m,
+            depth_m,
+        } => FeatureOp::ExtrudeBox {
             width_m: *width_m,
             height_m: *height_m,
             depth_m: *depth_m,
@@ -1982,7 +2183,11 @@ fn map_to_feature_node(feature: &CadFeature) -> Result<FeatureNode, DocumentErro
             height_m: *height_m,
             segments: 24,
         },
-        CadOperation::Extrude { polygon_xy, depth_m, symmetric } => {
+        CadOperation::Extrude {
+            polygon_xy,
+            depth_m,
+            symmetric,
+        } => {
             let mut poly = polygon_xy.clone();
             if *symmetric {
                 // Symmetric extrude is not a FeatureOp; shift the polygon
@@ -1992,24 +2197,38 @@ fn map_to_feature_node(feature: &CadFeature) -> Result<FeatureNode, DocumentErro
                     feature: feature.id.clone(),
                     op: "extrude".into(),
                     status: "design-only".into(),
-                    detail: "symmetric extrude is not implemented in the pure-Rust evaluator".into(),
+                    detail: "symmetric extrude is not implemented in the pure-Rust evaluator"
+                        .into(),
                 });
             }
             let _ = &mut poly;
-            FeatureOp::ExtrudeProfile { polygon_xy: poly, depth_m: *depth_m }
+            FeatureOp::ExtrudeProfile {
+                polygon_xy: poly,
+                depth_m: *depth_m,
+            }
         }
-        CadOperation::Revolve { radius_m, height_m, segments } => FeatureOp::RevolveCylinder {
+        CadOperation::Revolve {
+            radius_m,
+            height_m,
+            segments,
+        } => FeatureOp::RevolveCylinder {
             radius_m: *radius_m,
             height_m: *height_m,
             segments: *segments,
         },
-        CadOperation::Loft { sections } => FeatureOp::Loft { sections: sections.clone() },
+        CadOperation::Loft { sections } => FeatureOp::Loft {
+            sections: sections.clone(),
+        },
         CadOperation::Fillet { radius_m, segments } => FeatureOp::Fillet {
             radius_m: *radius_m,
             segments: *segments,
         },
-        CadOperation::Chamfer { distance_m } => FeatureOp::Chamfer { distance_m: *distance_m },
-        CadOperation::Shell { thickness_m } => FeatureOp::Shell { thickness_m: *thickness_m },
+        CadOperation::Chamfer { distance_m } => FeatureOp::Chamfer {
+            distance_m: *distance_m,
+        },
+        CadOperation::Shell { thickness_m } => FeatureOp::Shell {
+            thickness_m: *thickness_m,
+        },
         CadOperation::LinearPattern { count, spacing_x_m } => FeatureOp::LinearPattern {
             count: *count,
             spacing_x_m: *spacing_x_m,
@@ -2040,20 +2259,31 @@ impl CadDocument {
     pub fn primitive_mesh(op: &CadOperation) -> Result<Option<EvaluatedShape>, DocumentError> {
         let shape = match op {
             CadOperation::Sphere { radius_m } => uv_sphere(*radius_m, 24, 16),
-            CadOperation::Cone { bottom_radius_m, top_radius_m, height_m } => {
-                cone_mesh(*bottom_radius_m, *top_radius_m, *height_m, 24)
-            }
-            CadOperation::Torus { major_radius_m, minor_radius_m } => {
-                torus_mesh(*major_radius_m, *minor_radius_m, 24, 12)
-            }
-            CadOperation::Wedge { width_m, depth_m, height_m } => wedge_mesh(*width_m, *depth_m, *height_m),
+            CadOperation::Cone {
+                bottom_radius_m,
+                top_radius_m,
+                height_m,
+            } => cone_mesh(*bottom_radius_m, *top_radius_m, *height_m, 24),
+            CadOperation::Torus {
+                major_radius_m,
+                minor_radius_m,
+            } => torus_mesh(*major_radius_m, *minor_radius_m, 24, 12),
+            CadOperation::Wedge {
+                width_m,
+                depth_m,
+                height_m,
+            } => wedge_mesh(*width_m, *depth_m, *height_m),
             _ => return Ok(None),
         };
         Ok(Some(shape))
     }
 }
 
-fn make_shape(positions: Vec<[f64; 3]>, triangles: Vec<[usize; 3]>, evaluator: &str) -> EvaluatedShape {
+fn make_shape(
+    positions: Vec<[f64; 3]>,
+    triangles: Vec<[usize; 3]>,
+    evaluator: &str,
+) -> EvaluatedShape {
     EvaluatedShape {
         positions_m: positions,
         triangles,
@@ -2130,10 +2360,19 @@ fn cone_mesh(bottom_r: f64, top_r: f64, height: f64, segments: usize) -> Evaluat
             triangles.push([ti, tj, top_centre]);
         }
     }
-    make_shape(positions, triangles, "document primitive cone (frustum mesh)")
+    make_shape(
+        positions,
+        triangles,
+        "document primitive cone (frustum mesh)",
+    )
 }
 
-fn torus_mesh(major_r: f64, minor_r: f64, major_segments: usize, minor_segments: usize) -> EvaluatedShape {
+fn torus_mesh(
+    major_r: f64,
+    minor_r: f64,
+    major_segments: usize,
+    minor_segments: usize,
+) -> EvaluatedShape {
     let nu = major_segments.max(3);
     let nv = minor_segments.max(3);
     let mut positions = Vec::new();
@@ -2183,7 +2422,11 @@ fn wedge_mesh(width: f64, depth: f64, height: f64) -> EvaluatedShape {
         [1, 5, 2],
         [1, 4, 5],
     ];
-    make_shape(positions, triangles, "document primitive wedge (triangular prism mesh)")
+    make_shape(
+        positions,
+        triangles,
+        "document primitive wedge (triangular prism mesh)",
+    )
 }
 
 #[cfg(test)]
@@ -2231,8 +2474,7 @@ mod tests {
         let err = CadDocument::load_json(&value.to_string()).unwrap_err();
         assert!(matches!(err, DocumentError::UnsupportedSchema { .. }));
 
-        let mut value: serde_json::Value =
-            serde_json::from_str(&doc.save_json().unwrap()).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&doc.save_json().unwrap()).unwrap();
         value["parts"][0]["features"][0]["mystery"] = serde_json::json!(1);
         let err = CadDocument::load_json(&value.to_string()).unwrap_err();
         assert!(err.to_string().contains("mystery"), "{err}");
@@ -2340,7 +2582,10 @@ mod tests {
             .add_feature(
                 &part,
                 "Tool",
-                CadOperation::Cylinder { radius_m: 0.2, height_m: 1.0 },
+                CadOperation::Cylinder {
+                    radius_m: 0.2,
+                    height_m: 1.0,
+                },
                 vec![],
             )
             .unwrap();
@@ -2356,7 +2601,12 @@ mod tests {
         .unwrap();
         let err = doc.recompute(&part).unwrap_err();
         match err {
-            DocumentError::UnsupportedFeature { feature, op, status, detail } => {
+            DocumentError::UnsupportedFeature {
+                feature,
+                op,
+                status,
+                detail,
+            } => {
                 assert_eq!(op, "boolean");
                 assert_eq!(status, "design-only");
                 assert!(detail.contains("exact geometry kernel"));
@@ -2374,7 +2624,11 @@ mod tests {
             .add_feature(
                 &part,
                 "Bad",
-                CadOperation::Box { width_m: 1.0, height_m: 1.0, depth_m: 1.0 },
+                CadOperation::Box {
+                    width_m: 1.0,
+                    height_m: 1.0,
+                    depth_m: 1.0,
+                },
                 vec!["feat-9999".into()],
             )
             .unwrap_err();
@@ -2386,7 +2640,11 @@ mod tests {
             .add_feature(
                 &part,
                 "First",
-                CadOperation::Box { width_m: 1.0, height_m: 1.0, depth_m: 1.0 },
+                CadOperation::Box {
+                    width_m: 1.0,
+                    height_m: 1.0,
+                    depth_m: 1.0,
+                },
                 vec![],
             )
             .unwrap();
@@ -2394,7 +2652,11 @@ mod tests {
             .add_feature(
                 &part,
                 "Second",
-                CadOperation::Box { width_m: 1.0, height_m: 1.0, depth_m: 1.0 },
+                CadOperation::Box {
+                    width_m: 1.0,
+                    height_m: 1.0,
+                    depth_m: 1.0,
+                },
                 vec![first.clone()],
             )
             .unwrap();
@@ -2407,11 +2669,22 @@ mod tests {
         let err = doc.add_feature(
             &part,
             "Cycle",
-            CadOperation::Box { width_m: 1.0, height_m: 1.0, depth_m: 1.0 },
+            CadOperation::Box {
+                width_m: 1.0,
+                height_m: 1.0,
+                depth_m: 1.0,
+            },
             vec![self_id],
         );
-        assert!(matches!(err, Err(DocumentError::DependencyCycle(_))), "{err:?}");
-        assert_eq!(doc.part(&part).unwrap().features.len(), 2, "refused edit must not add or consume an id");
+        assert!(
+            matches!(err, Err(DocumentError::DependencyCycle(_))),
+            "{err:?}"
+        );
+        assert_eq!(
+            doc.part(&part).unwrap().features.len(),
+            2,
+            "refused edit must not add or consume an id"
+        );
         let _ = second;
         assert!(doc.remove_feature(&part, &second).is_ok());
         assert!(doc.remove_feature(&part, &first).is_ok());
@@ -2425,7 +2698,10 @@ mod tests {
             .add_feature(
                 &part,
                 "Bad",
-                CadOperation::Cylinder { radius_m: -1.0, height_m: 1.0 },
+                CadOperation::Cylinder {
+                    radius_m: -1.0,
+                    height_m: 1.0,
+                },
                 vec![],
             )
             .unwrap_err();
@@ -2438,16 +2714,31 @@ mod tests {
         }
         assert!(doc.part(&part).unwrap().features.is_empty());
         // add_part is one undo entry; the refused feature edit adds none.
-        assert_eq!(doc.undo_stack.len(), 1, "a refused edit must not push undo state");
+        assert_eq!(
+            doc.undo_stack.len(),
+            1,
+            "a refused edit must not push undo state"
+        );
     }
 
     #[test]
     fn primitives_sphere_cone_torus_wedge_are_closed_positive_volume() {
         for op in [
             CadOperation::Sphere { radius_m: 1.0 },
-            CadOperation::Cone { bottom_radius_m: 1.0, top_radius_m: 0.5, height_m: 2.0 },
-            CadOperation::Torus { major_radius_m: 2.0, minor_radius_m: 0.5 },
-            CadOperation::Wedge { width_m: 1.0, depth_m: 2.0, height_m: 3.0 },
+            CadOperation::Cone {
+                bottom_radius_m: 1.0,
+                top_radius_m: 0.5,
+                height_m: 2.0,
+            },
+            CadOperation::Torus {
+                major_radius_m: 2.0,
+                minor_radius_m: 0.5,
+            },
+            CadOperation::Wedge {
+                width_m: 1.0,
+                depth_m: 2.0,
+                height_m: 3.0,
+            },
         ] {
             let shape = CadDocument::primitive_mesh(&op).unwrap().unwrap();
             assert!(shape.closed);
@@ -2491,10 +2782,19 @@ mod tests {
             vec![],
         )
         .unwrap();
-        assert_eq!(doc.part(&part).unwrap().source.as_ref().unwrap().path, "inputs/source.step");
+        assert_eq!(
+            doc.part(&part).unwrap().source.as_ref().unwrap().path,
+            "inputs/source.step"
+        );
     }
 
-    fn face(id: &str, area: f64, centroid: [f64; 3], normal: [f64; 3], adjacent: usize) -> TopologyFace {
+    fn face(
+        id: &str,
+        area: f64,
+        centroid: [f64; 3],
+        normal: [f64; 3],
+        adjacent: usize,
+    ) -> TopologyFace {
         TopologyFace {
             rebuild_id: id.into(),
             known_name: None,
@@ -2525,9 +2825,9 @@ mod tests {
         let by_name: BTreeMap<_, _> = results
             .iter()
             .map(|r| match r {
-                NameResolution::Resolved { name, rebuild_id, .. } => {
-                    (name.clone(), rebuild_id.clone())
-                }
+                NameResolution::Resolved {
+                    name, rebuild_id, ..
+                } => (name.clone(), rebuild_id.clone()),
                 other => panic!("unexpected resolution {other:?}"),
             })
             .collect();
@@ -2540,7 +2840,9 @@ mod tests {
         changed[2].area_m2 = 2.5;
         changed[2].centroid_m = [0.8, 0.0, 0.5];
         let results = resolve_topological_names(&store, &changed);
-        assert!(results.iter().any(|r| matches!(r, NameResolution::Lost { name, .. } if name == "side")));
+        assert!(results
+            .iter()
+            .any(|r| matches!(r, NameResolution::Lost { name, .. } if name == "side")));
 
         // Two identical candidates make the name Ambiguous, not first-match.
         let ambiguous = vec![
@@ -2590,7 +2892,10 @@ mod tests {
 
         // Names are unique across faces, edges and vertices.
         let f = face("Face1", 1.0, [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], 4);
-        assert!(doc.topological_names.anchor_face("bottom_edge", &f).is_err());
+        assert!(doc
+            .topological_names
+            .anchor_face("bottom_edge", &f)
+            .is_err());
         assert!(doc.topological_names.anchor_face("corner", &f).is_err());
 
         let json = doc.save_json().unwrap();
@@ -2603,7 +2908,10 @@ mod tests {
         assert_eq!(back_edge.adjacent_faces, 2);
         assert_eq!(back_edge.feature_id.as_deref(), Some("feature-0001"));
         assert_eq!(back_edge.generation, 0);
-        assert_eq!(back.topological_names.vertex_anchors["corner"].position_m, [0.0, 0.0, 0.0]);
+        assert_eq!(
+            back.topological_names.vertex_anchors["corner"].position_m,
+            [0.0, 0.0, 0.0]
+        );
         // Additive fields keep the original face anchor map key name.
         assert!(json.contains("\"anchors\""), "{json}");
     }
@@ -2700,7 +3008,9 @@ mod tests {
 
         // The pure-Rust preview evaluator refuses by name rather than faking arcs.
         match doc.recompute(&part).unwrap_err() {
-            DocumentError::UnsupportedFeature { op, status, detail, .. } => {
+            DocumentError::UnsupportedFeature {
+                op, status, detail, ..
+            } => {
                 assert_eq!(op, "extrude_wire");
                 assert_eq!(status, "design-only");
                 assert!(detail.contains("exact geometry kernel"), "{detail}");
@@ -2719,8 +3029,14 @@ mod tests {
                 "BadWire",
                 CadOperation::ExtrudeWire {
                     segments: vec![
-                        WireSegment::Line { start: [0.0, 0.0], end: [0.02, 0.0] },
-                        WireSegment::Line { start: [0.02, 0.0], end: [0.02, 0.02] },
+                        WireSegment::Line {
+                            start: [0.0, 0.0],
+                            end: [0.02, 0.0],
+                        },
+                        WireSegment::Line {
+                            start: [0.02, 0.0],
+                            end: [0.02, 0.02],
+                        },
                     ],
                     depth_m: 0.01,
                     symmetric: false,
@@ -2729,7 +3045,11 @@ mod tests {
             )
             .unwrap_err();
         match err {
-            DocumentError::InvalidFeatureParameter { feature, field, message } => {
+            DocumentError::InvalidFeatureParameter {
+                feature,
+                field,
+                message,
+            } => {
                 assert_eq!(feature, "feat-0002");
                 assert_eq!(field, "segments");
                 assert!(message.contains("not closed"), "{message}");

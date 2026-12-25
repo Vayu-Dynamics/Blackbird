@@ -51,7 +51,10 @@ impl MeshSettings {
                 format!("must be finite and positive, got {}", self.global_size_m),
             ));
         }
-        for (name, value) in [("min_size_m", self.min_size_m), ("max_size_m", self.max_size_m)] {
+        for (name, value) in [
+            ("min_size_m", self.min_size_m),
+            ("max_size_m", self.max_size_m),
+        ] {
             if let Some(v) = value {
                 if !v.is_finite() || v <= 0.0 {
                     return Err(engineering_err(
@@ -301,7 +304,12 @@ impl StructuralSetup {
                     ),
                 ));
             }
-            let n = self.force_direction.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let n = self
+                .force_direction
+                .iter()
+                .map(|v| v * v)
+                .sum::<f64>()
+                .sqrt();
             if !n.is_finite() || n <= 0.0 || self.force_direction.iter().any(|v| !v.is_finite()) {
                 return Err(engineering_err(
                     "structural.force_direction",
@@ -364,7 +372,10 @@ impl EngineeringModel {
         }
         if let Some(material) = &self.material {
             if material.trim().is_empty() {
-                return Err(engineering_err("engineering.material", "must not be empty".into()));
+                return Err(engineering_err(
+                    "engineering.material",
+                    "must not be empty".into(),
+                ));
             }
         }
         if let Some(mesh) = &self.mesh {
@@ -574,7 +585,11 @@ impl CadDocument {
             let op: Option<GeometryOperation>;
 
             match &feature.op {
-                CadOperation::Box { width_m, height_m, depth_m } => {
+                CadOperation::Box {
+                    width_m,
+                    height_m,
+                    depth_m,
+                } => {
                     op = Some(GeometryOperation::MakeBox {
                         width_m: *width_m,
                         height_m: *height_m,
@@ -587,21 +602,33 @@ impl CadDocument {
                         height_m: *height_m,
                     });
                 }
-                CadOperation::Extrude { polygon_xy, depth_m, symmetric } => {
+                CadOperation::Extrude {
+                    polygon_xy,
+                    depth_m,
+                    symmetric,
+                } => {
                     op = Some(GeometryOperation::ExtrudeProfile {
                         profile_xy_m: polygon_xy.clone(),
                         depth_m: *depth_m,
                         symmetric: *symmetric,
                     });
                 }
-                CadOperation::ExtrudeWire { segments, depth_m, symmetric } => {
+                CadOperation::ExtrudeWire {
+                    segments,
+                    depth_m,
+                    symmetric,
+                } => {
                     op = Some(GeometryOperation::ExtrudeWire {
                         segments: kernel_wire_segments(segments),
                         depth_m: *depth_m,
                         symmetric: *symmetric,
                     });
                 }
-                CadOperation::PocketWireAt { segments, depth_m, through_all } => {
+                CadOperation::PocketWireAt {
+                    segments,
+                    depth_m,
+                    through_all,
+                } => {
                     let base = require_current(&current_step, feature, "pocket_wire_at")?;
                     op = Some(GeometryOperation::PocketWire {
                         base_step: path_string(base),
@@ -610,7 +637,11 @@ impl CadDocument {
                         through_all: *through_all,
                     });
                 }
-                CadOperation::PocketAt { polygon_xy, depth_m, through_all } => {
+                CadOperation::PocketAt {
+                    polygon_xy,
+                    depth_m,
+                    through_all,
+                } => {
                     let base = require_current(&current_step, feature, "pocket")?;
                     op = Some(GeometryOperation::Pocket {
                         base_step: path_string(base),
@@ -619,7 +650,12 @@ impl CadDocument {
                         through_all: *through_all,
                     });
                 }
-                CadOperation::HoleAt { center_xy_m, diameter_m, depth_m, through_all } => {
+                CadOperation::HoleAt {
+                    center_xy_m,
+                    diameter_m,
+                    depth_m,
+                    through_all,
+                } => {
                     let base = require_current(&current_step, feature, "hole")?;
                     op = Some(GeometryOperation::Hole {
                         base_step: path_string(base),
@@ -691,7 +727,11 @@ impl CadDocument {
                         opening_face_ids: None,
                     });
                 }
-                CadOperation::Transform { translate_m, rotate_deg, scale } => {
+                CadOperation::Transform {
+                    translate_m,
+                    rotate_deg,
+                    scale,
+                } => {
                     let base = require_current(&current_step, feature, "transform")?;
                     op = Some(GeometryOperation::TransformSolid {
                         input_step: path_string(base),
@@ -758,8 +798,12 @@ impl CadDocument {
                 step_path: Some(path_string(&step_path)),
                 stl_path: None,
             };
-            let response = kernel.execute(&request, cancel).map_err(|e| exact_err(&feature.id, &e))?;
-            response.validate_for(&request).map_err(|e| exact_err(&feature.id, &e))?;
+            let response = kernel
+                .execute(&request, cancel)
+                .map_err(|e| exact_err(&feature.id, &e))?;
+            response
+                .validate_for(&request)
+                .map_err(|e| exact_err(&feature.id, &e))?;
             let topology = response.topology.clone().ok_or_else(|| DocumentError::Evaluation {
                 feature: feature.id.clone(),
                 message: format!(
@@ -850,10 +894,12 @@ impl CadDocument {
                 ),
             });
         }
-        let validated = crate::load_and_validate_mesh(&stl_path, crate::CadUnits::Meters)
-            .map_err(|e| DocumentError::Evaluation {
-                feature: "tessellate".into(),
-                message: format!("kernel tessellation failed mesh validation: {e}"),
+        let validated =
+            crate::load_and_validate_mesh(&stl_path, crate::CadUnits::Meters).map_err(|e| {
+                DocumentError::Evaluation {
+                    feature: "tessellate".into(),
+                    message: format!("kernel tessellation failed mesh validation: {e}"),
+                }
             })?;
         // Solid validity is the kernel topology report above. The STL is a
         // derived display tessellation; STL text precision can leave open
@@ -1075,11 +1121,19 @@ mod tests {
 
         // Zero pressure is refused rather than silently ignored.
         let zero = setup_with(vec![FaceLoadSpec::uniform_pressure("TopFace", 0.0)]);
-        assert!(zero.validate().unwrap_err().to_string().contains("non-zero"));
+        assert!(zero
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("non-zero"));
 
         // Zero total force is refused by name.
         let zero_force = setup_with(vec![FaceLoadSpec::total_force("F", [0.0, 0.0, 0.0])]);
-        assert!(zero_force.validate().unwrap_err().to_string().contains("non-zero"));
+        assert!(zero_force
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("non-zero"));
 
         // Non-finite components are refused.
         let nan = setup_with(vec![FaceLoadSpec::traction("F", [0.0, f64::NAN, 0.0])]);
@@ -1087,7 +1141,11 @@ mod tests {
 
         // Empty face name is refused.
         let empty = setup_with(vec![FaceLoadSpec::total_force("  ", [0.0, -1.0, 0.0])]);
-        assert!(empty.validate().unwrap_err().to_string().contains("face_name"));
+        assert!(empty
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("face_name"));
     }
 
     #[test]

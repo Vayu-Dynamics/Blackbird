@@ -163,12 +163,8 @@ impl ExactJobRunner {
         let join = thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
-                let result = document.recompute_exact(
-                    &part_id,
-                    kernel.as_ref(),
-                    &out_dir,
-                    &worker_cancel,
-                );
+                let result =
+                    document.recompute_exact(&part_id, kernel.as_ref(), &out_dir, &worker_cancel);
                 let mut guard = worker_state.lock().unwrap_or_else(|e| e.into_inner());
                 match result {
                     Ok(report) => *guard = Inner::Completed(report),
@@ -262,7 +258,10 @@ mod tests {
             MockKernel::new().info()
         }
 
-        fn probe(&self, cancel: &CancelToken) -> Result<crate::kernel::KernelProbe, crate::kernel::KernelError> {
+        fn probe(
+            &self,
+            cancel: &CancelToken,
+        ) -> Result<crate::kernel::KernelProbe, crate::kernel::KernelError> {
             MockKernel::new().probe(cancel)
         }
 
@@ -274,28 +273,33 @@ mod tests {
             let mut resp = MockKernel::new().execute(request, cancel)?;
             if resp.ok {
                 if let Some(step) = &resp.output_step {
-                    let _ = std::fs::write(step, b"ISO-10303-21;
+                    let _ = std::fs::write(
+                        step,
+                        b"ISO-10303-21;
 END-ISO-10303-21;
-");
+",
+                    );
                 }
                 if let Some(stl) = &resp.output_tessellation {
                     // Write a valid watertight unit-cube ASCII STL for this test only.
                     let tris: &[([f32; 3], [f32; 3], [f32; 3])] = &[
-                        ([0.0,0.0,0.0],[0.0,1.0,0.0],[1.0,1.0,0.0]),
-                        ([0.0,0.0,0.0],[1.0,1.0,0.0],[1.0,0.0,0.0]),
-                        ([0.0,0.0,1.0],[1.0,0.0,1.0],[1.0,1.0,1.0]),
-                        ([0.0,0.0,1.0],[1.0,1.0,1.0],[0.0,1.0,1.0]),
-                        ([0.0,0.0,0.0],[1.0,0.0,0.0],[1.0,0.0,1.0]),
-                        ([0.0,0.0,0.0],[1.0,0.0,1.0],[0.0,0.0,1.0]),
-                        ([0.0,1.0,0.0],[0.0,1.0,1.0],[1.0,1.0,1.0]),
-                        ([0.0,1.0,0.0],[1.0,1.0,1.0],[1.0,1.0,0.0]),
-                        ([0.0,0.0,0.0],[0.0,0.0,1.0],[0.0,1.0,1.0]),
-                        ([0.0,0.0,0.0],[0.0,1.0,1.0],[0.0,1.0,0.0]),
-                        ([1.0,0.0,0.0],[1.0,1.0,0.0],[1.0,1.0,1.0]),
-                        ([1.0,0.0,0.0],[1.0,1.0,1.0],[1.0,0.0,1.0]),
+                        ([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]),
+                        ([0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+                        ([0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0]),
+                        ([0.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]),
+                        ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0]),
+                        ([0.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]),
+                        ([0.0, 1.0, 0.0], [0.0, 1.0, 1.0], [1.0, 1.0, 1.0]),
+                        ([0.0, 1.0, 0.0], [1.0, 1.0, 1.0], [1.0, 1.0, 0.0]),
+                        ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 1.0]),
+                        ([0.0, 0.0, 0.0], [0.0, 1.0, 1.0], [0.0, 1.0, 0.0]),
+                        ([1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0]),
+                        ([1.0, 0.0, 0.0], [1.0, 1.0, 1.0], [1.0, 0.0, 1.0]),
                     ];
-                    let mut out = String::from("solid cube
-");
+                    let mut out = String::from(
+                        "solid cube
+",
+                    );
                     for (a, b, c) in tris {
                         out.push_str(&format!(
                             "facet normal 0 0 0
@@ -309,8 +313,10 @@ endfacet
                             a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]
                         ));
                     }
-                    out.push_str("endsolid cube
-");
+                    out.push_str(
+                        "endsolid cube
+",
+                    );
                     let _ = std::fs::write(stl, out);
                 }
                 resp.topology = Some(crate::kernel::KernelTopology {
@@ -379,7 +385,8 @@ endfacet
     #[test]
     fn a_slow_job_can_be_cancelled_while_running() {
         let mut runner = ExactJobRunner::new();
-        let kernel: Arc<dyn GeometryKernel> = Arc::new(MockKernel::slow(Duration::from_millis(250)));
+        let kernel: Arc<dyn GeometryKernel> =
+            Arc::new(MockKernel::slow(Duration::from_millis(250)));
         let id = runner
             .submit(box_document(), "part-0001", kernel, temp_dir("cancel"))
             .unwrap();
@@ -425,7 +432,8 @@ endfacet
     #[test]
     fn waiting_with_a_timeout_returns_none_for_a_still_running_job() {
         let mut runner = ExactJobRunner::new();
-        let kernel: Arc<dyn GeometryKernel> = Arc::new(MockKernel::slow(Duration::from_millis(250)));
+        let kernel: Arc<dyn GeometryKernel> =
+            Arc::new(MockKernel::slow(Duration::from_millis(250)));
         let id = runner
             .submit(box_document(), "part-0001", kernel, temp_dir("timeout"))
             .unwrap();

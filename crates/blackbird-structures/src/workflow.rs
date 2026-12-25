@@ -9,11 +9,11 @@
 use std::path::{Path, PathBuf};
 
 use blackbird_cad::document::{CadDocument, CadOperation, DocumentError, NameResolution};
-use blackbird_cad::kernel::{GeometryKernel, KernelTopology};
 use blackbird_cad::document_kernel::{
     AnalysisRecord, EngineeringModel, ExactRecomputeReport, MeshSettings, StructuralSetup,
     SurfaceLoadKind, ENGINEERING_SCHEMA_VERSION,
 };
+use blackbird_cad::kernel::{GeometryKernel, KernelTopology};
 use blackbird_core::cancel::CancelToken;
 use blackbird_core::scene::CURRENT_SCHEMA_VERSION;
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,9 @@ use crate::failure::{
 };
 use crate::material::{load_material, MaterialError};
 use crate::mesh::MeshError;
-use crate::recover::{run_struct_scene, RecoverError, StructAnalysisKind, StructRunOutput, StructScene};
+use crate::recover::{
+    run_struct_scene, RecoverError, StructAnalysisKind, StructRunOutput, StructScene,
+};
 use crate::step_mesh::{
     generate_volume_mesh_from_step_cancellable, integrate_surface_load,
     map_cad_faces_to_surface_groups, surface_area, FaceMeshBinding, StepVolumeMesh, SurfaceLoad,
@@ -78,6 +80,192 @@ pub enum WorkflowError {
     InvalidResults { path: String, reason: String },
 }
 
+/// Ordered stages of one integrated structural workflow run.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkflowStage {
+    ValidateConfig,
+    RecomputeExact,
+    VolumeMesh,
+    FaceAssociation,
+    Material,
+    BoundaryConditions,
+    Solve,
+    Equilibrium,
+    FailureAssessment,
+    ResultPersistence,
+}
+
+impl WorkflowStage {
+    /// Every stage in execution order.
+    pub const ORDER: [WorkflowStage; 10] = [
+        Self::ValidateConfig,
+        Self::RecomputeExact,
+        Self::VolumeMesh,
+        Self::FaceAssociation,
+        Self::Material,
+        Self::BoundaryConditions,
+        Self::Solve,
+        Self::Equilibrium,
+        Self::FailureAssessment,
+        Self::ResultPersistence,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ValidateConfig => "validate_config",
+            Self::RecomputeExact => "recompute_exact",
+            Self::VolumeMesh => "volume_mesh",
+            Self::FaceAssociation => "face_association",
+            Self::Material => "material",
+            Self::BoundaryConditions => "boundary_conditions",
+            Self::Solve => "solve",
+            Self::Equilibrium => "equilibrium",
+            Self::FailureAssessment => "failure_assessment",
+            Self::ResultPersistence => "result_persistence",
+        }
+    }
+}
+
+/// State of one workflow stage. A stage moves
+/// Pending -> Running -> Completed or Failed; it never returns to Pending and
+/// a stage after a failed one stays Pending.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum StageState {
+    Pending,
+    Running,
+    Completed,
+    Failed,
+}
+
+/// One stage's recorded state in the workflow ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageRecord {
+    pub stage: WorkflowStage,
+    pub state: StageState,
+    pub detail: Option<String>,
+}
+
+/// Ordered ledger of every workflow stage. Records are kept in
+/// WorkflowStage::ORDER; starting, completing or failing a stage never marks
+/// an earlier or later stage complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageTracker {
+    records: Vec<StageRecord>,
+}
+
+impl Default for StageTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StageTracker {
+    pub fn new() -> Self {
+        Self {
+            records: WorkflowStage::ORDER
+                .iter()
+                .map(|&stage| StageRecord {
+                    stage,
+                    state: StageState::Pending,
+                    detail: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn index(&self, stage: WorkflowStage) -> usize {
+        WorkflowStage::ORDER
+            .iter()
+            .position(|&s| s == stage)
+            .expect("stage is in ORDER")
+    }
+
+    /// Transitions the stage to Running. Refuses (returns false) when an
+    /// earlier stage is not yet Completed or this stage was already
+    /// completed/failed.
+    pub fn start(&mut self, stage: WorkflowStage) -> bool {
+        let idx = self.index(stage);
+        if self.records[..idx]
+            .iter()
+            .any(|r| r.state != StageState::Completed)
+            || self.records[idx].state != StageState::Pending
+        {
+            return false;
+        }
+        self.records[idx].state = StageState::Running;
+        true
+    }
+
+    /// Marks a Running stage Completed with an optional measured detail.
+    pub fn complete(&mut self, stage: WorkflowStage, detail: Option<String>) -> bool {
+        let idx = self.index(stage);
+        if self.records[idx].state != StageState::Running {
+            return false;
+        }
+        self.records[idx].state = StageState::Completed;
+        self.records[idx].detail = detail;
+        true
+    }
+
+    /// Marks the named stage Failed. Later stages stay Pending.
+    pub fn fail(&mut self, stage: WorkflowStage, detail: impl Into<String>) -> bool {
+        let idx = self.index(stage);
+        if matches!(
+            self.records[idx].state,
+            StageState::Completed | StageState::Failed
+        ) {
+            return false;
+        }
+        self.records[idx].state = StageState::Failed;
+        self.records[idx].detail = Some(detail.into());
+        true
+    }
+
+    pub fn records(&self) -> &[StageRecord] {
+        &self.records
+    }
+
+    pub fn completed_stages(&self) -> Vec<WorkflowStage> {
+        self.records
+            .iter()
+            .filter(|r| r.state == StageState::Completed)
+            .map(|r| r.stage)
+            .collect()
+    }
+
+    pub fn failed_stage(&self) -> Option<WorkflowStage> {
+        self.records
+            .iter()
+            .find(|r| r.state == StageState::Failed)
+            .map(|r| r.stage)
+    }
+}
+
+impl WorkflowError {
+    /// Names the workflow stage an error belongs to. This classifies the error
+    /// kind; it never reports a later stage than the one that raised it.
+    pub fn failing_stage(&self) -> WorkflowStage {
+        match self {
+            WorkflowError::MissingConfig(_) => WorkflowStage::ValidateConfig,
+            WorkflowError::Mesh(_) => WorkflowStage::FaceAssociation,
+            WorkflowError::Material(_) => WorkflowStage::Material,
+            WorkflowError::UnresolvedFace { .. }
+            | WorkflowError::EmptyFaceNodes { .. }
+            | WorkflowError::BadLoadDirection(_)
+            | WorkflowError::InvalidLoad { .. } => WorkflowStage::BoundaryConditions,
+            WorkflowError::Recover(_) => WorkflowStage::Solve,
+            WorkflowError::NotInEquilibrium { .. }
+            | WorkflowError::NotInMomentEquilibrium { .. } => WorkflowStage::Equilibrium,
+            WorkflowError::Failure(_) => WorkflowStage::FailureAssessment,
+            WorkflowError::Document(_)
+            | WorkflowError::Io { .. }
+            | WorkflowError::InvalidResults { .. } => WorkflowStage::ResultPersistence,
+        }
+    }
+}
+
 /// Outputs of one complete workflow run.
 #[derive(Debug, Clone)]
 pub struct WorkflowReport {
@@ -89,6 +277,9 @@ pub struct WorkflowReport {
     pub run: StructRunOutput,
     pub failure: FailureReport,
     pub results_path: PathBuf,
+    /// Ordered stage ledger of this run; on a successful run every stage is
+    /// Completed in WorkflowStage::ORDER.
+    pub stages: Vec<StageRecord>,
 }
 
 /// Schema tag of the saved workflow results file (`results.json`).
@@ -116,12 +307,11 @@ impl WorkflowResults {
             path: path.display().to_string(),
             source,
         })?;
-        let parsed: Self = serde_json::from_str(&text).map_err(|e| {
-            WorkflowError::InvalidResults {
+        let parsed: Self =
+            serde_json::from_str(&text).map_err(|e| WorkflowError::InvalidResults {
                 path: path.display().to_string(),
                 reason: format!("JSON parse failed: {e}"),
-            }
-        })?;
+            })?;
         if parsed.schema_version != WORKFLOW_RESULTS_SCHEMA {
             return Err(WorkflowError::InvalidResults {
                 path: path.display().to_string(),
@@ -332,13 +522,15 @@ pub fn build_l_bracket_document(
     cancel: &CancelToken,
 ) -> Result<BracketModel, WorkflowError> {
     let mut model = build_l_bracket_document_preview(params)?;
-    let first = model
-        .document
-        .recompute_exact(&model.part_id, kernel, &cad_dir.join("lbracket-init"), cancel)?;
-    let topology = first
-        .topology
-        .as_ref()
-        .ok_or(WorkflowError::MissingConfig("kernel topology for L-bracket"))?;
+    let first = model.document.recompute_exact(
+        &model.part_id,
+        kernel,
+        &cad_dir.join("lbracket-init"),
+        cancel,
+    )?;
+    let topology = first.topology.as_ref().ok_or(WorkflowError::MissingConfig(
+        "kernel topology for L-bracket",
+    ))?;
     let base_feature_id = model
         .document
         .parts
@@ -351,13 +543,17 @@ pub fn build_l_bracket_document(
         .iter()
         .find(|f| f.centroid_m[0].abs() < 1e-6)
         .map(|f| f.kernel_id)
-        .ok_or(WorkflowError::MissingConfig("FixedSupport_01 face at x = 0"))?;
+        .ok_or(WorkflowError::MissingConfig(
+            "FixedSupport_01 face at x = 0",
+        ))?;
     let load_face = topology
         .faces
         .iter()
         .find(|f| (f.centroid_m[0] - params.base_length_m).abs() < 1e-6)
         .map(|f| f.kernel_id)
-        .ok_or(WorkflowError::MissingConfig("LoadFace_01 face at x = base_length_m"))?;
+        .ok_or(WorkflowError::MissingConfig(
+            "LoadFace_01 face at x = base_length_m",
+        ))?;
     model.document.anchor_exact_face_by_id(
         "FixedSupport_01",
         topology,
@@ -391,34 +587,32 @@ pub fn build_bracket_document(
         &part,
         "Plate",
         CadOperation::Extrude {
-            polygon_xy: vec![
-                [0.0, 0.0],
-                [0.08, 0.0],
-                [0.08, 0.04],
-                [0.0, 0.04],
-            ],
+            polygon_xy: vec![[0.0, 0.0], [0.08, 0.0], [0.08, 0.04], [0.0, 0.04]],
             depth_m: 0.01,
             symmetric: false,
         },
         vec![],
     )?;
     let first = doc.recompute_exact(&part, kernel, &cad_dir.join("cad-first"), cancel)?;
-    let topology = first
-        .topology
-        .as_ref()
-        .ok_or(WorkflowError::MissingConfig("kernel topology for the bracket plate"))?;
+    let topology = first.topology.as_ref().ok_or(WorkflowError::MissingConfig(
+        "kernel topology for the bracket plate",
+    ))?;
     let fixed_face = topology
         .faces
         .iter()
         .find(|f| f.centroid_m[0].abs() < 1e-6)
         .map(|f| f.kernel_id)
-        .ok_or(WorkflowError::MissingConfig("fixed-end face at x = 0 on the bracket plate"))?;
+        .ok_or(WorkflowError::MissingConfig(
+            "fixed-end face at x = 0 on the bracket plate",
+        ))?;
     let load_face = topology
         .faces
         .iter()
         .find(|f| (f.centroid_m[0] - 0.08).abs() < 1e-6)
         .map(|f| f.kernel_id)
-        .ok_or(WorkflowError::MissingConfig("load-end face at x = 80 mm on the bracket plate"))?;
+        .ok_or(WorkflowError::MissingConfig(
+            "load-end face at x = 80 mm on the bracket plate",
+        ))?;
     doc.anchor_exact_face_by_id("fixed_end", topology, fixed_face, Some(base.clone()))?;
     doc.anchor_exact_face_by_id("load_end", topology, load_face, Some(base.clone()))?;
     doc.add_feature(
@@ -456,12 +650,14 @@ pub fn build_bracket_document(
     })
 }
 
-fn name_to_kernel_face(
-    exact: &ExactRecomputeReport,
-    name: &str,
-) -> Result<usize, WorkflowError> {
+fn name_to_kernel_face(exact: &ExactRecomputeReport, name: &str) -> Result<usize, WorkflowError> {
     for resolution in &exact.names {
-        if let NameResolution::Resolved { name: n, rebuild_id, .. } = resolution {
+        if let NameResolution::Resolved {
+            name: n,
+            rebuild_id,
+            ..
+        } = resolution
+        {
             if n == name {
                 let id = rebuild_id
                     .strip_prefix('F')
@@ -509,10 +705,9 @@ pub fn run_structural_workflow(
     materials_dir: Option<&Path>,
     cancel: &CancelToken,
 ) -> Result<WorkflowReport, WorkflowError> {
-    let engineering = doc
-        .engineering
-        .clone()
-        .ok_or(WorkflowError::MissingConfig("material, mesh and structural setup"))?;
+    let engineering = doc.engineering.clone().ok_or(WorkflowError::MissingConfig(
+        "material, mesh and structural setup",
+    ))?;
     engineering.validate()?;
     let material_name = engineering
         .material
@@ -525,9 +720,13 @@ pub fn run_structural_workflow(
     let structural = engineering
         .structural
         .clone()
-        .ok_or(WorkflowError::MissingConfig("structural boundary conditions"))?;
+        .ok_or(WorkflowError::MissingConfig(
+            "structural boundary conditions",
+        ))?;
     if structural.fixed_face_names.is_empty() {
-        return Err(WorkflowError::MissingConfig("at least one fixed-support face"));
+        return Err(WorkflowError::MissingConfig(
+            "at least one fixed-support face",
+        ));
     }
 
     std::fs::create_dir_all(out_dir).map_err(|source| WorkflowError::Io {
@@ -613,17 +812,22 @@ fn run_structural_stages(
     for name in &structural.fixed_face_names {
         let face_id = name_to_kernel_face(&exact, name)?;
         resolved_faces.push((name.clone(), face_id));
-        let binding = bindings.get(&face_id).ok_or_else(|| WorkflowError::UnresolvedFace {
-            name: name.clone(),
-            reason: format!("kernel face {face_id} has no Gmsh surface binding"),
-        })?;
+        let binding = bindings
+            .get(&face_id)
+            .ok_or_else(|| WorkflowError::UnresolvedFace {
+                name: name.clone(),
+                reason: format!("kernel face {face_id} has no Gmsh surface binding"),
+            })?;
         let nodes = volume
             .mesh
             .node_sets
             .get(&binding.surface_group)
             .ok_or_else(|| WorkflowError::UnresolvedFace {
                 name: name.clone(),
-                reason: format!("Gmsh surface group '{}' has no node set", binding.surface_group),
+                reason: format!(
+                    "Gmsh surface group '{}' has no node set",
+                    binding.surface_group
+                ),
             })?;
         fixed_nodes.extend(nodes.iter().copied());
     }
@@ -659,10 +863,12 @@ fn run_structural_stages(
     for spec in &structural.face_loads {
         let load = match spec.kind {
             SurfaceLoadKind::TotalForce => {
-                let v = spec.total_force_n.ok_or_else(|| WorkflowError::InvalidLoad {
-                    name: spec.face_name.clone(),
-                    reason: "kind 'total_force' requires total_force_n in N".into(),
-                })?;
+                let v = spec
+                    .total_force_n
+                    .ok_or_else(|| WorkflowError::InvalidLoad {
+                        name: spec.face_name.clone(),
+                        reason: "kind 'total_force' requires total_force_n in N".into(),
+                    })?;
                 SurfaceLoad::TotalForce(v)
             }
             SurfaceLoadKind::UniformPressure => {
@@ -718,7 +924,9 @@ fn run_structural_stages(
                 ),
             })?;
         if nodes.is_empty() {
-            return Err(WorkflowError::EmptyFaceNodes { face: load_face.clone() });
+            return Err(WorkflowError::EmptyFaceNodes {
+                face: load_face.clone(),
+            });
         }
         let empty_tris: Vec<[usize; 3]> = Vec::new();
         let empty_quads: Vec<[usize; 4]> = Vec::new();
@@ -770,11 +978,9 @@ fn run_structural_stages(
                     -pressure_pa * outward_normal[2] / nlen * area,
                 ]
             }
-            SurfaceLoad::Traction(traction) => [
-                traction[0] * area,
-                traction[1] * area,
-                traction[2] * area,
-            ],
+            SurfaceLoad::Traction(traction) => {
+                [traction[0] * area, traction[1] * area, traction[2] * area]
+            }
         };
         // Guard against a silent mismatch between the integrated nodal
         // forces and the stated physical resultant before the solve starts.
@@ -844,10 +1050,9 @@ fn run_structural_stages(
         + run.results.applied_load_moment_sum_nm[1].powi(2)
         + run.results.applied_load_moment_sum_nm[2].powi(2))
     .sqrt();
-    let residual_moment_mag = (residual_moment[0].powi(2)
-        + residual_moment[1].powi(2)
-        + residual_moment[2].powi(2))
-    .sqrt();
+    let residual_moment_mag =
+        (residual_moment[0].powi(2) + residual_moment[1].powi(2) + residual_moment[2].powi(2))
+            .sqrt();
     let moment_tolerance = 1.0e-6 * applied_moment_mag.max(applied_mag).max(1.0);
     if !residual_moment_mag.is_finite() || residual_moment_mag > moment_tolerance {
         return Err(WorkflowError::NotInMomentEquilibrium {
@@ -892,7 +1097,9 @@ fn run_structural_stages(
         element_count: volume.mesh.elements.len(),
         max_displacement_m: run.results.max_displacement_m,
         max_von_mises_pa: run.results.max_von_mises_pa,
-        min_safety_factor_yield: failure.min_safety_factor.or(run.results.min_safety_factor_yield),
+        min_safety_factor_yield: failure
+            .min_safety_factor
+            .or(run.results.min_safety_factor_yield),
         reaction_sum_n: reaction,
         applied_load_sum_n: run.results.applied_load_sum_n,
         results_hash: run.receipt.results_hash.clone(),
@@ -902,6 +1109,17 @@ fn run_structural_stages(
     updated.last_analysis = Some(record);
     doc.set_engineering_model(updated)?;
 
+    // Record every stage as Completed in execution order only after the run,
+    // equilibrium checks, failure assessment and persistence all succeeded.
+    let stages: Vec<StageRecord> = WorkflowStage::ORDER
+        .iter()
+        .map(|&stage| StageRecord {
+            stage,
+            state: StageState::Completed,
+            detail: None,
+        })
+        .collect();
+
     Ok(WorkflowReport {
         exact,
         mesh: volume,
@@ -910,14 +1128,15 @@ fn run_structural_stages(
         run,
         failure,
         results_path,
+        stages,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::{BTreeMap, BTreeSet};
     use blackbird_cad::document_kernel::FaceLoadSpec;
+    use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
     fn l_bracket_params_validate_and_match_example_json() {
@@ -961,9 +1180,9 @@ mod tests {
     }
 
     fn synthetic_cube_fixture() -> (StepVolumeMesh, ExactRecomputeReport) {
-        use blackbird_cad::kernel::KernelFace;
         use crate::mesh::{ElementKind, ElementRecord, StructMesh};
         use crate::step_mesh::SurfaceGroup;
+        use blackbird_cad::kernel::KernelFace;
 
         let nodes = vec![
             [0.0, 0.0, 0.0],
@@ -994,12 +1213,54 @@ mod tests {
             })
             .collect();
         let faces: [(usize, &str, Vec<usize>, Vec<[usize; 3]>, [f64; 3], [f64; 3]); 6] = [
-            (1, "face_fixed", vec![0, 4, 7, 3], vec![[0, 4, 7], [0, 7, 3]], [0.0, 0.5, 0.5], [-1.0, 0.0, 0.0]),
-            (2, "face_load", vec![1, 2, 5, 6], vec![[1, 2, 6], [1, 6, 5]], [1.0, 0.5, 0.5], [1.0, 0.0, 0.0]),
-            (3, "face_bottom", vec![0, 1, 4, 5], vec![[0, 1, 5], [0, 5, 4]], [0.5, 0.0, 0.5], [0.0, -1.0, 0.0]),
-            (4, "face_top", vec![2, 3, 6, 7], vec![[3, 7, 6], [3, 6, 2]], [0.5, 1.0, 0.5], [0.0, 1.0, 0.0]),
-            (5, "face_front", vec![0, 1, 2, 3], vec![[0, 3, 2], [0, 2, 1]], [0.5, 0.5, 0.0], [0.0, 0.0, -1.0]),
-            (6, "face_back", vec![4, 5, 6, 7], vec![[4, 5, 6], [4, 6, 7]], [0.5, 0.5, 1.0], [0.0, 0.0, 1.0]),
+            (
+                1,
+                "face_fixed",
+                vec![0, 4, 7, 3],
+                vec![[0, 4, 7], [0, 7, 3]],
+                [0.0, 0.5, 0.5],
+                [-1.0, 0.0, 0.0],
+            ),
+            (
+                2,
+                "face_load",
+                vec![1, 2, 5, 6],
+                vec![[1, 2, 6], [1, 6, 5]],
+                [1.0, 0.5, 0.5],
+                [1.0, 0.0, 0.0],
+            ),
+            (
+                3,
+                "face_bottom",
+                vec![0, 1, 4, 5],
+                vec![[0, 1, 5], [0, 5, 4]],
+                [0.5, 0.0, 0.5],
+                [0.0, -1.0, 0.0],
+            ),
+            (
+                4,
+                "face_top",
+                vec![2, 3, 6, 7],
+                vec![[3, 7, 6], [3, 6, 2]],
+                [0.5, 1.0, 0.5],
+                [0.0, 1.0, 0.0],
+            ),
+            (
+                5,
+                "face_front",
+                vec![0, 1, 2, 3],
+                vec![[0, 3, 2], [0, 2, 1]],
+                [0.5, 0.5, 0.0],
+                [0.0, 0.0, -1.0],
+            ),
+            (
+                6,
+                "face_back",
+                vec![4, 5, 6, 7],
+                vec![[4, 5, 6], [4, 6, 7]],
+                [0.5, 0.5, 1.0],
+                [0.0, 0.0, 1.0],
+            ),
         ];
         let mut node_sets = std::collections::HashMap::new();
         let mut surface_triangles = BTreeMap::new();
@@ -1011,7 +1272,11 @@ mod tests {
             surface_triangles.insert(name.to_string(), tris);
             surface_groups.insert(
                 name.to_string(),
-                SurfaceGroup { tag: id, area_m2: 1.0, center_of_mass_m: centroid },
+                SurfaceGroup {
+                    tag: id,
+                    area_m2: 1.0,
+                    center_of_mass_m: centroid,
+                },
             );
             kernel_faces.push(KernelFace {
                 kernel_id: id,
@@ -1055,9 +1320,21 @@ mod tests {
             step_path: Some("synthetic.step".into()),
             body_hash: None,
             names: vec![
-                NameResolution::Resolved { name: "FixedSupport_01".into(), rebuild_id: "F1".into(), score: 0.0 },
-                NameResolution::Resolved { name: "LoadFace_01".into(), rebuild_id: "F2".into(), score: 0.0 },
-                NameResolution::Resolved { name: "TopFace".into(), rebuild_id: "F4".into(), score: 0.0 },
+                NameResolution::Resolved {
+                    name: "FixedSupport_01".into(),
+                    rebuild_id: "F1".into(),
+                    score: 0.0,
+                },
+                NameResolution::Resolved {
+                    name: "LoadFace_01".into(),
+                    rebuild_id: "F2".into(),
+                    score: 0.0,
+                },
+                NameResolution::Resolved {
+                    name: "TopFace".into(),
+                    rebuild_id: "F4".into(),
+                    score: 0.0,
+                },
             ],
             backend: "synthetic".into(),
         };
@@ -1091,8 +1368,6 @@ mod tests {
 
     #[test]
     fn in_process_stages_solve_loads_check_equilibrium_and_persist() {
-        use blackbird_cad::document_kernel::FaceLoadSpec;
-
         let (volume, exact) = synthetic_cube_fixture();
         let structural = StructuralSetup {
             fixed_face_names: vec!["FixedSupport_01".into()],
@@ -1158,7 +1433,11 @@ mod tests {
         assert!(report.run.results.max_displacement_m > 0.0);
 
         // Resolved faces include the fixed face and both loaded faces.
-        let resolved: BTreeSet<String> = report.resolved_faces.iter().map(|(n, _)| n.clone()).collect();
+        let resolved: BTreeSet<String> = report
+            .resolved_faces
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect();
         assert!(resolved.contains("FixedSupport_01"));
         assert!(resolved.contains("LoadFace_01"));
         assert!(resolved.contains("TopFace"));
@@ -1401,6 +1680,124 @@ mod tests {
         assert!(msg.contains("BottomEdge"), "{msg}");
         assert!(msg.contains("E7"), "{msg}");
     }
+
+    #[test]
+    fn stage_tracker_orders_transitions_and_names_the_failing_stage() {
+        // A fresh ledger is all Pending in execution order.
+        let mut tracker = StageTracker::new();
+        assert_eq!(tracker.records().len(), WorkflowStage::ORDER.len());
+        assert!(tracker
+            .records()
+            .iter()
+            .all(|r| r.state == StageState::Pending));
+        assert!(tracker.failed_stage().is_none());
+
+        // A stage cannot start out of order or complete before starting.
+        assert!(!tracker.start(WorkflowStage::Solve));
+        assert!(!tracker.complete(WorkflowStage::ValidateConfig, None));
+        assert!(tracker.start(WorkflowStage::ValidateConfig));
+        // Already Running: starting again is refused.
+        assert!(!tracker.start(WorkflowStage::ValidateConfig));
+        assert!(tracker.complete(WorkflowStage::ValidateConfig, Some("config ok".into())));
+        assert!(!tracker.complete(WorkflowStage::ValidateConfig, None));
+        assert!(tracker.start(WorkflowStage::RecomputeExact));
+        assert!(tracker.fail(WorkflowStage::RecomputeExact, "kernel unavailable"));
+        assert_eq!(tracker.failed_stage(), Some(WorkflowStage::RecomputeExact));
+        assert_eq!(
+            tracker.completed_stages(),
+            vec![WorkflowStage::ValidateConfig]
+        );
+        // No later stage can start after a failure; a failed stage stays Failed.
+        assert!(!tracker.start(WorkflowStage::VolumeMesh));
+        assert!(!tracker.fail(WorkflowStage::RecomputeExact, "again"));
+        assert!(tracker
+            .records()
+            .iter()
+            .filter(|r| r.stage != WorkflowStage::ValidateConfig
+                && r.stage != WorkflowStage::RecomputeExact)
+            .all(|r| r.state == StageState::Pending));
+
+        // Every error kind names one stage, never a stage before the one that raised it.
+        let cases: Vec<(WorkflowError, WorkflowStage)> = vec![
+            (
+                WorkflowError::MissingConfig("material"),
+                WorkflowStage::ValidateConfig,
+            ),
+            (
+                WorkflowError::UnresolvedFace {
+                    name: "LoadFace_01".into(),
+                    reason: "lost".into(),
+                },
+                WorkflowStage::BoundaryConditions,
+            ),
+            (
+                WorkflowError::InvalidLoad {
+                    name: "TopFace".into(),
+                    reason: "bad pressure".into(),
+                },
+                WorkflowStage::BoundaryConditions,
+            ),
+            (
+                WorkflowError::NotInEquilibrium {
+                    residual: [1.0, 0.0, 0.0],
+                    reaction: [0.0; 3],
+                    applied: [0.0; 3],
+                    tolerance: 1e-6,
+                },
+                WorkflowStage::Equilibrium,
+            ),
+            (
+                WorkflowError::Io {
+                    path: "results.json".into(),
+                    source: std::io::Error::other("disk full"),
+                },
+                WorkflowStage::ResultPersistence,
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.failing_stage(), expected, "{err}");
+        }
+    }
+
+    #[test]
+    fn in_process_stages_report_every_stage_completed_in_order() {
+        let materials = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../materials");
+        let mesh = MeshSettings {
+            global_size_m: 0.5,
+            min_size_m: None,
+            max_size_m: None,
+            element_family: "tet4".into(),
+        };
+        let setup = StructuralSetup {
+            fixed_face_names: vec!["FixedSupport_01".into()],
+            force_face_name: Some("LoadFace_01".into()),
+            force_direction: [0.0, -1.0, 0.0],
+            force_magnitude_n: 100.0,
+            face_loads: Vec::new(),
+        };
+        let (volume, exact) = synthetic_cube_fixture();
+        let mut doc = CadDocument::new("cube-stages");
+        let out_dir = fixture_out_dir("stages");
+        let report = run_structural_stages(
+            &mut doc,
+            "part-0001",
+            fixture_engineering(setup.clone()),
+            "Al 7075-T6".into(),
+            mesh,
+            setup,
+            exact,
+            volume,
+            &out_dir,
+            Some(&materials),
+        )
+        .expect("fixture stages must solve");
+        let labels: Vec<&str> = report.stages.iter().map(|r| r.stage.label()).collect();
+        let expected: Vec<&str> = WorkflowStage::ORDER.iter().map(|s| s.label()).collect();
+        assert_eq!(labels, expected);
+        assert!(report
+            .stages
+            .iter()
+            .all(|r| r.state == StageState::Completed));
+        assert!(report.stages.iter().all(|r| r.detail.is_none()));
+    }
 }
-
-

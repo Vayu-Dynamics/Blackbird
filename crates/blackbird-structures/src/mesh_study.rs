@@ -142,13 +142,19 @@ impl MeshStudyConfig {
         if !self.displacement_tol_percent.is_finite() || self.displacement_tol_percent <= 0.0 {
             return Err(MeshStudyError::InvalidConfig {
                 field: "displacement_tol_percent",
-                reason: format!("must be finite and positive, got {}", self.displacement_tol_percent),
+                reason: format!(
+                    "must be finite and positive, got {}",
+                    self.displacement_tol_percent
+                ),
             });
         }
         if !self.stress_tol_percent.is_finite() || self.stress_tol_percent <= 0.0 {
             return Err(MeshStudyError::InvalidConfig {
                 field: "stress_tol_percent",
-                reason: format!("must be finite and positive, got {}", self.stress_tol_percent),
+                reason: format!(
+                    "must be finite and positive, got {}",
+                    self.stress_tol_percent
+                ),
             });
         }
         for i in 0..self.levels {
@@ -392,69 +398,84 @@ pub fn run_mesh_study(
     cancel: &CancelToken,
 ) -> Result<MeshStudyReport, MeshStudyError> {
     config.validate()?;
-    let orig_eng = doc
-        .engineering
-        .clone()
-        .ok_or(WorkflowError::MissingConfig("engineering model for mesh study"))?;
+    let orig_eng = doc.engineering.clone().ok_or(WorkflowError::MissingConfig(
+        "engineering model for mesh study",
+    ))?;
     let material = orig_eng
         .material
         .clone()
         .ok_or(WorkflowError::MissingConfig("material for mesh study"))?;
     let bc_json = serde_json::to_vec(&orig_eng.structural).unwrap_or_default();
     let bc_hash = sha256_hex(&bc_json);
-    let geom_hash = sha256_hex(
-        &serde_json::to_vec(&doc.parts).unwrap_or_default(),
-    );
+    let geom_hash = sha256_hex(&serde_json::to_vec(&doc.parts).unwrap_or_default());
 
-    let mut level_results = Vec::with_capacity(config.levels);
-    for idx in 0..config.levels {
-        if cancel.is_cancelled() {
-            return Err(MeshStudyError::Cancelled { level: idx });
-        }
-        let h = config.level_mesh_size_m(idx);
-        let label = format!("level_{idx}_{:.2}mm", h * 1000.0);
-        let mut eng = orig_eng.clone();
-        if let Some(m) = eng.mesh.as_mut() {
-            m.global_size_m = h;
-            m.min_size_m = Some((h * 0.5).max(config.min_size_m));
-            m.max_size_m = Some((h * 1.5).min(config.max_size_m));
-        }
-        doc.set_engineering_model(eng).map_err(WorkflowError::Document)?;
-        let level_dir: PathBuf = out_dir.join(&label);
-        let rep = run_structural_workflow(doc, part_id, kernel, &level_dir, materials_dir, cancel)?;
-        let elem_count = rep.mesh.mesh.elements.len();
-        if elem_count > config.max_elements {
-            return Err(MeshStudyError::ElementBudgetExceeded {
-                level: idx,
-                actual: elem_count,
-                limit: config.max_elements,
+    let outcome: Result<Vec<MeshStudyLevelResult>, MeshStudyError> = (|| {
+        let mut level_results = Vec::with_capacity(config.levels);
+        for idx in 0..config.levels {
+            if cancel.is_cancelled() {
+                return Err(MeshStudyError::Cancelled { level: idx });
+            }
+            let h = config.level_mesh_size_m(idx);
+            let label = format!("level_{idx}_{:.2}mm", h * 1000.0);
+            let mut eng = orig_eng.clone();
+            if let Some(m) = eng.mesh.as_mut() {
+                m.global_size_m = h;
+                m.min_size_m = Some((h * 0.5).max(config.min_size_m));
+                m.max_size_m = Some((h * 1.5).min(config.max_size_m));
+            }
+            doc.set_engineering_model(eng)
+                .map_err(WorkflowError::Document)?;
+            let level_dir: PathBuf = out_dir.join(&label);
+            let rep =
+                run_structural_workflow(doc, part_id, kernel, &level_dir, materials_dir, cancel)?;
+            let elem_count = rep.mesh.mesh.elements.len();
+            if elem_count > config.max_elements {
+                return Err(MeshStudyError::ElementBudgetExceeded {
+                    level: idx,
+                    actual: elem_count,
+                    limit: config.max_elements,
+                });
+            }
+            let force_res = (0..3)
+                .map(|k| rep.run.results.reaction_sum_n[k] + rep.run.results.applied_load_sum_n[k])
+                .fold(0.0_f64, |acc, v| acc + v * v)
+                .sqrt();
+            let mom_res = (0..3)
+                .map(|k| {
+                    rep.run.results.reaction_moment_sum_nm[k]
+                        + rep.run.results.applied_load_moment_sum_nm[k]
+                })
+                .fold(0.0_f64, |acc, v| acc + v * v)
+                .sqrt();
+            level_results.push(MeshStudyLevelResult {
+                label,
+                mesh_size_m: h,
+                node_count: rep.mesh.mesh.nodes.len(),
+                element_count: elem_count,
+                max_displacement_m: rep.run.results.max_displacement_m,
+                max_von_mises_pa: rep.run.results.max_von_mises_pa,
+                force_residual_n: force_res,
+                moment_residual_nm: mom_res,
+                run_id: Some(rep.run.receipt.run_id.clone()),
+                results_hash: Some(rep.run.receipt.results_hash.clone()),
+                results_path: Some(rep.results_path.to_string_lossy().replace('\\', "/")),
             });
         }
-        let force_res = (0..3)
-            .map(|k| rep.run.results.reaction_sum_n[k] + rep.run.results.applied_load_sum_n[k])
-            .fold(0.0_f64, |acc, v| acc + v * v)
-            .sqrt();
-        let mom_res = (0..3)
-            .map(|k| {
-                rep.run.results.reaction_moment_sum_nm[k]
-                    + rep.run.results.applied_load_moment_sum_nm[k]
-            })
-            .fold(0.0_f64, |acc, v| acc + v * v)
-            .sqrt();
-        level_results.push(MeshStudyLevelResult {
-            label,
-            mesh_size_m: h,
-            node_count: rep.mesh.mesh.nodes.len(),
-            element_count: elem_count,
-            max_displacement_m: rep.run.results.max_displacement_m,
-            max_von_mises_pa: rep.run.results.max_von_mises_pa,
-            force_residual_n: force_res,
-            moment_residual_nm: mom_res,
-            run_id: Some(rep.run.receipt.run_id.clone()),
-            results_hash: Some(rep.run.receipt.results_hash.clone()),
-            results_path: Some(rep.results_path.to_string_lossy().replace('\\', "/")),
-        });
-    }
+        Ok(level_results)
+    })();
+    // Always restore the caller's engineering model, whether the study
+    // succeeded or failed on a level; a failed level must not leave its
+    // refined mesh size or last AnalysisRecord on the document.
+    let restore = doc
+        .set_engineering_model(orig_eng)
+        .map_err(WorkflowError::Document);
+    let level_results = match outcome {
+        Ok(levels) => {
+            restore.map_err(MeshStudyError::Workflow)?;
+            levels
+        }
+        Err(err) => return Err(err),
+    };
 
     let report = evaluate_mesh_study_samples(config, geom_hash, bc_hash, material, level_results)?;
     std::fs::create_dir_all(out_dir).map_err(|source| MeshStudyError::Io {
@@ -491,19 +512,28 @@ mod tests {
         cfg.levels = 2;
         assert!(matches!(
             cfg.validate().unwrap_err(),
-            MeshStudyError::InvalidConfig { field: "levels", .. }
+            MeshStudyError::InvalidConfig {
+                field: "levels",
+                ..
+            }
         ));
         cfg = MeshStudyConfig::default();
         cfg.refinement_factor = 1.0;
         assert!(matches!(
             cfg.validate().unwrap_err(),
-            MeshStudyError::InvalidConfig { field: "refinement_factor", .. }
+            MeshStudyError::InvalidConfig {
+                field: "refinement_factor",
+                ..
+            }
         ));
         cfg = MeshStudyConfig::default();
         cfg.element_family = "tet10".into();
         assert!(matches!(
             cfg.validate().unwrap_err(),
-            MeshStudyError::InvalidConfig { field: "element_family", .. }
+            MeshStudyError::InvalidConfig {
+                field: "element_family",
+                ..
+            }
         ));
     }
 
@@ -550,5 +580,107 @@ mod tests {
         assert!(rep.richardson_displacement.is_none());
         assert!(rep.richardson_stress.is_none());
         assert!(!rep.warnings.is_empty());
+    }
+
+    #[test]
+    fn insufficient_samples_is_refused_by_named_convergence_error() {
+        let cfg = MeshStudyConfig::default();
+        let err = evaluate_mesh_study_samples(
+            &cfg,
+            "g1",
+            "b1",
+            "Al 7075-T6",
+            vec![lvl("coarse", 0.006, 1_000, 99.0, 198.0)],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                MeshStudyError::Convergence(ConvergenceError::TooFewLevels(1))
+            ),
+            "{err}"
+        );
+        // Two levels can be assessed, but observed order and GCI are omitted
+        // because three levels are required for asymptotic assumptions.
+        let two = evaluate_mesh_study_samples(
+            &cfg,
+            "g1",
+            "b1",
+            "Al 7075-T6",
+            vec![
+                lvl("coarse", 0.006, 1_000, 99.0, 198.0),
+                lvl("medium", 0.004, 3_000, 99.5, 199.0),
+            ],
+        )
+        .unwrap();
+        assert!(two.richardson_displacement.is_none());
+        assert!(two.richardson_stress.is_none());
+        assert!(two
+            .displacement_convergence
+            .observed_order_displacement
+            .is_none());
+        assert!(two
+            .warnings
+            .iter()
+            .any(|w| w.contains("Richardson/GCI omitted")));
+    }
+
+    #[test]
+    fn report_is_reproducible_and_round_trips_through_disk() {
+        let cfg = MeshStudyConfig {
+            initial_size_m: 0.008,
+            refinement_factor: 2.0,
+            levels: 3,
+            min_size_m: 0.001,
+            max_size_m: 0.02,
+            ..Default::default()
+        };
+        let make = || {
+            evaluate_mesh_study_samples(
+                &cfg,
+                "g1",
+                "b1",
+                "Al 7075-T6",
+                vec![
+                    lvl("level_0", 0.008, 1_000, 99.0, 198.0),
+                    lvl("level_1", 0.004, 8_000, 99.75, 199.5),
+                    lvl("level_2", 0.002, 64_000, 99.9375, 199.875),
+                ],
+            )
+            .unwrap()
+        };
+        let a = make();
+        let b = make();
+        assert_eq!(a, b, "same inputs must produce the identical report");
+        assert_eq!(
+            serde_json::to_string(&a).unwrap(),
+            serde_json::to_string(&b).unwrap()
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("bb_mesh_study_roundtrip_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mesh_study.json");
+        a.save(&path).unwrap();
+        let text1 = std::fs::read_to_string(&path).unwrap();
+        assert!(text1.ends_with('\n'), "report file must end with a newline");
+        let back: MeshStudyReport = serde_json::from_str(&text1).unwrap();
+        assert_eq!(back, a);
+        back.save(&path).unwrap();
+        let text2 = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text1, text2,
+            "saving a loaded report must be byte-identical"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Saving into a missing directory is a named I/O error carrying the path.
+        let missing = std::env::temp_dir()
+            .join(format!("bb_mesh_study_missing_{}", std::process::id()))
+            .join("nested")
+            .join("mesh_study.json");
+        let err = a.save(&missing).unwrap_err();
+        assert!(matches!(err, MeshStudyError::Io { .. }), "{err:?}");
+        assert!(format!("{err}").contains("mesh_study.json"), "{err}");
     }
 }
