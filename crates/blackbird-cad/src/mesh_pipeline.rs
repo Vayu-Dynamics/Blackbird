@@ -35,10 +35,7 @@ pub const GMSH_PINNED_VERSION: &str = "4.12.1";
 #[derive(Debug, Error)]
 pub enum MeshPipelineError {
     #[error("mesh element '{element}' is not supported: {reason}")]
-    UnsupportedElement {
-        element: String,
-        reason: String,
-    },
+    UnsupportedElement { element: String, reason: String },
     #[error("mesh policy field '{field}' is invalid: {reason}")]
     InvalidPolicy { field: &'static str, reason: String },
     #[error("mesh policy is not supported in this slice: {0}")]
@@ -650,14 +647,7 @@ pub fn tet4_quality(
     validate_points(id, MeshElementType::Tet4, points)?;
     let p: [[f64; 3]; 4] = [points[0], points[1], points[2], points[3]];
     let volume = tet4_signed_volume(&p);
-    let edges = [
-        (0, 1),
-        (0, 2),
-        (0, 3),
-        (1, 2),
-        (1, 3),
-        (2, 3),
-    ];
+    let edges = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
     let longest = edges
         .iter()
         .map(|&(a, b)| distance(p[a], p[b]))
@@ -737,10 +727,18 @@ pub fn tri3_quality(
             passed: false,
         });
     }
-    let edges = [distance(p[0], p[1]), distance(p[1], p[2]), distance(p[2], p[0])];
+    let edges = [
+        distance(p[0], p[1]),
+        distance(p[1], p[2]),
+        distance(p[2], p[0]),
+    ];
     let longest = edges.iter().copied().fold(0.0_f64, f64::max);
     let shortest = edges.iter().copied().fold(f64::INFINITY, f64::min);
-    let aspect = if shortest > 0.0 { longest / shortest } else { f64::INFINITY };
+    let aspect = if shortest > 0.0 {
+        longest / shortest
+    } else {
+        f64::INFINITY
+    };
     let angle_at = |vertex: usize, a: usize, b: usize| -> f64 {
         let va = sub(p[a], p[vertex]);
         let vb = sub(p[b], p[vertex]);
@@ -1070,15 +1068,21 @@ pub fn assess_mesh_quality(
     let min_scaled = results
         .iter()
         .filter_map(|q| q.scaled_jacobian)
-        .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |a| a.min(v))));
+        .fold(None, |acc: Option<f64>, v| {
+            Some(acc.map_or(v, |a| a.min(v)))
+        });
     let max_aspect = results
         .iter()
         .filter_map(|q| q.aspect_ratio)
-        .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |a| a.max(v))));
+        .fold(None, |acc: Option<f64>, v| {
+            Some(acc.map_or(v, |a| a.max(v)))
+        });
     let max_skew = results
         .iter()
         .filter_map(|q| q.skewness)
-        .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |a| a.max(v))));
+        .fold(None, |acc: Option<f64>, v| {
+            Some(acc.map_or(v, |a| a.max(v)))
+        });
     Ok(MeshQualityReport {
         elements_checked: results.len(),
         violations,
@@ -1120,7 +1124,9 @@ pub struct ExternalCommandPlan {
 /// Local size refinements and curvature fields are not expressible as a plain
 /// STEP→MSH argv in this slice: a policy with them is refused by name instead
 /// of being dropped. Global sizing is passed as `-clmax` and `-clmin`.
-pub fn plan_gmsh_step_mesh(request: &GmshStepRequest) -> Result<ExternalCommandPlan, MeshPipelineError> {
+pub fn plan_gmsh_step_mesh(
+    request: &GmshStepRequest,
+) -> Result<ExternalCommandPlan, MeshPipelineError> {
     request.policy.validate()?;
     if request.input_step.trim().is_empty() || request.output_msh.trim().is_empty() {
         return Err(MeshPipelineError::InvalidPolicy {
@@ -1274,12 +1280,16 @@ pub fn resolve_entity_map(
     let mut names = BTreeSet::new();
     for reference in references {
         let (kind, requested, exists) = match &reference.target {
-            EntityTarget::PhysicalGroup { group } => {
-                ("physical_group", group.clone(), known.physical_groups.contains(group))
-            }
-            EntityTarget::Component { component } => {
-                ("component", component.clone(), known.components.contains(component))
-            }
+            EntityTarget::PhysicalGroup { group } => (
+                "physical_group",
+                group.clone(),
+                known.physical_groups.contains(group),
+            ),
+            EntityTarget::Component { component } => (
+                "component",
+                component.clone(),
+                known.components.contains(component),
+            ),
             EntityTarget::CadFace { face_id } => (
                 "cad_face",
                 face_id.clone(),
@@ -1315,9 +1325,7 @@ pub fn resolve_entity_map(
                 name: reference.name.clone(),
                 target_kind: kind.into(),
                 requested_target: requested.clone(),
-                reason: format!(
-                    "target '{requested}' was not found in the known {kind} set"
-                ),
+                reason: format!("target '{requested}' was not found in the known {kind} set"),
             });
         }
     }
@@ -1410,7 +1418,18 @@ mod tests {
         assert_eq!(plan.program, "gmsh");
         assert_eq!(
             plan.args,
-            vec!["wing.step", "-3", "-format", "msh2", "-clmax", "0.5", "-clmin", "0.05", "-o", "wing.msh"]
+            vec![
+                "wing.step",
+                "-3",
+                "-format",
+                "msh2",
+                "-clmax",
+                "0.5",
+                "-clmin",
+                "0.05",
+                "-o",
+                "wing.msh"
+            ]
         );
         // Tool-gated execution probe: only asserts the error shape when the
         // host has no gmsh; no install is attempted.
@@ -1452,7 +1471,10 @@ mod tests {
         let json = identity.to_json_pretty().unwrap();
         let back = MeshIdentity::from_json_str(&json).unwrap();
         assert_eq!(back, identity);
-        assert_eq!(back.face_id_for_mesh_entity(42), Some("part-0001/face/root"));
+        assert_eq!(
+            back.face_id_for_mesh_entity(42),
+            Some("part-0001/face/root")
+        );
         assert_eq!(back.mesh_entities_for_face("part-0001/face/root"), vec![42]);
     }
 
@@ -1480,28 +1502,34 @@ mod tests {
         let t = MeshQualityThresholds::default();
         let tet = tet4_quality(
             1,
-            &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            &[
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
             &t,
         )
         .unwrap();
         assert!((tet.measure - 1.0 / 6.0).abs() < 1e-12);
         assert!(tet.passed, "{tet:?}");
 
-        let tri = tri3_quality(
-            2,
-            &[[0.0; 3], [1.0, 0.0, 0.0], [0.5, 0.8660254, 0.0]],
-            &t,
-        )
-        .unwrap();
+        let tri = tri3_quality(2, &[[0.0; 3], [1.0, 0.0, 0.0], [0.5, 0.8660254, 0.0]], &t).unwrap();
         assert!((tri.skewness.unwrap()).abs() < 1e-4, "{tri:?}");
         assert!(tri.passed, "{tri:?}");
 
-        let skew_tri = tri3_quality(3, &[[0.0; 3], [1.0, 0.0, 0.0], [0.01, 0.01, 0.0]], &t).unwrap();
+        let skew_tri =
+            tri3_quality(3, &[[0.0; 3], [1.0, 0.0, 0.0], [0.01, 0.01, 0.0]], &t).unwrap();
         assert!(!skew_tri.passed, "{skew_tri:?}");
 
         let quad = quad4_quality(
             4,
-            &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
+            &[
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
             &t,
         )
         .unwrap();
@@ -1557,19 +1585,27 @@ mod tests {
         let refs = vec![
             EntityReference {
                 name: "wall_bc".into(),
-                target: EntityTarget::PhysicalGroup { group: "wall".into() },
+                target: EntityTarget::PhysicalGroup {
+                    group: "wall".into(),
+                },
             },
             EntityReference {
                 name: "top_material".into(),
-                target: EntityTarget::CadFace { face_id: "part-0001/face/1".into() },
+                target: EntityTarget::CadFace {
+                    face_id: "part-0001/face/1".into(),
+                },
             },
             EntityReference {
                 name: "ghost".into(),
-                target: EntityTarget::Component { component: "missing".into() },
+                target: EntityTarget::Component {
+                    component: "missing".into(),
+                },
             },
             EntityReference {
                 name: "wall_bc".into(),
-                target: EntityTarget::PhysicalGroup { group: "wall".into() },
+                target: EntityTarget::PhysicalGroup {
+                    group: "wall".into(),
+                },
             },
         ];
         let resolution = resolve_entity_map(&refs, &known);
