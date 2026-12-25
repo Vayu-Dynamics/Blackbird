@@ -243,6 +243,29 @@ impl StageTracker {
     }
 }
 
+/// Failure wrapper carrying the exact [`WorkflowStage`] where the error was
+/// raised plus the full stage ledger snapshot (earlier stages `Completed`,
+/// failing stage `Failed`, later stages `Pending`).
+#[derive(Debug, Error)]
+#[error("workflow failed at stage {stage:?}: {error}")]
+pub struct WorkflowStageError {
+    pub stage: WorkflowStage,
+    #[source]
+    pub error: WorkflowError,
+    pub stages: Vec<StageRecord>,
+}
+
+impl WorkflowStageError {
+    fn from_tracker(mut tracker: StageTracker, stage: WorkflowStage, error: WorkflowError) -> Self {
+        tracker.fail(stage, error.to_string());
+        Self {
+            stage,
+            error,
+            stages: tracker.records().to_vec(),
+        }
+    }
+}
+
 impl WorkflowError {
     /// Names the workflow stage an error belongs to. This classifies the error
     /// kind; it never reports a later stage than the one that raised it.
@@ -477,7 +500,7 @@ pub fn build_l_bracket_document_preview(
         };
         doc.add_feature(
             &part,
-            &format!("MountingHole_{}", i + 1),
+            format!("MountingHole_{}", i + 1),
             CadOperation::HoleAt {
                 center_xy_m: [hole_x, y],
                 diameter_m: params.hole_diameter_m,
@@ -705,51 +728,127 @@ pub fn run_structural_workflow(
     materials_dir: Option<&Path>,
     cancel: &CancelToken,
 ) -> Result<WorkflowReport, WorkflowError> {
-    let engineering = doc.engineering.clone().ok_or(WorkflowError::MissingConfig(
-        "material, mesh and structural setup",
-    ))?;
-    engineering.validate()?;
-    let material_name = engineering
-        .material
-        .clone()
-        .ok_or(WorkflowError::MissingConfig("a material assignment"))?;
-    let mesh_settings = engineering
-        .mesh
-        .clone()
-        .ok_or(WorkflowError::MissingConfig("mesh settings"))?;
-    let structural = engineering
-        .structural
-        .clone()
-        .ok_or(WorkflowError::MissingConfig(
-            "structural boundary conditions",
-        ))?;
-    if structural.fixed_face_names.is_empty() {
-        return Err(WorkflowError::MissingConfig(
-            "at least one fixed-support face",
+    run_structural_workflow_with_ledger(doc, part_id, kernel, out_dir, materials_dir, cancel)
+        .map_err(|e| e.error)
+}
+
+/// Same workflow as [`run_structural_workflow`], except errors capture the
+/// exact [`WorkflowStage`] at the raise site together with the full stage
+/// ledger (Phase Six).
+#[allow(clippy::result_large_err)]
+pub fn run_structural_workflow_with_ledger(
+    doc: &mut CadDocument,
+    part_id: &str,
+    kernel: &dyn GeometryKernel,
+    out_dir: &Path,
+    materials_dir: Option<&Path>,
+    cancel: &CancelToken,
+) -> Result<WorkflowReport, WorkflowStageError> {
+    let mut tracker = StageTracker::new();
+    tracker.start(WorkflowStage::ValidateConfig);
+
+    let engineering = match doc.engineering.clone() {
+        Some(e) => e,
+        None => {
+            return Err(WorkflowStageError::from_tracker(
+                tracker,
+                WorkflowStage::ValidateConfig,
+                WorkflowError::MissingConfig("material, mesh and structural setup"),
+            ));
+        }
+    };
+    if let Err(err) = engineering.validate() {
+        return Err(WorkflowStageError::from_tracker(
+            tracker,
+            WorkflowStage::ValidateConfig,
+            WorkflowError::Document(err),
         ));
     }
-
-    std::fs::create_dir_all(out_dir).map_err(|source| WorkflowError::Io {
-        path: out_dir.display().to_string(),
-        source,
-    })?;
+    let material_name = match engineering.material.clone() {
+        Some(m) => m,
+        None => {
+            return Err(WorkflowStageError::from_tracker(
+                tracker,
+                WorkflowStage::ValidateConfig,
+                WorkflowError::MissingConfig("a material assignment"),
+            ));
+        }
+    };
+    let mesh_settings = match engineering.mesh.clone() {
+        Some(m) => m,
+        None => {
+            return Err(WorkflowStageError::from_tracker(
+                tracker,
+                WorkflowStage::ValidateConfig,
+                WorkflowError::MissingConfig("mesh settings"),
+            ));
+        }
+    };
+    let structural = match engineering.structural.clone() {
+        Some(s) => s,
+        None => {
+            return Err(WorkflowStageError::from_tracker(
+                tracker,
+                WorkflowStage::ValidateConfig,
+                WorkflowError::MissingConfig("structural boundary conditions"),
+            ));
+        }
+    };
+    if structural.fixed_face_names.is_empty() {
+        return Err(WorkflowStageError::from_tracker(
+            tracker,
+            WorkflowStage::ValidateConfig,
+            WorkflowError::MissingConfig("at least one fixed-support face"),
+        ));
+    }
+    if let Err(source) = std::fs::create_dir_all(out_dir) {
+        return Err(WorkflowStageError::from_tracker(
+            tracker,
+            WorkflowStage::ValidateConfig,
+            WorkflowError::Io {
+                path: out_dir.display().to_string(),
+                source,
+            },
+        ));
+    }
+    tracker.complete(WorkflowStage::ValidateConfig, None);
 
     // 1. Exact CAD recompute through the geometry kernel.
+    tracker.start(WorkflowStage::RecomputeExact);
     let cad_dir = out_dir.join("cad");
-    let exact = doc.recompute_exact(part_id, kernel, &cad_dir, cancel)?;
-    let step_path = PathBuf::from(
-        exact
-            .step_path
-            .clone()
-            .ok_or(WorkflowError::MissingConfig("a kernel STEP output"))?,
-    );
+    let exact = match doc.recompute_exact(part_id, kernel, &cad_dir, cancel) {
+        Ok(e) => e,
+        Err(err) => {
+            return Err(WorkflowStageError::from_tracker(
+                tracker,
+                WorkflowStage::RecomputeExact,
+                WorkflowError::Document(err),
+            ));
+        }
+    };
+    let step_path = match exact.step_path.clone() {
+        Some(p) => PathBuf::from(p),
+        None => {
+            return Err(WorkflowStageError::from_tracker(
+                tracker,
+                WorkflowStage::RecomputeExact,
+                WorkflowError::MissingConfig("a kernel STEP output"),
+            ));
+        }
+    };
     if exact.topology.is_none() {
-        return Err(WorkflowError::MissingConfig("kernel topology"));
+        return Err(WorkflowStageError::from_tracker(
+            tracker,
+            WorkflowStage::RecomputeExact,
+            WorkflowError::MissingConfig("kernel topology"),
+        ));
     }
+    tracker.complete(WorkflowStage::RecomputeExact, None);
 
     // 2. Real Gmsh volume mesh from the STEP solid.
+    tracker.start(WorkflowStage::VolumeMesh);
     let msh_path = out_dir.join("mesh.msh");
-    let volume = generate_volume_mesh_from_step_cancellable(
+    let volume = match generate_volume_mesh_from_step_cancellable(
         &step_path,
         &msh_path,
         mesh_settings.global_size_m,
@@ -757,7 +856,17 @@ pub fn run_structural_workflow(
         mesh_settings.max_size_m,
         cancel,
         Some(DEFAULT_MESH_TIMEOUT),
-    )?;
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            return Err(WorkflowStageError::from_tracker(
+                tracker,
+                WorkflowStage::VolumeMesh,
+                WorkflowError::Mesh(err),
+            ));
+        }
+    };
+    tracker.complete(WorkflowStage::VolumeMesh, None);
 
     run_structural_stages(
         doc,
@@ -771,6 +880,10 @@ pub fn run_structural_workflow(
         out_dir,
         materials_dir,
     )
+    .map_err(|err| {
+        let stage = err.failing_stage();
+        WorkflowStageError::from_tracker(tracker, stage, err)
+    })
 }
 
 /// Runs the load-mapping, solve, equilibrium, failure and persistence stages
@@ -1212,7 +1325,8 @@ mod tests {
                 physical_tag: None,
             })
             .collect();
-        let faces: [(usize, &str, Vec<usize>, Vec<[usize; 3]>, [f64; 3], [f64; 3]); 6] = [
+        type FaceFixture<'a> = (usize, &'a str, Vec<usize>, Vec<[usize; 3]>, [f64; 3], [f64; 3]);
+        let faces: [FaceFixture<'_>; 6] = [
             (
                 1,
                 "face_fixed",
@@ -1799,5 +1913,61 @@ mod tests {
             .iter()
             .all(|r| r.state == StageState::Completed));
         assert!(report.stages.iter().all(|r| r.detail.is_none()));
+    }
+
+    #[test]
+    fn ledger_captures_exact_recompute_stage_on_mock_kernel_failure() {
+        use blackbird_cad::kernel::MockKernel;
+
+        let mut doc = CadDocument::new("ledger-fail");
+        let part_id = doc.add_part("Part");
+        let _ = doc.add_feature(
+            &part_id,
+            "Box",
+            CadOperation::Box {
+                width_m: 0.05,
+                height_m: 0.02,
+                depth_m: 0.02,
+            },
+            vec![],
+        );
+        doc.set_engineering_model(EngineeringModel {
+            schema_version: ENGINEERING_SCHEMA_VERSION.into(),
+            material: Some("Al 7075-T6".into()),
+            mesh: Some(MeshSettings {
+                global_size_m: 0.01,
+                min_size_m: None,
+                max_size_m: None,
+                element_family: "tet4".into(),
+            }),
+            structural: Some(StructuralSetup {
+                fixed_face_names: vec!["FixedSupport_01".into()],
+                force_face_name: Some("LoadFace_01".into()),
+                force_direction: [0.0, -1.0, 0.0],
+                force_magnitude_n: 50.0,
+                face_loads: Vec::new(),
+            }),
+            last_analysis: None,
+        })
+        .unwrap();
+
+        let kernel = MockKernel::unsupported("make_box");
+        let out_dir = std::env::temp_dir().join("bb_ledger_fail_test");
+        let err = run_structural_workflow_with_ledger(
+            &mut doc,
+            &part_id,
+            &kernel,
+            &out_dir,
+            None,
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.stage, WorkflowStage::RecomputeExact);
+        assert_eq!(err.stages[0].stage, WorkflowStage::ValidateConfig);
+        assert_eq!(err.stages[0].state, StageState::Completed);
+        assert_eq!(err.stages[1].stage, WorkflowStage::RecomputeExact);
+        assert_eq!(err.stages[1].state, StageState::Failed);
+        assert_eq!(err.stages[2].stage, WorkflowStage::VolumeMesh);
+        assert_eq!(err.stages[2].state, StageState::Pending);
     }
 }
