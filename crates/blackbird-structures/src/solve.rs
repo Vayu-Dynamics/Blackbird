@@ -1,7 +1,7 @@
 //! Linear, eigenvalue, and nonlinear solver drivers backed by `faer`.
 
-use faer::{Mat, Side};
 use faer::prelude::Solve;
+use faer::{Mat, Side};
 use thiserror::Error;
 
 use crate::assemble::{AssembledSystem, DirichletBc};
@@ -101,9 +101,7 @@ pub fn solve_linear_system(sys: &AssembledSystem) -> Result<LinearSolveOutput, S
     }
 
     let nf = free_dofs.len();
-    let k_ff = Mat::<f64>::from_fn(nf, nf, |i, j| {
-        sys.k_global[free_dofs[i] * n + free_dofs[j]]
-    });
+    let k_ff = Mat::<f64>::from_fn(nf, nf, |i, j| sys.k_global[free_dofs[i] * n + free_dofs[j]]);
 
     // Check for zero diagonal rows before factorization
     for i in 0..nf {
@@ -427,7 +425,9 @@ pub fn solve_iterative_lowest_eigen(
     let mut mode_shapes: Vec<Vec<f64>> = Vec::with_capacity(keep);
 
     for m_idx in 0..keep {
-        let mut v: Vec<f64> = (0..n).map(|i| ((i + m_idx + 1) as f64).sin() + 1.0).collect();
+        let mut v: Vec<f64> = (0..n)
+            .map(|i| ((i + m_idx + 1) as f64).sin() + 1.0)
+            .collect();
         let mut lam = 0.0;
         for _ in 0..max_iter {
             // M-orthogonalize against previously found modes
@@ -500,7 +500,10 @@ mod tests {
         let b = [1.0, 2.0];
         // 20 iterations is plenty; the exact solution is reached in 2.
         let (x, iters) = solve_cg_jacobi_warm(&a, &b, None, 2, 1e-12, 20).unwrap();
-        assert!(iters <= 2, "2x2 SPD should converge in <= 2 steps, took {iters}");
+        assert!(
+            iters <= 2,
+            "2x2 SPD should converge in <= 2 steps, took {iters}"
+        );
         assert!((4.0 * x[0] + x[1] - 1.0).abs() < 1e-10);
         assert!((x[0] + 3.0 * x[1] - 2.0).abs() < 1e-10);
 
@@ -508,7 +511,11 @@ mod tests {
         let err = solve_cg_jacobi_warm(&a, &b, None, 2, 1e-15, 1)
             .expect_err("one iteration cannot reach 1e-15 on a 2x2 SPD system");
         match err {
-            SolveError::NotConverged { iterations, rel_residual, .. } => {
+            SolveError::NotConverged {
+                iterations,
+                rel_residual,
+                ..
+            } => {
                 assert_eq!(iterations, 1);
                 assert!(rel_residual > 1e-15, "reported residual {rel_residual}");
             }
@@ -551,7 +558,11 @@ mod tests {
             dof_per_node: 2,
             k_global: vec![0.0; 16],
             f_global: vec![0.0; 4],
-            dirichlet: vec![DirichletBc { node: 9, dof: 0, value: 0.0 }],
+            dirichlet: vec![DirichletBc {
+                node: 9,
+                dof: 0,
+                value: 0.0,
+            }],
         };
         for i in 0..4 {
             sys.k_global[i * 4 + i] = 1.0;
@@ -561,7 +572,11 @@ mod tests {
             Err(SolveError::BcOutOfRange { node: 9, .. })
         ));
         // A BC on a real DOF still solves.
-        sys.dirichlet = vec![DirichletBc { node: 0, dof: 0, value: 0.0 }];
+        sys.dirichlet = vec![DirichletBc {
+            node: 0,
+            dof: 0,
+            value: 0.0,
+        }];
         assert!(solve_linear_system(&sys).is_ok());
         // The same guard applies to the eigenvalue path.
         assert!(matches!(
@@ -570,7 +585,11 @@ mod tests {
                 &[1.0, 0.0, 0.0, 1.0],
                 2,
                 1,
-                &[DirichletBc { node: 5, dof: 0, value: 0.0 }],
+                &[DirichletBc {
+                    node: 5,
+                    dof: 0,
+                    value: 0.0
+                }],
                 1
             ),
             Err(SolveError::BcOutOfRange { node: 5, .. })
@@ -585,8 +604,7 @@ mod tests {
         // K indefinite (negative stiffness on the free DOF), M positive.
         let k = [-1.0];
         let m = [1.0];
-        let err = solve_generalized_eigen(&k, &m, 1, 1, &[], 1)
-            .expect_err("K = -1 is indefinite");
+        let err = solve_generalized_eigen(&k, &m, 1, 1, &[], 1).expect_err("K = -1 is indefinite");
         assert!(
             matches!(err, SolveError::IndefiniteStiffness { .. }),
             "expected IndefiniteStiffness, got {err}"
