@@ -136,9 +136,10 @@ pub fn workspace_descriptors() -> Vec<WorkspaceDescriptor> {
 
 /// Analysis freshness state displayed in the CAD/CAE GUI so stale results
 /// are never presented as belonging to modified geometry or loads.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum AnalysisStatus {
+    #[default]
     NoAnalysis,
     Current {
         geometry_hash: String,
@@ -150,12 +151,6 @@ pub enum AnalysisStatus {
     Failed {
         reason: String,
     },
-}
-
-impl Default for AnalysisStatus {
-    fn default() -> Self {
-        Self::NoAnalysis
-    }
 }
 
 impl AnalysisStatus {
@@ -266,6 +261,118 @@ impl CadTopologySelectionState {
         }
         false
     }
+
+    /// Validated boundary-condition / load creation against a persistent named
+    /// topology selection (Phase Five). Refuses empty names, unknown, `Ambiguous`,
+    /// or `Lost` selections, incompatible entity kinds, and non-finite/zero loads.
+    pub fn create_boundary_condition(
+        &self,
+        bc_name: impl Into<String>,
+        selection_name: &str,
+        kind: BoundaryConditionKind,
+        magnitude: Option<f64>,
+        direction: Option<[f64; 3]>,
+    ) -> Result<BoundaryConditionSpec, String> {
+        let bc_name = bc_name.into();
+        if bc_name.trim().is_empty() {
+            return Err("boundary condition name must not be empty".into());
+        }
+        let sel = self
+            .named_selections
+            .iter()
+            .find(|s| s.name == selection_name)
+            .ok_or_else(|| {
+                format!("unknown persistent selection '{selection_name}'")
+            })?;
+        match sel.status {
+            SelectionResolveStatus::Resolved => {}
+            SelectionResolveStatus::Ambiguous => {
+                return Err(format!(
+                    "selection '{selection_name}' is Ambiguous and cannot carry a boundary condition"
+                ));
+            }
+            SelectionResolveStatus::Lost => {
+                return Err(format!(
+                    "selection '{selection_name}' is Lost and cannot carry a boundary condition"
+                ));
+            }
+        }
+        match kind {
+            BoundaryConditionKind::UniformPressure | BoundaryConditionKind::SurfaceTraction => {
+                if sel.kind != TopologyEntityKind::Face {
+                    return Err(format!(
+                        "{kind:?} requires a Face selection, but '{selection_name}' is {:?}",
+                        sel.kind
+                    ));
+                }
+            }
+            BoundaryConditionKind::FixedSupport | BoundaryConditionKind::TotalForce => {
+                if !matches!(
+                    sel.kind,
+                    TopologyEntityKind::Face | TopologyEntityKind::Edge | TopologyEntityKind::Vertex
+                ) {
+                    return Err(format!(
+                        "{kind:?} cannot attach to {:?}",
+                        sel.kind
+                    ));
+                }
+            }
+        }
+        if kind != BoundaryConditionKind::FixedSupport {
+            let mag = magnitude.ok_or_else(|| format!("{kind:?} requires a magnitude"))?;
+            if !mag.is_finite() || mag == 0.0 {
+                return Err(format!(
+                    "{kind:?} magnitude must be finite and non-zero (got {mag})"
+                ));
+            }
+        }
+        if matches!(
+            kind,
+            BoundaryConditionKind::TotalForce | BoundaryConditionKind::SurfaceTraction
+        ) {
+            let d = direction.ok_or_else(|| format!("{kind:?} requires a direction vector"))?;
+            if d.iter().any(|v| !v.is_finite()) {
+                return Err(format!(
+                    "{kind:?} direction must be finite (got {d:?})"
+                ));
+            }
+            let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            if len <= 1e-12 {
+                return Err(format!(
+                    "{kind:?} direction must be non-zero (got {d:?})"
+                ));
+            }
+        }
+        Ok(BoundaryConditionSpec {
+            name: bc_name,
+            selection_name: selection_name.to_string(),
+            kind,
+            magnitude,
+            direction,
+        })
+    }
+}
+
+/// Supported boundary-condition / load kinds exposed by the CAD/CAE UI model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundaryConditionKind {
+    FixedSupport,
+    TotalForce,
+    UniformPressure,
+    SurfaceTraction,
+}
+
+/// Validated BC/load specification anchored to a persistent selection name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoundaryConditionSpec {
+    pub name: String,
+    pub selection_name: String,
+    pub kind: BoundaryConditionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnitude: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<[f64; 3]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -475,5 +582,106 @@ mod tests {
         assert!(sel.named_selections[0].kernel_id.is_none());
         sel.clear();
         assert!(sel.active_items.is_empty());
+    }
+
+    #[test]
+    fn boundary_condition_creation_validates_selection_status_kind_and_load() {
+        let mut sel = CadTopologySelectionState::default();
+        sel.select(TopologyEntityKind::Face, "Face_A", false);
+        sel.assign_name("FixedSupport_01").unwrap();
+        sel.select(TopologyEntityKind::Edge, "Edge_B", false);
+        sel.assign_name("TipEdge_01").unwrap();
+
+        let sup = sel
+            .create_boundary_condition(
+                "BaseFix",
+                "FixedSupport_01",
+                BoundaryConditionKind::FixedSupport,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(sup.selection_name, "FixedSupport_01");
+
+        let load = sel
+            .create_boundary_condition(
+                "TopPress",
+                "FixedSupport_01",
+                BoundaryConditionKind::UniformPressure,
+                Some(2500.0),
+                None,
+            )
+            .unwrap();
+        assert_eq!(load.magnitude, Some(2500.0));
+
+        // Wrong kind: pressure on an edge.
+        assert!(sel
+            .create_boundary_condition(
+                "BadPress",
+                "TipEdge_01",
+                BoundaryConditionKind::UniformPressure,
+                Some(100.0),
+                None,
+            )
+            .unwrap_err()
+            .contains("Face"));
+
+        // Unknown selection.
+        assert!(sel
+            .create_boundary_condition(
+                "UnknownSel",
+                "MissingFace",
+                BoundaryConditionKind::FixedSupport,
+                None,
+                None,
+            )
+            .unwrap_err()
+            .contains("unknown persistent selection"));
+
+        // Ambiguous & Lost selections blocked.
+        sel.mark_resolution("FixedSupport_01", SelectionResolveStatus::Ambiguous);
+        assert!(sel
+            .create_boundary_condition(
+                "Amb",
+                "FixedSupport_01",
+                BoundaryConditionKind::FixedSupport,
+                None,
+                None,
+            )
+            .unwrap_err()
+            .contains("Ambiguous"));
+        sel.mark_resolution("FixedSupport_01", SelectionResolveStatus::Lost);
+        assert!(sel
+            .create_boundary_condition(
+                "Lost",
+                "FixedSupport_01",
+                BoundaryConditionKind::FixedSupport,
+                None,
+                None,
+            )
+            .unwrap_err()
+            .contains("Lost"));
+
+        // Invalid load magnitude / direction.
+        assert!(sel
+            .create_boundary_condition(
+                "ZeroForce",
+                "TipEdge_01",
+                BoundaryConditionKind::TotalForce,
+                Some(0.0),
+                Some([0.0, -1.0, 0.0]),
+            )
+            .unwrap_err()
+            .contains("non-zero"));
+        assert!(sel
+            .create_boundary_condition(
+                "ZeroDir",
+                "TipEdge_01",
+                BoundaryConditionKind::TotalForce,
+                Some(10.0),
+                Some([0.0, 0.0, 0.0]),
+            )
+            .unwrap_err()
+            .contains("non-zero"));
     }
 }
