@@ -17,7 +17,7 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{CadError, CadUnits, ValidatedMesh, load_and_validate_mesh};
+use crate::{load_and_validate_mesh, CadError, CadUnits, ValidatedMesh};
 
 /// Bytes of a STEP file read to find the header and the schema identifier.
 ///
@@ -124,9 +124,7 @@ pub fn validate_step_header(step_path: &Path) -> Result<String, CadError> {
 /// `AUTOMOTIVE_DESIGN`. Matching only `AP203`/`AP214` used to classify every
 /// real AP203 and AP214 file as `"STEP"`.
 fn classify_step_schema(header: &str) -> &'static str {
-    if header.contains("AP242")
-        || header.contains("MANAGED_MODEL_BASED_3D_ENGINEERING")
-    {
+    if header.contains("AP242") || header.contains("MANAGED_MODEL_BASED_3D_ENGINEERING") {
         "AP242"
     } else if header.contains("AUTOMOTIVE_DESIGN") || header.contains("AP214") {
         "AP214"
@@ -215,7 +213,6 @@ pub fn import_step_external(
     load_and_validate_mesh(out_stl, units)
 }
 
-
 /// FreeCAD Python script exporting each part STL as one STEP solid:
 /// every part is imported as a mesh, converted to a shape, named, and
 /// all shapes written as one AP214 STEP compound. Paths are quoted
@@ -226,7 +223,10 @@ pub fn build_step_export_script(part_stls: &[(String, String)], out_step: &Path)
     s.push_str("shapes = []\n");
     for (name, stl) in part_stls {
         s.push_str(&format!("__m = Mesh.Mesh({})\n", py_string_literal(stl)));
-        s.push_str(&format!("__s = __m.toShape()\n__s.Label = {}\nshapes.append(__s)\n", py_string_literal(name)));
+        s.push_str(&format!(
+            "__s = __m.toShape()\n__s.Label = {}\nshapes.append(__s)\n",
+            py_string_literal(name)
+        ));
     }
     s.push_str("import Part as _P\n_comp = _P.Compound(shapes)\n_comp.exportStep(");
     s.push_str(&py_string_literal(&out_step.display().to_string()));
@@ -239,25 +239,50 @@ pub fn build_step_export_script(part_stls: &[(String, String)], out_step: &Path)
 /// absent; never writes a fake STEP file. On success the STEP-derived
 /// mesh is reloaded and validated by the caller (see
 /// `import_step_external`).
-pub fn export_step_external(part_stls: &[(String, String)], out_step: &Path) -> Result<(), CadError> {
+pub fn export_step_external(
+    part_stls: &[(String, String)],
+    out_step: &Path,
+) -> Result<(), CadError> {
     if part_stls.is_empty() {
-        return Err(CadError::Parse { path: out_step.display().to_string(), message: "STEP export refused: no parts to export".to_string() });
+        return Err(CadError::Parse {
+            path: out_step.display().to_string(),
+            message: "STEP export refused: no parts to export".to_string(),
+        });
     }
     for (name, stl) in part_stls {
         if !Path::new(stl).exists() {
-            return Err(CadError::Parse { path: stl.clone(), message: format!("STEP export refused: part '{name}' STL does not exist") });
+            return Err(CadError::Parse {
+                path: stl.clone(),
+                message: format!("STEP export refused: part '{name}' STL does not exist"),
+            });
         }
     }
     let script_path = out_step.with_extension("export.py");
     let py = build_step_export_script(part_stls, out_step);
-    std::fs::write(&script_path, py).map_err(|source| CadError::Io { path: script_path.display().to_string(), source })?;
+    std::fs::write(&script_path, py).map_err(|source| CadError::Io {
+        path: script_path.display().to_string(),
+        source,
+    })?;
     let out = Command::new("freecadcmd").arg(&script_path).output()
         .map_err(|e| CadError::Parse { path: out_step.display().to_string(), message: format!("external 'freecadcmd' CLI unavailable ({e}); install FreeCAD and add to PATH (script kept at {})", script_path.display()) })?;
     if !out.status.success() {
-        return Err(CadError::Parse { path: out_step.display().to_string(), message: format!("freecadcmd STEP export failed (script {}): {}", script_path.display(), String::from_utf8_lossy(&out.stderr)) });
+        return Err(CadError::Parse {
+            path: out_step.display().to_string(),
+            message: format!(
+                "freecadcmd STEP export failed (script {}): {}",
+                script_path.display(),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        });
     }
     if !out_step.exists() {
-        return Err(CadError::Parse { path: out_step.display().to_string(), message: format!("freecadcmd exited 0 but wrote no STEP file (script {})", script_path.display()) });
+        return Err(CadError::Parse {
+            path: out_step.display().to_string(),
+            message: format!(
+                "freecadcmd exited 0 but wrote no STEP file (script {})",
+                script_path.display()
+            ),
+        });
     }
     let _ = validate_step_header(out_step)?;
     Ok(())
@@ -440,7 +465,10 @@ mod tests {
         // A file without the ISO header is refused, not guessed at.
         let junk = dir.join("not_a_step.step");
         std::fs::write(&junk, "hello").unwrap();
-        assert!(matches!(validate_step_header(&junk), Err(CadError::Parse { .. })));
+        assert!(matches!(
+            validate_step_header(&junk),
+            Err(CadError::Parse { .. })
+        ));
 
         // A wrong extension is refused before any read.
         let txt = dir.join("notes.txt");
@@ -462,8 +490,12 @@ mod tests {
             let p = dir.join(name);
             // Put each schema token into the header the way a real file does.
             let text = match want {
-                "AP203" => "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('CONFIG_CONTROL_DESIGN'));\n".to_string(),
-                "AP214" => "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\n".to_string(),
+                "AP203" => {
+                    "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('CONFIG_CONTROL_DESIGN'));\n".to_string()
+                }
+                "AP214" => {
+                    "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\n".to_string()
+                }
                 _ => format!("ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('{schema}'));\n"),
             };
             std::fs::write(&p, text).unwrap();
@@ -543,7 +575,11 @@ mod tests {
             rest[..end].to_string()
         };
         let read_line = s.lines().find(|l| l.contains("Part.read(")).unwrap();
-        assert!(literal(read_line).contains("a\\'b"), "literal: {}", literal(read_line));
+        assert!(
+            literal(read_line).contains("a\\'b"),
+            "literal: {}",
+            literal(read_line)
+        );
     }
 
     #[test]
@@ -551,7 +587,9 @@ mod tests {
         let missing = build_brep_edit_script(
             Path::new("a.step"),
             Path::new("b.step"),
-            &BrepEditOp::BooleanCut { tool_step: String::new() },
+            &BrepEditOp::BooleanCut {
+                tool_step: String::new(),
+            },
         );
         assert!(matches!(missing, Err(CadError::InvalidBody(_))));
 
@@ -592,8 +630,7 @@ mod tests {
         // Gmsh 4.12.1 (`SetFactory("OpenCASCADE"); Box(1) =
         // {0,0,0, 1,1,1};` then `gmsh box.geo -0 -format step`).
         // AP214 header, coordinates 0..=1 in the file's units.
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/unit_box.step");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unit_box.step");
         assert_eq!(validate_step_header(&fixture).unwrap(), "AP214");
 
         let dir = scratch("fixture_import");
@@ -602,14 +639,22 @@ mod tests {
             Ok(validated) => {
                 // Gmsh was present: the tessellation went through the
                 // same mandatory validation as any mesh intake.
-                assert!(validated.report.valid_for_solver, "{:?}", validated.report.errors);
+                assert!(
+                    validated.report.valid_for_solver,
+                    "{:?}",
+                    validated.report.errors
+                );
                 assert!(
                     (validated.report.volume_m3 - 1.0).abs() < 0.01,
                     "unit box volume: {}",
                     validated.report.volume_m3
                 );
                 assert!(validated.report.bbox_min_m.iter().all(|c| c.abs() < 0.01));
-                assert!(validated.report.bbox_max_m.iter().all(|c| (c - 1.0).abs() < 0.01));
+                assert!(validated
+                    .report
+                    .bbox_max_m
+                    .iter()
+                    .all(|c| (c - 1.0).abs() < 0.01));
                 assert!(out_stl.exists(), "converter output STL is kept");
             }
             Err(err) => {
@@ -645,6 +690,9 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("ISO-10303-21"), "{err}");
-        assert!(!dir.join("junk.stl").exists(), "no output for a refused input");
+        assert!(
+            !dir.join("junk.stl").exists(),
+            "no output for a refused input"
+        );
     }
 }
