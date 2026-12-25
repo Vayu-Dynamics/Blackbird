@@ -259,7 +259,9 @@ pub fn compute_richardson(values: &[(usize, f64)]) -> Option<RichardsonEstimate>
         return None;
     }
     let p = (d0.abs() / d1.abs()).ln() / r.ln();
-    if !p.is_finite() || p <= 0.0 {
+    // Reject non-finite, non-positive, or implausibly high apparent orders
+    // (p > 10 usually indicates pre-asymptotic noise or non-uniform meshing).
+    if !p.is_finite() || p <= 0.0 || p > 10.0 {
         return None;
     }
     let rp = r.powf(p);
@@ -322,10 +324,20 @@ pub fn evaluate_mesh_study_samples(
             "Displacement sequence did not satisfy monotonic asymptotic assumptions; Richardson/GCI omitted."
                 .into(),
         );
+    } else {
+        warnings.push(
+            "Richardson/GCI for displacement uses effective ratio r = (N_fine / N_mid)^(1/3), assuming approximately uniform 3D refinement."
+                .into(),
+        );
     }
     if richardson_stress.is_none() {
         warnings.push(
             "Peak stress sequence did not satisfy monotonic asymptotic assumptions (possible singularity); Richardson/GCI omitted."
+                .into(),
+        );
+    } else {
+        warnings.push(
+            "Peak stress Richardson/GCI assumes smooth stress without re-entrant corner singularities; verify locally before accepting."
                 .into(),
         );
     }
