@@ -180,6 +180,7 @@ fn exact_bracket_workflow_end_to_end() {
             force_face_name: Some("load_end".into()),
             force_direction: [0.0, -1.0, 0.0],
             force_magnitude_n: 120.0,
+            face_loads: Vec::new(),
         }),
         last_analysis: None,
     })
