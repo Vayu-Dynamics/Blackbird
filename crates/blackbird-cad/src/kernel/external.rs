@@ -1,4 +1,4 @@
-﻿//! External process geometry kernel runner (Milestone 1).
+//! External process geometry kernel runner (Milestone 1).
 //!
 //! The runner owns the whole boundary with an external exact-geometry worker:
 //! it writes the versioned request and a generated driver script into a
@@ -227,16 +227,10 @@ impl ExternalKernel {
         })?;
 
         let stdout_file = std::fs::File::create(&stdout_path).map_err(|e| {
-            KernelError::Io(format!(
-                "could not create '{}': {e}",
-                stdout_path.display()
-            ))
+            KernelError::Io(format!("could not create '{}': {e}", stdout_path.display()))
         })?;
         let stderr_file = std::fs::File::create(&stderr_path).map_err(|e| {
-            KernelError::Io(format!(
-                "could not create '{}': {e}",
-                stderr_path.display()
-            ))
+            KernelError::Io(format!("could not create '{}': {e}", stderr_path.display()))
         })?;
 
         let mut command = Command::new(&self.config.program);
@@ -258,10 +252,7 @@ impl ExternalKernel {
                 "executable '{}' was not found on PATH",
                 self.config.program
             )),
-            _ => KernelError::Io(format!(
-                "could not start '{}': {e}",
-                self.config.program
-            )),
+            _ => KernelError::Io(format!("could not start '{}': {e}", self.config.program)),
         })?;
 
         let timeout = Duration::from_millis(request.limits.timeout_ms);
@@ -379,10 +370,7 @@ impl GeometryKernel for ExternalKernel {
         })?;
         let health = KernelHealth {
             healthy: true,
-            detail: format!(
-                "{} backend answered the capability probe",
-                response.backend
-            ),
+            detail: format!("{} backend answered the capability probe", response.backend),
             backend_version: response.backend_version.clone(),
         };
         let info = KernelInfo {
@@ -461,7 +449,9 @@ pub fn discover_external_kernel() -> Option<ExternalKernel> {
     candidates.push("python".to_string());
     for program in candidates {
         if program_available(&program, &["-c", "import OCP"]) {
-            return Some(ExternalKernel::new(ExternalKernelConfig::occt_python(program)));
+            return Some(ExternalKernel::new(ExternalKernelConfig::occt_python(
+                program,
+            )));
         }
     }
     None
@@ -556,8 +546,9 @@ fn validate_output_files(
         }
         let path = Path::new(step_path);
         check_output_file(path, max_bytes, "STEP")?;
-        crate::step_brep::validate_step_header(path)
-            .map_err(|e| KernelError::InvalidOutput(format!("STEP output '{step_path}' failed validation: {e}")))?;
+        crate::step_brep::validate_step_header(path).map_err(|e| {
+            KernelError::InvalidOutput(format!("STEP output '{step_path}' failed validation: {e}"))
+        })?;
     }
 
     if let Some(stl_path) = &response.output_tessellation {
@@ -679,11 +670,14 @@ mod tests {
     #[test]
     fn invalid_request_is_refused_before_any_process_starts() {
         let kernel = ExternalKernel::with_program("blackbird-no-such-freecad-xyz");
-        let mut request = GeometryRequest::new("bad", GeometryOperation::MakeBox {
-            width_m: 1.0,
-            height_m: 1.0,
-            depth_m: 1.0,
-        });
+        let mut request = GeometryRequest::new(
+            "bad",
+            GeometryOperation::MakeBox {
+                width_m: 1.0,
+                height_m: 1.0,
+                depth_m: 1.0,
+            },
+        );
         // No output.step_path: invalid before spawn (would otherwise be a
         // missing-tool error, which would prove the validation order wrong).
         request.limits = RequestLimits::default();
@@ -881,7 +875,10 @@ mod tests {
         );
         let mesh =
             crate::load_and_validate_mesh(&stl, crate::CadUnits::Meters).expect("STL validates");
-        assert!(mesh.report.valid_for_solver, "FreeCAD tessellation must validate");
+        assert!(
+            mesh.report.valid_for_solver,
+            "FreeCAD tessellation must validate"
+        );
         assert!(!mesh.triangles.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
