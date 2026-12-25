@@ -8,17 +8,17 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::assemble::{
-    AssembleError, DirichletBc, assemble_static_system, expand_constraint_presets,
-    mesh_dof_per_node,
+    assemble_static_system, expand_constraint_presets, mesh_dof_per_node, AssembleError,
+    DirichletBc,
 };
 use crate::element::{
-    ElementError, bar2_mass_3d, bar2_thermal_2x2, beam2_mass_3d, hex8_mass_3d, quad4_shell_mass,
-    tet4_mass_3d, tri3_shell_mass,
+    bar2_mass_3d, bar2_thermal_2x2, beam2_mass_3d, hex8_mass_3d, quad4_shell_mass, tet4_mass_3d,
+    tri3_shell_mass, ElementError,
 };
-use crate::material::{MaterialError, load_material};
+use crate::material::{load_material, MaterialError};
 use crate::mesh::ElementKind;
-use crate::recover::{StructScene, StructResults, ElementStressResult, LoadPathSummary};
-use crate::solve::{SolveError, solve_generalized_eigen, solve_linear_system};
+use crate::recover::{ElementStressResult, LoadPathSummary, StructResults, StructScene};
+use crate::solve::{solve_generalized_eigen, solve_linear_system, SolveError};
 
 const STEFAN_BOLTZMANN: f64 = 5.670_374_419e-8;
 
@@ -205,7 +205,12 @@ pub fn run_modal_analysis(
                     .ok_or(AssembleError::MissingSection("bar_area_m2"))?;
                 let n0 = elem.nodes[0];
                 let n1 = elem.nodes[1];
-                let me = bar2_mass_3d(scene.mesh.nodes[n0], scene.mesh.nodes[n1], mat.rho_kg_m3, area)?;
+                let me = bar2_mass_3d(
+                    scene.mesh.nodes[n0],
+                    scene.mesh.nodes[n1],
+                    mat.rho_kg_m3,
+                    area,
+                )?;
                 let map = [
                     n0 * dof_per_node,
                     n0 * dof_per_node + 1,
@@ -339,9 +344,19 @@ pub fn run_modal_analysis(
     }
 
     let mut all_bcs = scene.dirichlet_bcs.clone();
-    all_bcs.extend(expand_constraint_presets(&scene.constraint_presets, dof_per_node));
+    all_bcs.extend(expand_constraint_presets(
+        &scene.constraint_presets,
+        dof_per_node,
+    ));
 
-    let eig = solve_generalized_eigen(&sys.k_global, &m_global, n_dof, dof_per_node, &all_bcs, n_modes)?;
+    let eig = solve_generalized_eigen(
+        &sys.k_global,
+        &m_global,
+        n_dof,
+        dof_per_node,
+        &all_bcs,
+        n_modes,
+    )?;
     let results_hash = sha256_hex(&serde_json::to_vec(&eig.frequencies_hz)?);
     Ok(ModalResult {
         case_name: scene.case_name.clone(),
@@ -426,7 +441,9 @@ pub fn run_thermal_analysis(
     let therm = mat.require_thermal()?;
     let n = scene.mesh.nodes.len();
     if n == 0 {
-        return Err(ThermalError::InvalidConfig("thermal mesh has 0 nodes".into()));
+        return Err(ThermalError::InvalidConfig(
+            "thermal mesh has 0 nodes".into(),
+        ));
     }
     require_positive("area_m2", scene.area_m2)?;
     require_positive("initial_temperature_k", scene.initial_temperature_k)?;
@@ -600,8 +617,8 @@ pub fn run_thermal_analysis(
         let n1 = elem.nodes[1];
         let p0 = scene.mesh.nodes[n0];
         let p1 = scene.mesh.nodes[n1];
-        let len = ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2) + (p1[2] - p0[2]).powi(2))
-            .sqrt();
+        let len =
+            ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2) + (p1[2] - p0[2]).powi(2)).sqrt();
         if len <= 1e-12 {
             return Err(ThermalError::InvalidConfig(format!(
                 "element {} has zero length, so its heat flux is undefined",
@@ -932,7 +949,10 @@ mod tests {
             3.0 * rho * area * t
         );
         // Exact thin-plate rotatory inertia: rho*A*t^3/12 in total.
-        let rot: f64 = (0..3).flat_map(|i| (3..6).map(move |d| (i, d))).map(|(i, d)| m[i * 6 + d][i * 6 + d]).sum();
+        let rot: f64 = (0..3)
+            .flat_map(|i| (3..6).map(move |d| (i, d)))
+            .map(|(i, d)| m[i * 6 + d][i * 6 + d])
+            .sum();
         assert!(
             (rot - rho * area * t.powi(3) / 12.0).abs() < 1e-18,
             "Tri3 rotatory inertia {rot}"
@@ -1024,9 +1044,7 @@ mod tests {
     }
 
     fn bar_mesh(n: usize) -> StructMesh {
-        let nodes: Vec<[f64; 3]> = (0..=n)
-            .map(|i| [i as f64 / n as f64, 0.0, 0.0])
-            .collect();
+        let nodes: Vec<[f64; 3]> = (0..=n).map(|i| [i as f64 / n as f64, 0.0, 0.0]).collect();
         let elements = (0..n)
             .map(|i| ElementRecord {
                 id: i,
@@ -1272,7 +1290,8 @@ mod tests {
             gravity_mps2: None,
             centrifugal: None,
         };
-        let out = run_bar_thermal_stress(&scene, dt, Some(&materials_dir())).expect("thermal stress");
+        let out =
+            run_bar_thermal_stress(&scene, dt, Some(&materials_dir())).expect("thermal stress");
         // The applied (thermal + point) load has no net y/z component.
         assert!(out.applied_load_sum_n[1].abs() < 1e-9);
         assert!(out.applied_load_sum_n[2].abs() < 1e-9);
