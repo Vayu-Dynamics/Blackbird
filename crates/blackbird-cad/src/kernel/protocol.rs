@@ -354,7 +354,11 @@ impl GeometryOperation {
                 non_empty("operation.tool_step", tool_step)?;
                 require_step_output(output)
             }
-            Self::Fillet { input_step, radius_m, .. } => {
+            Self::Fillet {
+                input_step,
+                radius_m,
+                ..
+            } => {
                 non_empty("operation.input_step", input_step)?;
                 positive("operation.radius_m", *radius_m)?;
                 require_step_output(output)
@@ -387,9 +391,7 @@ impl GeometryOperation {
                 require_step_output(output)
             }
             Self::ExtrudeWire {
-                segments,
-                depth_m,
-                ..
+                segments, depth_m, ..
             } => {
                 validate_wire_segments("operation.segments", segments)?;
                 positive("operation.depth_m", *depth_m)?;
@@ -448,7 +450,11 @@ impl GeometryOperation {
                 scale,
             } => {
                 non_empty("operation.input_step", input_step)?;
-                if translate_m.iter().chain(rotate_deg.iter()).any(|v| !v.is_finite()) {
+                if translate_m
+                    .iter()
+                    .chain(rotate_deg.iter())
+                    .any(|v| !v.is_finite())
+                {
                     return Err(KernelError::InvalidRequest {
                         field: "operation.translate_m/rotate_deg".into(),
                         message: "must be finite".into(),
@@ -511,7 +517,10 @@ fn validate_profile_xy(profile: &[[f64; 2]]) -> Result<(), KernelError> {
     if profile.len() < 3 {
         return Err(KernelError::InvalidRequest {
             field: "operation.profile_xy_m".into(),
-            message: format!("a closed profile needs at least 3 points, got {}", profile.len()),
+            message: format!(
+                "a closed profile needs at least 3 points, got {}",
+                profile.len()
+            ),
         });
     }
     if profile.iter().flatten().any(|v| !v.is_finite()) {
@@ -578,7 +587,10 @@ fn wire_segment_end(segment: &WireSegment) -> Option<[f64; 2]> {
 pub fn validate_wire_segments(field: &str, segments: &[WireSegment]) -> Result<(), KernelError> {
     const WIRE_CLOSURE_TOL_M: f64 = 1e-6;
     if segments.is_empty() {
-        return Err(wire_error(field, "a closed profile needs at least one segment"));
+        return Err(wire_error(
+            field,
+            "a closed profile needs at least one segment",
+        ));
     }
     if segments.len() > MAX_WIRE_SEGMENTS {
         return Err(wire_error(
@@ -593,7 +605,10 @@ pub fn validate_wire_segments(field: &str, segments: &[WireSegment]) -> Result<(
         match segment {
             WireSegment::Line { start, end } => {
                 if start.iter().chain(end.iter()).any(|v| !v.is_finite()) {
-                    return Err(wire_error(field, format!("segment {i} has a non-finite point")));
+                    return Err(wire_error(
+                        field,
+                        format!("segment {i} has a non-finite point"),
+                    ));
                 }
                 let dx = end[0] - start[0];
                 let dy = end[1] - start[1];
@@ -615,7 +630,10 @@ pub fn validate_wire_segments(field: &str, segments: &[WireSegment]) -> Result<(
                     || !start_deg.is_finite()
                     || !end_deg.is_finite()
                 {
-                    return Err(wire_error(field, format!("segment {i} has a non-finite value")));
+                    return Err(wire_error(
+                        field,
+                        format!("segment {i} has a non-finite value"),
+                    ));
                 }
                 if *radius_m <= 0.0 {
                     return Err(wire_error(
@@ -635,7 +653,10 @@ pub fn validate_wire_segments(field: &str, segments: &[WireSegment]) -> Result<(
             }
             WireSegment::Circle { center, radius_m } => {
                 if center.iter().any(|v| !v.is_finite()) || !radius_m.is_finite() {
-                    return Err(wire_error(field, format!("segment {i} has a non-finite value")));
+                    return Err(wire_error(
+                        field,
+                        format!("segment {i} has a non-finite value"),
+                    ));
                 }
                 if *radius_m <= 0.0 {
                     return Err(wire_error(
@@ -646,7 +667,9 @@ pub fn validate_wire_segments(field: &str, segments: &[WireSegment]) -> Result<(
                 if segments.len() != 1 {
                     return Err(wire_error(
                         field,
-                        format!("segment {i} is a full circle and must be the only segment in its wire"),
+                        format!(
+                            "segment {i} is a full circle and must be the only segment in its wire"
+                        ),
                     ));
                 }
             }
@@ -805,7 +828,9 @@ impl KernelCapabilities {
             GeometryOperation::ExtrudeProfile { .. } => self.extrude_profile,
             GeometryOperation::ExtrudeWire { .. } => self.extrude_wire,
             GeometryOperation::PocketWire { .. } => self.pocket_wire,
-            GeometryOperation::Pocket { .. } | GeometryOperation::Hole { .. } => self.pocket && self.hole,
+            GeometryOperation::Pocket { .. } | GeometryOperation::Hole { .. } => {
+                self.pocket && self.hole
+            }
             GeometryOperation::TransformSolid { .. } => self.transform,
             GeometryOperation::MirrorSolid { .. } => self.mirror,
             GeometryOperation::LinearPatternSolid { .. } => self.pattern,
@@ -1157,7 +1182,9 @@ mod tests {
             depth_m: 1.0,
         };
         let err = request.validate().unwrap_err();
-        assert!(matches!(err, KernelError::InvalidRequest { ref field, .. } if field == "operation.width_m"));
+        assert!(
+            matches!(err, KernelError::InvalidRequest { ref field, .. } if field == "operation.width_m")
+        );
 
         let mut request = box_request();
         request.operation = GeometryOperation::MakeBox {
@@ -1176,7 +1203,9 @@ mod tests {
         let mut request = box_request();
         request.output = OutputSpec::default();
         let err = request.validate().unwrap_err();
-        assert!(matches!(err, KernelError::InvalidRequest { ref field, .. } if field == "output.step_path"));
+        assert!(
+            matches!(err, KernelError::InvalidRequest { ref field, .. } if field == "output.step_path")
+        );
     }
 
     #[test]
@@ -1477,33 +1506,57 @@ mod tests {
         // Unclosed three-line loop.
         check(
             vec![
-                WireSegment::Line { start: [0.0, 0.0], end: [0.02, 0.0] },
-                WireSegment::Line { start: [0.02, 0.0], end: [0.02, 0.02] },
-                WireSegment::Line { start: [0.02, 0.02], end: [0.0, 0.02] },
+                WireSegment::Line {
+                    start: [0.0, 0.0],
+                    end: [0.02, 0.0],
+                },
+                WireSegment::Line {
+                    start: [0.02, 0.0],
+                    end: [0.02, 0.02],
+                },
+                WireSegment::Line {
+                    start: [0.02, 0.02],
+                    end: [0.0, 0.02],
+                },
             ],
             "not closed",
         );
         // A single line is not a loop.
         check(
-            vec![WireSegment::Line { start: [0.0, 0.0], end: [0.02, 0.0] }],
+            vec![WireSegment::Line {
+                start: [0.0, 0.0],
+                end: [0.02, 0.0],
+            }],
             "single line or arc",
         );
         // A full circle must stand alone.
         check(
             vec![
-                WireSegment::Circle { center: [0.0, 0.0], radius_m: 0.01 },
-                WireSegment::Line { start: [0.01, 0.0], end: [0.01, 0.002] },
+                WireSegment::Circle {
+                    center: [0.0, 0.0],
+                    radius_m: 0.01,
+                },
+                WireSegment::Line {
+                    start: [0.01, 0.0],
+                    end: [0.01, 0.002],
+                },
             ],
             "only segment",
         );
         // Zero-radius circle.
         check(
-            vec![WireSegment::Circle { center: [0.0, 0.0], radius_m: 0.0 }],
+            vec![WireSegment::Circle {
+                center: [0.0, 0.0],
+                radius_m: 0.0,
+            }],
             "radius_m must be finite and positive",
         );
         // Zero-length line.
         check(
-            vec![WireSegment::Line { start: [0.0, 0.0], end: [0.0, 0.0] }],
+            vec![WireSegment::Line {
+                start: [0.0, 0.0],
+                end: [0.0, 0.0],
+            }],
             "zero-length line",
         );
         // Arc sweep of zero.
