@@ -4,7 +4,9 @@
 
 use std::path::PathBuf;
 
-use blackbird_structures::dof_estimator::{estimate_structural_dofs, DofEstimateError, DofEstimateRequest};
+use blackbird_structures::dof_estimator::{
+    estimate_structural_dofs, DofEstimateError, DofEstimateRequest,
+};
 use blackbird_structures::failure::{
     assess_failure, ElementStressDemand, FailureCriterion, FailureError, FailurePolicy,
 };
