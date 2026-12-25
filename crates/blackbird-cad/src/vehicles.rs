@@ -47,7 +47,7 @@ impl VehicleAppearance {
 pub type AppearanceLookup<'a> = dyn Fn(&str) -> Option<VehicleAppearance> + 'a;
 use std::path::Path;
 
-use crate::{CadError, EndCap, RawMesh, ValidatedMesh, loft, validate_generated};
+use crate::{loft, validate_generated, CadError, EndCap, RawMesh, ValidatedMesh};
 
 /// One part of a vehicle: a validated mesh plus its material label.
 #[derive(Debug, Clone)]
@@ -249,14 +249,8 @@ fn naca4_ring(sec: &Section, m_points: usize) -> Vec<[f64; 2]> {
         let t = (x / NOSE_NORMAL_BLEND_FRACTION).clamp(0.0, 1.0);
         let w = t * t * (3.0 - 2.0 * t);
         let (st, ct) = (st * w, ct);
-        upper.push([
-            sec.chord * (x - yt * st),
-            sec.chord * (yc + yt * ct),
-        ]);
-        lower.push([
-            sec.chord * (x + yt * st),
-            sec.chord * (yc - yt * ct),
-        ]);
+        upper.push([sec.chord * (x - yt * st), sec.chord * (yc + yt * ct)]);
+        lower.push([sec.chord * (x + yt * st), sec.chord * (yc - yt * ct)]);
     }
     let mut ring: Vec<[f64; 2]> = Vec::with_capacity(2 * m_points - 2);
     ring.extend_from_slice(&upper);
@@ -272,11 +266,7 @@ fn naca4_ring(sec: &Section, m_points: usize) -> Vec<[f64; 2]> {
 /// Each station gives (spanwise position, chord, camber scale,
 /// thickness ratio, pitch twist in radians about the quarter chord,
 /// z offset). Produces a closed mesh with fan caps at both ends.
-fn loft_airfoil(
-    stations: &[[f64; 6]],
-    m_points: usize,
-    base: &Section,
-) -> RawMesh {
+fn loft_airfoil(stations: &[[f64; 6]], m_points: usize, base: &Section) -> RawMesh {
     let mut rings: Vec<Vec<[f64; 3]>> = Vec::with_capacity(stations.len());
     for st in stations {
         let span_pos = st[0];
@@ -382,11 +372,7 @@ fn blade_local(params: &RotorParams, clockwise: bool) -> RawMesh {
     // Blade local frame: span along X, chord along Y, thickness Z.
     // Proper rotation about Z by -90 deg: (x, y) -> (y, -x).
     // That maps span Y -> X and chord X -> -Y. Determinant +1.
-    let verts: Vec<[f64; 3]> = raw
-        .vertices
-        .iter()
-        .map(|v| [v[1], -v[0], v[2]])
-        .collect();
+    let verts: Vec<[f64; 3]> = raw.vertices.iter().map(|v| [v[1], -v[0], v[2]]).collect();
     RawMesh {
         vertices: verts,
         triangles: raw.triangles,
@@ -480,7 +466,11 @@ fn build_rotor_blades_dir(
     let blade = blade_local(params, clockwise);
     for b in 0..params.blades {
         let yaw = 2.0 * std::f64::consts::PI * b as f64 / params.blades as f64
-            + if clockwise { std::f64::consts::PI / params.blades as f64 } else { 0.0 };
+            + if clockwise {
+                std::f64::consts::PI / params.blades as f64
+            } else {
+                0.0
+            };
         let (s, c) = yaw.sin_cos();
         let base = all_v.len();
         for v in &blade.vertices {
@@ -519,11 +509,11 @@ fn motor_raw(radius: f64, height: f64) -> RawMesh {
         (0.92, 0.00),
         (1.00, 0.08),
         (1.00, 0.30),
-        (0.88, 0.42),  // stator stack step (narrower band)
-        (0.88, 0.58),  // stator stack band
-        (1.02, 0.70),  // bell flare
+        (0.88, 0.42), // stator stack step (narrower band)
+        (0.88, 0.58), // stator stack band
+        (1.02, 0.70), // bell flare
         (1.00, 0.86),
-        (0.78, 1.00),  // top shoulder
+        (0.78, 1.00), // top shoulder
     ];
     let mut rings: Vec<Vec<[f64; 3]>> = Vec::with_capacity(profile.len() + 2);
     for &(rf, zf) in &profile {
@@ -650,7 +640,14 @@ fn fuselage_with_ogive(length: f64, max_r: f64, stations: usize, radial: usize) 
     fuselage_profile(length, max_r, stations, radial, 0.18, 0.55)
 }
 
-fn fuselage_profile(length: f64, max_r: f64, stations: usize, radial: usize, nose_fraction: f64, tail_taper_fraction: f64) -> RawMesh {
+fn fuselage_profile(
+    length: f64,
+    max_r: f64,
+    stations: usize,
+    radial: usize,
+    nose_fraction: f64,
+    tail_taper_fraction: f64,
+) -> RawMesh {
     let mut rings: Vec<Vec<[f64; 3]>> = Vec::with_capacity(stations + 2);
     // The body occupies exactly x in [0, length]: the nose apex is at x = 0,
     // the first ring at 6% and the last at 96%, and the tail apex closes at
@@ -756,7 +753,23 @@ fn wing_panel(
     thickness_ratio: f64,
     tan_sweep: f64,
 ) -> Result<ValidatedMesh, crate::CadError> {
-    wing_panel_sec(y0, y1, stations, chord_fn, dihedral_deg, incidence_deg, thickness_ratio, tan_sweep, Section { chord: 1.0, thickness_ratio, camber: 0.04, camber_pos: 0.4 }, None)
+    wing_panel_sec(
+        y0,
+        y1,
+        stations,
+        chord_fn,
+        dihedral_deg,
+        incidence_deg,
+        thickness_ratio,
+        tan_sweep,
+        Section {
+            chord: 1.0,
+            thickness_ratio,
+            camber: 0.04,
+            camber_pos: 0.4,
+        },
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -779,7 +792,9 @@ fn wing_panel_sec(
     }
     need_pos("span", y1 - y0)?;
     if stations < 2 {
-        return Err(crate::CadError::InvalidBody("span stations must be at least 2".into()));
+        return Err(crate::CadError::InvalidBody(
+            "span stations must be at least 2".into(),
+        ));
     }
     if !thickness_ratio.is_finite() || !(0.01..=0.30).contains(&thickness_ratio) {
         return Err(crate::CadError::InvalidBody(format!(
@@ -893,7 +908,12 @@ fn control_surface(spec: ControlSurfaceSpec<'_>) -> Result<ValidatedMesh, crate:
         let z = y.abs() * tan_d;
         sts.push([y, 0.28 * chord, camber_scale, thickness_ratio, 0.0, z]);
     }
-    let sec = section.unwrap_or(Section { chord: 1.0, thickness_ratio, camber: 0.04, camber_pos: 0.4 });
+    let sec = section.unwrap_or(Section {
+        chord: 1.0,
+        thickness_ratio,
+        camber: 0.04,
+        camber_pos: 0.4,
+    });
     let raw = loft_airfoil(&sts, CONTROL_SURFACE_SECTION_POINTS, &sec);
     let mut mesh = validate_generated(
         "control-surface",
@@ -959,20 +979,48 @@ pub struct DroneParams {
     pub motor_mass_kg: f64,
 }
 
-fn default_body_length() -> f64 { 0.30 }
-fn default_body_radius() -> f64 { 0.055 }
-fn default_arm_span() -> f64 { 0.34 }
-fn default_motor_radius() -> f64 { 0.018 }
-fn default_rotor_radius() -> f64 { 0.127 }
-fn default_motor_height() -> f64 { 0.032 }
-fn default_rotor_chord() -> f64 { 0.022 }
-fn default_rotor_blades() -> usize { 2 }
-fn default_rotor_pitch() -> f64 { 14.0 }
-fn default_shell_thickness() -> f64 { DRONE_DEFAULT_SHELL_THICKNESS_M }
-fn default_battery_mass() -> f64 { DRONE_DEFAULT_BATTERY_MASS_KG }
-fn default_flight_controller_mass() -> f64 { DRONE_DEFAULT_FLIGHT_CONTROLLER_MASS_KG }
-fn default_esc_mass() -> f64 { DRONE_DEFAULT_ESC_MASS_KG }
-fn default_motor_mass() -> f64 { DRONE_DEFAULT_MOTOR_MASS_KG }
+fn default_body_length() -> f64 {
+    0.30
+}
+fn default_body_radius() -> f64 {
+    0.055
+}
+fn default_arm_span() -> f64 {
+    0.34
+}
+fn default_motor_radius() -> f64 {
+    0.018
+}
+fn default_rotor_radius() -> f64 {
+    0.127
+}
+fn default_motor_height() -> f64 {
+    0.032
+}
+fn default_rotor_chord() -> f64 {
+    0.022
+}
+fn default_rotor_blades() -> usize {
+    2
+}
+fn default_rotor_pitch() -> f64 {
+    14.0
+}
+fn default_shell_thickness() -> f64 {
+    DRONE_DEFAULT_SHELL_THICKNESS_M
+}
+fn default_battery_mass() -> f64 {
+    DRONE_DEFAULT_BATTERY_MASS_KG
+}
+fn default_flight_controller_mass() -> f64 {
+    DRONE_DEFAULT_FLIGHT_CONTROLLER_MASS_KG
+}
+fn default_esc_mass() -> f64 {
+    DRONE_DEFAULT_ESC_MASS_KG
+}
+fn default_motor_mass() -> f64 {
+    DRONE_DEFAULT_MOTOR_MASS_KG
+}
 
 /// Default shell wall thickness for the drone mass model (metres).
 /// The exported meshes stay closed solids; this value only sizes the
@@ -1085,7 +1133,10 @@ pub fn build_drone(params: &DroneParams) -> Result<Vec<VehiclePart>, crate::CadE
     need_pos("rotor_chord_m", params.rotor_chord_m)?;
     need_pos("shell_thickness_m", params.shell_thickness_m)?;
     need_nonneg("battery_mass_kg", params.battery_mass_kg)?;
-    need_nonneg("flight_controller_mass_kg", params.flight_controller_mass_kg)?;
+    need_nonneg(
+        "flight_controller_mass_kg",
+        params.flight_controller_mass_kg,
+    )?;
     need_nonneg("esc_mass_kg", params.esc_mass_kg)?;
     need_nonneg("motor_mass_kg", params.motor_mass_kg)?;
 
@@ -1193,8 +1244,12 @@ pub fn build_drone_mesh(params: &DroneParams) -> Result<ValidatedMesh, crate::Ca
     for part in &parts {
         let base = raw.vertices.len();
         raw.vertices.extend_from_slice(&part.mesh.vertices_m);
-        raw.triangles
-            .extend(part.mesh.triangles.iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
+        raw.triangles.extend(
+            part.mesh
+                .triangles
+                .iter()
+                .map(|t| [t[0] + base, t[1] + base, t[2] + base]),
+        );
     }
     validate_generated("drone", params, raw)
 }
@@ -1278,11 +1333,21 @@ pub struct EngineParams {
     pub standoff_m: f64,
 }
 
-fn default_propeller_blades() -> usize { 2 }
-fn default_propeller_pitch() -> f64 { 14.0 }
-fn default_propeller_chord() -> f64 { 0.12 }
-fn default_spinner_radius() -> f64 { 0.18 }
-fn default_propeller_standoff() -> f64 { 0.05 }
+fn default_propeller_blades() -> usize {
+    2
+}
+fn default_propeller_pitch() -> f64 {
+    14.0
+}
+fn default_propeller_chord() -> f64 {
+    0.12
+}
+fn default_spinner_radius() -> f64 {
+    0.18
+}
+fn default_propeller_standoff() -> f64 {
+    0.05
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1361,28 +1426,67 @@ pub struct BlueprintCanopy {
     pub height_m: f64,
 }
 
+fn default_dihedral() -> f64 {
+    3.0
+}
+fn default_incidence() -> f64 {
+    2.0
+}
+fn default_true() -> bool {
+    true
+}
+fn default_hinge_gap() -> f64 {
+    0.01
+}
+fn default_tail_arm() -> f64 {
+    0.0
+} // 0 = auto: just ahead of the tail end
+fn default_wing_x_fraction() -> f64 {
+    0.35
+}
+fn default_wing_sweep_deg() -> f64 {
+    0.06f64.atan().to_degrees()
+}
+fn default_airfoil_code() -> String {
+    "4412".to_string()
+}
+fn default_fuselage_length() -> f64 {
+    7.0
+}
+fn default_fuselage_radius() -> f64 {
+    0.85
+}
+fn default_wing_span() -> f64 {
+    10.0
+}
+fn default_wing_root_chord() -> f64 {
+    1.6
+}
+fn default_wing_tip_chord() -> f64 {
+    1.1
+}
+fn default_tail_span() -> f64 {
+    3.2
+}
+fn default_tail_chord() -> f64 {
+    0.9
+}
+fn default_fin_height() -> f64 {
+    1.4
+}
 
-fn default_dihedral() -> f64 { 3.0 }
-fn default_incidence() -> f64 { 2.0 }
-fn default_true() -> bool { true }
-fn default_hinge_gap() -> f64 { 0.01 }
-fn default_tail_arm() -> f64 { 0.0 } // 0 = auto: just ahead of the tail end
-fn default_wing_x_fraction() -> f64 { 0.35 }
-fn default_wing_sweep_deg() -> f64 { 0.06f64.atan().to_degrees() }
-fn default_airfoil_code() -> String { "4412".to_string() }
-fn default_fuselage_length() -> f64 { 7.0 }
-fn default_fuselage_radius() -> f64 { 0.85 }
-fn default_wing_span() -> f64 { 10.0 }
-fn default_wing_root_chord() -> f64 { 1.6 }
-fn default_wing_tip_chord() -> f64 { 1.1 }
-fn default_tail_span() -> f64 { 3.2 }
-fn default_tail_chord() -> f64 { 0.9 }
-fn default_fin_height() -> f64 { 1.4 }
-
-fn default_nose_fraction() -> f64 { 0.18 }
-fn default_tail_taper_fraction() -> f64 { 0.55 }
-fn default_canopy_x_fraction() -> f64 { 0.16 }
-fn default_canopy_length_fraction() -> f64 { 0.22 }
+fn default_nose_fraction() -> f64 {
+    0.18
+}
+fn default_tail_taper_fraction() -> f64 {
+    0.55
+}
+fn default_canopy_x_fraction() -> f64 {
+    0.16
+}
+fn default_canopy_length_fraction() -> f64 {
+    0.22
+}
 
 fn parse_naca4(code: &str) -> Result<(f64, f64, f64), crate::CadError> {
     let t = code.trim();
@@ -1396,7 +1500,9 @@ fn parse_naca4(code: &str) -> Result<(f64, f64, f64), crate::CadError> {
     let p = digits[1] as f64 / 10.0;
     let thick = (digits[2] * 10 + digits[3]) as f64 / 100.0;
     if thick <= 0.0 || thick > 0.30 {
-        return Err(crate::CadError::InvalidBody(format!("airfoil_id '{code}' has thickness {thick}: must be in (0, 0.30]")));
+        return Err(crate::CadError::InvalidBody(format!(
+            "airfoil_id '{code}' has thickness {thick}: must be in (0, 0.30]"
+        )));
     }
     if m > 0.0 && (p <= 0.0 || p >= 1.0) {
         return Err(crate::CadError::InvalidBody(format!("airfoil_id '{code}' has camber position {p}: must be in (0, 1) when camber is non-zero")));
@@ -1406,7 +1512,12 @@ fn parse_naca4(code: &str) -> Result<(f64, f64, f64), crate::CadError> {
 
 fn section_for(code: &str) -> Result<Section, crate::CadError> {
     let (m, p, thick) = parse_naca4(code)?;
-    Ok(Section { chord: 1.0, thickness_ratio: thick, camber: m, camber_pos: if p == 0.0 { 0.4 } else { p } })
+    Ok(Section {
+        chord: 1.0,
+        thickness_ratio: thick,
+        camber: m,
+        camber_pos: if p == 0.0 { 0.4 } else { p },
+    })
 }
 
 fn validate_engine(eng: &EngineParams) -> Result<(), crate::CadError> {
@@ -1414,17 +1525,26 @@ fn validate_engine(eng: &EngineParams) -> Result<(), crate::CadError> {
     need_pos("engine.chord_m", eng.chord_m)?;
     need_pos("engine.spinner_radius_m", eng.spinner_radius_m)?;
     if !eng.standoff_m.is_finite() || eng.standoff_m < 0.0 {
-        return Err(crate::CadError::InvalidBody(format!("engine.standoff_m must be finite and >= 0 (got {})", eng.standoff_m)));
+        return Err(crate::CadError::InvalidBody(format!(
+            "engine.standoff_m must be finite and >= 0 (got {})",
+            eng.standoff_m
+        )));
     }
     if !(2..=8).contains(&eng.blades) {
-        return Err(crate::CadError::InvalidBody(format!("engine.blades must be 2..=8 (got {})", eng.blades)));
+        return Err(crate::CadError::InvalidBody(format!(
+            "engine.blades must be 2..=8 (got {})",
+            eng.blades
+        )));
     }
     if eng.propeller_radius_m <= eng.spinner_radius_m * 1.5 {
-        return Err(crate::CadError::InvalidBody(format!("engine.propeller_radius_m ({}) must exceed engine.spinner_radius_m*1.5 ({})", eng.propeller_radius_m, eng.spinner_radius_m * 1.5)));
+        return Err(crate::CadError::InvalidBody(format!(
+            "engine.propeller_radius_m ({}) must exceed engine.spinner_radius_m*1.5 ({})",
+            eng.propeller_radius_m,
+            eng.spinner_radius_m * 1.5
+        )));
     }
     Ok(())
 }
-
 
 impl Default for AirplaneParams {
     fn default() -> Self {
@@ -1479,23 +1599,37 @@ pub fn build_airplane(params: &AirplaneParams) -> Result<Vec<VehiclePart>, crate
         )));
     }
     if !params.wing_x_fraction.is_finite() || !(0.0..=1.0).contains(&params.wing_x_fraction) {
-        return Err(crate::CadError::InvalidBody(format!("wing_x_fraction must be finite and in 0..=1 (got {})", params.wing_x_fraction)));
+        return Err(crate::CadError::InvalidBody(format!(
+            "wing_x_fraction must be finite and in 0..=1 (got {})",
+            params.wing_x_fraction
+        )));
     }
     need_range("wing_sweep_deg", params.wing_sweep_deg, -60.0, 60.0)?;
     let _ = section_for(&params.wing_airfoil).map_err(|e| match e {
-        crate::CadError::InvalidBody(m) => crate::CadError::InvalidBody(format!("wing_airfoil: {m}")),
+        crate::CadError::InvalidBody(m) => {
+            crate::CadError::InvalidBody(format!("wing_airfoil: {m}"))
+        }
         other => other,
     })?;
     let _ = section_for(&params.tail_airfoil).map_err(|e| match e {
-        crate::CadError::InvalidBody(m) => crate::CadError::InvalidBody(format!("tail_airfoil: {m}")),
+        crate::CadError::InvalidBody(m) => {
+            crate::CadError::InvalidBody(format!("tail_airfoil: {m}"))
+        }
         other => other,
     })?;
-    if !params.nose_fraction.is_finite() || !(0.0..=1.0).contains(&params.nose_fraction) || !params.tail_taper_fraction.is_finite() || !(0.0..=1.0).contains(&params.tail_taper_fraction) || params.tail_taper_fraction <= params.nose_fraction {
+    if !params.nose_fraction.is_finite()
+        || !(0.0..=1.0).contains(&params.nose_fraction)
+        || !params.tail_taper_fraction.is_finite()
+        || !(0.0..=1.0).contains(&params.tail_taper_fraction)
+        || params.tail_taper_fraction <= params.nose_fraction
+    {
         return Err(crate::CadError::InvalidBody(format!("nose_fraction ({}), tail_taper_fraction ({}) must be finite in 0..=1 with tail_taper_fraction > nose_fraction", params.nose_fraction, params.tail_taper_fraction)));
     }
     need_pos("canopy_x_fraction", params.canopy_x_fraction)?;
     need_pos("canopy_length_fraction", params.canopy_length_fraction)?;
-    if let Some(eng) = &params.engine { validate_engine(eng)?; }
+    if let Some(eng) = &params.engine {
+        validate_engine(eng)?;
+    }
     if params.tail_arm_m < 0.0 || !params.tail_arm_m.is_finite() {
         return Err(crate::CadError::InvalidBody(format!(
             "tail_arm_m must be finite and >= 0 (got {})",
@@ -1610,7 +1744,11 @@ pub fn build_airplane(params: &AirplaneParams) -> Result<Vec<VehiclePart>, crate
                 "Al 7075-T6",
                 translated(
                     mirror(wl),
-                    [wing_x + 0.04 * root_chord, if side == 0 { tip_y } else { -tip_y }, 0.0],
+                    [
+                        wing_x + 0.04 * root_chord,
+                        if side == 0 { tip_y } else { -tip_y },
+                        0.0,
+                    ],
                 ),
                 &[],
             ));
@@ -1761,7 +1899,11 @@ pub fn build_airplane(params: &AirplaneParams) -> Result<Vec<VehiclePart>, crate
         let main_len = (0.35 * r) - ground_z;
         let main_strut = build_strut(main_len, 1.2 * gear_r, 2)?;
         parts.push(part(
-            if side == 0 { "gear_main_strut_right" } else { "gear_main_strut_left" },
+            if side == 0 {
+                "gear_main_strut_right"
+            } else {
+                "gear_main_strut_left"
+            },
             "landing-gear",
             "Steel 4130",
             translated(main_strut, [main_x, main_y, ground_z + 0.5 * main_len]),
@@ -1769,7 +1911,11 @@ pub fn build_airplane(params: &AirplaneParams) -> Result<Vec<VehiclePart>, crate
         ));
         let main_wheel = build_strut(0.30 * r, 0.22 * r, 1)?;
         parts.push(part(
-            if side == 0 { "gear_main_wheel_right" } else { "gear_main_wheel_left" },
+            if side == 0 {
+                "gear_main_wheel_right"
+            } else {
+                "gear_main_wheel_left"
+            },
             "landing-gear",
             "Steel 4130",
             translated(main_wheel, [main_x, main_y, ground_z + 0.22 * r]),
@@ -1779,7 +1925,13 @@ pub fn build_airplane(params: &AirplaneParams) -> Result<Vec<VehiclePart>, crate
 
     if let Some(eng) = &params.engine {
         let prop = build_propeller_part(eng, r)?;
-        parts.push(part("propeller", "propeller", "CFRP Unidirectional", prop, &["engine internals, shaft and mounts inside the spinner"]));
+        parts.push(part(
+            "propeller",
+            "propeller",
+            "CFRP Unidirectional",
+            prop,
+            &["engine internals, shaft and mounts inside the spinner"],
+        ));
     }
 
     Ok(parts)
@@ -1789,11 +1941,18 @@ pub fn build_airplane(params: &AirplaneParams) -> Result<Vec<VehiclePart>, crate
 /// plus hub/spinner, as one validated part. The fuselage nose for the
 /// legacy builder is at x=0 pointing -X, so the rotor plane sits at
 /// x = -standoff and blades lie in Y-Z (rotated from the X-Y rotor plane).
-fn build_propeller_part(eng: &EngineParams, fuselage_radius: f64) -> Result<ValidatedMesh, crate::CadError> {
+fn build_propeller_part(
+    eng: &EngineParams,
+    fuselage_radius: f64,
+) -> Result<ValidatedMesh, crate::CadError> {
     build_propeller_at(eng, fuselage_radius, 0.0)
 }
 
-fn build_propeller_at(eng: &EngineParams, fuselage_radius: f64, nose_x: f64) -> Result<ValidatedMesh, crate::CadError> {
+fn build_propeller_at(
+    eng: &EngineParams,
+    fuselage_radius: f64,
+    nose_x: f64,
+) -> Result<ValidatedMesh, crate::CadError> {
     validate_engine(eng)?;
     let spinner_r = eng.spinner_radius_m.min(fuselage_radius);
     let rp = RotorParams {
@@ -1813,27 +1972,41 @@ fn build_propeller_at(eng: &EngineParams, fuselage_radius: f64, nose_x: f64) -> 
     Ok(translated(rotor, [nose_x - eng.standoff_m, 0.0, 0.0]))
 }
 
-
 fn interp_stations(stations: &[(f64, f64)], span: f64) -> f64 {
-    if span <= stations[0].0 { return stations[0].1; }
+    if span <= stations[0].0 {
+        return stations[0].1;
+    }
     for w in stations.windows(2) {
         if span <= w[1].0 {
-            let (x0, y0) = w[0]; let (x1, y1) = w[1];
-            if x1 == x0 { return y1; }
+            let (x0, y0) = w[0];
+            let (x1, y1) = w[1];
+            if x1 == x0 {
+                return y1;
+            }
             return y0 + (y1 - y0) * (span - x0) / (x1 - x0);
         }
     }
     stations.last().unwrap().1
 }
 
-fn check_surface(name: &str, stations: &[SurfaceStation], tip_span_max: f64) -> Result<(), crate::CadError> {
+fn check_surface(
+    name: &str,
+    stations: &[SurfaceStation],
+    tip_span_max: f64,
+) -> Result<(), crate::CadError> {
     if stations.len() < 2 {
-        return Err(crate::CadError::InvalidBody(format!("{name}_stations must have at least 2 stations (got {})", stations.len())));
+        return Err(crate::CadError::InvalidBody(format!(
+            "{name}_stations must have at least 2 stations (got {})",
+            stations.len()
+        )));
     }
     let mut prev: Option<f64> = None;
     for (i, s) in stations.iter().enumerate() {
         if !s.span_m.is_finite() || s.span_m < 0.0 {
-            return Err(crate::CadError::InvalidBody(format!("{name}_stations[{i}].span_m must be finite and >= 0 (got {})", s.span_m)));
+            return Err(crate::CadError::InvalidBody(format!(
+                "{name}_stations[{i}].span_m must be finite and >= 0 (got {})",
+                s.span_m
+            )));
         }
         if let Some(pv) = prev {
             if s.span_m <= pv {
@@ -1841,15 +2014,27 @@ fn check_surface(name: &str, stations: &[SurfaceStation], tip_span_max: f64) -> 
             }
         }
         if s.span_m > tip_span_max + 1e-9 {
-            return Err(crate::CadError::InvalidBody(format!("{name}_stations[{i}].span_m ({}) is past the tip ({tip_span_max})", s.span_m)));
+            return Err(crate::CadError::InvalidBody(format!(
+                "{name}_stations[{i}].span_m ({}) is past the tip ({tip_span_max})",
+                s.span_m
+            )));
         }
         if !s.chord_m.is_finite() || s.chord_m <= 0.0 {
-            return Err(crate::CadError::InvalidBody(format!("{name}_stations[{i}].chord_m must be finite and positive (got {})", s.chord_m)));
+            return Err(crate::CadError::InvalidBody(format!(
+                "{name}_stations[{i}].chord_m must be finite and positive (got {})",
+                s.chord_m
+            )));
         }
         if !s.sweep_x_m.is_finite() || !s.twist_deg.is_finite() {
-            return Err(crate::CadError::InvalidBody(format!("{name}_stations[{i}] sweep_x_m/twist_deg must be finite")));
+            return Err(crate::CadError::InvalidBody(format!(
+                "{name}_stations[{i}] sweep_x_m/twist_deg must be finite"
+            )));
         }
-        if let Some(code) = &s.airfoil_id { let _ = section_for(code).map_err(|e| crate::CadError::InvalidBody(format!("{name}_stations[{i}].airfoil_id: {e}")))?; }
+        if let Some(code) = &s.airfoil_id {
+            let _ = section_for(code).map_err(|e| {
+                crate::CadError::InvalidBody(format!("{name}_stations[{i}].airfoil_id: {e}"))
+            })?;
+        }
         prev = Some(s.span_m);
     }
     Ok(())
@@ -1866,15 +2051,32 @@ pub fn station_table_wing_area(stations: &[SurfaceStation]) -> f64 {
 
 fn heter_control(name: &str, range: &ControlRange, tip_span: f64) -> Result<(), crate::CadError> {
     let bad = |m: String| Err(crate::CadError::InvalidBody(format!("{name}: {m}")));
-    if !range.start_fraction.is_finite() || !range.end_fraction.is_finite() || !range.chord_fraction.is_finite() { return bad("fractions must be finite".into()); }
-    if !(0.0..=1.0).contains(&range.start_fraction) || !(0.0..=1.0).contains(&range.end_fraction) || range.end_fraction <= range.start_fraction {
-        return bad(format!("start_fraction ({}) and end_fraction ({}) must satisfy 0 <= start < end <= 1", range.start_fraction, range.end_fraction));
+    if !range.start_fraction.is_finite()
+        || !range.end_fraction.is_finite()
+        || !range.chord_fraction.is_finite()
+    {
+        return bad("fractions must be finite".into());
+    }
+    if !(0.0..=1.0).contains(&range.start_fraction)
+        || !(0.0..=1.0).contains(&range.end_fraction)
+        || range.end_fraction <= range.start_fraction
+    {
+        return bad(format!(
+            "start_fraction ({}) and end_fraction ({}) must satisfy 0 <= start < end <= 1",
+            range.start_fraction, range.end_fraction
+        ));
     }
     if !(0.05..=0.9).contains(&range.chord_fraction) {
-        return bad(format!("chord_fraction ({}) must be in 0.05..=0.9", range.chord_fraction));
+        return bad(format!(
+            "chord_fraction ({}) must be in 0.05..=0.9",
+            range.chord_fraction
+        ));
     }
     if !range.deflection_deg.is_finite() || range.deflection_deg.abs() > 90.0 {
-        return bad(format!("deflection_deg ({}) must be finite and within -90..=90", range.deflection_deg));
+        return bad(format!(
+            "deflection_deg ({}) must be finite and within -90..=90",
+            range.deflection_deg
+        ));
     }
     let _ = tip_span;
     Ok(())
@@ -1888,20 +2090,32 @@ fn heter_control(name: &str, range: &ControlRange, tip_span: f64) -> Result<(), 
 pub fn build_blueprint_airplane(bp: &BlueprintParams) -> Result<Vec<VehiclePart>, crate::CadError> {
     // Fuselage checks
     if bp.fuselage_stations.len() < 3 {
-        return Err(crate::CadError::InvalidBody(format!("fuselage_stations must have at least 3 stations (got {})", bp.fuselage_stations.len())));
+        return Err(crate::CadError::InvalidBody(format!(
+            "fuselage_stations must have at least 3 stations (got {})",
+            bp.fuselage_stations.len()
+        )));
     }
     let mut prev_x: Option<f64> = None;
     for (i, s) in bp.fuselage_stations.iter().enumerate() {
         if !s.x_m.is_finite() || s.x_m < 0.0 {
-            return Err(crate::CadError::InvalidBody(format!("fuselage_stations[{i}].x_m must be finite and >= 0 (got {})", s.x_m)));
+            return Err(crate::CadError::InvalidBody(format!(
+                "fuselage_stations[{i}].x_m must be finite and >= 0 (got {})",
+                s.x_m
+            )));
         }
         if let Some(px) = prev_x {
             if s.x_m <= px {
-                return Err(crate::CadError::InvalidBody(format!("fuselage_stations[{i}].x_m ({}) must increase past previous x_m ({px})", s.x_m)));
+                return Err(crate::CadError::InvalidBody(format!(
+                    "fuselage_stations[{i}].x_m ({}) must increase past previous x_m ({px})",
+                    s.x_m
+                )));
             }
         }
         if !s.radius_m.is_finite() || s.radius_m < 0.0 {
-            return Err(crate::CadError::InvalidBody(format!("fuselage_stations[{i}].radius_m must be finite and >= 0 (got {})", s.radius_m)));
+            return Err(crate::CadError::InvalidBody(format!(
+                "fuselage_stations[{i}].radius_m must be finite and >= 0 (got {})",
+                s.radius_m
+            )));
         }
         let at_end = i == 0 || i == bp.fuselage_stations.len() - 1;
         if s.radius_m == 0.0 && !at_end {
@@ -1911,32 +2125,65 @@ pub fn build_blueprint_airplane(bp: &BlueprintParams) -> Result<Vec<VehiclePart>
     }
     let wing_tip = bp.wing_stations.last().map(|s| s.span_m).unwrap_or(0.0);
     check_surface("wing", &bp.wing_stations, f64::INFINITY)?;
-    if wing_tip <= 0.0 { return Err(crate::CadError::InvalidBody("wing_stations tip span_m must be positive".into())); }
-    if !bp.tail_stations.is_empty() { check_surface("tail", &bp.tail_stations, f64::INFINITY)?; }
-    if !bp.fin_stations.is_empty() { check_surface("fin", &bp.fin_stations, f64::INFINITY)?; }
-    if let Some(a) = &bp.aileron { heter_control("aileron", a, wing_tip)?; }
-    if let Some(a) = &bp.elevator { heter_control("elevator", a, wing_tip)?; }
-    if let Some(a) = &bp.rudder { heter_control("rudder", a, wing_tip)?; }
+    if wing_tip <= 0.0 {
+        return Err(crate::CadError::InvalidBody(
+            "wing_stations tip span_m must be positive".into(),
+        ));
+    }
+    if !bp.tail_stations.is_empty() {
+        check_surface("tail", &bp.tail_stations, f64::INFINITY)?;
+    }
+    if !bp.fin_stations.is_empty() {
+        check_surface("fin", &bp.fin_stations, f64::INFINITY)?;
+    }
+    if let Some(a) = &bp.aileron {
+        heter_control("aileron", a, wing_tip)?;
+    }
+    if let Some(a) = &bp.elevator {
+        heter_control("elevator", a, wing_tip)?;
+    }
+    if let Some(a) = &bp.rudder {
+        heter_control("rudder", a, wing_tip)?;
+    }
     need_range("dihedral_deg", bp.dihedral_deg, -10.0, 15.0)?;
     need_range("incidence_deg", bp.incidence_deg, -5.0, 10.0)?;
     if bp.hinge_gap_m < 0.0 || !bp.hinge_gap_m.is_finite() {
-        return Err(crate::CadError::InvalidBody(format!("hinge_gap_m must be finite and >= 0 (got {})", bp.hinge_gap_m)));
+        return Err(crate::CadError::InvalidBody(format!(
+            "hinge_gap_m must be finite and >= 0 (got {})",
+            bp.hinge_gap_m
+        )));
     }
     let wing_code = bp.wing_airfoil.clone().unwrap_or_else(default_airfoil_code);
     let tail_code = bp.tail_airfoil.clone().unwrap_or_else(default_airfoil_code);
-    let wing_sec = section_for(&wing_code).map_err(|e| crate::CadError::InvalidBody(format!("wing_airfoil: {e}")))?;
-    let tail_sec = section_for(&tail_code).map_err(|e| crate::CadError::InvalidBody(format!("tail_airfoil: {e}")))?;
-    let ctrl_sec = section_for(&bp.control_airfoil).map_err(|e| crate::CadError::InvalidBody(format!("control_airfoil: {e}")))?;
-    if let Some(eng) = &bp.engine { validate_engine(eng)?; }
+    let wing_sec = section_for(&wing_code)
+        .map_err(|e| crate::CadError::InvalidBody(format!("wing_airfoil: {e}")))?;
+    let tail_sec = section_for(&tail_code)
+        .map_err(|e| crate::CadError::InvalidBody(format!("tail_airfoil: {e}")))?;
+    let ctrl_sec = section_for(&bp.control_airfoil)
+        .map_err(|e| crate::CadError::InvalidBody(format!("control_airfoil: {e}")))?;
+    if let Some(eng) = &bp.engine {
+        validate_engine(eng)?;
+    }
     if let Some(c) = &bp.canopy {
-        need_pos("canopy.length_m", c.length_m)?; need_pos("canopy.width_m", c.width_m)?; need_pos("canopy.height_m", c.height_m)?;
-        if !c.x_m.is_finite() || c.x_m < 0.0 { return Err(crate::CadError::InvalidBody(format!("canopy.x_m must be finite and >= 0 (got {})", c.x_m))); }
+        need_pos("canopy.length_m", c.length_m)?;
+        need_pos("canopy.width_m", c.width_m)?;
+        need_pos("canopy.height_m", c.height_m)?;
+        if !c.x_m.is_finite() || c.x_m < 0.0 {
+            return Err(crate::CadError::InvalidBody(format!(
+                "canopy.x_m must be finite and >= 0 (got {})",
+                c.x_m
+            )));
+        }
     }
 
     let fus_x0 = bp.fuselage_stations.first().unwrap().x_m;
     let fus_x1 = bp.fuselage_stations.last().unwrap().x_m;
     // Densify fuselage: piecewise-linear radius between table stations.
-    let radial_pts = [(bp.fuselage_stations.iter().map(|s| (s.x_m, s.radius_m)).collect::<Vec<_>>())];
+    let radial_pts = [(bp
+        .fuselage_stations
+        .iter()
+        .map(|s| (s.x_m, s.radius_m))
+        .collect::<Vec<_>>())];
     let (radial_v,) = (radial_pts[0].clone(),);
     let max_r = radial_v.iter().map(|s| s.1).fold(0.0_f64, f64::max);
     // Sample 61 axial stations across [x0,x1]; endpoint zero-radius stations get apex caps.
@@ -1960,17 +2207,30 @@ pub fn build_blueprint_airplane(bp: &BlueprintParams) -> Result<Vec<VehiclePart>
     let fus_raw = loft(&rings, EndCap::Apex(nose_apex), EndCap::Apex(tail_apex));
     let fus = validate_generated("blueprint-fuselage", bp, fus_raw)?;
     let mut parts: Vec<VehiclePart> = Vec::new();
-    parts.push(part("fuselage", "fuselage", "Al 6061-T6", fus, &["engine internals and cockpit interior inside the fuselage"]));
+    parts.push(part(
+        "fuselage",
+        "fuselage",
+        "Al 6061-T6",
+        fus,
+        &["engine internals and cockpit interior inside the fuselage"],
+    ));
 
     // Helper to build a half surface from stations with densification.
     // Returns mesh in local coords: span Y 0..tip, chord X from LE.
-    let build_half = |stations: &[SurfaceStation], base_sec: Section, stations_per_interval: usize| -> Result<ValidatedMesh, crate::CadError> {
+    let build_half = |stations: &[SurfaceStation],
+                      base_sec: Section,
+                      stations_per_interval: usize|
+     -> Result<ValidatedMesh, crate::CadError> {
         // Densified (span, chord, twist) points
         let mut pts: Vec<(f64, f64, f64)> = Vec::new();
         for w in stations.windows(2) {
             for k in 0..stations_per_interval {
                 let f = k as f64 / stations_per_interval as f64;
-                pts.push((w[0].span_m + f * (w[1].span_m - w[0].span_m), w[0].chord_m + f * (w[1].chord_m - w[0].chord_m), w[0].twist_deg + f * (w[1].twist_deg - w[0].twist_deg)));
+                pts.push((
+                    w[0].span_m + f * (w[1].span_m - w[0].span_m),
+                    w[0].chord_m + f * (w[1].chord_m - w[0].chord_m),
+                    w[0].twist_deg + f * (w[1].twist_deg - w[0].twist_deg),
+                ));
             }
         }
         let last = stations.last().unwrap();
@@ -1994,7 +2254,10 @@ pub fn build_blueprint_airplane(bp: &BlueprintParams) -> Result<Vec<VehiclePart>
         let _ = twist_v;
         // Per-station airfoil: if every station names the same code (or inherits), use it.
         // Mixed codes: use first station's section for loft shape but refuse silently-faking by returning error naming it.
-        let codes: Vec<String> = stations.iter().filter_map(|s| s.airfoil_id.clone()).collect();
+        let codes: Vec<String> = stations
+            .iter()
+            .filter_map(|s| s.airfoil_id.clone())
+            .collect();
         let mut sec = base_sec;
         if !codes.is_empty() {
             if codes.iter().all(|c| c == &codes[0]) {
@@ -2005,7 +2268,18 @@ pub fn build_blueprint_airplane(bp: &BlueprintParams) -> Result<Vec<VehiclePart>
         }
         let y_tip = last.span_m;
         let y_root = stations[0].span_m;
-        wing_panel_sec(y_root, y_tip, pts.len().max(2), &chord_fn, 0.0, 0.0, sec.thickness_ratio, 0.0, sec, Some(&twist_fn))
+        wing_panel_sec(
+            y_root,
+            y_tip,
+            pts.len().max(2),
+            &chord_fn,
+            0.0,
+            0.0,
+            sec.thickness_ratio,
+            0.0,
+            sec,
+            Some(&twist_fn),
+        )
     };
 
     // Wing
@@ -2013,10 +2287,16 @@ pub fn build_blueprint_airplane(bp: &BlueprintParams) -> Result<Vec<VehiclePart>
     let wing_le_x = bp.wing_stations[0].sweep_x_m;
     // Incidence about root quarter chord, dihedral via z already? build_half has no dihedral;
     // apply dihedral shear + incidence like build_airplane does.
-    let apply_dihedral_incidence = |mut m: ValidatedMesh, dihedral_deg: f64, incidence_deg: f64, root_chord: f64| -> ValidatedMesh {
+    let apply_dihedral_incidence = |mut m: ValidatedMesh,
+                                    dihedral_deg: f64,
+                                    incidence_deg: f64,
+                                    root_chord: f64|
+     -> ValidatedMesh {
         if dihedral_deg.abs() > 1e-12 {
             let tan_d = dihedral_deg.to_radians().tan();
-            for v in &mut m.vertices_m { v[2] += v[1].abs() * tan_d; }
+            for v in &mut m.vertices_m {
+                v[2] += v[1].abs() * tan_d;
+            }
             recompute_box(&mut m);
         }
         if incidence_deg.abs() > 1e-12 {
@@ -2025,30 +2305,67 @@ pub fn build_blueprint_airplane(bp: &BlueprintParams) -> Result<Vec<VehiclePart>
         m
     };
     let root_chord = bp.wing_stations[0].chord_m;
-    let wing_r = apply_dihedral_incidence(wing_mesh_r, bp.dihedral_deg, bp.incidence_deg, root_chord);
+    let wing_r =
+        apply_dihedral_incidence(wing_mesh_r, bp.dihedral_deg, bp.incidence_deg, root_chord);
     for side in 0..2 {
         let suffix = if side == 0 { "right" } else { "left" };
-        let m = if side == 1 { mirror_y(wing_r.clone()) } else { wing_r.clone() };
+        let m = if side == 1 {
+            mirror_y(wing_r.clone())
+        } else {
+            wing_r.clone()
+        };
         // sweep: shear LE per station is in sweep_x_m; build_half built LE at x=0 local.
         // Apply per-vertex shear: x += interp(sweep_x - root_sweep, |y|)
         let mut m = m;
-        let sweep_pts: Vec<(f64, f64)> = bp.wing_stations.iter().map(|s| (s.span_m, s.sweep_x_m - wing_le_x)).collect();
-        for v in &mut m.vertices_m { v[0] += interp_stations(&sweep_pts, v[1].abs()); }
+        let sweep_pts: Vec<(f64, f64)> = bp
+            .wing_stations
+            .iter()
+            .map(|s| (s.span_m, s.sweep_x_m - wing_le_x))
+            .collect();
+        for v in &mut m.vertices_m {
+            v[0] += interp_stations(&sweep_pts, v[1].abs());
+        }
         recompute_box(&mut m);
-        parts.push(part(&format!("wing_{suffix}"), "wing", "Al 7075-T6", translated(m, [wing_le_x, 0.0, 0.0]), &[]));
+        parts.push(part(
+            &format!("wing_{suffix}"),
+            "wing",
+            "Al 7075-T6",
+            translated(m, [wing_le_x, 0.0, 0.0]),
+            &[],
+        ));
     }
     if bp.winglets {
         let tip_chord = bp.wing_stations.last().unwrap().chord_m;
         let wl_r = build_winglet_span(tip_chord, wing_tip * 2.0)?;
         for side in 0..2 {
             let suffix = if side == 0 { "right" } else { "left" };
-            let m = if side == 1 { mirror_y(wl_r.clone()) } else { wl_r.clone() };
+            let m = if side == 1 {
+                mirror_y(wl_r.clone())
+            } else {
+                wl_r.clone()
+            };
             let tip_x = bp.wing_stations.last().unwrap().sweep_x_m;
-            parts.push(part(&format!("winglet_{suffix}"), "winglet", "Al 7075-T6", translated(m, [tip_x + 0.04 * tip_chord, if side == 0 { wing_tip } else { -wing_tip }, 0.0]), &[]));
+            parts.push(part(
+                &format!("winglet_{suffix}"),
+                "winglet",
+                "Al 7075-T6",
+                translated(
+                    m,
+                    [
+                        tip_x + 0.04 * tip_chord,
+                        if side == 0 { wing_tip } else { -wing_tip },
+                        0.0,
+                    ],
+                ),
+                &[],
+            ));
         }
     }
     // Control surface on a half surface from a ControlRange (fractions of tip span).
-    let build_control = |range: &ControlRange, stations: &[SurfaceStation], is_fin: bool| -> Result<ValidatedMesh, crate::CadError> {
+    let build_control = |range: &ControlRange,
+                         stations: &[SurfaceStation],
+                         is_fin: bool|
+     -> Result<ValidatedMesh, crate::CadError> {
         let tip = stations.last().unwrap().span_m;
         let y0 = range.start_fraction * tip;
         let y1 = range.end_fraction * tip;
@@ -2057,7 +2374,17 @@ pub fn build_blueprint_airplane(bp: &BlueprintParams) -> Result<Vec<VehiclePart>
         // full*(chord_fraction/0.28) here, then correct the hinge offset per vertex.
         let scale = range.chord_fraction / 0.28;
         let chord_full = move |s: f64| interp_stations(&chord_pts, y0 + s * (y1 - y0)) * scale;
-        let m = control_surface(ControlSurfaceSpec { y0, y1, stations: CONTROL_SURFACE_SPAN_STATIONS, chord_fn: &chord_full, gap_m: bp.hinge_gap_m, thickness_ratio: ctrl_sec.thickness_ratio, camber_scale: 1.0, dihedral_deg: if is_fin { 0.0 } else { bp.dihedral_deg }, section: Some(ctrl_sec) })?;
+        let m = control_surface(ControlSurfaceSpec {
+            y0,
+            y1,
+            stations: CONTROL_SURFACE_SPAN_STATIONS,
+            chord_fn: &chord_full,
+            gap_m: bp.hinge_gap_m,
+            thickness_ratio: ctrl_sec.thickness_ratio,
+            camber_scale: 1.0,
+            dihedral_deg: if is_fin { 0.0 } else { bp.dihedral_deg },
+            section: Some(ctrl_sec),
+        })?;
         Ok(m)
     };
     if let Some(range) = &bp.aileron {
@@ -2067,8 +2394,14 @@ pub fn build_blueprint_airplane(bp: &BlueprintParams) -> Result<Vec<VehiclePart>
         // Desired LE = (1-chord_fraction)*full_chord_at_station + gap. Correct by shifting per vertex:
         let mut m_r = m_r;
         {
-            let tip = wing_tip; let y0 = range.start_fraction * tip; let y1 = range.end_fraction * tip;
-            let chord_pts: Vec<(f64, f64)> = bp.wing_stations.iter().map(|s| (s.span_m, s.chord_m)).collect();
+            let tip = wing_tip;
+            let y0 = range.start_fraction * tip;
+            let y1 = range.end_fraction * tip;
+            let chord_pts: Vec<(f64, f64)> = bp
+                .wing_stations
+                .iter()
+                .map(|s| (s.span_m, s.chord_m))
+                .collect();
             let scale = range.chord_fraction / 0.28;
             for v in &mut m_r.vertices_m {
                 let _s = ((v[1] - y0) / (y1 - y0)).clamp(0.0, 1.0);
@@ -2081,15 +2414,37 @@ pub fn build_blueprint_airplane(bp: &BlueprintParams) -> Result<Vec<VehiclePart>
         }
         // incidence + sweep shear like wing
         {
-            let sweep_pts: Vec<(f64, f64)> = bp.wing_stations.iter().map(|s| (s.span_m, s.sweep_x_m - wing_le_x)).collect();
-            for v in &mut m_r.vertices_m { v[0] += interp_stations(&sweep_pts, v[1].abs()); }
+            let sweep_pts: Vec<(f64, f64)> = bp
+                .wing_stations
+                .iter()
+                .map(|s| (s.span_m, s.sweep_x_m - wing_le_x))
+                .collect();
+            for v in &mut m_r.vertices_m {
+                v[0] += interp_stations(&sweep_pts, v[1].abs());
+            }
             recompute_box(&mut m_r);
         }
-        if bp.incidence_deg.abs() > 1e-12 { m_r = rotated_about_y(m_r, [wing_le_x + 0.25 * root_chord, 0.0, 0.0], -bp.incidence_deg); }
+        if bp.incidence_deg.abs() > 1e-12 {
+            m_r = rotated_about_y(
+                m_r,
+                [wing_le_x + 0.25 * root_chord, 0.0, 0.0],
+                -bp.incidence_deg,
+            );
+        }
         for side in 0..2 {
             let suffix = if side == 0 { "right" } else { "left" };
-            let m = if side == 1 { mirror_y(m_r.clone()) } else { m_r.clone() };
-            parts.push(part(&format!("aileron_{suffix}"), "control-surface", "Al 7075-T6", translated(m, [wing_le_x, 0.0, 0.0]), &["hinge brackets and actuator"]));
+            let m = if side == 1 {
+                mirror_y(m_r.clone())
+            } else {
+                m_r.clone()
+            };
+            parts.push(part(
+                &format!("aileron_{suffix}"),
+                "control-surface",
+                "Al 7075-T6",
+                translated(m, [wing_le_x, 0.0, 0.0]),
+                &["hinge brackets and actuator"],
+            ));
         }
     }
     // Tailplane
@@ -2100,17 +2455,39 @@ pub fn build_blueprint_airplane(bp: &BlueprintParams) -> Result<Vec<VehiclePart>
         let tm = build_half(&bp.tail_stations, tail_sec, 6)?;
         for side in 0..2 {
             let suffix = if side == 0 { "right" } else { "left" };
-            let mut m = if side == 1 { mirror_y(tm.clone()) } else { tm.clone() };
-            let sweep_pts: Vec<(f64, f64)> = bp.tail_stations.iter().map(|s| (s.span_m, s.sweep_x_m - tail_le_x)).collect();
-            for v in &mut m.vertices_m { v[0] += interp_stations(&sweep_pts, v[1].abs()); }
+            let mut m = if side == 1 {
+                mirror_y(tm.clone())
+            } else {
+                tm.clone()
+            };
+            let sweep_pts: Vec<(f64, f64)> = bp
+                .tail_stations
+                .iter()
+                .map(|s| (s.span_m, s.sweep_x_m - tail_le_x))
+                .collect();
+            for v in &mut m.vertices_m {
+                v[0] += interp_stations(&sweep_pts, v[1].abs());
+            }
             recompute_box(&mut m);
-            parts.push(part(&format!("tailplane_{suffix}"), "tailplane", "Al 7075-T6", translated(m, [tail_le_x, 0.0, tail_z]), &[]));
+            parts.push(part(
+                &format!("tailplane_{suffix}"),
+                "tailplane",
+                "Al 7075-T6",
+                translated(m, [tail_le_x, 0.0, tail_z]),
+                &[],
+            ));
         }
         if let Some(range) = &bp.elevator {
             let mut m_r = build_control(range, &bp.tail_stations, false)?;
             {
-                let tip = tail_tip; let y0 = range.start_fraction * tip; let y1 = range.end_fraction * tip;
-                let chord_pts: Vec<(f64, f64)> = bp.tail_stations.iter().map(|s| (s.span_m, s.chord_m)).collect();
+                let tip = tail_tip;
+                let y0 = range.start_fraction * tip;
+                let y1 = range.end_fraction * tip;
+                let chord_pts: Vec<(f64, f64)> = bp
+                    .tail_stations
+                    .iter()
+                    .map(|s| (s.span_m, s.chord_m))
+                    .collect();
                 let scale = range.chord_fraction / 0.28;
                 for v in &mut m_r.vertices_m {
                     let full = interp_stations(&chord_pts, v[1].abs());
@@ -2123,8 +2500,18 @@ pub fn build_blueprint_airplane(bp: &BlueprintParams) -> Result<Vec<VehiclePart>
             }
             for side in 0..2 {
                 let suffix = if side == 0 { "right" } else { "left" };
-                let m = if side == 1 { mirror_y(m_r.clone()) } else { m_r.clone() };
-                parts.push(part(&format!("elevator_{suffix}"), "control-surface", "Al 7075-T6", translated(m, [tail_le_x, 0.0, tail_z]), &["hinge brackets and actuator"]));
+                let m = if side == 1 {
+                    mirror_y(m_r.clone())
+                } else {
+                    m_r.clone()
+                };
+                parts.push(part(
+                    &format!("elevator_{suffix}"),
+                    "control-surface",
+                    "Al 7075-T6",
+                    translated(m, [tail_le_x, 0.0, tail_z]),
+                    &["hinge brackets and actuator"],
+                ));
             }
         }
     }
@@ -2137,15 +2524,31 @@ pub fn build_blueprint_airplane(bp: &BlueprintParams) -> Result<Vec<VehiclePart>
         let mut fm = fm;
         {
             // sweep shear was along span (now Z after rotation): vertices z = old span
-            let sweep_pts: Vec<(f64, f64)> = bp.fin_stations.iter().map(|s| (s.span_m, s.sweep_x_m - fin_le_x)).collect();
-            for v in &mut fm.vertices_m { v[0] += interp_stations(&sweep_pts, v[2].abs()); }
+            let sweep_pts: Vec<(f64, f64)> = bp
+                .fin_stations
+                .iter()
+                .map(|s| (s.span_m, s.sweep_x_m - fin_le_x))
+                .collect();
+            for v in &mut fm.vertices_m {
+                v[0] += interp_stations(&sweep_pts, v[2].abs());
+            }
             recompute_box(&mut fm);
         }
-        parts.push(part("fin", "fin", "Al 7075-T6", translated(fm, [fin_le_x, 0.0, tail_z]), &[]));
+        parts.push(part(
+            "fin",
+            "fin",
+            "Al 7075-T6",
+            translated(fm, [fin_le_x, 0.0, tail_z]),
+            &[],
+        ));
         if let Some(range) = &bp.rudder {
             let mut rm = build_control(range, &bp.fin_stations, true)?;
             {
-                let chord_pts: Vec<(f64, f64)> = bp.fin_stations.iter().map(|s| (s.span_m, s.chord_m)).collect();
+                let chord_pts: Vec<(f64, f64)> = bp
+                    .fin_stations
+                    .iter()
+                    .map(|s| (s.span_m, s.chord_m))
+                    .collect();
                 let scale = range.chord_fraction / 0.28;
                 for v in &mut rm.vertices_m {
                     let full = interp_stations(&chord_pts, v[1].abs());
@@ -2156,32 +2559,74 @@ pub fn build_blueprint_airplane(bp: &BlueprintParams) -> Result<Vec<VehiclePart>
                 recompute_box(&mut rm);
             }
             let rm = rotate_y_to_z(rm);
-            parts.push(part("rudder", "control-surface", "Al 7075-T6", translated(rm, [fin_le_x, 0.0, tail_z]), &["hinge brackets and actuator"]));
+            parts.push(part(
+                "rudder",
+                "control-surface",
+                "Al 7075-T6",
+                translated(rm, [fin_le_x, 0.0, tail_z]),
+                &["hinge brackets and actuator"],
+            ));
         }
     }
     if let Some(c) = &bp.canopy {
         let canopy = build_canopy(c.length_m, c.width_m, c.height_m)?;
-        parts.push(part("canopy", "canopy", "Al 7075-T6", translated(canopy, [c.x_m, -0.5 * c.width_m, 0.5 * max_r]), &["glazing transparency and frame"]));
+        parts.push(part(
+            "canopy",
+            "canopy",
+            "Al 7075-T6",
+            translated(canopy, [c.x_m, -0.5 * c.width_m, 0.5 * max_r]),
+            &["glazing transparency and frame"],
+        ));
     }
     if let Some(eng) = &bp.engine {
         let prop = build_propeller_at(eng, max_r, fus_x0)?;
-        parts.push(part("propeller", "propeller", "CFRP Unidirectional", prop, &["engine internals, shaft and mounts inside the spinner"]));
+        parts.push(part(
+            "propeller",
+            "propeller",
+            "CFRP Unidirectional",
+            prop,
+            &["engine internals, shaft and mounts inside the spinner"],
+        ));
     }
     Ok(parts)
 }
 
 /// Analytic expected box for a blueprint build, from its station tables.
 pub fn blueprint_expected_bbox(bp: &BlueprintParams) -> Option<[[f64; 3]; 2]> {
-    if bp.fuselage_stations.is_empty() || bp.wing_stations.is_empty() { return None; }
+    if bp.fuselage_stations.is_empty() || bp.wing_stations.is_empty() {
+        return None;
+    }
     let x0 = bp.fuselage_stations.first().unwrap().x_m;
     let x1 = bp.fuselage_stations.last().unwrap().x_m;
-    let max_r = bp.fuselage_stations.iter().map(|s| s.radius_m).fold(0.0_f64, f64::max);
+    let max_r = bp
+        .fuselage_stations
+        .iter()
+        .map(|s| s.radius_m)
+        .fold(0.0_f64, f64::max);
     let mut lo = [x0, -bp.wing_stations.last().unwrap().span_m, -max_r];
     let mut hi = [x1, bp.wing_stations.last().unwrap().span_m, max_r];
-    for s in &bp.wing_stations { lo[0] = lo[0].min(s.sweep_x_m); hi[0] = hi[0].max(s.sweep_x_m + s.chord_m + bp.hinge_gap_m); }
-    for s in &bp.tail_stations { lo[0] = lo[0].min(s.sweep_x_m); hi[0] = hi[0].max(s.sweep_x_m + s.chord_m + bp.hinge_gap_m); hi[1] = hi[1].max(s.span_m); lo[1] = lo[1].min(-s.span_m); }
-    for s in &bp.fin_stations { hi[2] = hi[2].max(0.30 * max_r + s.span_m); lo[0] = lo[0].min(s.sweep_x_m); hi[0] = hi[0].max(s.sweep_x_m + s.chord_m + bp.hinge_gap_m); }
-    if let Some(c) = &bp.canopy { hi[2] = hi[2].max(0.5 * max_r + c.height_m); lo[0] = lo[0].min(c.x_m); hi[0] = hi[0].max(c.x_m + c.length_m); hi[1] = hi[1].max(0.5 * c.width_m); lo[1] = lo[1].min(-0.5 * c.width_m); }
+    for s in &bp.wing_stations {
+        lo[0] = lo[0].min(s.sweep_x_m);
+        hi[0] = hi[0].max(s.sweep_x_m + s.chord_m + bp.hinge_gap_m);
+    }
+    for s in &bp.tail_stations {
+        lo[0] = lo[0].min(s.sweep_x_m);
+        hi[0] = hi[0].max(s.sweep_x_m + s.chord_m + bp.hinge_gap_m);
+        hi[1] = hi[1].max(s.span_m);
+        lo[1] = lo[1].min(-s.span_m);
+    }
+    for s in &bp.fin_stations {
+        hi[2] = hi[2].max(0.30 * max_r + s.span_m);
+        lo[0] = lo[0].min(s.sweep_x_m);
+        hi[0] = hi[0].max(s.sweep_x_m + s.chord_m + bp.hinge_gap_m);
+    }
+    if let Some(c) = &bp.canopy {
+        hi[2] = hi[2].max(0.5 * max_r + c.height_m);
+        lo[0] = lo[0].min(c.x_m);
+        hi[0] = hi[0].max(c.x_m + c.length_m);
+        hi[1] = hi[1].max(0.5 * c.width_m);
+        lo[1] = lo[1].min(-0.5 * c.width_m);
+    }
     if let Some(eng) = &bp.engine {
         lo[0] = (x0 - eng.standoff_m - eng.chord_m).min(lo[0]);
         // Blade tips sit at yaw 0, 2pi/blades, ... in the rotor plane;
@@ -2190,17 +2635,27 @@ pub fn blueprint_expected_bbox(bp: &BlueprintParams) -> Option<[[f64; 3]; 2]> {
         // box is the blade-tip hexagon, not the full circle. Add half
         // the tip chord as margin for blade width at each tip.
         let margin = 0.5 * eng.chord_m * 0.45;
-        let (mut zmin, mut zmax, mut ymin, mut ymax) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+        let (mut zmin, mut zmax, mut ymin, mut ymax) = (
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        );
         for b in 0..eng.blades.max(1) {
             let yaw = 2.0 * std::f64::consts::PI * b as f64 / eng.blades.max(1) as f64;
             let (sy, cy) = yaw.sin_cos();
-            ymin = ymin.min(eng.propeller_radius_m * sy); ymax = ymax.max(eng.propeller_radius_m * sy);
-            zmin = zmin.min(eng.propeller_radius_m * cy); zmax = zmax.max(eng.propeller_radius_m * cy);
+            ymin = ymin.min(eng.propeller_radius_m * sy);
+            ymax = ymax.max(eng.propeller_radius_m * sy);
+            zmin = zmin.min(eng.propeller_radius_m * cy);
+            zmax = zmax.max(eng.propeller_radius_m * cy);
         }
-        lo[1] = lo[1].min(ymin - margin); hi[1] = hi[1].max(ymax + margin);
-        lo[2] = lo[2].min(zmin - margin); hi[2] = hi[2].max(zmax + margin);
+        lo[1] = lo[1].min(ymin - margin);
+        hi[1] = hi[1].max(ymax + margin);
+        lo[2] = lo[2].min(zmin - margin);
+        hi[2] = hi[2].max(zmax + margin);
     }
-    lo[0] = lo[0].min(x0); hi[0] = hi[0].max(x1);
+    lo[0] = lo[0].min(x0);
+    hi[0] = hi[0].max(x1);
     Some([lo, hi])
 }
 
@@ -2233,7 +2688,10 @@ fn mirror_y(mut mesh: ValidatedMesh) -> ValidatedMesh {
 
 /// Winglet: small cambered panel standing up at the wing tip, built
 /// along span then rotated up. Height 12% of span, chord 45% of tip.
-fn build_winglet(tip_chord: f64, params: &AirplaneParams) -> Result<ValidatedMesh, crate::CadError> {
+fn build_winglet(
+    tip_chord: f64,
+    params: &AirplaneParams,
+) -> Result<ValidatedMesh, crate::CadError> {
     build_winglet_span(tip_chord, params.wing_span_m)
 }
 
@@ -2389,7 +2847,15 @@ pub struct VehicleReport {
     pub metrics_missing: Vec<String>,
 }
 
-type GeometryMetrics = (Option<f64>, Option<f64>, Option<f64>, Option<f64>, Option<f64>, Option<f64>, Vec<String>);
+type GeometryMetrics = (
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Vec<String>,
+);
 
 fn geometry_metrics(parts: &[VehiclePart]) -> GeometryMetrics {
     let mut missing: Vec<String> = Vec::new();
@@ -2416,16 +2882,37 @@ fn geometry_metrics(parts: &[VehiclePart]) -> GeometryMetrics {
         for tri in &p.mesh.triangles {
             let (a, b, c) = (v[tri[0]], v[tri[1]], v[tri[2]]);
             let cz = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
-            if cz > 0.0 { area += 0.5 * cz; }
+            if cz > 0.0 {
+                area += 0.5 * cz;
+            }
         }
     }
     if !has_wing || area <= 0.0 || !area.is_finite() {
-        missing.push("wing_area_m2/mean_chord_m/aspect_ratio: no measurable upward-facing wing triangles".to_string());
-        (Some(length), Some(span), Some(height), None, None, None, missing)
+        missing.push(
+            "wing_area_m2/mean_chord_m/aspect_ratio: no measurable upward-facing wing triangles"
+                .to_string(),
+        );
+        (
+            Some(length),
+            Some(span),
+            Some(height),
+            None,
+            None,
+            None,
+            missing,
+        )
     } else {
         let mean_chord = area / span;
         let aspect = span * span / area;
-        (Some(length), Some(span), Some(height), Some(area), Some(mean_chord), Some(aspect), missing)
+        (
+            Some(length),
+            Some(span),
+            Some(height),
+            Some(area),
+            Some(mean_chord),
+            Some(aspect),
+            missing,
+        )
     }
 }
 
@@ -2452,7 +2939,9 @@ pub fn vehicle_report(
             }
         };
         if let (Some(rho_v), Some(m)) = (rho, mass) {
-            let e = by_mat.entry(p.material.clone()).or_insert((rho_v, 0.0, 0.0));
+            let e = by_mat
+                .entry(p.material.clone())
+                .or_insert((rho_v, 0.0, 0.0));
             e.1 += vol;
             e.2 += m;
             total_mass += m;
@@ -2486,7 +2975,11 @@ pub fn vehicle_report(
         });
     }
     let com = if total_mass > 0.0 {
-        [com_num[0] / total_mass, com_num[1] / total_mass, com_num[2] / total_mass]
+        [
+            com_num[0] / total_mass,
+            com_num[1] / total_mass,
+            com_num[2] / total_mass,
+        ]
     } else {
         [0.0, 0.0, 0.0]
     };
@@ -2497,8 +2990,15 @@ pub fn vehicle_report(
     // Overall extents and wing planform metrics, measured from the
     // geometry itself. Anything that cannot be computed is named in
     // metrics_missing, never guessed.
-    let (overall_length_m, overall_span_m, overall_height_m, wing_area_m2, mean_chord_m, aspect_ratio, metrics_missing) =
-        geometry_metrics(parts);
+    let (
+        overall_length_m,
+        overall_span_m,
+        overall_height_m,
+        wing_area_m2,
+        mean_chord_m,
+        aspect_ratio,
+        metrics_missing,
+    ) = geometry_metrics(parts);
     VehicleReport {
         parts: rows,
         by_material,
@@ -2616,7 +3116,11 @@ pub fn drone_mass_estimate(
         components.push(DroneMassComponent {
             component: name.clone(),
             count: *count,
-            unit_mass_kg: if *count > 0 { mass / *count as f64 } else { 0.0 },
+            unit_mass_kg: if *count > 0 {
+                mass / *count as f64
+            } else {
+                0.0
+            },
             mass_kg: *mass,
             basis: shell_basis.clone(),
         });
@@ -2660,7 +3164,11 @@ pub fn drone_mass_estimate(
     });
     let breakdown_total: f64 = components.iter().map(|c| c.mass_kg).sum();
     let com = if total_mass > 0.0 {
-        [com_num[0] / total_mass, com_num[1] / total_mass, com_num[2] / total_mass]
+        [
+            com_num[0] / total_mass,
+            com_num[1] / total_mass,
+            com_num[2] / total_mass,
+        ]
     } else {
         [0.0; 3]
     };
@@ -2768,18 +3276,11 @@ fn u32_bytes(vals: &[u32]) -> Vec<u8> {
     out
 }
 
-fn compute_normals(
-    verts: &[[f64; 3]],
-    tris: &[[usize; 3]],
-) -> Vec<[f32; 3]> {
+fn compute_normals(verts: &[[f64; 3]], tris: &[[usize; 3]]) -> Vec<[f32; 3]> {
     let mut normals = vec![[0.0_f32; 3]; verts.len()];
     let mut accum = vec![[0.0_f64; 3]; verts.len()];
     for t in tris {
-        let (a, b, c) = (
-            verts[t[0]],
-            verts[t[1]],
-            verts[t[2]],
-        );
+        let (a, b, c) = (verts[t[0]], verts[t[1]], verts[t[2]]);
         let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
         let n = [
@@ -2797,7 +3298,11 @@ fn compute_normals(
         let n = accum[i];
         let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
         normals[i] = if len > 1e-30 {
-            [(n[0] / len) as f32, (n[1] / len) as f32, (n[2] / len) as f32]
+            [
+                (n[0] / len) as f32,
+                (n[1] / len) as f32,
+                (n[2] / len) as f32,
+            ]
         } else {
             [0.0, 0.0, 1.0]
         };
@@ -2831,10 +3336,16 @@ pub fn write_vehicle_glb(
     for part in parts {
         let verts = &part.mesh.vertices_m;
         let tris = &part.mesh.triangles;
-        let pos: Vec<f32> = verts.iter().flat_map(|v| [v[0] as f32, v[1] as f32, v[2] as f32]).collect();
+        let pos: Vec<f32> = verts
+            .iter()
+            .flat_map(|v| [v[0] as f32, v[1] as f32, v[2] as f32])
+            .collect();
         let normals = compute_normals(verts, tris);
         let nor: Vec<f32> = normals.iter().flat_map(|n| *n).collect();
-        let idx: Vec<u32> = tris.iter().flat_map(|t| [t[0] as u32, t[1] as u32, t[2] as u32]).collect();
+        let idx: Vec<u32> = tris
+            .iter()
+            .flat_map(|t| [t[0] as u32, t[1] as u32, t[2] as u32])
+            .collect();
 
         let mut lo = [f64::INFINITY; 3];
         let mut hi = [f64::NEG_INFINITY; 3];
@@ -3062,9 +3573,19 @@ pub fn expected_bbox(
             // Reuse the builder's own refusals so the envelope cannot accept a table the builder rejects.
             let built_check = || -> Result<(), crate::CadError> {
                 // Lightweight refusal parity: run the same station checks the builder runs first.
-                if bp.fuselage_stations.len() < 3 { return Err(crate::CadError::InvalidBody(format!("fuselage_stations must have at least 3 stations (got {})", bp.fuselage_stations.len()))); }
-                for (i,s) in bp.fuselage_stations.iter().enumerate() {
-                    if s.radius_m < 0.0 || !s.radius_m.is_finite() { return Err(crate::CadError::InvalidBody(format!("fuselage_stations[{i}].radius_m must be finite and >= 0 (got {})", s.radius_m))); }
+                if bp.fuselage_stations.len() < 3 {
+                    return Err(crate::CadError::InvalidBody(format!(
+                        "fuselage_stations must have at least 3 stations (got {})",
+                        bp.fuselage_stations.len()
+                    )));
+                }
+                for (i, s) in bp.fuselage_stations.iter().enumerate() {
+                    if s.radius_m < 0.0 || !s.radius_m.is_finite() {
+                        return Err(crate::CadError::InvalidBody(format!(
+                            "fuselage_stations[{i}].radius_m must be finite and >= 0 (got {})",
+                            s.radius_m
+                        )));
+                    }
                 }
                 check_surface("wing", &bp.wing_stations, f64::INFINITY)?;
                 Ok(())
@@ -3106,10 +3627,7 @@ pub fn expected_bbox(
             // sits at -body_radius. Take the wider extremes of the two.
             let z_min = (-body_r).min(rotor_z - 0.5 * rotor_chord);
             let z_max = (rotor_z + 0.5 * rotor_chord).max(body_r);
-            Ok(Some([
-                [-half_x, -y_reach, z_min],
-                [half_x, y_reach, z_max],
-            ]))
+            Ok(Some([[-half_x, -y_reach, z_min], [half_x, y_reach, z_max]]))
         }
         "airplane" => {
             let l = require("fuselage_length_m")?;
@@ -3137,7 +3655,9 @@ pub fn expected_bbox(
             let gap = optional("hinge_gap_m", defaults.hinge_gap_m)?;
             // A control surface's trailing edge sits one hinge gap behind its
             // own section's trailing edge.
-            let sweep_tan = optional("wing_sweep_deg", defaults.wing_sweep_deg)?.to_radians().tan();
+            let sweep_tan = optional("wing_sweep_deg", defaults.wing_sweep_deg)?
+                .to_radians()
+                .tan();
             let tip_c = optional("wing_tip_chord_m", defaults.wing_tip_chord_m)?;
             let x_max = l
                 .max(wing_x + root_c + gap)
@@ -3147,7 +3667,8 @@ pub fn expected_bbox(
                 None | Some(serde_json::Value::Null) => 0.0,
                 Some(eng) => {
                     let get = |k: &str, d: f64| eng.get(k).and_then(|v| v.as_f64()).unwrap_or(d);
-                    -(get("standoff_m", default_propeller_standoff()) + get("chord_m", default_propeller_chord()))
+                    -(get("standoff_m", default_propeller_standoff())
+                        + get("chord_m", default_propeller_chord()))
                 }
             };
             Ok(Some([
@@ -3229,8 +3750,21 @@ pub fn bbox_gate(
 /// 1 m scale bar) of the built parts, from their actual meshes.
 pub fn vehicle_drawing_svg(parts: &[VehiclePart]) -> String {
     let report = vehicle_report(parts, &|_| None);
-    let (l, s, h) = (report.overall_length_m.unwrap_or(0.0), report.overall_span_m.unwrap_or(0.0), report.overall_height_m.unwrap_or(0.0));
-    let flat: Vec<crate::mates::DrawingPart> = parts.iter().map(|p| (p.name.clone(), p.mesh.vertices_m.clone(), p.mesh.triangles.clone())).collect();
+    let (l, s, h) = (
+        report.overall_length_m.unwrap_or(0.0),
+        report.overall_span_m.unwrap_or(0.0),
+        report.overall_height_m.unwrap_or(0.0),
+    );
+    let flat: Vec<crate::mates::DrawingPart> = parts
+        .iter()
+        .map(|p| {
+            (
+                p.name.clone(),
+                p.mesh.vertices_m.clone(),
+                p.mesh.triangles.clone(),
+            )
+        })
+        .collect();
     crate::mates::vehicle_orthographic_svg(&flat, l, s, h)
 }
 
@@ -3255,9 +3789,11 @@ pub fn write_vehicle_output(
     report.stl_reload_watertight = reload;
     let json = serde_json::to_string_pretty(&report)
         .map_err(|e| crate::CadError::InvalidBody(format!("report json: {e}")))?;
-    std::fs::write(out_dir.join("mass_report.json"), json).map_err(|source| crate::CadError::Io {
-        path: out_dir.join("mass_report.json").display().to_string(),
-        source,
+    std::fs::write(out_dir.join("mass_report.json"), json).map_err(|source| {
+        crate::CadError::Io {
+            path: out_dir.join("mass_report.json").display().to_string(),
+            source,
+        }
     })?;
     Ok(report)
 }
@@ -3278,17 +3814,23 @@ mod tests {
             .expect_err("an empty drone block must be refused");
         let msg = err.to_string();
         assert!(msg.contains("drone"), "{msg}");
-        assert!(msg.contains("body_length_m") || msg.contains("arm_span_m"), "{msg}");
+        assert!(
+            msg.contains("body_length_m") || msg.contains("arm_span_m"),
+            "{msg}"
+        );
 
         // A key present with the wrong JSON type is a broken block, not a
         // missing optional value: it must not fall back to the default.
         let mut typed = serde_json::to_value(AirplaneParams::default()).expect("params json");
         typed["tail_arm_m"] = serde_json::json!("1.2");
-        let err = expected_bbox("airplane", &typed)
-            .expect_err("a string tail arm is not a tail arm");
+        let err =
+            expected_bbox("airplane", &typed).expect_err("a string tail arm is not a tail arm");
         let msg = err.to_string();
         assert!(msg.contains("tail_arm_m"), "{msg}");
-        assert!(msg.contains("1.2"), "the message must carry the value: {msg}");
+        assert!(
+            msg.contains("1.2"),
+            "the message must carry the value: {msg}"
+        );
 
         // A partial block that omits only the optional key is fine, and takes
         // the builder's default (1 cm hinge gap, not 0).
@@ -3350,23 +3892,19 @@ mod tests {
     fn rotate_y_to_z_keeps_positive_volume() {
         // Wing along Y, rotated up: bounding box height grows,
         // volume sign stays positive, winding unchanged.
-        let fin = wing_panel(
-            0.0,
-            1.4,
-            4,
-            &|_s| 0.9,
-            0.0,
-            0.0,
-            0.10,
-            0.0,
-        )
-        .unwrap();
+        let fin = wing_panel(0.0, 1.4, 4, &|_s| 0.9, 0.0, 0.0, 0.10, 0.0).unwrap();
         let before = vol_sign(&fin);
         assert!(before > 0.0, "input volume must be positive, got {before}");
         let up = rotate_y_to_z(fin);
         let after = vol_sign(&up);
-        assert!(after > 0.0, "volume must stay positive after rotation, got {after}");
-        assert!((after - before).abs() / before < 1e-9, "volume changed: {before} -> {after}");
+        assert!(
+            after > 0.0,
+            "volume must stay positive after rotation, got {after}"
+        );
+        assert!(
+            (after - before).abs() / before < 1e-9,
+            "volume changed: {before} -> {after}"
+        );
         // Height now spans the old span.
         let h = up.report.bbox_max_m[2] - up.report.bbox_min_m[2];
         assert!(h > 1.0, "height too small: {h}");
@@ -3389,10 +3927,22 @@ mod tests {
         // and then discard them, so the test said "also matches the vertex
         // cloud" and checked nothing about any vertex.
         let (r0, r1) = (rot.report.bbox_min_m, rot.report.bbox_max_m);
-        assert!((r0[0] + b1[1]).abs() < 1e-9, "min x: {r0:?} vs {b0:?}/{b1:?}");
-        assert!((r1[0] + b0[1]).abs() < 1e-9, "max x: {r1:?} vs {b0:?}/{b1:?}");
-        assert!((r0[1] - b0[0]).abs() < 1e-9, "min y: {r0:?} vs {b0:?}/{b1:?}");
-        assert!((r1[1] - b1[0]).abs() < 1e-9, "max y: {r1:?} vs {b0:?}/{b1:?}");
+        assert!(
+            (r0[0] + b1[1]).abs() < 1e-9,
+            "min x: {r0:?} vs {b0:?}/{b1:?}"
+        );
+        assert!(
+            (r1[0] + b0[1]).abs() < 1e-9,
+            "max x: {r1:?} vs {b0:?}/{b1:?}"
+        );
+        assert!(
+            (r0[1] - b0[0]).abs() < 1e-9,
+            "min y: {r0:?} vs {b0:?}/{b1:?}"
+        );
+        assert!(
+            (r1[1] - b1[0]).abs() < 1e-9,
+            "max y: {r1:?} vs {b0:?}/{b1:?}"
+        );
         assert!(
             (r0[2] - b0[2]).abs() < 1e-12 && (r1[2] - b1[2]).abs() < 1e-12,
             "the z extent must not move"
@@ -3404,12 +3954,25 @@ mod tests {
     fn drone_parts_are_real_rotors_and_motors() {
         let parts = build_drone(&DroneParams::default()).unwrap();
         // body + 4 arms + 4 motors + 4 rotors
-        assert_eq!(parts.len(), 13, "parts: {:?}", parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>());
+        assert_eq!(
+            parts.len(),
+            13,
+            "parts: {:?}",
+            parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>()
+        );
         for p in &parts {
             assert!(p.mesh.report.watertight, "{} not watertight", p.name);
             assert!(p.mesh.report.volume_m3 > 0.0, "{} volume", p.name);
-            assert!(p.mesh.report.valid_for_solver, "{} invalid: {:?}", p.name, p.mesh.report.errors);
-            assert_eq!(p.mesh.report.degenerate_triangles, 0, "{} degenerate", p.name);
+            assert!(
+                p.mesh.report.valid_for_solver,
+                "{} invalid: {:?}",
+                p.name, p.mesh.report.errors
+            );
+            assert_eq!(
+                p.mesh.report.degenerate_triangles, 0,
+                "{} degenerate",
+                p.name
+            );
         }
         // Rotors must have real blades: the blade diameter shows in
         // the larger of the two planar spans (yawed two-blade frames).
@@ -3417,7 +3980,11 @@ mod tests {
             let dx = p.mesh.report.bbox_max_m[0] - p.mesh.report.bbox_min_m[0];
             let dy = p.mesh.report.bbox_max_m[1] - p.mesh.report.bbox_min_m[1];
             let planar = dx.max(dy);
-            assert!(planar > 0.20, "{} rotor planar span {planar} (dx {dx} dy {dy})", p.name);
+            assert!(
+                planar > 0.20,
+                "{} rotor planar span {planar} (dx {dx} dy {dy})",
+                p.name
+            );
             // Blade thickness: z span exceeds the old 4 mm disc.
             let dz = p.mesh.report.bbox_max_m[2] - p.mesh.report.bbox_min_m[2];
             assert!(dz > 0.008, "{} rotor z span {dz}", p.name);
@@ -3441,9 +4008,18 @@ mod tests {
             let mut hole_tris = 0usize;
             for t in &p.mesh.triangles {
                 let c = [
-                    (p.mesh.vertices_m[t[0]][0] + p.mesh.vertices_m[t[1]][0] + p.mesh.vertices_m[t[2]][0]) / 3.0,
-                    (p.mesh.vertices_m[t[0]][1] + p.mesh.vertices_m[t[1]][1] + p.mesh.vertices_m[t[2]][1]) / 3.0,
-                    (p.mesh.vertices_m[t[0]][2] + p.mesh.vertices_m[t[1]][2] + p.mesh.vertices_m[t[2]][2]) / 3.0,
+                    (p.mesh.vertices_m[t[0]][0]
+                        + p.mesh.vertices_m[t[1]][0]
+                        + p.mesh.vertices_m[t[2]][0])
+                        / 3.0,
+                    (p.mesh.vertices_m[t[0]][1]
+                        + p.mesh.vertices_m[t[1]][1]
+                        + p.mesh.vertices_m[t[2]][1])
+                        / 3.0,
+                    (p.mesh.vertices_m[t[0]][2]
+                        + p.mesh.vertices_m[t[1]][2]
+                        + p.mesh.vertices_m[t[2]][2])
+                        / 3.0,
                 ];
                 // Local motor coords: flange base at mesh z min.
                 let zloc = c[2] - p.mesh.report.bbox_min_m[2];
@@ -3452,7 +4028,11 @@ mod tests {
                     hole_tris += 1;
                 }
             }
-            assert!(hole_tris >= 40, "{} hole wall triangles {hole_tris}", p.name);
+            assert!(
+                hole_tris >= 40,
+                "{} hole wall triangles {hole_tris}",
+                p.name
+            );
         }
     }
 
@@ -3526,8 +4106,8 @@ mod tests {
         let params = DroneParams::default();
         let parts = build_drone(&params).unwrap();
         let json = serde_json::to_value(&params).unwrap();
-        let report = vehicle_report_with_kind("drone", &json, &parts, &drone_density)
-            .expect("drone report");
+        let report =
+            vehicle_report_with_kind("drone", &json, &parts, &drone_density).expect("drone report");
         let est = report.drone_mass.as_ref().expect("drone mass estimate");
         assert!(est.complete, "default drone estimate must be complete");
         assert!(
@@ -3558,8 +4138,13 @@ mod tests {
             "breakdown field must match rows"
         );
         for need in [
-            "body_shell", "arm_shells", "rotor_shells", "battery",
-            "flight_controller", "esc", "motor",
+            "body_shell",
+            "arm_shells",
+            "rotor_shells",
+            "battery",
+            "flight_controller",
+            "esc",
+            "motor",
         ] {
             assert!(
                 est.components.iter().any(|c| c.component == need),
@@ -3620,13 +4205,17 @@ mod tests {
             shell_thickness_m: 0.0,
             ..DroneParams::default()
         };
-        let err = build_drone(&bad).expect_err("zero shell thickness refused").to_string();
+        let err = build_drone(&bad)
+            .expect_err("zero shell thickness refused")
+            .to_string();
         assert!(err.contains("shell_thickness_m"), "{err}");
         let bad = DroneParams {
             battery_mass_kg: -1.0,
             ..DroneParams::default()
         };
-        let err = build_drone(&bad).expect_err("negative battery mass refused").to_string();
+        let err = build_drone(&bad)
+            .expect_err("negative battery mass refused")
+            .to_string();
         assert!(err.contains("battery_mass_kg"), "{err}");
     }
 
@@ -3635,8 +4224,8 @@ mod tests {
         let params = DroneParams::default();
         let parts = build_drone(&params).unwrap();
         let json = serde_json::to_value(&params).unwrap();
-        let report = vehicle_report_with_kind("drone", &json, &parts, &drone_density)
-            .expect("drone report");
+        let report =
+            vehicle_report_with_kind("drone", &json, &parts, &drone_density).expect("drone report");
         let gate = report.bbox_gate.as_ref().expect("bbox gate");
         assert!(gate.passed, "default bbox gate must pass: {gate:?}");
         assert!(gate.message.is_none());
@@ -3662,14 +4251,16 @@ mod tests {
         let expected = report.expected_bbox_m.expect("expected box");
         let mut wrong = expected;
         wrong[1][1] += 0.20;
-        let gate = bbox_gate(&parts, Some(wrong), VEHICLE_BBOX_TOLERANCE_M)
-            .expect("gate result");
+        let gate = bbox_gate(&parts, Some(wrong), VEHICLE_BBOX_TOLERANCE_M).expect("gate result");
         assert!(!gate.passed, "wrong expectation must fail: {gate:?}");
         assert_eq!(gate.failed_axes, vec!["y".to_string()]);
         let msg = gate.message.expect("message");
         assert!(msg.contains("bbox_out_of_tolerance"), "{msg}");
         assert!(msg.contains("y"), "message must name the axis: {msg}");
-        assert!(msg.contains("0.2000"), "message must carry the difference: {msg}");
+        assert!(
+            msg.contains("0.2000"),
+            "message must carry the difference: {msg}"
+        );
         // Unknown expectation gives no gate, not a fake pass.
         assert!(bbox_gate(&parts, None, VEHICLE_BBOX_TOLERANCE_M).is_none());
     }
@@ -3679,9 +4270,17 @@ mod tests {
         let parts = build_airplane(&AirplaneParams::default()).unwrap();
         let names: Vec<&str> = parts.iter().map(|p| p.name.as_str()).collect();
         for need in [
-            "fuselage", "canopy", "wing_right", "wing_left", "aileron_right",
-            "elevator_right", "fin", "rudder", "winglet_right",
-            "gear_nose_strut", "gear_main_wheel_left",
+            "fuselage",
+            "canopy",
+            "wing_right",
+            "wing_left",
+            "aileron_right",
+            "elevator_right",
+            "fin",
+            "rudder",
+            "winglet_right",
+            "gear_nose_strut",
+            "gear_main_wheel_left",
         ] {
             assert!(names.contains(&need), "missing part {need}; have {names:?}");
         }
@@ -3689,7 +4288,10 @@ mod tests {
         // volume centroid) must sit ahead of the main-gear axle, else the
         // nose gear carries no load. Main-axle x comes from the wheel bbox.
         {
-            let main = parts.iter().find(|p| p.name == "gear_main_wheel_left").unwrap();
+            let main = parts
+                .iter()
+                .find(|p| p.name == "gear_main_wheel_left")
+                .unwrap();
             let main_x = 0.5 * (main.mesh.report.bbox_min_m[0] + main.mesh.report.bbox_max_m[0]);
             let (mut vol, mut mx) = (0.0f64, 0.0f64);
             for p in &parts {
@@ -3704,9 +4306,17 @@ mod tests {
             );
         }
         for p in &parts {
-            assert!(p.mesh.report.watertight, "{} not watertight: {:?}", p.name, p.mesh.report.errors);
+            assert!(
+                p.mesh.report.watertight,
+                "{} not watertight: {:?}",
+                p.name, p.mesh.report.errors
+            );
             assert!(p.mesh.report.volume_m3 > 0.0, "{} volume", p.name);
-            assert_eq!(p.mesh.report.degenerate_triangles, 0, "{} degenerate", p.name);
+            assert_eq!(
+                p.mesh.report.degenerate_triangles, 0,
+                "{} degenerate",
+                p.name
+            );
         }
         // Wing span check across both panels.
         let wr = parts.iter().find(|p| p.name == "wing_right").unwrap();
@@ -3813,20 +4423,24 @@ mod tests {
         let mut right: Vec<(i64, i64, i64)> = wr
             .vertices_m
             .iter()
-            .map(|v| (
-                ((v[0] - wing_x) * 1e6).round() as i64,
-                (v[1] * 1e6).round() as i64,
-                (v[2] * 1e6).round() as i64,
-            ))
+            .map(|v| {
+                (
+                    ((v[0] - wing_x) * 1e6).round() as i64,
+                    (v[1] * 1e6).round() as i64,
+                    (v[2] * 1e6).round() as i64,
+                )
+            })
             .collect();
         let mut left: Vec<(i64, i64, i64)> = wl
             .vertices_m
             .iter()
-            .map(|v| (
-                ((v[0] - wing_x) * 1e6).round() as i64,
-                (-v[1] * 1e6).round() as i64,
-                (v[2] * 1e6).round() as i64,
-            ))
+            .map(|v| {
+                (
+                    ((v[0] - wing_x) * 1e6).round() as i64,
+                    (-v[1] * 1e6).round() as i64,
+                    (v[2] * 1e6).round() as i64,
+                )
+            })
             .collect();
         right.sort_unstable();
         left.sort_unstable();
@@ -3862,8 +4476,16 @@ mod tests {
                 "aileron off the dihedral line at y={y:.2}: wing z {wz:.6}, surface z {az:.6}"
             );
         }
-        let al = &parts.iter().find(|p| p.name == "aileron_right").unwrap().mesh;
-        let ar = &parts.iter().find(|p| p.name == "aileron_left").unwrap().mesh;
+        let al = &parts
+            .iter()
+            .find(|p| p.name == "aileron_right")
+            .unwrap()
+            .mesh;
+        let ar = &parts
+            .iter()
+            .find(|p| p.name == "aileron_left")
+            .unwrap()
+            .mesh;
         assert!(
             (al.report.bbox_max_m[2] - ar.report.bbox_max_m[2]).abs() < 1e-9,
             "ailerons at different heights: right {:.4}, left {:.4}",
@@ -4005,7 +4627,10 @@ mod tests {
             "wing span {span} vs parameter {}",
             plane.wing_span_m
         );
-        assert!(bbox_difference_m(&[], Some(expected)).is_none(), "no parts, no box");
+        assert!(
+            bbox_difference_m(&[], Some(expected)).is_none(),
+            "no parts, no box"
+        );
     }
 
     #[test]
@@ -4049,7 +4674,10 @@ mod tests {
     fn glb_materials_emit_metallic_and_alpha_blend() {
         let params = DroneParams::default();
         let mut parts = build_drone(&params).unwrap();
-        assert!(parts.len() >= 3, "drone needs at least three parts for the fallback check");
+        assert!(
+            parts.len() >= 3,
+            "drone needs at least three parts for the fallback check"
+        );
         parts[0].material = "Test Metal".to_string();
         parts[1].material = "Canopy Glass".to_string();
         let dir = std::env::temp_dir().join("blackbird_vehicle_glb_pbr_test");
@@ -4084,11 +4712,16 @@ mod tests {
             .expect("metal material");
         assert_eq!(metal["pbrMetallicRoughness"]["metallicFactor"], 0.9);
         assert_eq!(metal["pbrMetallicRoughness"]["roughnessFactor"], 0.25);
-        let base = metal["pbrMetallicRoughness"]["baseColorFactor"].as_array().unwrap();
+        let base = metal["pbrMetallicRoughness"]["baseColorFactor"]
+            .as_array()
+            .unwrap();
         assert_eq!(base.len(), 4);
         assert!((base[0].as_f64().unwrap() - 0.2).abs() < 1e-5);
         assert!((base[3].as_f64().unwrap() - 1.0).abs() < 1e-6);
-        assert!(metal.get("alphaMode").is_none(), "opaque material must not set alphaMode");
+        assert!(
+            metal.get("alphaMode").is_none(),
+            "opaque material must not set alphaMode"
+        );
         let glass = materials
             .iter()
             .find(|m| m["name"] == "Canopy Glass")
@@ -4096,7 +4729,9 @@ mod tests {
         assert_eq!(glass["alphaMode"], "BLEND");
         assert_eq!(glass["pbrMetallicRoughness"]["metallicFactor"], 0.0);
         assert_eq!(glass["pbrMetallicRoughness"]["roughnessFactor"], 0.05);
-        let gbase = glass["pbrMetallicRoughness"]["baseColorFactor"].as_array().unwrap();
+        let gbase = glass["pbrMetallicRoughness"]["baseColorFactor"]
+            .as_array()
+            .unwrap();
         assert!((gbase[3].as_f64().unwrap() - 0.35).abs() < 1e-6);
         // A label with no lookup entry gets the neutral opaque dielectric.
         let fallback = materials
@@ -4105,7 +4740,9 @@ mod tests {
             .expect("fallback material");
         assert_eq!(fallback["pbrMetallicRoughness"]["metallicFactor"], 0.0);
         assert_eq!(fallback["pbrMetallicRoughness"]["roughnessFactor"], 0.6);
-        let fbase = fallback["pbrMetallicRoughness"]["baseColorFactor"].as_array().unwrap();
+        let fbase = fallback["pbrMetallicRoughness"]["baseColorFactor"]
+            .as_array()
+            .unwrap();
         assert!((fbase[3].as_f64().unwrap() - 1.0).abs() < 1e-6);
         assert!(fallback.get("alphaMode").is_none());
         let _ = std::fs::remove_dir_all(&dir);
@@ -4123,36 +4760,113 @@ mod tests {
         }
         // Struct-update initialisers, not `Default` + reassignment:
         // clippy::field_reassign_with_default is a hard error here.
-        let e = err_for(RotorParams { blades: 1, ..Default::default() });
+        let e = err_for(RotorParams {
+            blades: 1,
+            ..Default::default()
+        });
         assert!(e.contains("blades must be 2..=8"), "{e}");
-        let e = err_for(RotorParams { blades: 9, ..Default::default() });
+        let e = err_for(RotorParams {
+            blades: 9,
+            ..Default::default()
+        });
         assert!(e.contains("blades must be 2..=8"), "{e}");
-        let e = err_for(RotorParams { pitch_deg: 46.0, ..Default::default() });
+        let e = err_for(RotorParams {
+            pitch_deg: 46.0,
+            ..Default::default()
+        });
         assert!(e.contains("pitch_deg must be within -45..45"), "{e}");
-        let e = err_for(RotorParams { radius_m: 0.015, ..Default::default() });
+        let e = err_for(RotorParams {
+            radius_m: 0.015,
+            ..Default::default()
+        });
         assert!(e.contains("must exceed hub_radius_m*1.5"), "{e}");
-        let e = err_for(RotorParams { radial_points: 3, ..Default::default() });
+        let e = err_for(RotorParams {
+            radial_points: 3,
+            ..Default::default()
+        });
         assert!(e.contains("radial_points must be at least 4"), "{e}");
-        let e = err_for(RotorParams { chord_points: 5, ..Default::default() });
+        let e = err_for(RotorParams {
+            chord_points: 5,
+            ..Default::default()
+        });
         assert!(e.contains("chord_points must be at least 6"), "{e}");
-        let e = err_for(RotorParams { chord_m: 0.0, ..Default::default() });
+        let e = err_for(RotorParams {
+            chord_m: 0.0,
+            ..Default::default()
+        });
         assert!(e.contains("chord_m must be finite and positive"), "{e}");
     }
     fn cessna_like_blueprint() -> BlueprintParams {
         // Cessna-172-like table (metres): length 8.28, span 11.0.
-        let fus: Vec<(f64,f64)> = vec![(0.0,0.0),(0.4,0.28),(1.2,0.52),(2.2,0.60),(3.2,0.60),(4.2,0.55),(5.4,0.42),(6.6,0.28),(7.6,0.16),(8.28,0.0)];
-        let wing: Vec<(f64,f64,f64,f64)> = vec![(0.0,1.63,2.10,2412.0),(1.5,1.45,2.22,2412.0),(3.0,1.25,2.35,2412.0),(4.5,1.05,2.47,2412.0),(5.5,0.92,2.56,2412.0)];
+        let fus: Vec<(f64, f64)> = vec![
+            (0.0, 0.0),
+            (0.4, 0.28),
+            (1.2, 0.52),
+            (2.2, 0.60),
+            (3.2, 0.60),
+            (4.2, 0.55),
+            (5.4, 0.42),
+            (6.6, 0.28),
+            (7.6, 0.16),
+            (8.28, 0.0),
+        ];
+        let wing: Vec<(f64, f64, f64, f64)> = vec![
+            (0.0, 1.63, 2.10, 2412.0),
+            (1.5, 1.45, 2.22, 2412.0),
+            (3.0, 1.25, 2.35, 2412.0),
+            (4.5, 1.05, 2.47, 2412.0),
+            (5.5, 0.92, 2.56, 2412.0),
+        ];
         // span is half-span here: tip at 5.5 -> span 11.0
         BlueprintParams {
-            fuselage_stations: fus.iter().map(|&(x,r)| FuselageStation{x_m:x, radius_m:r}).collect(),
-            wing_stations: wing.iter().map(|&(s,c,sx,_)| SurfaceStation{span_m:s, chord_m:c, sweep_x_m:sx, twist_deg:0.0, airfoil_id:Some("2412".into())}).collect(),
+            fuselage_stations: fus
+                .iter()
+                .map(|&(x, r)| FuselageStation {
+                    x_m: x,
+                    radius_m: r,
+                })
+                .collect(),
+            wing_stations: wing
+                .iter()
+                .map(|&(s, c, sx, _)| SurfaceStation {
+                    span_m: s,
+                    chord_m: c,
+                    sweep_x_m: sx,
+                    twist_deg: 0.0,
+                    airfoil_id: Some("2412".into()),
+                })
+                .collect(),
             tail_stations: vec![
-                SurfaceStation{span_m:0.0, chord_m:1.10, sweep_x_m:6.55, twist_deg:0.0, airfoil_id:None},
-                SurfaceStation{span_m:1.65, chord_m:0.72, sweep_x_m:6.80, twist_deg:0.0, airfoil_id:None},
+                SurfaceStation {
+                    span_m: 0.0,
+                    chord_m: 1.10,
+                    sweep_x_m: 6.55,
+                    twist_deg: 0.0,
+                    airfoil_id: None,
+                },
+                SurfaceStation {
+                    span_m: 1.65,
+                    chord_m: 0.72,
+                    sweep_x_m: 6.80,
+                    twist_deg: 0.0,
+                    airfoil_id: None,
+                },
             ],
             fin_stations: vec![
-                SurfaceStation{span_m:0.0, chord_m:1.05, sweep_x_m:6.75, twist_deg:0.0, airfoil_id:None},
-                SurfaceStation{span_m:1.55, chord_m:0.62, sweep_x_m:7.05, twist_deg:0.0, airfoil_id:None},
+                SurfaceStation {
+                    span_m: 0.0,
+                    chord_m: 1.05,
+                    sweep_x_m: 6.75,
+                    twist_deg: 0.0,
+                    airfoil_id: None,
+                },
+                SurfaceStation {
+                    span_m: 1.55,
+                    chord_m: 0.62,
+                    sweep_x_m: 7.05,
+                    twist_deg: 0.0,
+                    airfoil_id: None,
+                },
             ],
             wing_airfoil: Some("2412".into()),
             tail_airfoil: Some("0012".into()),
@@ -4161,11 +4875,38 @@ mod tests {
             incidence_deg: 2.0,
             hinge_gap_m: 0.01,
             control_airfoil: "2412".into(),
-            aileron: Some(ControlRange{start_fraction:0.55, end_fraction:1.0, chord_fraction:0.28, deflection_deg:0.0}),
-            elevator: Some(ControlRange{start_fraction:0.0, end_fraction:1.0, chord_fraction:0.28, deflection_deg:0.0}),
-            rudder: Some(ControlRange{start_fraction:0.0, end_fraction:1.0, chord_fraction:0.28, deflection_deg:0.0}),
-            canopy: Some(BlueprintCanopy{x_m:1.3, length_m:1.6, width_m:0.75, height_m:0.35}),
-            engine: Some(EngineParams{propeller_radius_m:0.95, blades:2, pitch_deg:14.0, chord_m:0.12, spinner_radius_m:0.15, standoff_m:0.08}),
+            aileron: Some(ControlRange {
+                start_fraction: 0.55,
+                end_fraction: 1.0,
+                chord_fraction: 0.28,
+                deflection_deg: 0.0,
+            }),
+            elevator: Some(ControlRange {
+                start_fraction: 0.0,
+                end_fraction: 1.0,
+                chord_fraction: 0.28,
+                deflection_deg: 0.0,
+            }),
+            rudder: Some(ControlRange {
+                start_fraction: 0.0,
+                end_fraction: 1.0,
+                chord_fraction: 0.28,
+                deflection_deg: 0.0,
+            }),
+            canopy: Some(BlueprintCanopy {
+                x_m: 1.3,
+                length_m: 1.6,
+                width_m: 0.75,
+                height_m: 0.35,
+            }),
+            engine: Some(EngineParams {
+                propeller_radius_m: 0.95,
+                blades: 2,
+                pitch_deg: 14.0,
+                chord_m: 0.12,
+                spinner_radius_m: 0.15,
+                standoff_m: 0.08,
+            }),
         }
     }
 
@@ -4174,8 +4915,17 @@ mod tests {
         let bp = cessna_like_blueprint();
         let parts = build_blueprint_airplane(&bp).unwrap();
         for part in &parts {
-            assert!(part.mesh.report.valid_for_solver, "{} invalid: {:?}", part.name, part.mesh.report.errors);
-            assert!(part.mesh.report.volume_m3 > 0.0, "{} volume {}", part.name, part.mesh.report.volume_m3);
+            assert!(
+                part.mesh.report.valid_for_solver,
+                "{} invalid: {:?}",
+                part.name, part.mesh.report.errors
+            );
+            assert!(
+                part.mesh.report.volume_m3 > 0.0,
+                "{} volume {}",
+                part.name,
+                part.mesh.report.volume_m3
+            );
         }
         let report = vehicle_report(&parts, &|_| None);
         let table_area = station_table_wing_area(&bp.wing_stations);
@@ -4186,33 +4936,74 @@ mod tests {
         // also carries the propeller protrusion ahead of the nose
         // (measured and printed below), so compare the fuselage part's
         // own measured length against the table.
-        let fus_part = parts.iter().find(|x| x.name=="fuselage").unwrap();
+        let fus_part = parts.iter().find(|x| x.name == "fuselage").unwrap();
         let report_length = fus_part.mesh.report.bbox_max_m[0] - fus_part.mesh.report.bbox_min_m[0];
         let len_err = (report_length - table_length).abs() / table_length;
-        eprintln!("  overall_length_with_propeller={:?} (propeller protrusion ahead of nose station x=0)", report.overall_length_m);
+        eprintln!(
+            "  overall_length_with_propeller={:?} (propeller protrusion ahead of nose station x=0)",
+            report.overall_length_m
+        );
         let span = report.overall_span_m.expect("span");
         eprintln!("BLUEPRINT GATE table_area={table_area:.6} report_area={report_area:.6} area_err_pct={:.4} table_length={table_length:.4} report_length={report_length:.6} len_err_pct={:.4} span={span:.6} mean_chord={:?} aspect={:?}", area_err*100.0, len_err*100.0, report.mean_chord_m, report.aspect_ratio);
-        for part in &parts { eprintln!("  part {} volume={:.6} mass_option={:?}", part.name, part.mesh.report.volume_m3, report.parts.iter().find(|r| r.name==part.name).map(|r| r.mass_kg)); }
-        assert!(area_err < 0.005, "wing area {report_area} vs table {table_area} ({:.3}%)", area_err*100.0);
-        assert!(len_err < 0.005, "length {report_length} vs table {table_length} ({:.3}%)", len_err*100.0);
+        for part in &parts {
+            eprintln!(
+                "  part {} volume={:.6} mass_option={:?}",
+                part.name,
+                part.mesh.report.volume_m3,
+                report
+                    .parts
+                    .iter()
+                    .find(|r| r.name == part.name)
+                    .map(|r| r.mass_kg)
+            );
+        }
+        assert!(
+            area_err < 0.005,
+            "wing area {report_area} vs table {table_area} ({:.3}%)",
+            area_err * 100.0
+        );
+        assert!(
+            len_err < 0.005,
+            "length {report_length} vs table {table_length} ({:.3}%)",
+            len_err * 100.0
+        );
         assert!((span - 11.0).abs() < 0.05, "span {span} vs 11.0");
-        assert!(report.overall_length_m.unwrap() > report_length, "propeller must extend overall length");
-        assert!(report.total_volume_m3 == 0.0, "no density -> no volume total by material (missing named), got {}", report.total_volume_m3);
-        assert!(!report.missing_density.is_empty(), "missing density must be named");
-        assert!(!report.not_modelled.is_empty(), "not_modelled must be listed");
+        assert!(
+            report.overall_length_m.unwrap() > report_length,
+            "propeller must extend overall length"
+        );
+        assert!(
+            report.total_volume_m3 == 0.0,
+            "no density -> no volume total by material (missing named), got {}",
+            report.total_volume_m3
+        );
+        assert!(
+            !report.missing_density.is_empty(),
+            "missing density must be named"
+        );
+        assert!(
+            !report.not_modelled.is_empty(),
+            "not_modelled must be listed"
+        );
 
         // Refusals by name
         let mut bad = cessna_like_blueprint();
         bad.fuselage_stations[3].radius_m = -0.1;
-        let e = build_blueprint_airplane(&bad).expect_err("negative radius").to_string();
+        let e = build_blueprint_airplane(&bad)
+            .expect_err("negative radius")
+            .to_string();
         assert!(e.contains("radius_m"), "{e}");
         let mut bad2 = cessna_like_blueprint();
         bad2.wing_stations.last_mut().unwrap().span_m = bad2.wing_stations[3].span_m - 0.1;
-        let e2 = build_blueprint_airplane(&bad2).expect_err("station past tip / non-increasing").to_string();
+        let e2 = build_blueprint_airplane(&bad2)
+            .expect_err("station past tip / non-increasing")
+            .to_string();
         assert!(e2.contains("span_m"), "{e2}");
         let mut bad3 = cessna_like_blueprint();
         bad3.wing_stations[1].airfoil_id = Some("notanairfoil".into());
-        let e3 = build_blueprint_airplane(&bad3).expect_err("bad airfoil").to_string();
+        let e3 = build_blueprint_airplane(&bad3)
+            .expect_err("bad airfoil")
+            .to_string();
         assert!(e3.contains("airfoil_id"), "{e3}");
     }
 
@@ -4222,12 +5013,22 @@ mod tests {
         let old_json = r#"{"fuselage_length_m":7.0,"fuselage_radius_m":0.85,"wing_span_m":10.0,"wing_root_chord_m":1.6,"wing_tip_chord_m":1.1,"tail_span_m":3.2,"tail_chord_m":0.9,"fin_height_m":1.4}"#;
         let p: AirplaneParams = serde_json::from_str(old_json).unwrap();
         assert!((p.wing_x_fraction - 0.35).abs() < 1e-12);
-        assert!((p.wing_sweep_deg.to_radians().tan() - 0.06).abs() < 1e-12, "sweep tan {}", p.wing_sweep_deg.to_radians().tan());
+        assert!(
+            (p.wing_sweep_deg.to_radians().tan() - 0.06).abs() < 1e-12,
+            "sweep tan {}",
+            p.wing_sweep_deg.to_radians().tan()
+        );
         assert_eq!(p.wing_airfoil, "4412");
         assert!(p.engine.is_none());
         let parts = build_airplane(&p).unwrap();
         let report = vehicle_report(&parts, &|_| None);
-        eprintln!("LEGACY GATE parts={} span={:?} length={:?} wing_area={:?}", parts.len(), report.overall_span_m, report.overall_length_m, report.wing_area_m2);
+        eprintln!(
+            "LEGACY GATE parts={} span={:?} length={:?} wing_area={:?}",
+            parts.len(),
+            report.overall_span_m,
+            report.overall_length_m,
+            report.wing_area_m2
+        );
         assert!(parts.iter().all(|x| x.mesh.report.valid_for_solver));
         assert!((report.overall_span_m.unwrap() - 10.0).abs() < 0.05);
         // bbox envelope with new optional keys absent still works
@@ -4241,53 +5042,97 @@ mod tests {
         let parts = build_airplane(&AirplaneParams::default()).unwrap();
         let report = vehicle_report(&parts, &|_| None);
         let svg = vehicle_drawing_svg(&parts);
-        assert!(svg.contains("id=\"view-front\"") && svg.contains("id=\"view-top\"") && svg.contains("id=\"view-side\""), "3 views missing");
+        assert!(
+            svg.contains("id=\"view-front\"")
+                && svg.contains("id=\"view-top\"")
+                && svg.contains("id=\"view-side\""),
+            "3 views missing"
+        );
         assert!(svg.contains("id=\"scale-bar-1m\""), "scale bar missing");
         let span = report.overall_span_m.unwrap();
         // Parse the top-view dim line endpoints from the SVG text for span.
         let marker = "id=\"dim-top-span\"";
         let pos = svg.find(marker).expect("dim line");
-        let seg = &svg[pos..(pos+400).min(svg.len())];
-        let nums: Vec<f64> = seg.split(|c: char| !(c.is_ascii_digit() || c=='.' || c=='-' || c=='e' || c=='E')).filter_map(|s| s.parse::<f64>().ok()).collect();
+        let seg = &svg[pos..(pos + 400).min(svg.len())];
+        let nums: Vec<f64> = seg
+            .split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'e' || c == 'E'))
+            .filter_map(|s| s.parse::<f64>().ok())
+            .collect();
         // nums after marker include x1 y1 x2 y2 stroke...
         eprintln!("DRAWING GATE span={span:.6} dim_nums={nums:?}");
-        assert!(svg.contains(&format!("{span:.4}")), "span text {span:.4} not in svg");
+        assert!(
+            svg.contains(&format!("{span:.4}")),
+            "span text {span:.4} not in svg"
+        );
         // Top-view projected span: parse viewBox and check it covers span
         let vb_pos = svg.find("viewBox=\"").unwrap();
-        let vb: Vec<f64> = svg[vb_pos..].split('"').nth(1).unwrap().split_whitespace().map(|s| s.parse().unwrap()).collect();
+        let vb: Vec<f64> = svg[vb_pos..]
+            .split('"')
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
         eprintln!("DRAWING GATE viewBox={vb:?}");
         assert!(vb[2] >= span && vb[3] >= report.overall_length_m.unwrap());
     }
 
     #[test]
     fn step_export_script_names_parts_and_refuses_missing_tool_by_name() {
-        let script = crate::build_step_export_script(&[("wing_right".into(), "a/wing_right.stl".into())], std::path::Path::new("model.step"));
-        assert!(script.contains("wing_right") && script.contains("exportStep") && script.contains("model.step"), "{script}");
-        let err = crate::export_step_external(&[("wing_right".into(), "/nonexistent/wing_right.stl".into())], std::path::Path::new("model.step"))
-            .expect_err("missing STL refused");
+        let script = crate::build_step_export_script(
+            &[("wing_right".into(), "a/wing_right.stl".into())],
+            std::path::Path::new("model.step"),
+        );
+        assert!(
+            script.contains("wing_right")
+                && script.contains("exportStep")
+                && script.contains("model.step"),
+            "{script}"
+        );
+        let err = crate::export_step_external(
+            &[("wing_right".into(), "/nonexistent/wing_right.stl".into())],
+            std::path::Path::new("model.step"),
+        )
+        .expect_err("missing STL refused");
         assert!(err.to_string().contains("STL does not exist"), "{err}");
         // With an existing STL but (likely) no freecadcmd, the error must name freecadcmd - never a fake file.
         let dir = std::env::temp_dir().join("bb_step_gate");
-        let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let parts = build_airplane(&AirplaneParams::default()).unwrap();
         write_parts_stl_and_reload(&dir, &parts[0..1]).unwrap();
         let stl = dir.join("fuselage.stl");
-        match crate::export_step_external(&[("fuselage".into(), stl.display().to_string())], &dir.join("model.step")) {
+        match crate::export_step_external(
+            &[("fuselage".into(), stl.display().to_string())],
+            &dir.join("model.step"),
+        ) {
             Ok(()) => {
-                let mesh = crate::import_step_external(&dir.join("model.step"), &dir.join("back.stl"), crate::CadUnits::Meters, crate::StepConverter::FreeCadCmd).unwrap();
+                let mesh = crate::import_step_external(
+                    &dir.join("model.step"),
+                    &dir.join("back.stl"),
+                    crate::CadUnits::Meters,
+                    crate::StepConverter::FreeCadCmd,
+                )
+                .unwrap();
                 let orig = parts[0].mesh.report.volume_m3;
-                let rel = (mesh.report.volume_m3 - orig).abs()/orig;
-                eprintln!("STEP GATE round-trip orig={orig:.6} step={:.6} rel_pct={:.4}", mesh.report.volume_m3, rel*100.0);
+                let rel = (mesh.report.volume_m3 - orig).abs() / orig;
+                eprintln!(
+                    "STEP GATE round-trip orig={orig:.6} step={:.6} rel_pct={:.4}",
+                    mesh.report.volume_m3,
+                    rel * 100.0
+                );
                 assert!(rel < 0.01, "STEP volume rel {rel}");
             }
             Err(e) => {
                 let msg = e.to_string();
                 eprintln!("STEP GATE no external tool (named): {msg}");
                 assert!(msg.contains("freecadcmd"), "{msg}");
-                assert!(!dir.join("model.step").exists() || msg.contains("unavailable"), "fake STEP written");
+                assert!(
+                    !dir.join("model.step").exists() || msg.contains("unavailable"),
+                    "fake STEP written"
+                );
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 }
