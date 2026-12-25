@@ -487,7 +487,13 @@ impl SketchEditor {
             .unwrap_or(0)
     }
 
-    fn push_point(&mut self, x: f64, y: f64, fixed: bool, created: &mut Vec<usize>) -> Result<usize, AdvSketchError> {
+    fn push_point(
+        &mut self,
+        x: f64,
+        y: f64,
+        fixed: bool,
+        created: &mut Vec<usize>,
+    ) -> Result<usize, AdvSketchError> {
         if !x.is_finite() || !y.is_finite() {
             return Err(AdvSketchError::NonFinite {
                 field: "point".to_string(),
@@ -645,7 +651,11 @@ impl SketchEditor {
 
     /// Adds a line segment, returning its index (in `lines` or
     /// `construction_lines` according to `self.construction`).
-    pub fn add_line(&mut self, start: [f64; 2], end: [f64; 2]) -> Result<(DrawOutcome, usize), AdvSketchError> {
+    pub fn add_line(
+        &mut self,
+        start: [f64; 2],
+        end: [f64; 2],
+    ) -> Result<(DrawOutcome, usize), AdvSketchError> {
         self.add_line_with_points(start, end, None, None)
     }
 
@@ -657,7 +667,11 @@ impl SketchEditor {
         corner_a: [f64; 2],
         corner_b: [f64; 2],
     ) -> Result<DrawOutcome, AdvSketchError> {
-        if corner_a.iter().chain(corner_b.iter()).any(|v| !v.is_finite()) {
+        if corner_a
+            .iter()
+            .chain(corner_b.iter())
+            .any(|v| !v.is_finite())
+        {
             return Err(AdvSketchError::NonFinite {
                 field: "rectangle".to_string(),
             });
@@ -704,7 +718,8 @@ impl SketchEditor {
             };
             let cid = self.push_constraint_raw(c);
             out.constraint_ids.push(cid);
-            out.inferred.push(if k % 2 == 0 { "horizontal" } else { "vertical" }.to_string());
+            out.inferred
+                .push(if k % 2 == 0 { "horizontal" } else { "vertical" }.to_string());
         }
         Ok(out)
     }
@@ -771,7 +786,12 @@ impl SketchEditor {
         start_point: Option<usize>,
         end_point: Option<usize>,
     ) -> Result<(DrawOutcome, usize), AdvSketchError> {
-        if center.iter().chain(start.iter()).chain(end.iter()).any(|v| !v.is_finite()) {
+        if center
+            .iter()
+            .chain(start.iter())
+            .chain(end.iter())
+            .any(|v| !v.is_finite())
+        {
             return Err(AdvSketchError::NonFinite {
                 field: "arc".to_string(),
             });
@@ -868,8 +888,16 @@ impl SketchEditor {
             let a = pair[0];
             let b = pair[1];
             let (pa, pb) = (
-                self.profile.points.iter().find(|p| p.id == a).map(|p| [p.x, p.y]),
-                self.profile.points.iter().find(|p| p.id == b).map(|p| [p.x, p.y]),
+                self.profile
+                    .points
+                    .iter()
+                    .find(|p| p.id == a)
+                    .map(|p| [p.x, p.y]),
+                self.profile
+                    .points
+                    .iter()
+                    .find(|p| p.id == b)
+                    .map(|p| [p.x, p.y]),
             );
             let (Some(pa), Some(pb)) = (pa, pb) else {
                 if let Some(p) = self.undo_stack.pop() {
@@ -964,12 +992,20 @@ impl SketchEditor {
         }
         for (i, line) in self.profile.lines.iter().enumerate() {
             if let (Some(a), Some(b)) = (self.point_xy(line[0]), self.point_xy(line[1])) {
-                consider(point_segment_distance(cursor_world, a, b), 1, EntityRef::Line { index: i });
+                consider(
+                    point_segment_distance(cursor_world, a, b),
+                    1,
+                    EntityRef::Line { index: i },
+                );
             }
         }
         for (i, line) in self.profile.construction_lines.iter().enumerate() {
             if let (Some(a), Some(b)) = (self.point_xy(line[0]), self.point_xy(line[1])) {
-                consider(point_segment_distance(cursor_world, a, b), 1, EntityRef::Line { index: i });
+                consider(
+                    point_segment_distance(cursor_world, a, b),
+                    1,
+                    EntityRef::Line { index: i },
+                );
             }
         }
         for (i, c) in self.profile.circles.iter().enumerate() {
@@ -985,9 +1021,18 @@ impl SketchEditor {
                 self.point_xy(a.end),
             ) {
                 let r = (s[0] - c[0]).hypot(s[1] - c[1]);
-                let ang = (cursor_world[1] - c[1]).atan2(cursor_world[0] - c[0]).to_degrees().rem_euclid(360.0);
-                let a0 = (s[1] - c[1]).atan2(s[0] - c[0]).to_degrees().rem_euclid(360.0);
-                let a1 = (e[1] - c[1]).atan2(e[0] - c[0]).to_degrees().rem_euclid(360.0);
+                let ang = (cursor_world[1] - c[1])
+                    .atan2(cursor_world[0] - c[0])
+                    .to_degrees()
+                    .rem_euclid(360.0);
+                let a0 = (s[1] - c[1])
+                    .atan2(s[0] - c[0])
+                    .to_degrees()
+                    .rem_euclid(360.0);
+                let a1 = (e[1] - c[1])
+                    .atan2(e[0] - c[0])
+                    .to_degrees()
+                    .rem_euclid(360.0);
                 let sweep = (a1 - a0).rem_euclid(360.0);
                 let rel = (ang - a0).rem_euclid(360.0);
                 if rel <= sweep + 1e-9 {
@@ -1035,11 +1080,23 @@ impl SketchEditor {
                     return Err(AdvSketchError::GeometryInUse(format!("point:{id}"), cid));
                 }
                 let used_by = self.profile.lines.iter().any(|l| l[0] == id || l[1] == id)
-                    || self.profile.construction_lines.iter().any(|l| l[0] == id || l[1] == id)
+                    || self
+                        .profile
+                        .construction_lines
+                        .iter()
+                        .any(|l| l[0] == id || l[1] == id)
                     || self.profile.circles.iter().any(|c| c.center == id)
-                    || self.profile.arcs.iter().any(|a| a.center == id || a.start == id || a.end == id)
+                    || self
+                        .profile
+                        .arcs
+                        .iter()
+                        .any(|a| a.center == id || a.start == id || a.end == id)
                     || self.profile.ellipses.iter().any(|e| e.center == id)
-                    || self.profile.splines.iter().any(|s| s.control_points.contains(&id));
+                    || self
+                        .profile
+                        .splines
+                        .iter()
+                        .any(|s| s.control_points.contains(&id));
                 if used_by {
                     return Err(AdvSketchError::GeometryReferenced(
                         format!("point:{id}"),
@@ -1086,18 +1143,27 @@ impl SketchEditor {
                 Ok(())
             }
             EntityRef::Circle { index } => {
-                let c = *self.profile.circles.get(index).ok_or(
-                    AdvSketchError::GeometryReferenced(
-                        format!("circle:{index}"),
-                        "out of range".to_string(),
-                    ),
-                )?;
+                let c =
+                    *self
+                        .profile
+                        .circles
+                        .get(index)
+                        .ok_or(AdvSketchError::GeometryReferenced(
+                            format!("circle:{index}"),
+                            "out of range".to_string(),
+                        ))?;
                 if let Some(cid) = self.constraint_uses_circle(index) {
-                    return Err(AdvSketchError::GeometryInUse(format!("circle:{index}"), cid));
+                    return Err(AdvSketchError::GeometryInUse(
+                        format!("circle:{index}"),
+                        cid,
+                    ));
                 }
                 // Constraints that reference the centre point directly also block.
                 if let Some(cid) = self.constraint_uses_point(c.center) {
-                    return Err(AdvSketchError::GeometryInUse(format!("point:{}", c.center), cid));
+                    return Err(AdvSketchError::GeometryInUse(
+                        format!("point:{}", c.center),
+                        cid,
+                    ));
                 }
                 self.record();
                 self.profile.circles.remove(index);
@@ -1131,11 +1197,23 @@ impl SketchEditor {
     fn cleanup_points(&mut self, candidates: &[usize]) {
         for &id in candidates {
             let used = self.profile.lines.iter().any(|l| l[0] == id || l[1] == id)
-                || self.profile.construction_lines.iter().any(|l| l[0] == id || l[1] == id)
+                || self
+                    .profile
+                    .construction_lines
+                    .iter()
+                    .any(|l| l[0] == id || l[1] == id)
                 || self.profile.circles.iter().any(|c| c.center == id)
-                || self.profile.arcs.iter().any(|a| a.center == id || a.start == id || a.end == id)
+                || self
+                    .profile
+                    .arcs
+                    .iter()
+                    .any(|a| a.center == id || a.start == id || a.end == id)
                 || self.profile.ellipses.iter().any(|e| e.center == id)
-                || self.profile.splines.iter().any(|s| s.control_points.contains(&id))
+                || self
+                    .profile
+                    .splines
+                    .iter()
+                    .any(|s| s.control_points.contains(&id))
                 || self.constraint_uses_point(id).is_some();
             if !used {
                 self.profile.points.retain(|p| p.id != id);
@@ -1192,9 +1270,19 @@ impl SketchEditor {
                 source: format!("point:{}", p.id),
             });
         }
-        for (i, line) in self.profile.lines.iter().chain(self.profile.construction_lines.iter()).enumerate() {
-            let Some(a) = self.point_xy(line[0]) else { continue };
-            let Some(b) = self.point_xy(line[1]) else { continue };
+        for (i, line) in self
+            .profile
+            .lines
+            .iter()
+            .chain(self.profile.construction_lines.iter())
+            .enumerate()
+        {
+            let Some(a) = self.point_xy(line[0]) else {
+                continue;
+            };
+            let Some(b) = self.point_xy(line[1]) else {
+                continue;
+            };
             cands.push(Candidate {
                 kind_rank: 1,
                 source_rank: i,
@@ -1238,20 +1326,29 @@ impl SketchEditor {
             .collect();
         for i in 0..all_lines.len() {
             for j in (i + 1)..all_lines.len() {
-                let (a, b) = match (self.point_xy(all_lines[i][0]), self.point_xy(all_lines[i][1])) {
+                let (a, b) = match (
+                    self.point_xy(all_lines[i][0]),
+                    self.point_xy(all_lines[i][1]),
+                ) {
                     (Some(a), Some(b)) => (a, b),
                     _ => continue,
                 };
-                let (c, d) = match (self.point_xy(all_lines[j][0]), self.point_xy(all_lines[j][1])) {
+                let (c, d) = match (
+                    self.point_xy(all_lines[j][0]),
+                    self.point_xy(all_lines[j][1]),
+                ) {
                     (Some(c), Some(d)) => (c, d),
                     _ => continue,
                 };
                 if let Some(p) = line_line_intersection(a, b, c, d) {
                     // If the intersection coincides with an existing point the
                     // endpoint candidate already covers it with rank 0.
-                    let existing = self.profile.points.iter().find(|pt| {
-                        (pt.x - p[0]).hypot(pt.y - p[1]) <= 1e-9
-                    }).map(|pt| pt.id);
+                    let existing = self
+                        .profile
+                        .points
+                        .iter()
+                        .find(|pt| (pt.x - p[0]).hypot(pt.y - p[1]) <= 1e-9)
+                        .map(|pt| pt.id);
                     cands.push(Candidate {
                         kind_rank: 4,
                         source_rank: i * 1000 + j,
@@ -1275,8 +1372,7 @@ impl SketchEditor {
                 Some((bd, br, bs, _)) => {
                     dist_px < bd - 1e-12
                         || ((dist_px - bd).abs() <= 1e-12
-                            && (c.kind_rank < *br
-                                || (c.kind_rank == *br && c.source_rank < *bs)))
+                            && (c.kind_rank < *br || (c.kind_rank == *br && c.source_rank < *bs)))
                 }
             };
             if better {
@@ -1290,8 +1386,7 @@ impl SketchEditor {
                         distance_px: dist_px,
                         existing_point: c.existing_point,
                         source: c.source,
-                        auto_coincident: c.existing_point.is_some()
-                            && c.kind != SnapKind::Midpoint,
+                        auto_coincident: c.existing_point.is_some() && c.kind != SnapKind::Midpoint,
                     },
                 ));
             }
@@ -1347,10 +1442,7 @@ impl SketchEditor {
     ) -> Result<Option<DrawOutcome>, AdvSketchError> {
         let snap = self.snap_at(cursor_world, tolerance_px)?;
         self.snap_indicator = snap.clone();
-        let pt = snap
-            .as_ref()
-            .map(|s| s.position_m)
-            .unwrap_or(cursor_world);
+        let pt = snap.as_ref().map(|s| s.position_m).unwrap_or(cursor_world);
         match self.tool {
             SketchTool::Select => {
                 match self.hit_test(cursor_world, tolerance_px)? {
@@ -1391,7 +1483,10 @@ impl SketchEditor {
                 }
             },
             SketchTool::Circle => match self.pending.clone() {
-                PendingDraw::Circle { center, center_point } => {
+                PendingDraw::Circle {
+                    center,
+                    center_point,
+                } => {
                     let radius = (pt[0] - center[0]).hypot(pt[1] - center[1]);
                     let (out, _) = self.add_circle_at_point(center, radius, center_point)?;
                     self.pending = PendingDraw::None;
@@ -1406,7 +1501,12 @@ impl SketchEditor {
                 }
             },
             SketchTool::Arc => match self.pending.clone() {
-                PendingDraw::Arc { center, center_point, start: None, .. } => {
+                PendingDraw::Arc {
+                    center,
+                    center_point,
+                    start: None,
+                    ..
+                } => {
                     self.pending = PendingDraw::Arc {
                         center,
                         center_point,
@@ -1415,7 +1515,12 @@ impl SketchEditor {
                     };
                     Ok(None)
                 }
-                PendingDraw::Arc { center, center_point, start: Some(start), start_point } => {
+                PendingDraw::Arc {
+                    center,
+                    center_point,
+                    start: Some(start),
+                    start_point,
+                } => {
                     let (out, _) = self.add_arc_with_points(
                         center,
                         start,
@@ -1438,7 +1543,12 @@ impl SketchEditor {
                 }
             },
             SketchTool::Polyline => match self.pending.clone() {
-                PendingDraw::Polyline { first, first_point, last_point, mut points } => {
+                PendingDraw::Polyline {
+                    first,
+                    first_point,
+                    last_point,
+                    mut points,
+                } => {
                     let reuse = snap.as_ref().and_then(|s| s.existing_point);
                     // The chain's start point is created lazily on the first
                     // segment click so a cancelled one-click chain leaves no
@@ -1464,7 +1574,8 @@ impl SketchEditor {
                         return Ok(None);
                     }
                     let start_xy = self.point_xy(start_id).unwrap_or(first);
-                    let (out, _) = self.add_line_with_points(start_xy, pt, Some(start_id), reuse)?;
+                    let (out, _) =
+                        self.add_line_with_points(start_xy, pt, Some(start_id), reuse)?;
                     let end_id = reuse
                         .or_else(|| out.points_created.last().copied())
                         .unwrap_or(start_id);
@@ -1583,7 +1694,11 @@ impl SketchEditor {
                         value: new_value,
                     });
                 }
-                AdvancedConstraint::DistanceX { a: *a, b: *b, value_m: new_value }
+                AdvancedConstraint::DistanceX {
+                    a: *a,
+                    b: *b,
+                    value_m: new_value,
+                }
             }
             AdvancedConstraint::DistanceY { a, b, .. } => {
                 if new_value < 0.0 {
@@ -1592,7 +1707,11 @@ impl SketchEditor {
                         value: new_value,
                     });
                 }
-                AdvancedConstraint::DistanceY { a: *a, b: *b, value_m: new_value }
+                AdvancedConstraint::DistanceY {
+                    a: *a,
+                    b: *b,
+                    value_m: new_value,
+                }
             }
             AdvancedConstraint::Distance { a, b, .. } => {
                 if new_value <= 0.0 {
@@ -1601,7 +1720,11 @@ impl SketchEditor {
                         value: new_value,
                     });
                 }
-                AdvancedConstraint::Distance { a: *a, b: *b, value_m: new_value }
+                AdvancedConstraint::Distance {
+                    a: *a,
+                    b: *b,
+                    value_m: new_value,
+                }
             }
             AdvancedConstraint::Radius { circle, .. } => {
                 if new_value <= 0.0 {
@@ -1610,7 +1733,10 @@ impl SketchEditor {
                         value: new_value,
                     });
                 }
-                AdvancedConstraint::Radius { circle: *circle, value_m: new_value }
+                AdvancedConstraint::Radius {
+                    circle: *circle,
+                    value_m: new_value,
+                }
             }
             AdvancedConstraint::Diameter { circle, .. } => {
                 if new_value <= 0.0 {
@@ -1619,14 +1745,21 @@ impl SketchEditor {
                         value: new_value,
                     });
                 }
-                AdvancedConstraint::Diameter { circle: *circle, value_m: new_value }
+                AdvancedConstraint::Diameter {
+                    circle: *circle,
+                    value_m: new_value,
+                }
             }
-            AdvancedConstraint::Angle { line_a, line_b, .. } => {
-                AdvancedConstraint::Angle { line_a: *line_a, line_b: *line_b, value_deg: new_value }
-            }
-            AdvancedConstraint::Fixed { point, y_m, .. } => {
-                AdvancedConstraint::Fixed { point: *point, x_m: new_value, y_m: *y_m }
-            }
+            AdvancedConstraint::Angle { line_a, line_b, .. } => AdvancedConstraint::Angle {
+                line_a: *line_a,
+                line_b: *line_b,
+                value_deg: new_value,
+            },
+            AdvancedConstraint::Fixed { point, y_m, .. } => AdvancedConstraint::Fixed {
+                point: *point,
+                x_m: new_value,
+                y_m: *y_m,
+            },
             _ => {
                 return Err(AdvSketchError::BadValue {
                     field: "constraint.is_dimension".to_string(),
@@ -1697,7 +1830,9 @@ impl SketchEditor {
         };
         Ok(SketchDiagnostics {
             status: SketchStatus::from_report_status(&rep.status),
-            status_label: SketchStatus::from_report_status(&rep.status).label().to_string(),
+            status_label: SketchStatus::from_report_status(&rep.status)
+                .label()
+                .to_string(),
             converged: rep.converged,
             free_dofs: rep.free_dofs,
             redundant_equations: rep.redundant_equations,
@@ -1775,7 +1910,12 @@ fn line_line_intersection(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) ->
     let r = [b[0] - a[0], b[1] - a[1]];
     let s = [d[0] - c[0], d[1] - c[1]];
     let denom = r[0] * s[1] - r[1] * s[0];
-    let scale = r[0].abs().max(r[1].abs()).max(s[0].abs()).max(s[1].abs()).max(1.0);
+    let scale = r[0]
+        .abs()
+        .max(r[1].abs())
+        .max(s[0].abs())
+        .max(s[1].abs())
+        .max(1.0);
     if denom.abs() <= 1e-12 * scale * scale {
         return None;
     }
@@ -1808,16 +1948,20 @@ mod tests {
         let out = ed.add_rectangle([0.0, 0.0], [0.02, 0.01]).unwrap();
         let mut ids = out.constraint_ids.clone();
         ed.set_point_fixed(0, true).unwrap();
-        let w = ed.add_constraint(AdvancedConstraint::DistanceX {
-            a: 0,
-            b: 1,
-            value_m: 0.02,
-        }).unwrap();
-        let h = ed.add_constraint(AdvancedConstraint::DistanceY {
-            a: 1,
-            b: 2,
-            value_m: 0.01,
-        }).unwrap();
+        let w = ed
+            .add_constraint(AdvancedConstraint::DistanceX {
+                a: 0,
+                b: 1,
+                value_m: 0.02,
+            })
+            .unwrap();
+        let h = ed
+            .add_constraint(AdvancedConstraint::DistanceY {
+                a: 1,
+                b: 2,
+                value_m: 0.01,
+            })
+            .unwrap();
         ids.push(w);
         ids.push(h);
         (ed, ids)
@@ -1830,7 +1974,10 @@ mod tests {
         assert!(rep.converged, "{rep:?}");
         assert_eq!(rep.free_dofs, 0, "{rep:?}");
         assert_eq!(rep.status, "fully-constrained", "{rep:?}");
-        assert_eq!(SketchStatus::from_report_status(&rep.status), SketchStatus::FullyConstrained);
+        assert_eq!(
+            SketchStatus::from_report_status(&rep.status),
+            SketchStatus::FullyConstrained
+        );
         let diag = ed.diagnose().unwrap();
         assert_eq!(diag.status_label, "Fully constrained");
         assert!(diag.invalid_constraints.is_empty(), "{diag:?}");
@@ -1844,23 +1991,48 @@ mod tests {
         let out = ed.add_rectangle([0.0, 0.0], [0.02, 0.01]).unwrap();
         let _ = out;
         ed.set_point_fixed(0, true).unwrap();
-        let w = ed.add_constraint(AdvancedConstraint::DistanceX { a: 0, b: 1, value_m: 0.02 }).unwrap();
-        let h = ed.add_constraint(AdvancedConstraint::DistanceY { a: 1, b: 2, value_m: 0.01 }).unwrap();
+        let w = ed
+            .add_constraint(AdvancedConstraint::DistanceX {
+                a: 0,
+                b: 1,
+                value_m: 0.02,
+            })
+            .unwrap();
+        let h = ed
+            .add_constraint(AdvancedConstraint::DistanceY {
+                a: 1,
+                b: 2,
+                value_m: 0.01,
+            })
+            .unwrap();
         // Without the fixed corner the translation is free.
         ed.set_point_fixed(0, false).unwrap();
         let rep = ed.solve().unwrap();
         assert_eq!(rep.status, "under-constrained", "{rep:?}");
-        assert_eq!(ed.diagnose().unwrap().status, SketchStatus::UnderConstrained);
+        assert_eq!(
+            ed.diagnose().unwrap().status,
+            SketchStatus::UnderConstrained
+        );
         ed.set_point_fixed(0, true).unwrap();
         let rep = ed.edit_dimension(w, 0.03).unwrap();
         assert!(rep.converged, "{rep:?}");
         assert_eq!(rep.status, "fully-constrained");
-        assert!((ed.profile.points[1].x - 0.03).abs() < 1e-8, "{:?}", ed.profile.points);
+        assert!(
+            (ed.profile.points[1].x - 0.03).abs() < 1e-8,
+            "{:?}",
+            ed.profile.points
+        );
         let _ = ed.edit_dimension(h, 0.015).unwrap();
         assert!((ed.profile.points[2].y - 0.015).abs() < 1e-8);
         // Unknown id and non-dimension refusal.
-        assert!(matches!(ed.edit_dimension(9999, 1.0), Err(AdvSketchError::UnknownConstraint(9999))));
-        assert!(matches!(ed.edit_dimension(w, -1.0), Err(AdvSketchError::BadValue { .. })));
+        assert!(matches!(
+            ed.edit_dimension(9999, 1.0),
+            Err(AdvSketchError::UnknownConstraint(9999))
+        ));
+        assert!(matches!(
+            ed.edit_dimension(w, -1.0),
+            Err(AdvSketchError::BadValue { .. })
+        ));
         // Delete dimension by stable id.
         ed.delete_constraint(w).unwrap();
         assert!(!ed.profile.constraint_ids().contains(&w));
@@ -1872,15 +2044,26 @@ mod tests {
         let (_, ci) = ed.add_circle([0.05, 0.05], 0.5).unwrap();
         assert_eq!(ci, 0);
         let did = ed
-            .add_constraint(AdvancedConstraint::Diameter { circle: 0, value_m: 0.004 })
+            .add_constraint(AdvancedConstraint::Diameter {
+                circle: 0,
+                value_m: 0.004,
+            })
             .unwrap();
         let rep = ed.solve().unwrap();
         assert!(rep.converged, "{rep:?}");
-        assert!((ed.profile.circles[0].radius_m - 0.002).abs() < 1e-9, "{:?}", ed.profile.circles);
+        assert!(
+            (ed.profile.circles[0].radius_m - 0.002).abs() < 1e-9,
+            "{:?}",
+            ed.profile.circles
+        );
         let _ = did;
         // A lone circle is one outer loop and maps to a lone Circle wire.
         let report = ed.validate_profile().unwrap();
-        assert_eq!((report.outer_loops, report.hole_loops), (1, 0), "{report:?}");
+        assert_eq!(
+            (report.outer_loops, report.hole_loops),
+            (1, 0),
+            "{report:?}"
+        );
         let wire = ed.exact_wire_segments().unwrap();
         assert_eq!(wire.len(), 1);
         assert!(matches!(wire[0], WireSegment::Circle { .. }));
@@ -1913,9 +2096,14 @@ mod tests {
         let diag = ed.diagnose().unwrap();
         assert!(diag.profile.is_err());
         // Close the chain using the shared endpoint ids (auto-coincidence).
-        ed.add_line_with_points([0.0, 0.01], [0.0, 0.0], Some(3), Some(0)).unwrap();
+        ed.add_line_with_points([0.0, 0.01], [0.0, 0.0], Some(3), Some(0))
+            .unwrap();
         let report = ed.validate_profile().unwrap();
-        assert_eq!((report.outer_loops, report.hole_loops, report.segments), (1, 0, 4), "{report:?}");
+        assert_eq!(
+            (report.outer_loops, report.hole_loops, report.segments),
+            (1, 0, 4),
+            "{report:?}"
+        );
         let wire = ed.exact_wire_segments().unwrap();
         assert_eq!(wire.len(), 4);
         assert!(wire.iter().all(|s| matches!(s, WireSegment::Line { .. })));
@@ -1947,11 +2135,13 @@ mod tests {
         let a = ed.add_point(0.0, 0.0, false).unwrap();
         let b = ed.add_point(0.01, 0.0, false).unwrap();
         let c = ed.add_point(0.01, 0.01, false).unwrap();
-        ed.profile.splines.push(crate::sketch_advanced::SketchSpline {
-            control_points: vec![a, b, c],
-            closed: false,
-            construction: false,
-        });
+        ed.profile
+            .splines
+            .push(crate::sketch_advanced::SketchSpline {
+                control_points: vec![a, b, c],
+                closed: false,
+                construction: false,
+            });
         let e = ed.validate_profile().unwrap_err();
         assert_eq!(error_code(&e), "unsupported_profile_entity");
         // Construction geometry is excluded from the closed profile.
@@ -2018,7 +2208,10 @@ mod tests {
         // Circle centre snap reports the centre point.
         let (_, _) = ed.add_circle([0.3, 0.4], 0.1).unwrap();
         let s = ed.snap_at([0.3004, 0.4003], 10.0).unwrap().unwrap();
-        assert!((s.position_m[0] - 0.3).abs() < 1e-12 && (s.position_m[1] - 0.4).abs() < 1e-12, "{s:?}");
+        assert!(
+            (s.position_m[0] - 0.3).abs() < 1e-12 && (s.position_m[1] - 0.4).abs() < 1e-12,
+            "{s:?}"
+        );
         assert!(s.existing_point.is_some());
         // Line-line intersection snap (two crossing lines with no shared point).
         let mut inter = editor_with_zoom();
@@ -2121,7 +2314,8 @@ mod tests {
         assert_eq!(ed.profile, before);
         // A point used by geometry but not a constraint refuses as referenced.
         let p = ed.add_point(0.5, 0.5, false).unwrap();
-        ed.add_line_with_points([0.5, 0.5], [0.6, 0.5], Some(p), None).unwrap();
+        ed.add_line_with_points([0.5, 0.5], [0.6, 0.5], Some(p), None)
+            .unwrap();
         let err = ed.delete_entity(EntityRef::Point { id: p }).unwrap_err();
         assert_eq!(error_code(&err), "geometry_in_use", "{err}");
         // Remove the inferred constraints, then delete the line and its points.
@@ -2129,7 +2323,7 @@ mod tests {
             ed.delete_constraint(id).unwrap();
         }
         ed.delete_entity(EntityRef::Line { index: 3 }).unwrap(); // closing edge
-        // Four rectangle edges plus the extra line added above remain.
+                                                                 // Four rectangle edges plus the extra line added above remain.
         assert_eq!(ed.profile.lines.len(), 4);
     }
 
@@ -2149,13 +2343,19 @@ mod tests {
         assert_eq!(reopened.profile.constraints, ed.profile.constraints);
         assert_eq!(reopened.profile.plane, ed.profile.plane);
         // Legacy metadata gets deterministic ids.
-        assert_eq!(reopened.profile.constraint_ids(), ed.profile.constraint_ids());
+        assert_eq!(
+            reopened.profile.constraint_ids(),
+            ed.profile.constraint_ids()
+        );
         // In-memory JSON round-trip too.
         let text = ed.to_json().unwrap();
         let again = SketchEditor::from_json(&text).unwrap();
         assert_eq!(again.profile, ed.profile);
         // A non-XY plane refuses exact wire extraction by name.
-        assert_eq!(error_code(&ed.exact_wire_segments().unwrap_err()), "exact_wire_refused");
+        assert_eq!(
+            error_code(&ed.exact_wire_segments().unwrap_err()),
+            "exact_wire_refused"
+        );
         // Unknown JSON field refused by serde deny_unknown_fields.
         assert!(SketchEditor::from_json(r#"{"points":[],"bogus":1}"#).is_err());
         let _ = std::fs::remove_dir_all(&dir);
@@ -2176,7 +2376,10 @@ mod tests {
         assert!(ed.set_plane(SketchPlane::xy()).is_ok());
         let mut bad = SketchPlane::xy();
         bad.kind = "nope".to_string();
-        assert_eq!(error_code(&ed.set_plane(bad).unwrap_err()), "unknown_plane_kind");
+        assert_eq!(
+            error_code(&ed.set_plane(bad).unwrap_err()),
+            "unknown_plane_kind"
+        );
     }
 
     #[test]
@@ -2184,31 +2387,49 @@ mod tests {
         let (ed, _) = constrained_rectangle();
         let op = ed.extrude_operation(0.01, false).unwrap();
         match op {
-            CadOperation::ExtrudeWire { segments, depth_m, symmetric } => {
+            CadOperation::ExtrudeWire {
+                segments,
+                depth_m,
+                symmetric,
+            } => {
                 assert_eq!(segments.len(), 4);
                 assert!((depth_m - 0.01).abs() < 1e-15);
                 assert!(!symmetric);
             }
             other => panic!("unexpected operation {other:?}"),
         }
-        assert_eq!(error_code(&ed.extrude_operation(0.0, false).unwrap_err()), "bad_value");
-        assert_eq!(error_code(&ed.extrude_operation(f64::NAN, false).unwrap_err()), "bad_value");
+        assert_eq!(
+            error_code(&ed.extrude_operation(0.0, false).unwrap_err()),
+            "bad_value"
+        );
+        assert_eq!(
+            error_code(&ed.extrude_operation(f64::NAN, false).unwrap_err()),
+            "bad_value"
+        );
         // Non-construction ellipse is refused.
         let mut ell = editor_with_zoom();
         let c = ell.add_point(0.5, 0.5, false).unwrap();
-        ell.profile.ellipses.push(crate::sketch_advanced::SketchEllipse {
-            center: c,
-            rx_m: 0.1,
-            ry_m: 0.05,
-            construction: false,
-        });
-        assert_eq!(error_code(&ell.validate_profile().unwrap_err()), "unsupported_profile_entity");
+        ell.profile
+            .ellipses
+            .push(crate::sketch_advanced::SketchEllipse {
+                center: c,
+                rx_m: 0.1,
+                ry_m: 0.05,
+                construction: false,
+            });
+        assert_eq!(
+            error_code(&ell.validate_profile().unwrap_err()),
+            "unsupported_profile_entity"
+        );
         // Solver-failure mapping is deterministic.
         assert_eq!(
             SketchStatus::from_report_status("solver-failure"),
             SketchStatus::SolverFailure
         );
-        assert_eq!(SketchStatus::from_report_status("inconsistent"), SketchStatus::Inconsistent);
+        assert_eq!(
+            SketchStatus::from_report_status("inconsistent"),
+            SketchStatus::Inconsistent
+        );
         assert_eq!(
             SketchStatus::from_report_status("over-constrained"),
             SketchStatus::OverConstrained
@@ -2238,7 +2459,11 @@ mod tests {
         assert_eq!(ed.profile.lines.len(), 4);
         assert!(!ed.has_pending());
         let report = ed.validate_profile().unwrap();
-        assert_eq!((report.outer_loops, report.hole_loops, report.segments), (1, 0, 4), "{report:?}");
+        assert_eq!(
+            (report.outer_loops, report.hole_loops, report.segments),
+            (1, 0, 4),
+            "{report:?}"
+        );
         // Cancelled single click leaves nothing behind.
         ed.set_tool(SketchTool::Polyline);
         assert!(ed.canvas_click([0.5, 0.5], 10.0).unwrap().is_none());
@@ -2246,4 +2471,3 @@ mod tests {
         assert_eq!(ed.profile.points.len(), 4);
     }
 }
-
