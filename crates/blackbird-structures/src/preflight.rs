@@ -8,7 +8,7 @@ use std::path::Path;
 use blackbird_core::{PreflightIssue, PreflightReport};
 
 use crate::assemble::{
-    ConstraintPreset, element_by_id, expand_constraint_presets, mesh_dof_per_node,
+    element_by_id, expand_constraint_presets, mesh_dof_per_node, ConstraintPreset,
 };
 use crate::material::load_material;
 use crate::mesh::ElementKind;
@@ -27,9 +27,13 @@ fn rigid_mode_rank(rows: &[[f64; 6]]) -> usize {
         if rank >= n_rows {
             break;
         }
-        let (pivot, best) = (rank..n_rows)
-            .map(|r| (r, m[r][col].abs()))
-            .fold((rank, 0.0_f64), |acc, item| if item.1 > acc.1 { item } else { acc });
+        let (pivot, best) =
+            (rank..n_rows)
+                .map(|r| (r, m[r][col].abs()))
+                .fold(
+                    (rank, 0.0_f64),
+                    |acc, item| if item.1 > acc.1 { item } else { acc },
+                );
         if best <= RANK_TOL {
             continue;
         }
@@ -138,7 +142,12 @@ pub fn preflight_struct_scene(
 
     let dof_per_node = mesh_dof_per_node(&scene.mesh);
 
-    if scene.mesh.elements.iter().any(|e| e.kind == ElementKind::Quad4) {
+    if scene
+        .mesh
+        .elements
+        .iter()
+        .any(|e| e.kind == ElementKind::Quad4)
+    {
         blockers.push(PreflightIssue {
             code: "unsupported_element".to_string(),
             message: "Quad4 elements are not assembled; use Tri3 shells, Tet4 or Hex8 solids"
@@ -193,7 +202,8 @@ pub fn preflight_struct_scene(
                     ),
                 });
             }
-        } else if let ConstraintPreset::Fixed { nodes } | ConstraintPreset::Pinned { nodes } = preset
+        } else if let ConstraintPreset::Fixed { nodes } | ConstraintPreset::Pinned { nodes } =
+            preset
         {
             if let Some(&bad) = nodes.iter().find(|&&n| n >= scene.mesh.nodes.len()) {
                 blockers.push(PreflightIssue {
@@ -208,7 +218,10 @@ pub fn preflight_struct_scene(
     }
 
     let mut all_bcs = scene.dirichlet_bcs.clone();
-    all_bcs.extend(expand_constraint_presets(&scene.constraint_presets, dof_per_node));
+    all_bcs.extend(expand_constraint_presets(
+        &scene.constraint_presets,
+        dof_per_node,
+    ));
 
     // Two conditions on the same (node, DOF) with different values are
     // contradictory; the solver would apply them in arbitrary order.
@@ -283,7 +296,12 @@ pub fn preflight_struct_scene(
                 ),
             });
         }
-        if !load.force.iter().chain(load.moment.iter()).all(|v| v.is_finite()) {
+        if !load
+            .force
+            .iter()
+            .chain(load.moment.iter())
+            .all(|v| v.is_finite())
+        {
             blockers.push(PreflightIssue {
                 code: "load_not_finite".to_string(),
                 message: format!(
@@ -405,7 +423,12 @@ pub fn preflight_struct_scene(
                 ),
             });
         }
-        if !scene.mesh.elements.iter().any(|e| e.kind == ElementKind::Tri3) {
+        if !scene
+            .mesh
+            .elements
+            .iter()
+            .any(|e| e.kind == ElementKind::Tri3)
+        {
             blockers.push(PreflightIssue {
                 code: "aero_field_no_shells".to_string(),
                 message: format!(
@@ -432,7 +455,9 @@ pub fn preflight_struct_scene(
             .aero_field
             .as_ref()
             .is_some_and(|a| a.points.iter().any(|pt| pt.pressure_pa != 0.0))
-        || scene.gravity_mps2.is_some_and(|g| g.iter().any(|v| *v != 0.0))
+        || scene
+            .gravity_mps2
+            .is_some_and(|g| g.iter().any(|v| *v != 0.0))
         || scene
             .centrifugal
             .as_ref()
@@ -447,15 +472,27 @@ pub fn preflight_struct_scene(
     }
 
     let sec = scene.effective_sections();
-    if scene.mesh.elements.iter().any(|e| e.kind == ElementKind::Bar2)
-        && sec.bar_area_m2.map(|a| !a.is_finite() || a <= 0.0).unwrap_or(true)
+    if scene
+        .mesh
+        .elements
+        .iter()
+        .any(|e| e.kind == ElementKind::Bar2)
+        && sec
+            .bar_area_m2
+            .map(|a| !a.is_finite() || a <= 0.0)
+            .unwrap_or(true)
     {
         blockers.push(PreflightIssue {
             code: "invalid_section".to_string(),
             message: "bar_area_m2 must be finite and positive for Bar2 elements".to_string(),
         });
     }
-    if scene.mesh.elements.iter().any(|e| e.kind == ElementKind::Beam2) {
+    if scene
+        .mesh
+        .elements
+        .iter()
+        .any(|e| e.kind == ElementKind::Beam2)
+    {
         match &sec.beam_section {
             None => blockers.push(PreflightIssue {
                 code: "missing_beam_section".to_string(),
@@ -474,7 +511,11 @@ pub fn preflight_struct_scene(
             }
         }
     }
-    if scene.mesh.elements.iter().any(|e| e.kind == ElementKind::Tri3)
+    if scene
+        .mesh
+        .elements
+        .iter()
+        .any(|e| e.kind == ElementKind::Tri3)
         && sec
             .shell_thickness_m
             .map(|t| !t.is_finite() || t <= 0.0)
@@ -482,7 +523,9 @@ pub fn preflight_struct_scene(
     {
         blockers.push(PreflightIssue {
             code: "missing_shell_thickness".to_string(),
-            message: "sections.shell_thickness_m must be finite and positive for Tri3 shell elements".to_string(),
+            message:
+                "sections.shell_thickness_m must be finite and positive for Tri3 shell elements"
+                    .to_string(),
         });
     }
 
@@ -585,23 +628,43 @@ mod tests {
         let fixed = scene_with(
             nodes.clone(),
             elements.clone(),
-            (0..6).map(|dof| DirichletBc { node: 0, dof, value: 0.0 }).collect(),
+            (0..6)
+                .map(|dof| DirichletBc {
+                    node: 0,
+                    dof,
+                    value: 0.0,
+                })
+                .collect(),
             Vec::new(),
             beam_sections(),
         );
         let report = preflight_struct_scene(&fixed, Some(&materials_dir()));
-        assert!(report.ok, "fully fixed cantilever blocked: {:?}", codes(&report));
+        assert!(
+            report.ok,
+            "fully fixed cantilever blocked: {:?}",
+            codes(&report)
+        );
 
         // Constraining only one node's three translations leaves free rotations.
         let pinned = scene_with(
             nodes,
             elements,
-            (0..3).map(|dof| DirichletBc { node: 0, dof, value: 0.0 }).collect(),
+            (0..3)
+                .map(|dof| DirichletBc {
+                    node: 0,
+                    dof,
+                    value: 0.0,
+                })
+                .collect(),
             Vec::new(),
             beam_sections(),
         );
         let report = preflight_struct_scene(&pinned, Some(&materials_dir()));
-        assert!(codes(&report).contains(&"insufficient_constraints"), "{:?}", codes(&report));
+        assert!(
+            codes(&report).contains(&"insufficient_constraints"),
+            "{:?}",
+            codes(&report)
+        );
     }
 
     #[test]
@@ -616,11 +679,31 @@ mod tests {
             physical_tag: None,
         }];
         let bcs = vec![
-            DirichletBc { node: 0, dof: 0, value: 0.0 },
-            DirichletBc { node: 0, dof: 1, value: 0.0 },
-            DirichletBc { node: 0, dof: 2, value: 0.0 },
-            DirichletBc { node: 1, dof: 1, value: 0.0 },
-            DirichletBc { node: 1, dof: 2, value: 0.0 },
+            DirichletBc {
+                node: 0,
+                dof: 0,
+                value: 0.0,
+            },
+            DirichletBc {
+                node: 0,
+                dof: 1,
+                value: 0.0,
+            },
+            DirichletBc {
+                node: 0,
+                dof: 2,
+                value: 0.0,
+            },
+            DirichletBc {
+                node: 1,
+                dof: 1,
+                value: 0.0,
+            },
+            DirichletBc {
+                node: 1,
+                dof: 2,
+                value: 0.0,
+            },
         ];
         let scene = scene_with(nodes, elements, bcs, Vec::new(), SectionConfig::default());
         let report = preflight_struct_scene(&scene, Some(&materials_dir()));
@@ -634,29 +717,69 @@ mod tests {
             nodes.clone(),
             elements.clone(),
             vec![
-                DirichletBc { node: 0, dof: 0, value: 0.0 },
-                DirichletBc { node: 0, dof: 0, value: 1e-3 },
-                DirichletBc { node: 0, dof: 1, value: 0.0 },
-                DirichletBc { node: 0, dof: 2, value: 0.0 },
-                DirichletBc { node: 0, dof: 3, value: 0.0 },
-                DirichletBc { node: 0, dof: 4, value: 0.0 },
-                DirichletBc { node: 0, dof: 5, value: 0.0 },
+                DirichletBc {
+                    node: 0,
+                    dof: 0,
+                    value: 0.0,
+                },
+                DirichletBc {
+                    node: 0,
+                    dof: 0,
+                    value: 1e-3,
+                },
+                DirichletBc {
+                    node: 0,
+                    dof: 1,
+                    value: 0.0,
+                },
+                DirichletBc {
+                    node: 0,
+                    dof: 2,
+                    value: 0.0,
+                },
+                DirichletBc {
+                    node: 0,
+                    dof: 3,
+                    value: 0.0,
+                },
+                DirichletBc {
+                    node: 0,
+                    dof: 4,
+                    value: 0.0,
+                },
+                DirichletBc {
+                    node: 0,
+                    dof: 5,
+                    value: 0.0,
+                },
             ],
             Vec::new(),
             beam_sections(),
         );
         let report = preflight_struct_scene(&conflicting, Some(&materials_dir()));
-        assert!(codes(&report).contains(&"conflicting_bc"), "{:?}", codes(&report));
+        assert!(
+            codes(&report).contains(&"conflicting_bc"),
+            "{:?}",
+            codes(&report)
+        );
 
         let oob = scene_with(
             nodes,
             elements,
-            vec![DirichletBc { node: 99, dof: 0, value: 0.0 }],
+            vec![DirichletBc {
+                node: 99,
+                dof: 0,
+                value: 0.0,
+            }],
             Vec::new(),
             beam_sections(),
         );
         let report = preflight_struct_scene(&oob, Some(&materials_dir()));
-        assert!(codes(&report).contains(&"bc_node_out_of_range"), "{:?}", codes(&report));
+        assert!(
+            codes(&report).contains(&"bc_node_out_of_range"),
+            "{:?}",
+            codes(&report)
+        );
     }
 
     #[test]
@@ -666,14 +789,26 @@ mod tests {
             nodes.clone(),
             elements.clone(),
             Vec::new(),
-            vec![ConstraintPreset::Symmetry { nodes: vec![0], axis: 7 }],
+            vec![ConstraintPreset::Symmetry {
+                nodes: vec![0],
+                axis: 7,
+            }],
             beam_sections(),
         );
         let report = preflight_struct_scene(&bad_axis, Some(&materials_dir()));
-        assert!(codes(&report).contains(&"bad_symmetry_axis"), "{:?}", codes(&report));
+        assert!(
+            codes(&report).contains(&"bad_symmetry_axis"),
+            "{:?}",
+            codes(&report)
+        );
 
         let quad = scene_with(
-            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
+            vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
             vec![ElementRecord {
                 id: 0,
                 kind: ElementKind::Quad4,
@@ -685,7 +820,11 @@ mod tests {
             SectionConfig::default(),
         );
         let report = preflight_struct_scene(&quad, Some(&materials_dir()));
-        assert!(codes(&report).contains(&"unsupported_element"), "{:?}", codes(&report));
+        assert!(
+            codes(&report).contains(&"unsupported_element"),
+            "{:?}",
+            codes(&report)
+        );
     }
 
     #[test]
@@ -697,15 +836,31 @@ mod tests {
             nodes,
             elements,
             vec![
-                DirichletBc { node: 0, dof: 0, value: 0.0 },
-                DirichletBc { node: 0, dof: 0, value: 0.0 },
-                DirichletBc { node: 0, dof: 0, value: 0.0 },
+                DirichletBc {
+                    node: 0,
+                    dof: 0,
+                    value: 0.0,
+                },
+                DirichletBc {
+                    node: 0,
+                    dof: 0,
+                    value: 0.0,
+                },
+                DirichletBc {
+                    node: 0,
+                    dof: 0,
+                    value: 0.0,
+                },
             ],
             Vec::new(),
             beam_sections(),
         );
         let report = preflight_struct_scene(&scene, Some(&materials_dir()));
-        assert!(codes(&report).contains(&"insufficient_constraints"), "{:?}", codes(&report));
+        assert!(
+            codes(&report).contains(&"insufficient_constraints"),
+            "{:?}",
+            codes(&report)
+        );
     }
 
     fn fixed_cantilever() -> StructScene {
@@ -747,7 +902,11 @@ mod tests {
         let mut scene = fixed_cantilever();
         scene.point_loads[0].node = 99;
         let report = preflight_struct_scene(&scene, Some(&materials_dir()));
-        assert!(codes(&report).contains(&"load_node_out_of_range"), "{:?}", codes(&report));
+        assert!(
+            codes(&report).contains(&"load_node_out_of_range"),
+            "{:?}",
+            codes(&report)
+        );
 
         // Face pressure on a Beam2: used to be dropped silently, run
         // completing with an all-zero result.
@@ -758,7 +917,11 @@ mod tests {
             pressure_pa: 1000.0,
         }];
         let report = preflight_struct_scene(&scene, Some(&materials_dir()));
-        assert!(codes(&report).contains(&"load_on_wrong_element"), "{:?}", codes(&report));
+        assert!(
+            codes(&report).contains(&"load_on_wrong_element"),
+            "{:?}",
+            codes(&report)
+        );
 
         // Beam load naming an id no element has.
         let mut scene = fixed_cantilever();
@@ -768,7 +931,11 @@ mod tests {
             force_per_m: [0.0, 0.0, -100.0],
         }];
         let report = preflight_struct_scene(&scene, Some(&materials_dir()));
-        assert!(codes(&report).contains(&"load_element_unknown"), "{:?}", codes(&report));
+        assert!(
+            codes(&report).contains(&"load_element_unknown"),
+            "{:?}",
+            codes(&report)
+        );
 
         // Moment on a translational (Bar2) mesh has no rotational DOF.
         let mut scene = scene_with(
@@ -780,11 +947,31 @@ mod tests {
                 physical_tag: None,
             }],
             vec![
-                DirichletBc { node: 0, dof: 0, value: 0.0 },
-                DirichletBc { node: 0, dof: 1, value: 0.0 },
-                DirichletBc { node: 0, dof: 2, value: 0.0 },
-                DirichletBc { node: 1, dof: 1, value: 0.0 },
-                DirichletBc { node: 1, dof: 2, value: 0.0 },
+                DirichletBc {
+                    node: 0,
+                    dof: 0,
+                    value: 0.0,
+                },
+                DirichletBc {
+                    node: 0,
+                    dof: 1,
+                    value: 0.0,
+                },
+                DirichletBc {
+                    node: 0,
+                    dof: 2,
+                    value: 0.0,
+                },
+                DirichletBc {
+                    node: 1,
+                    dof: 1,
+                    value: 0.0,
+                },
+                DirichletBc {
+                    node: 1,
+                    dof: 2,
+                    value: 0.0,
+                },
             ],
             Vec::new(),
             SectionConfig::default(),
