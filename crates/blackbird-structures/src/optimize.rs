@@ -2,8 +2,8 @@
 //! and bar/beam sizing optimization.
 
 use blackbird_core::scene::sha256_hex;
-use faer::Mat;
 use faer::prelude::Solve;
+use faer::Mat;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -184,7 +184,8 @@ pub fn run_simp_mbb_2d(
                     if i2 >= 0 && i2 < nx as isize && j2 >= 0 && j2 < ny as isize {
                         let dist = ((di * di + dj * dj) as f64).sqrt();
                         if dist <= r_min {
-                            filter_nbrs[e1].push(((i2 as usize) * ny + (j2 as usize), r_min - dist));
+                            filter_nbrs[e1]
+                                .push(((i2 as usize) * ny + (j2 as usize), r_min - dist));
                         }
                     }
                 }
@@ -207,10 +208,14 @@ pub fn run_simp_mbb_2d(
                 let n_tl = i * (ny + 1) + (j + 1);
                 // Counter-clockwise Q4: bl, br, tr, tl
                 let map = [
-                    2 * n_bl, 2 * n_bl + 1,
-                    2 * n_br, 2 * n_br + 1,
-                    2 * n_tr, 2 * n_tr + 1,
-                    2 * n_tl, 2 * n_tl + 1,
+                    2 * n_bl,
+                    2 * n_bl + 1,
+                    2 * n_br,
+                    2 * n_br + 1,
+                    2 * n_tr,
+                    2 * n_tr + 1,
+                    2 * n_tl,
+                    2 * n_tl + 1,
                 ];
                 let e_eff = e_min + rho[e].powf(penal) * (e0 - e_min);
                 for a in 0..8 {
@@ -473,21 +478,23 @@ mod tests {
             (10, 4, 0.5, 3.0, 1.5, 0, "max_iter"),
         ] {
             let err = run_simp_mbb_2d(nx, ny, vol, penal, r_min, iters).unwrap_err();
-            assert!(
-                matches!(err, OptimizeError::InvalidParam(_)),
-                "{err}"
-            );
+            assert!(matches!(err, OptimizeError::InvalidParam(_)), "{err}");
             assert!(err.to_string().contains(needle), "{err} vs {needle}");
         }
     }
 
     #[test]
     fn sizing_hits_the_deflection_limit_and_lightens_the_section() {
-        let opt = optimize_cantilever_sizing(1.0, 200.0e9, 7850.0, 1000.0, 0.001, 0.1, 0.0).unwrap();
+        let opt =
+            optimize_cantilever_sizing(1.0, 200.0e9, 7850.0, 1000.0, 0.001, 0.1, 0.0).unwrap();
         assert!(opt.optimized_mass_kg < opt.initial_mass_kg);
         assert!(!opt.width_limited_by_b_min);
         let rel = (opt.final_tip_deflection_m - 0.001).abs() / 0.001;
-        assert!(rel < 1e-6, "deflection {:.6e} (rel {rel:.2e})", opt.final_tip_deflection_m);
+        assert!(
+            rel < 1e-6,
+            "deflection {:.6e} (rel {rel:.2e})",
+            opt.final_tip_deflection_m
+        );
         // Mass from the closed-form section.
         let (b, h) = (opt.optimized_width_m, opt.optimized_height_m);
         assert!((h - 2.0 * b).abs() < 1e-15);
