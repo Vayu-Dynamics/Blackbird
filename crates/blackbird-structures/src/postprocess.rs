@@ -102,7 +102,8 @@ pub fn apply_deformation_scale(
             if max_disp <= f64::EPSILON {
                 (
                     1.0,
-                    "auto scale: zero displacement, factor 1.0 (no visual amplification)".to_string(),
+                    "auto scale: zero displacement, factor 1.0 (no visual amplification)"
+                        .to_string(),
                 )
             } else {
                 let diagonal = mesh_diagonal(mesh);
@@ -122,7 +123,13 @@ pub fn apply_deformation_scale(
     let nodal_displacements_m = results
         .nodal_displacements_m
         .iter()
-        .map(|u| [u[0] * applied_factor, u[1] * applied_factor, u[2] * applied_factor])
+        .map(|u| {
+            [
+                u[0] * applied_factor,
+                u[1] * applied_factor,
+                u[2] * applied_factor,
+            ]
+        })
         .collect();
     Ok(DeformationView {
         requested,
@@ -165,9 +172,7 @@ pub struct PostprocessView {
 }
 
 fn band_for(value: f64, bands: &[StressDisplayBand]) -> Option<&StressDisplayBand> {
-    bands
-        .iter()
-        .find(|b| value >= b.min_pa && value < b.max_pa)
+    bands.iter().find(|b| value >= b.min_pa && value < b.max_pa)
 }
 
 /// Maps a value to its display band. Bands are display-only.
@@ -419,12 +424,9 @@ mod tests {
         assert_eq!(real.applied_factor, 1.0);
         assert!((real.max_displacement_m - 0.02).abs() < 1e-12);
 
-        let user = apply_deformation_scale(
-            &mesh,
-            &results,
-            DeformationScale::Scale { factor: 10.0 },
-        )
-        .unwrap();
+        let user =
+            apply_deformation_scale(&mesh, &results, DeformationScale::Scale { factor: 10.0 })
+                .unwrap();
         assert_eq!(user.nodal_displacements_m[2], [0.2, 0.0, 0.0]);
         assert!((user.scaled_max_displacement_m - 0.2).abs() < 1e-12);
 
@@ -439,12 +441,9 @@ mod tests {
         assert!(auto.applied_factor > 1.0);
         assert!(auto.note.contains("bbox diagonal"));
 
-        let err = apply_deformation_scale(
-            &mesh,
-            &results,
-            DeformationScale::Scale { factor: -1.0 },
-        )
-        .unwrap_err();
+        let err =
+            apply_deformation_scale(&mesh, &results, DeformationScale::Scale { factor: -1.0 })
+                .unwrap_err();
         assert!(matches!(err, PostprocessError::InvalidScale(_)));
     }
 
