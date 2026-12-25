@@ -465,9 +465,15 @@ pub fn parse_gmsh_msh2(raw: &str) -> Result<StructMesh, MeshError> {
                     let gid: usize = p[0]
                         .parse()
                         .map_err(|_| MeshError::MshParse("bad node id".into()))?;
-                    let x: f64 = p[1].parse().map_err(|_| MeshError::MshParse("bad x".into()))?;
-                    let y: f64 = p[2].parse().map_err(|_| MeshError::MshParse("bad y".into()))?;
-                    let z: f64 = p[3].parse().map_err(|_| MeshError::MshParse("bad z".into()))?;
+                    let x: f64 = p[1]
+                        .parse()
+                        .map_err(|_| MeshError::MshParse("bad x".into()))?;
+                    let y: f64 = p[2]
+                        .parse()
+                        .map_err(|_| MeshError::MshParse("bad y".into()))?;
+                    let z: f64 = p[3]
+                        .parse()
+                        .map_err(|_| MeshError::MshParse("bad z".into()))?;
                     node_id_map.insert(gid, nodes.len());
                     nodes.push([x, y, z]);
                 }
@@ -620,7 +626,10 @@ fn validate_geo_group_name(name: &str) -> Result<(), MeshError> {
             "physical group name must not be empty".to_string(),
         ));
     }
-    if let Some(bad) = name.chars().find(|c| *c == '"' || *c == '\\' || c.is_control()) {
+    if let Some(bad) = name
+        .chars()
+        .find(|c| *c == '"' || *c == '\\' || c.is_control())
+    {
         return Err(MeshError::InvalidMesh(format!(
             "physical group name {name:?} contains character {bad:?}, which cannot appear in a .geo string literal"
         )));
@@ -954,7 +963,9 @@ $EndNodes
         let err = generate_box_geo(&spec).unwrap_err();
         // The name is Debug-formatted in the message, so the quote is
         // escaped there; assert on the stable wording instead.
-        assert!(err.to_string().contains("cannot appear in a .geo string literal"));
+        assert!(err
+            .to_string()
+            .contains("cannot appear in a .geo string literal"));
         assert!(err.to_string().contains("so"));
     }
 
@@ -1088,8 +1099,8 @@ $EndElements
                 dimension: 3,
             }],
         };
-        let dir = std::env::temp_dir()
-            .join(format!("blackbird_mesh_contract_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("blackbird_mesh_contract_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (mesh, receipt) = generate_mesh(
