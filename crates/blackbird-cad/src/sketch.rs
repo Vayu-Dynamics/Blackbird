@@ -44,13 +44,41 @@ pub struct SketchPoint {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SketchConstraint {
-    Coincident { a: usize, b: usize },
-    Distance { a: usize, b: usize, dist: f64 },
-    Horizontal { a: usize, b: usize },
-    Vertical { a: usize, b: usize },
-    Parallel { a1: usize, a2: usize, b1: usize, b2: usize },
-    Perpendicular { a1: usize, a2: usize, b1: usize, b2: usize },
-    EqualLength { a1: usize, a2: usize, b1: usize, b2: usize },
+    Coincident {
+        a: usize,
+        b: usize,
+    },
+    Distance {
+        a: usize,
+        b: usize,
+        dist: f64,
+    },
+    Horizontal {
+        a: usize,
+        b: usize,
+    },
+    Vertical {
+        a: usize,
+        b: usize,
+    },
+    Parallel {
+        a1: usize,
+        a2: usize,
+        b1: usize,
+        b2: usize,
+    },
+    Perpendicular {
+        a1: usize,
+        a2: usize,
+        b1: usize,
+        b2: usize,
+    },
+    EqualLength {
+        a1: usize,
+        a2: usize,
+        b1: usize,
+        b2: usize,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -105,7 +133,11 @@ impl Sketch2d {
         let n_eq = self.eval_residuals()?.len();
         if n_vars == 0 || n_eq == 0 {
             let res = self.max_abs_residual()?;
-            let rank = if n_eq == 0 { 0 } else { self.jacobian_rank(&var_map, tol)? };
+            let rank = if n_eq == 0 {
+                0
+            } else {
+                self.jacobian_rank(&var_map, tol)?
+            };
             return Ok(SketchSolveReport {
                 converged: res <= tol,
                 iterations: 0,
@@ -176,7 +208,11 @@ impl Sketch2d {
                 let saved: Vec<(usize, usize, f64)> = var_map
                     .iter()
                     .map(|&(p, c)| {
-                        let v = if c == 0 { self.points[p].x } else { self.points[p].y };
+                        let v = if c == 0 {
+                            self.points[p].x
+                        } else {
+                            self.points[p].y
+                        };
                         (p, c, v)
                     })
                     .collect();
@@ -248,7 +284,11 @@ impl Sketch2d {
         }
     }
 
-    fn jacobian(&mut self, var_map: &[(usize, usize)], r0: &[f64]) -> Result<Vec<Vec<f64>>, SketchError> {
+    fn jacobian(
+        &mut self,
+        var_map: &[(usize, usize)],
+        r0: &[f64],
+    ) -> Result<Vec<Vec<f64>>, SketchError> {
         let n_vars = var_map.len();
         let n_eq = r0.len();
         let eps = 1e-7_f64;
@@ -288,7 +328,11 @@ impl Sketch2d {
     /// rank test uses the larger of the two. This is a numerical resolution
     /// bound (stated here once), not a physics floor: the caller's `tol` is
     /// still what decides convergence.
-    fn jacobian_rank(&mut self, var_map: &[(usize, usize)], tol: f64) -> Result<usize, SketchError> {
+    fn jacobian_rank(
+        &mut self,
+        var_map: &[(usize, usize)],
+        tol: f64,
+    ) -> Result<usize, SketchError> {
         if var_map.is_empty() {
             return Ok(0);
         }
@@ -461,15 +505,38 @@ mod tests {
     fn sketch_solves_3_4_5_right_triangle_from_perturbed_initial_guess() {
         let mut sk = Sketch2d {
             points: vec![
-                SketchPoint { id: 0, x: 0.0, y: 0.0, fixed: true },
-                SketchPoint { id: 1, x: 3.5, y: 0.4, fixed: false },
-                SketchPoint { id: 2, x: 0.3, y: 4.5, fixed: false },
+                SketchPoint {
+                    id: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    fixed: true,
+                },
+                SketchPoint {
+                    id: 1,
+                    x: 3.5,
+                    y: 0.4,
+                    fixed: false,
+                },
+                SketchPoint {
+                    id: 2,
+                    x: 0.3,
+                    y: 4.5,
+                    fixed: false,
+                },
             ],
             constraints: vec![
                 SketchConstraint::Horizontal { a: 0, b: 1 },
-                SketchConstraint::Distance { a: 0, b: 1, dist: 3.0 },
+                SketchConstraint::Distance {
+                    a: 0,
+                    b: 1,
+                    dist: 3.0,
+                },
                 SketchConstraint::Vertical { a: 0, b: 2 },
-                SketchConstraint::Distance { a: 1, b: 2, dist: 5.0 },
+                SketchConstraint::Distance {
+                    a: 1,
+                    b: 2,
+                    dist: 5.0,
+                },
             ],
         };
         let rep = sk.solve(40, 1e-9).unwrap();
@@ -490,10 +557,24 @@ mod tests {
         // returned the free coordinate count (4), which is not mobility.
         let mut sk = Sketch2d {
             points: vec![
-                SketchPoint { id: 0, x: 0.0, y: 0.0, fixed: false },
-                SketchPoint { id: 1, x: 2.4, y: 0.3, fixed: false },
+                SketchPoint {
+                    id: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    fixed: false,
+                },
+                SketchPoint {
+                    id: 1,
+                    x: 2.4,
+                    y: 0.3,
+                    fixed: false,
+                },
             ],
-            constraints: vec![SketchConstraint::Distance { a: 0, b: 1, dist: 2.0 }],
+            constraints: vec![SketchConstraint::Distance {
+                a: 0,
+                b: 1,
+                dist: 2.0,
+            }],
         };
         let rep = sk.solve(50, 1e-10).unwrap();
         assert!(rep.converged);
@@ -503,7 +584,12 @@ mod tests {
 
         // No constraints at all: every coordinate is free.
         let mut free = Sketch2d {
-            points: vec![SketchPoint { id: 0, x: 1.0, y: 1.0, fixed: false }],
+            points: vec![SketchPoint {
+                id: 0,
+                x: 1.0,
+                y: 1.0,
+                fixed: false,
+            }],
             constraints: Vec::new(),
         };
         assert_eq!(free.solve(10, 1e-9).unwrap().free_dofs, 2);
@@ -515,18 +601,40 @@ mod tests {
     fn solver_rejects_unphysical_or_ambiguous_input() {
         let mut sk = Sketch2d {
             points: vec![
-                SketchPoint { id: 0, x: 0.0, y: 0.0, fixed: true },
-                SketchPoint { id: 1, x: 1.0, y: 0.0, fixed: false },
+                SketchPoint {
+                    id: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    fixed: true,
+                },
+                SketchPoint {
+                    id: 1,
+                    x: 1.0,
+                    y: 0.0,
+                    fixed: false,
+                },
             ],
-            constraints: vec![SketchConstraint::Distance { a: 0, b: 1, dist: -2.0 }],
+            constraints: vec![SketchConstraint::Distance {
+                a: 0,
+                b: 1,
+                dist: -2.0,
+            }],
         };
-        let err = sk.solve(20, 1e-9).expect_err("a negative distance is not a length");
+        let err = sk
+            .solve(20, 1e-9)
+            .expect_err("a negative distance is not a length");
         assert!(err.to_string().contains("not positive"), "error: {err}");
-        sk.constraints = vec![SketchConstraint::Distance { a: 0, b: 9, dist: 1.0 }];
+        sk.constraints = vec![SketchConstraint::Distance {
+            a: 0,
+            b: 9,
+            dist: 1.0,
+        }];
         let err = sk.solve(20, 1e-9).expect_err("unknown point id");
         assert!(matches!(err, SketchError::UnknownPoint(9)), "error: {err}");
         sk.constraints = vec![SketchConstraint::Horizontal { a: 0, b: 1 }];
-        let err = sk.solve(20, 0.0).expect_err("a zero tolerance solves nothing");
+        let err = sk
+            .solve(20, 0.0)
+            .expect_err("a zero tolerance solves nothing");
         assert!(matches!(err, SketchError::BadTolerance(_)), "error: {err}");
     }
 
@@ -536,10 +644,24 @@ mod tests {
         // can ever satisfy this, so the solver must say so.
         let mut sk = Sketch2d {
             points: vec![
-                SketchPoint { id: 0, x: 0.0, y: 0.0, fixed: true },
-                SketchPoint { id: 1, x: 2.0, y: 0.0, fixed: true },
+                SketchPoint {
+                    id: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    fixed: true,
+                },
+                SketchPoint {
+                    id: 1,
+                    x: 2.0,
+                    y: 0.0,
+                    fixed: true,
+                },
             ],
-            constraints: vec![SketchConstraint::Distance { a: 0, b: 1, dist: 3.0 }],
+            constraints: vec![SketchConstraint::Distance {
+                a: 0,
+                b: 1,
+                dist: 3.0,
+            }],
         };
         let rep = sk.solve(10, 1e-9).expect("no variables is still a report");
         assert!(!rep.converged, "report: {rep:?}");
@@ -553,22 +675,54 @@ mod tests {
         // oscillates or diverges and then reports no convergence.
         let mut sk = Sketch2d {
             points: vec![
-                SketchPoint { id: 0, x: 0.0, y: 0.0, fixed: true },
-                SketchPoint { id: 1, x: 40.0, y: -35.0, fixed: false },
-                SketchPoint { id: 2, x: 41.0, y: 20.0, fixed: false },
+                SketchPoint {
+                    id: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    fixed: true,
+                },
+                SketchPoint {
+                    id: 1,
+                    x: 40.0,
+                    y: -35.0,
+                    fixed: false,
+                },
+                SketchPoint {
+                    id: 2,
+                    x: 41.0,
+                    y: 20.0,
+                    fixed: false,
+                },
             ],
             constraints: vec![
-                SketchConstraint::Distance { a: 0, b: 1, dist: 1.0 },
-                SketchConstraint::Distance { a: 1, b: 2, dist: 1.0 },
+                SketchConstraint::Distance {
+                    a: 0,
+                    b: 1,
+                    dist: 1.0,
+                },
+                SketchConstraint::Distance {
+                    a: 1,
+                    b: 2,
+                    dist: 1.0,
+                },
                 SketchConstraint::Horizontal { a: 0, b: 1 },
-                SketchConstraint::Parallel { a1: 0, a2: 1, b1: 1, b2: 2 },
+                SketchConstraint::Parallel {
+                    a1: 0,
+                    a2: 1,
+                    b1: 1,
+                    b2: 2,
+                },
             ],
         };
         let rep = sk.solve(400, 1e-9).expect("damped solve converges");
         assert!(rep.converged, "report: {rep:?}");
         let d01 = (sk.points[1].x - sk.points[0].x).abs();
         assert!((d01 - 1.0).abs() < 1e-6, "|P0P1| = {d01}");
-        assert!(sk.points[1].y.abs() < 1e-6, "horizontal: y = {}", sk.points[1].y);
+        assert!(
+            sk.points[1].y.abs() < 1e-6,
+            "horizontal: y = {}",
+            sk.points[1].y
+        );
     }
 
     #[test]
@@ -580,8 +734,18 @@ mod tests {
         // geometry does not have (refresh cycle 1, pipeline-gaps §3.6).
         let mut sk = Sketch2d {
             points: vec![
-                SketchPoint { id: 0, x: 0.0, y: 0.0, fixed: false },
-                SketchPoint { id: 1, x: 0.7, y: -0.4, fixed: false },
+                SketchPoint {
+                    id: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    fixed: false,
+                },
+                SketchPoint {
+                    id: 1,
+                    x: 0.7,
+                    y: -0.4,
+                    fixed: false,
+                },
             ],
             constraints: vec![SketchConstraint::Coincident { a: 0, b: 1 }],
         };
@@ -596,16 +760,34 @@ mod tests {
         // point lands on the fixed one.
         let mut pinned = Sketch2d {
             points: vec![
-                SketchPoint { id: 0, x: 1.5, y: -2.0, fixed: true },
-                SketchPoint { id: 1, x: 0.7, y: -0.4, fixed: false },
+                SketchPoint {
+                    id: 0,
+                    x: 1.5,
+                    y: -2.0,
+                    fixed: true,
+                },
+                SketchPoint {
+                    id: 1,
+                    x: 0.7,
+                    y: -0.4,
+                    fixed: false,
+                },
             ],
             constraints: vec![SketchConstraint::Coincident { a: 0, b: 1 }],
         };
         let rep = pinned.solve(200, 1e-9).expect("pinned coincident solves");
         assert!(rep.converged, "report: {rep:?}");
         assert_eq!(rep.free_dofs, 0, "report: {rep:?}");
-        assert!((pinned.points[1].x - 1.5).abs() < 1e-9, "x = {}", pinned.points[1].x);
-        assert!((pinned.points[1].y + 2.0).abs() < 1e-9, "y = {}", pinned.points[1].y);
+        assert!(
+            (pinned.points[1].x - 1.5).abs() < 1e-9,
+            "x = {}",
+            pinned.points[1].x
+        );
+        assert!(
+            (pinned.points[1].y + 2.0).abs() < 1e-9,
+            "y = {}",
+            pinned.points[1].y
+        );
     }
 
     #[test]
@@ -615,9 +797,24 @@ mod tests {
         // to it. The free end must land on the y-axis.
         let mut sk = Sketch2d {
             points: vec![
-                SketchPoint { id: 0, x: 0.0, y: 0.0, fixed: true },
-                SketchPoint { id: 1, x: 3.0, y: 0.0, fixed: true },
-                SketchPoint { id: 2, x: 1.0, y: 1.0, fixed: false },
+                SketchPoint {
+                    id: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    fixed: true,
+                },
+                SketchPoint {
+                    id: 1,
+                    x: 3.0,
+                    y: 0.0,
+                    fixed: true,
+                },
+                SketchPoint {
+                    id: 2,
+                    x: 1.0,
+                    y: 1.0,
+                    fixed: false,
+                },
             ],
             constraints: vec![SketchConstraint::Perpendicular {
                 a1: 0,
@@ -641,10 +838,30 @@ mod tests {
         // the position.
         let mut sk = Sketch2d {
             points: vec![
-                SketchPoint { id: 0, x: 0.0, y: 0.0, fixed: true },
-                SketchPoint { id: 1, x: 2.0, y: 0.0, fixed: true },
-                SketchPoint { id: 2, x: 0.0, y: 0.0, fixed: true },
-                SketchPoint { id: 3, x: 0.3, y: 0.9, fixed: false },
+                SketchPoint {
+                    id: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    fixed: true,
+                },
+                SketchPoint {
+                    id: 1,
+                    x: 2.0,
+                    y: 0.0,
+                    fixed: true,
+                },
+                SketchPoint {
+                    id: 2,
+                    x: 0.0,
+                    y: 0.0,
+                    fixed: true,
+                },
+                SketchPoint {
+                    id: 3,
+                    x: 0.3,
+                    y: 0.9,
+                    fixed: false,
+                },
             ],
             constraints: vec![SketchConstraint::EqualLength {
                 a1: 0,
@@ -655,8 +872,7 @@ mod tests {
         };
         let rep = sk.solve(200, 1e-9).expect("equal-length solves");
         assert!(rep.converged, "report: {rep:?}");
-        let len = (sk.points[3].x - sk.points[2].x)
-            .hypot(sk.points[3].y - sk.points[2].y);
+        let len = (sk.points[3].x - sk.points[2].x).hypot(sk.points[3].y - sk.points[2].y);
         assert!((len - 2.0).abs() < 1e-6, "length = {len}");
     }
 }
