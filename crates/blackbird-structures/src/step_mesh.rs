@@ -734,11 +734,90 @@ pub fn generate_volume_mesh_from_step_cancellable(
     })
 }
 
+/// Default relative area tolerance for matching a CAD face to a Gmsh
+/// surface group.
+pub const DEFAULT_FACE_AREA_REL_TOL: f64 = 0.05;
+/// Default minimum score gap between the best and second-best association
+/// candidate; closer scores are refused as ambiguous.
+pub const DEFAULT_FACE_AMBIGUITY_SCORE_GAP: f64 = 0.05;
+
+/// Tolerance policy for matching CAD faces to Gmsh surface groups. Every
+/// binding records the policy it was produced under, so a mesh-to-geometry
+/// association carries its own tolerance provenance.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct FaceAssociationTolerance {
+    /// Maximum relative area difference |A_cad - A_mesh| / max(A_cad, A_mesh).
+    pub area_rel_tol: f64,
+    /// Maximum centroid distance between the CAD face and the mesh group.
+    pub centroid_tol_m: f64,
+    /// Minimum score separation between best and second-best candidates.
+    pub ambiguity_score_gap: f64,
+}
+
+impl FaceAssociationTolerance {
+    /// Builds the policy from the caller's mesh-size-derived length tolerance
+    /// and the documented default area and ambiguity tolerances.
+    pub fn for_length_tolerance(length_tolerance_m: f64) -> Self {
+        Self {
+            area_rel_tol: DEFAULT_FACE_AREA_REL_TOL,
+            centroid_tol_m: length_tolerance_m,
+            ambiguity_score_gap: DEFAULT_FACE_AMBIGUITY_SCORE_GAP,
+        }
+    }
+
+    /// Refuses non-finite or non-physical tolerances by field name.
+    pub fn validate(&self) -> Result<(), MeshError> {
+        if !self.area_rel_tol.is_finite() || self.area_rel_tol <= 0.0 || self.area_rel_tol > 1.0 {
+            return Err(MeshError::InvalidMesh(format!(
+                "association tolerance field 'area_rel_tol' must be finite and in (0, 1], got {}",
+                self.area_rel_tol
+            )));
+        }
+        if !self.centroid_tol_m.is_finite() || self.centroid_tol_m <= 0.0 {
+            return Err(MeshError::InvalidMesh(format!(
+                "association tolerance field 'centroid_tol_m' must be finite and positive, got {}",
+                self.centroid_tol_m
+            )));
+        }
+        if !self.ambiguity_score_gap.is_finite()
+            || self.ambiguity_score_gap <= 0.0
+            || self.ambiguity_score_gap > 1.0
+        {
+            return Err(MeshError::InvalidMesh(format!(
+                "association tolerance field 'ambiguity_score_gap' must be finite and in (0, 1], got {}",
+                self.ambiguity_score_gap
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FaceMeshBinding {
     pub kernel_face_id: usize,
     pub surface_group: String,
     pub node_count: usize,
+    /// Relative area error of the chosen surface group (|A_cad - A_mesh| / max).
+    #[serde(default)]
+    pub area_rel_error: f64,
+    /// Centroid distance in metres between CAD face and chosen surface group.
+    #[serde(default)]
+    pub centroid_error_m: f64,
+    /// Association confidence in [0, 1]: 1 is a perfect area and centroid match,
+    /// 0 sits at the tolerance limit. Derived from the same errors recorded above.
+    #[serde(default)]
+    pub confidence: f64,
+    /// Score gap to the second-best candidate; `None` when only one candidate
+    /// matched within the policy's tolerances.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_margin: Option<f64>,
+    /// Number of surface groups that matched within the policy tolerances.
+    #[serde(default)]
+    pub candidates_considered: usize,
+    /// The tolerance policy this binding was produced under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<FaceAssociationTolerance>,
 }
 
 fn centroid_distance(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -747,27 +826,60 @@ fn centroid_distance(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 /// Maps each CAD face to the Gmsh physical surface with a matching area and
-/// centre of mass. Returns the binding per kernel face id; an unmatched or
-/// ambiguous face is a named error.
+/// centre of mass using the default tolerance policy
+/// ([\`DEFAULT_FACE_AREA_REL_TOL\`] and [\`DEFAULT_FACE_AMBIGUITY_SCORE_GAP\`] with
+/// `length_tolerance_m` as the centroid tolerance). Returns the binding per
+/// kernel face id; an unmatched or ambiguous face is a named error.
 pub fn map_cad_faces_to_surface_groups(
     faces: &[KernelFace],
     volume: &StepVolumeMesh,
     length_tolerance_m: f64,
 ) -> Result<BTreeMap<usize, FaceMeshBinding>, MeshError> {
+    let policy = FaceAssociationTolerance::for_length_tolerance(length_tolerance_m);
+    map_cad_faces_to_surface_groups_with_policy(faces, volume, &policy)
+}
+
+/// Maps each CAD face to a Gmsh surface group under an explicit tolerance
+/// policy. Each returned binding records the area and centroid errors, the
+/// resulting confidence and the policy it was matched under. A malformed
+/// policy, non-finite CAD face geometry, an unmatched face and an ambiguous
+/// face are named errors before any binding is returned.
+pub fn map_cad_faces_to_surface_groups_with_policy(
+    faces: &[KernelFace],
+    volume: &StepVolumeMesh,
+    policy: &FaceAssociationTolerance,
+) -> Result<BTreeMap<usize, FaceMeshBinding>, MeshError> {
+    policy.validate()?;
     let mut bindings = BTreeMap::new();
     for face in faces {
-        let mut matches: Vec<(&String, &SurfaceGroup, f64)> = volume
+        if !face.area_m2.is_finite()
+            || face.area_m2 <= 0.0
+            || face.centroid_m.iter().any(|v| !v.is_finite())
+        {
+            return Err(MeshError::InvalidMesh(format!(
+                "CAD face {} has non-finite or non-positive area/centroid (area {}, centroid {:?}); cannot associate it with a surface group",
+                face.kernel_id, face.area_m2, face.centroid_m
+            )));
+        }
+        let mut matches: Vec<(&String, &SurfaceGroup, f64, f64, f64)> = volume
             .surface_groups
             .iter()
             .filter_map(|(name, group)| {
+                if !group.area_m2.is_finite()
+                    || group.area_m2 <= 0.0
+                    || group.center_of_mass_m.iter().any(|v| !v.is_finite())
+                {
+                    return None;
+                }
                 let area_ref = face.area_m2.max(group.area_m2);
                 if area_ref <= 0.0 {
                     return None;
                 }
                 let area_rel = (face.area_m2 - group.area_m2).abs() / area_ref;
                 let dist = centroid_distance(face.centroid_m, group.center_of_mass_m);
-                if area_rel <= 0.05 && dist <= length_tolerance_m {
-                    Some((name, group, area_rel + dist / length_tolerance_m * 0.01))
+                if area_rel <= policy.area_rel_tol && dist <= policy.centroid_tol_m {
+                    let score = area_rel + dist / policy.centroid_tol_m * 0.01;
+                    Some((name, group, score, area_rel, dist))
                 } else {
                     None
                 }
@@ -777,30 +889,43 @@ pub fn map_cad_faces_to_surface_groups(
         match matches.as_slice() {
             [] => {
                 return Err(MeshError::InvalidMesh(format!(
-                    "CAD face {} (area {:.6} m^2, centroid {:?}) has no matching Gmsh surface group; Gmsh surface groups: {:?}",
-                    face.kernel_id, face.area_m2, face.centroid_m,
+                    "CAD face {} (area {:.6} m^2, centroid {:?}) has no matching Gmsh surface group within tolerances area_rel <= {} and centroid <= {} m; Gmsh surface groups: {:?}",
+                    face.kernel_id, face.area_m2, face.centroid_m, policy.area_rel_tol, policy.centroid_tol_m,
                     volume.surface_groups.keys().collect::<Vec<_>>()
                 )));
             }
-            [(name, _, score), (_, _, second), ..] if (second - score).abs() < 0.05 => {
+            [(name, _, score, _, _), (_, _, second, _, _), ..]
+                if (second - score).abs() < policy.ambiguity_score_gap =>
+            {
                 return Err(MeshError::InvalidMesh(format!(
-                    "CAD face {} matches more than one Gmsh surface group equally well (best '{}'); refine the mesh size or check duplicate faces",
-                    face.kernel_id, name
+                    "CAD face {} matches more than one Gmsh surface group equally well (best '{}'; score gap {:.5} < ambiguity_score_gap {}); refine the mesh size, tighten the tolerance or check duplicate faces",
+                    face.kernel_id, name, (second - score).abs(), policy.ambiguity_score_gap
                 )));
             }
-            [(name, _, _), ..] => {
+            [(name, _, score, area_rel, dist), rest @ ..] => {
                 let nodes = volume.mesh.node_sets.get(*name).map(|n| n.len()).unwrap_or(0);
                 if nodes == 0 {
                     return Err(MeshError::InvalidMesh(format!(
                         "Gmsh surface group '{name}' has no nodes in the volume mesh"
                     )));
                 }
+                let candidates_considered = rest.len() + 1;
+                let score_margin = rest.first().map(|(_, _, second, _, _)| second - score);
+                let normalized = 0.5 * (area_rel / policy.area_rel_tol)
+                    + 0.5 * (dist / policy.centroid_tol_m);
+                let confidence = (1.0 - normalized).clamp(0.0, 1.0);
                 bindings.insert(
                     face.kernel_id,
                     FaceMeshBinding {
                         kernel_face_id: face.kernel_id,
                         surface_group: (*name).clone(),
                         node_count: nodes,
+                        area_rel_error: *area_rel,
+                        centroid_error_m: *dist,
+                        confidence,
+                        score_margin,
+                        candidates_considered,
+                        tolerance: Some(*policy),
                     },
                 );
             }
@@ -944,4 +1069,516 @@ mod tests {
         let err = uniform_face_nodal_forces(&nodes, &[[0, 1, 2]], [1.0, 0.0, 0.0]).unwrap_err();
         assert!(matches!(err, MeshError::InvalidMesh(_)), "{err:?}");
     }
+
+    #[test]
+    fn total_force_conserves_resultant_and_moment_over_tri3_and_quad4() {
+        // 4 m x 3 m rectangle on z = 0: two Tri3 and one Quad4 representation.
+        let nodes = [
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [4.0, 3.0, 0.0],
+            [0.0, 3.0, 0.0],
+        ];
+        let tris = [[0usize, 1, 2], [0, 2, 3]];
+        let quads = [[0usize, 1, 2, 3]];
+        let total = [12.0, -6.0, 3.0];
+        let xbar = 2.0_f64;
+        let ybar = 1.5_f64;
+        let expected_mz = xbar * total[1] - ybar * total[0];
+        for (tris, quads) in [(tris.as_slice(), &[][..]), (&[][..], quads.as_slice())] {
+            let area = surface_area(&nodes, tris, quads).unwrap();
+            assert!((area - 12.0).abs() < 1e-12, "area {area}");
+            let loads = integrate_surface_load(&nodes, tris, quads, SurfaceLoad::TotalForce(total)).unwrap();
+            let sum = [
+                loads.iter().map(|(_, f)| f[0]).sum::<f64>(),
+                loads.iter().map(|(_, f)| f[1]).sum::<f64>(),
+                loads.iter().map(|(_, f)| f[2]).sum::<f64>(),
+            ];
+            for d in 0..3 {
+                assert!((sum[d] - total[d]).abs() < 1e-12, "sum {sum:?} vs {total:?}");
+            }
+            let moment_z: f64 = loads
+                .iter()
+                .map(|(n, f)| nodes[*n][0] * f[1] - nodes[*n][1] * f[0])
+                .sum();
+            assert!(
+                (moment_z - expected_mz).abs() < 1e-12,
+                "moment_z {moment_z} vs {expected_mz}"
+            );
+        }
+    }
+
+    #[test]
+    fn uniform_pressure_acts_inward_with_pressure_times_area() {
+        let nodes = [
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 2.0, 0.0],
+            [0.0, 2.0, 0.0],
+        ];
+        let tris = [[0usize, 1, 2], [0, 2, 3]];
+        let load = SurfaceLoad::UniformPressure {
+            pressure_pa: 100.0,
+            outward_normal: [0.0, 0.0, 1.0],
+        };
+        let loads = integrate_surface_load(&nodes, &tris, &[], load).unwrap();
+        let sum_z: f64 = loads.iter().map(|(_, f)| f[2]).sum();
+        // Positive pressure is compressive: -p * n_out * A = -100 * 1 * 4.
+        assert!((sum_z + 400.0).abs() < 1e-9, "sum_z {sum_z}");
+        let sum_x: f64 = loads.iter().map(|(_, f)| f[0]).sum();
+        let sum_y: f64 = loads.iter().map(|(_, f)| f[1]).sum();
+        assert!(sum_x.abs() < 1e-12 && sum_y.abs() < 1e-12);
+        // Two triangles share nodes 0 and 2 along the diagonal, so the corner
+        // nodes each integrate both triangles (-400/3 N) and nodes 1,3 one
+        // triangle (-200/3 N); the total equals -p*A.
+        let mut by_node = std::collections::BTreeMap::new();
+        for (node, f) in &loads {
+            by_node.insert(*node, f[2]);
+        }
+        assert!((by_node[&0] + 400.0 / 3.0).abs() < 1e-9, "{by_node:?}");
+        assert!((by_node[&2] + 400.0 / 3.0).abs() < 1e-9, "{by_node:?}");
+        assert!((by_node[&1] + 200.0 / 3.0).abs() < 1e-9, "{by_node:?}");
+        assert!((by_node[&3] + 200.0 / 3.0).abs() < 1e-9, "{by_node:?}");
+    }
+
+    #[test]
+    fn uniform_pressure_is_invariant_to_reversed_winding_and_follows_normal_hint() {
+        let nodes = [
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 2.0, 0.0],
+            [0.0, 2.0, 0.0],
+        ];
+        let forward = [[0usize, 1, 2], [0, 2, 3]];
+        let reversed = [[0usize, 2, 1], [0, 3, 2]];
+        let hint = [0.0, 0.0, 1.0];
+        let a = integrate_surface_load(
+            &nodes,
+            &forward,
+            &[],
+            SurfaceLoad::UniformPressure { pressure_pa: 250.0, outward_normal: hint },
+        )
+        .unwrap();
+        let b = integrate_surface_load(
+            &nodes,
+            &reversed,
+            &[],
+            SurfaceLoad::UniformPressure { pressure_pa: 250.0, outward_normal: hint },
+        )
+        .unwrap();
+        let map = |v: &Vec<(usize, [f64; 3])>| -> BTreeMap<usize, [f64; 3]> {
+            v.iter().copied().collect()
+        };
+        let (a, b) = (map(&a), map(&b));
+        assert_eq!(a.len(), b.len());
+        for (node, fa) in &a {
+            let fb = b[node];
+            for d in 0..3 {
+                assert!((fa[d] - fb[d]).abs() < 1e-12, "node {node} {fa:?} vs {fb:?}");
+            }
+        }
+        // Reversing the declared outward normal flips the pressure resultant.
+        let flipped = integrate_surface_load(
+            &nodes,
+            &forward,
+            &[],
+            SurfaceLoad::UniformPressure { pressure_pa: 250.0, outward_normal: [0.0, 0.0, -1.0] },
+        )
+        .unwrap();
+        let sum_z: f64 = flipped.iter().map(|(_, f)| f[2]).sum();
+        assert!((sum_z - 250.0 * 4.0).abs() < 1e-9, "sum_z {sum_z}");
+    }
+
+    #[test]
+    fn surface_traction_equals_traction_times_area_and_conserves_moment() {
+        let nodes = [
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 2.0, 0.0],
+            [0.0, 2.0, 0.0],
+        ];
+        let tris = [[0usize, 1, 2], [0, 2, 3]];
+        let t = [5.0, -2.0, 1.0];
+        let loads = integrate_surface_load(&nodes, &tris, &[], SurfaceLoad::Traction(t)).unwrap();
+        let area = 4.0_f64;
+        let sum = [
+            loads.iter().map(|(_, f)| f[0]).sum::<f64>(),
+            loads.iter().map(|(_, f)| f[1]).sum::<f64>(),
+            loads.iter().map(|(_, f)| f[2]).sum::<f64>(),
+        ];
+        for d in 0..3 {
+            assert!((sum[d] - t[d] * area).abs() < 1e-9, "sum {sum:?}");
+        }
+        let moment_z: f64 = loads
+            .iter()
+            .map(|(n, f)| nodes[*n][0] * f[1] - nodes[*n][1] * f[0])
+            .sum();
+        let expected = 1.0 * (t[1] * area) - 1.0 * (t[0] * area);
+        assert!((moment_z - expected).abs() < 1e-9, "moment {moment_z} vs {expected}");
+    }
+
+    #[test]
+    fn quad4_integration_preserves_area_and_centroid() {
+        let nodes = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        let quads = [[0usize, 1, 2, 3]];
+        let area = surface_area(&nodes, &[], &quads).unwrap();
+        assert!((area - 1.0).abs() < 1e-12);
+        let weights = surface_tributary_areas(&nodes, &[], &quads).unwrap();
+        assert!((weights[&0] - 1.0 / 3.0).abs() < 1e-12);
+        assert!((weights[&1] - 1.0 / 6.0).abs() < 1e-12);
+        assert!((weights[&2] - 1.0 / 3.0).abs() < 1e-12);
+        assert!((weights[&3] - 1.0 / 6.0).abs() < 1e-12);
+        let loads = integrate_surface_load(
+            &nodes,
+            &[],
+            &quads,
+            SurfaceLoad::UniformPressure { pressure_pa: 80.0, outward_normal: [0.0, 0.0, 1.0] },
+        )
+        .unwrap();
+        let sum_z: f64 = loads.iter().map(|(_, f)| f[2]).sum();
+        assert!((sum_z + 80.0).abs() < 1e-9, "sum_z {sum_z}");
+        let moment_z: f64 = loads
+            .iter()
+            .map(|(n, f)| nodes[*n][0] * f[1] - nodes[*n][1] * f[0])
+            .sum();
+        assert!(moment_z.abs() < 1e-12);
+    }
+
+    #[test]
+    fn surface_load_refinement_invariance() {
+        // Fine 2x2 grid over the same 4 m x 3 m rectangle (8 triangles) vs 2.
+        let coarse_nodes = [
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [4.0, 3.0, 0.0],
+            [0.0, 3.0, 0.0],
+        ];
+        let coarse_tris = [[0usize, 1, 2], [0, 2, 3]];
+        let mut fine_nodes: Vec<[f64; 3]> = Vec::new();
+        for j in 0..=2 {
+            for i in 0..=2 {
+                fine_nodes.push([2.0 * i as f64, 1.5 * j as f64, 0.0]);
+            }
+        }
+        let idx = |i: usize, j: usize| j * 3 + i;
+        let mut fine_tris: Vec<[usize; 3]> = Vec::new();
+        for j in 0..2 {
+            for i in 0..2 {
+                let a = idx(i, j);
+                let b = idx(i + 1, j);
+                let c = idx(i + 1, j + 1);
+                let d = idx(i, j + 1);
+                fine_tris.push([a, b, c]);
+                fine_tris.push([a, c, d]);
+            }
+        }
+        let total = [16.0, -4.0, 0.0];
+        let run = |nodes: &[[f64; 3]], tris: &[[usize; 3]]| -> ([f64; 3], f64) {
+            let loads =
+                integrate_surface_load(nodes, tris, &[], SurfaceLoad::TotalForce(total)).unwrap();
+            let sum = [
+                loads.iter().map(|(_, f)| f[0]).sum::<f64>(),
+                loads.iter().map(|(_, f)| f[1]).sum::<f64>(),
+                loads.iter().map(|(_, f)| f[2]).sum::<f64>(),
+            ];
+            let mz: f64 = loads
+                .iter()
+                .map(|(n, f)| nodes[*n][0] * f[1] - nodes[*n][1] * f[0])
+                .sum();
+            (sum, mz)
+        };
+        let (cs, cm) = run(&coarse_nodes, &coarse_tris);
+        let (fs, fm) = run(&fine_nodes, &fine_tris);
+        assert!((cm - fm).abs() < 1e-9, "moment {cm} vs {fm}");
+        for d in 0..3 {
+            assert!((cs[d] - fs[d]).abs() < 1e-12, "sum {cs:?} vs {fs:?}");
+            assert!((cs[d] - total[d]).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn malformed_surface_loads_are_refused_by_name() {
+        let nodes = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]];
+        // Empty element set.
+        let err = integrate_surface_load(&nodes, &[], &[], SurfaceLoad::TotalForce([1.0, 0.0, 0.0]))
+            .unwrap_err();
+        assert!(matches!(err, MeshError::InvalidMesh(_)), "{err:?}");
+        // Out-of-range node index.
+        let err = integrate_surface_load(
+            &nodes,
+            &[[0, 1, 9]],
+            &[],
+            SurfaceLoad::TotalForce([1.0, 0.0, 0.0]),
+        )
+        .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("out-of-range node 9"), "{msg}");
+        // Degenerate triangle.
+        let collinear = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
+        let err = integrate_surface_load(
+            &collinear,
+            &[[0, 1, 2]],
+            &[],
+            SurfaceLoad::Traction([1.0, 0.0, 0.0]),
+        )
+        .unwrap_err();
+        assert!(format!("{err}").contains("degenerate"), "{err:?}");
+        // Non-finite force.
+        let err = integrate_surface_load(
+            &nodes,
+            &[[0, 1, 2]],
+            &[],
+            SurfaceLoad::TotalForce([f64::NAN, 0.0, 0.0]),
+        )
+        .unwrap_err();
+        assert!(format!("{err}").contains("finite"), "{err:?}");
+        // Zero / non-finite outward normal for pressure.
+        let err = integrate_surface_load(
+            &nodes,
+            &[[0, 1, 2]],
+            &[],
+            SurfaceLoad::UniformPressure { pressure_pa: 10.0, outward_normal: [0.0, 0.0, 0.0] },
+        )
+        .unwrap_err();
+        assert!(format!("{err}").contains("outward normal"), "{err:?}");
+        let err = integrate_surface_load(
+            &nodes,
+            &[[0, 1, 2]],
+            &[],
+            SurfaceLoad::UniformPressure { pressure_pa: f64::INFINITY, outward_normal: [0.0, 0.0, 1.0] },
+        )
+        .unwrap_err();
+        assert!(format!("{err}").contains("finite"), "{err:?}");
+    }
+
+    fn test_volume_with_groups(groups: &[(&str, f64, [f64; 3], usize)]) -> StepVolumeMesh {
+        let max_nodes = groups.iter().map(|g| g.3).max().unwrap_or(0);
+        let mut node_sets = std::collections::HashMap::new();
+        let mut surface_groups = BTreeMap::new();
+        for (i, (name, area, centroid, nodes)) in groups.iter().enumerate() {
+            node_sets.insert((*name).to_string(), (0..*nodes).collect::<Vec<usize>>());
+            surface_groups.insert(
+                (*name).to_string(),
+                SurfaceGroup { tag: i + 1, area_m2: *area, center_of_mass_m: *centroid },
+            );
+        }
+        StepVolumeMesh {
+            mesh: StructMesh {
+                nodes: vec![[0.0; 3]; max_nodes],
+                elements: Vec::new(),
+                node_sets,
+                element_sets: std::collections::HashMap::new(),
+            },
+            gmsh_version: "test".into(),
+            surface_groups,
+            surface_triangles: BTreeMap::new(),
+            surface_quads: BTreeMap::new(),
+            msh_path: PathBuf::from("test.msh"),
+        }
+    }
+
+    fn test_face(id: usize, area: f64, centroid: [f64; 3]) -> KernelFace {
+        KernelFace {
+            kernel_id: id,
+            surface_type: "plane".into(),
+            area_m2: area,
+            centroid_m: centroid,
+            normal: [0.0, 0.0, 1.0],
+            edge_ids: Vec::new(),
+            adjacent_face_ids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn association_policy_refuses_non_physical_tolerances_by_field_name() {
+        let mut policy = FaceAssociationTolerance::for_length_tolerance(0.01);
+        assert!(policy.validate().is_ok());
+        for bad in [0.0, -0.1, 1.5, f64::NAN, f64::INFINITY] {
+            policy.area_rel_tol = bad;
+            let err = policy.validate().unwrap_err();
+            assert!(format!("{err}").contains("area_rel_tol"), "{err:?}");
+            policy.area_rel_tol = 0.05;
+        }
+        for bad in [0.0, -1e-3, f64::NAN, f64::INFINITY] {
+            policy.centroid_tol_m = bad;
+            let err = policy.validate().unwrap_err();
+            assert!(format!("{err}").contains("centroid_tol_m"), "{err:?}");
+            policy.centroid_tol_m = 0.01;
+        }
+        for bad in [0.0, -0.01, 1.2, f64::NAN] {
+            policy.ambiguity_score_gap = bad;
+            let err = policy.validate().unwrap_err();
+            assert!(format!("{err}").contains("ambiguity_score_gap"), "{err:?}");
+            policy.ambiguity_score_gap = 0.05;
+        }
+        // The convenience entry point validates its policy too.
+        let volume = test_volume_with_groups(&[("face_a", 1.0, [0.0; 3], 4)]);
+        let err = map_cad_faces_to_surface_groups(
+            &[test_face(1, 1.0, [0.0; 3])],
+            &volume,
+            f64::NAN,
+        )
+        .unwrap_err();
+        assert!(format!("{err}").contains("centroid_tol_m"), "{err:?}");
+    }
+
+    #[test]
+    fn association_binding_records_error_confidence_and_tolerance_provenance() {
+        let volume = test_volume_with_groups(&[("face_bottom", 1.01, [0.0, 0.0, 0.001], 6)]);
+        let face = test_face(7, 1.0, [0.0, 0.0, 0.0]);
+        let policy = FaceAssociationTolerance::for_length_tolerance(0.01);
+        let bindings =
+            map_cad_faces_to_surface_groups_with_policy(&[face], &volume, &policy).unwrap();
+        let binding = &bindings[&7];
+        assert_eq!(binding.surface_group, "face_bottom");
+        assert_eq!(binding.node_count, 6);
+        let expected_area_rel = (1.0 - 1.01_f64).abs() / 1.01;
+        assert!((binding.area_rel_error - expected_area_rel).abs() < 1e-12);
+        assert!((binding.centroid_error_m - 0.001).abs() < 1e-12);
+        let expected_conf = 1.0
+            - 0.5 * (expected_area_rel / policy.area_rel_tol)
+            - 0.5 * (0.001 / policy.centroid_tol_m);
+        assert!((binding.confidence - expected_conf).abs() < 1e-12, "{} vs {expected_conf}", binding.confidence);
+        assert!((0.0..=1.0).contains(&binding.confidence));
+        assert_eq!(binding.candidates_considered, 1);
+        assert_eq!(binding.score_margin, None);
+        assert_eq!(binding.tolerance, Some(policy));
+
+        // Provenance round-trips through JSON with the same numbers.
+        let json = serde_json::to_string(binding).unwrap();
+        let back: FaceMeshBinding = serde_json::from_str(&json).unwrap();
+        assert_eq!(&back, binding);
+    }
+
+    #[test]
+    fn legacy_binding_json_without_provenance_parses_with_defaults() {
+        let legacy = r#"{"kernel_face_id":3,"surface_group":"face_a","node_count":4}"#;
+        let binding: FaceMeshBinding = serde_json::from_str(legacy).unwrap();
+        assert_eq!(binding.kernel_face_id, 3);
+        assert_eq!(binding.surface_group, "face_a");
+        assert_eq!(binding.node_count, 4);
+        assert_eq!(binding.confidence, 0.0);
+        assert_eq!(binding.candidates_considered, 0);
+        assert!(binding.score_margin.is_none());
+        assert!(binding.tolerance.is_none());
+    }
+
+    #[test]
+    fn association_confidence_falls_as_match_error_grows() {
+        let face = test_face(1, 1.0, [0.0; 3]);
+        let policy = FaceAssociationTolerance::for_length_tolerance(0.01);
+        let exact_volume = test_volume_with_groups(&[("g", 1.0, [0.0; 3], 4)]);
+        let near_volume = test_volume_with_groups(&[("g", 1.04, [0.0, 0.0, 0.009], 4)]);
+        let exact = map_cad_faces_to_surface_groups_with_policy(&[face.clone()], &exact_volume, &policy)
+            .unwrap()[&1]
+            .clone();
+        let near = map_cad_faces_to_surface_groups_with_policy(&[face], &near_volume, &policy)
+            .unwrap()[&1]
+            .clone();
+        assert!((exact.confidence - 1.0).abs() < 1e-12, "{}", exact.confidence);
+        assert!(near.confidence > 0.0 && near.confidence < 0.2, "{}", near.confidence);
+        assert!(near.area_rel_error > exact.area_rel_error);
+        assert!(near.centroid_error_m > exact.centroid_error_m);
+    }
+
+    #[test]
+    fn association_refuses_unmatched_ambiguous_and_malformed_faces_by_name() {
+        let policy = FaceAssociationTolerance::for_length_tolerance(0.01);
+
+        // Unmatched (area far outside tolerance).
+        let volume = test_volume_with_groups(&[("only_group", 2.0, [0.0; 3], 4)]);
+        let err = map_cad_faces_to_surface_groups_with_policy(
+            &[test_face(11, 1.0, [0.0; 3])],
+            &volume,
+            &policy,
+        )
+        .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("CAD face 11"), "{msg}");
+        assert!(msg.contains("no matching Gmsh surface group"), "{msg}");
+        assert!(msg.contains("area_rel <=") && msg.contains("centroid <="), "{msg}");
+        assert!(msg.contains("only_group"), "{msg}");
+
+        // Tightening the policy turns a matching face into a refusal.
+        let close_volume = test_volume_with_groups(&[("g", 1.01, [0.0; 3], 4)]);
+        assert!(map_cad_faces_to_surface_groups_with_policy(
+            &[test_face(12, 1.0, [0.0; 3])],
+            &close_volume,
+            &policy
+        )
+        .is_ok());
+        let mut tight = policy;
+        tight.area_rel_tol = 1e-4;
+        let err = map_cad_faces_to_surface_groups_with_policy(
+            &[test_face(12, 1.0, [0.0; 3])],
+            &close_volume,
+            &tight,
+        )
+        .unwrap_err();
+        assert!(format!("{err}").contains("CAD face 12"), "{err:?}");
+
+        // Ambiguous: two identical surface groups score the same.
+        let dup_volume = test_volume_with_groups(&[
+            ("g_a", 1.0, [0.0; 3], 4),
+            ("g_b", 1.0, [0.0; 3], 4),
+        ]);
+        let err = map_cad_faces_to_surface_groups_with_policy(
+            &[test_face(13, 1.0, [0.0; 3])],
+            &dup_volume,
+            &policy,
+        )
+        .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("CAD face 13"), "{msg}");
+        assert!(msg.contains("matches more than one"), "{msg}");
+        assert!(msg.contains("ambiguity_score_gap"), "{msg}");
+
+        // Two distinct candidates where one is clearly better resolves with a
+        // recorded positive margin.
+        let two_volume = test_volume_with_groups(&[
+            ("g_best", 1.0, [0.0; 3], 4),
+            // area_rel 0.0431 + centroid term 0.008 = score 0.0511 > gap 0.05.
+            ("g_other", 1.045, [0.008, 0.0, 0.0], 5),
+        ]);
+        let bindings = map_cad_faces_to_surface_groups_with_policy(
+            &[test_face(14, 1.0, [0.0; 3])],
+            &two_volume,
+            &policy,
+        )
+        .unwrap();
+        let binding = &bindings[&14];
+        assert_eq!(binding.surface_group, "g_best");
+        assert_eq!(binding.candidates_considered, 2);
+        assert!(binding.score_margin.unwrap() > 0.0);
+
+        // Non-finite face geometry is refused naming the face id.
+        let err = map_cad_faces_to_surface_groups_with_policy(
+            &[test_face(15, f64::NAN, [0.0; 3])],
+            &volume,
+            &policy,
+        )
+        .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("CAD face 15"), "{msg}");
+        assert!(msg.contains("non-finite"), "{msg}");
+
+        // A matched group with no nodes is refused naming the group.
+        let empty_volume = test_volume_with_groups(&[("g_empty", 1.0, [0.0; 3], 0)]);
+        let err = map_cad_faces_to_surface_groups_with_policy(
+            &[test_face(16, 1.0, [0.0; 3])],
+            &empty_volume,
+            &policy,
+        )
+        .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("g_empty"), "{msg}");
+        assert!(msg.contains("no nodes"), "{msg}");
+    }
 }
+
+
