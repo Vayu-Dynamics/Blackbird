@@ -49,9 +49,15 @@ pub fn run_dem_wall_impact(
     steps: usize,
 ) -> Result<DemWallResult, ParticleError> {
     if particles.is_empty() || dt_s <= 0.0 {
-        return Err(ParticleError::InvalidParam("particles non-empty and dt > 0 required".into()));
+        return Err(ParticleError::InvalidParam(
+            "particles non-empty and dt > 0 required".into(),
+        ));
     }
-    for (name, value) in [("k_n", k_n), ("c_n", c_n), ("archard_k_per_pa", archard_k_per_pa)] {
+    for (name, value) in [
+        ("k_n", k_n),
+        ("c_n", c_n),
+        ("archard_k_per_pa", archard_k_per_pa),
+    ] {
         if !(value.is_finite() && value >= 0.0) {
             return Err(ParticleError::InvalidParam(format!(
                 "{name} = {value} must be finite and non-negative"
@@ -161,7 +167,9 @@ pub fn run_dpm_stokes_track(
     steps: usize,
 ) -> Result<DpmTrajectoryResult, ParticleError> {
     if diameter_m <= 0.0 || dt_s <= 0.0 || mu_fluid <= 0.0 {
-        return Err(ParticleError::InvalidParam("diameter, mu_fluid, and dt must be > 0".into()));
+        return Err(ParticleError::InvalidParam(
+            "diameter, mu_fluid, and dt must be > 0".into(),
+        ));
     }
     for (name, value) in [("rho_fluid", rho_fluid), ("rho_particle", rho_particle)] {
         if !(value.is_finite() && value > 0.0) {
@@ -170,7 +178,9 @@ pub fn run_dpm_stokes_track(
             )));
         }
     }
-    if !(diameter_m.is_finite() && mu_fluid.is_finite()) || !pos0.iter().chain(vel0.iter()).all(|v| v.is_finite()) {
+    if !(diameter_m.is_finite() && mu_fluid.is_finite())
+        || !pos0.iter().chain(vel0.iter()).all(|v| v.is_finite())
+    {
         return Err(ParticleError::InvalidParam(
             "diameter, viscosity and initial state must be finite".into(),
         ));
@@ -213,7 +223,12 @@ mod tests {
     use super::*;
 
     fn particle(z: f64, vz: f64, m: f64, r: f64) -> DemParticle {
-        DemParticle { pos_m: [0.0, 0.0, z], vel_mps: [0.0, 0.0, vz], radius_m: r, mass_kg: m }
+        DemParticle {
+            pos_m: [0.0, 0.0, z],
+            vel_mps: [0.0, 0.0, vz],
+            radius_m: r,
+            mass_kg: m,
+        }
     }
 
     /// The spring-dashpot contact must return the particle: with no damping and
@@ -240,8 +255,15 @@ mod tests {
         // Elastic linear-spring peak force is `v * sqrt(m k)`.
         let f_peak_ref = v_in * (m * k).sqrt();
         let rel = (res.max_contact_force_n - f_peak_ref).abs() / f_peak_ref;
-        assert!(rel < 0.05, "F_peak={} vs {f_peak_ref} (rel {rel})", res.max_contact_force_n);
-        assert_eq!(res.cumulative_wear_volume_m3, 0.0, "no friction means no wear");
+        assert!(
+            rel < 0.05,
+            "F_peak={} vs {f_peak_ref} (rel {rel})",
+            res.max_contact_force_n
+        );
+        assert_eq!(
+            res.cumulative_wear_volume_m3, 0.0,
+            "no friction means no wear"
+        );
     }
 
     /// Archard wear is `V = k_w F_n ds` per step, with `ds` the tangential
@@ -272,7 +294,11 @@ mod tests {
         for (res, mu) in [(&base, 0.3), (&double_mu, 0.6)] {
             let expected = closed_form(mu, 1e-12, v0);
             let rel = (res.cumulative_wear_volume_m3 - expected).abs() / expected;
-            assert!(rel < 1e-9, "wear {} vs closed form {expected} for mu={mu}", res.cumulative_wear_volume_m3);
+            assert!(
+                rel < 1e-9,
+                "wear {} vs closed form {expected} for mu={mu}",
+                res.cumulative_wear_volume_m3
+            );
         }
 
         // The friction coefficient scales the tangential impulse (which is what
@@ -281,12 +307,19 @@ mod tests {
         let dv_base = base.final_particles[0].vel_mps[0] - v0;
         let dv_double = double_mu.final_particles[0].vel_mps[0] - v0;
         assert!((dv_base - (-0.3 * fn_expected * dt / m)).abs() < 1e-15);
-        assert!((dv_double / dv_base - 2.0).abs() < 1e-12, "impulse ratio {}", dv_double / dv_base);
+        assert!(
+            (dv_double / dv_base - 2.0).abs() < 1e-12,
+            "impulse ratio {}",
+            dv_double / dv_base
+        );
 
         // Linear in the wear coefficient ...
         let double_k = run_dem_wall_impact(vec![make()], k, 0.0, 0.3, 2e-12, g, dt, 1).unwrap();
         let k_ratio = double_k.cumulative_wear_volume_m3 / base.cumulative_wear_volume_m3;
-        assert!((k_ratio - 2.0).abs() < 1e-12, "wear ratio {k_ratio} should be 2 for double k_w");
+        assert!(
+            (k_ratio - 2.0).abs() < 1e-12,
+            "wear ratio {k_ratio} should be 2 for double k_w"
+        );
 
         // ... and, to first order, in the sliding speed at fixed contact force.
         let mut fast_in = make();
@@ -332,12 +365,20 @@ mod tests {
 
     #[test]
     fn dem_rejects_bad_particles() {
-        let bad_mass = DemParticle { pos_m: [0.0; 3], vel_mps: [0.0; 3], radius_m: 0.001, mass_kg: 0.0 };
+        let bad_mass = DemParticle {
+            pos_m: [0.0; 3],
+            vel_mps: [0.0; 3],
+            radius_m: 0.001,
+            mass_kg: 0.0,
+        };
         assert!(run_dem_wall_impact(vec![bad_mass], 1e5, 0.0, 0.0, 0.0, -9.81, 1e-6, 1).is_err());
-        let bad_radius = DemParticle { pos_m: [0.0; 3], vel_mps: [0.0; 3], radius_m: -1.0, mass_kg: 1e-3 };
-        assert!(
-            run_dem_wall_impact(vec![bad_radius], 1e5, 0.0, 0.0, 0.0, -9.81, 1e-6, 1).is_err()
-        );
+        let bad_radius = DemParticle {
+            pos_m: [0.0; 3],
+            vel_mps: [0.0; 3],
+            radius_m: -1.0,
+            mass_kg: 1e-3,
+        };
+        assert!(run_dem_wall_impact(vec![bad_radius], 1e5, 0.0, 0.0, 0.0, -9.81, 1e-6, 1).is_err());
     }
 
     /// Stokes relaxation must follow `v(t) = u + (v0 - u) exp(-t/tau_p)`.
@@ -348,22 +389,15 @@ mod tests {
         let dt = 0.01 * tau;
         let steps = 100;
         let u = [10.0, 0.0, 0.0];
-        let res = run_dpm_stokes_track(
-            [0.0; 3],
-            [0.0; 3],
-            u,
-            1.2,
-            mu,
-            rho_p,
-            d,
-            true,
-            dt,
-            steps,
-        )
-        .unwrap();
+        let res = run_dpm_stokes_track([0.0; 3], [0.0; 3], u, 1.2, mu, rho_p, d, true, dt, steps)
+            .unwrap();
         let exact = 10.0 * (1.0 - (-(steps as f64) * dt / tau).exp());
         let rel = (res.final_vel_mps[0] - exact).abs() / exact;
-        assert!(rel < 0.01, "v={} exact {exact} (rel {rel})", res.final_vel_mps[0]);
+        assert!(
+            rel < 0.01,
+            "v={} exact {exact} (rel {rel})",
+            res.final_vel_mps[0]
+        );
     }
 
     /// At terminal velocity the drag balances the body force, so `v_t = tau * g`
