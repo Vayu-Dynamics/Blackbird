@@ -332,7 +332,10 @@ mod tests {
         let request = make_box_request("box-1");
         let response = kernel.execute(&request, &CancelToken::never()).unwrap();
         assert!(response.ok);
-        assert_eq!(response.output_step.as_deref(), Some("C:/bb-test/box-1.step"));
+        assert_eq!(
+            response.output_step.as_deref(),
+            Some("C:/bb-test/box-1.step")
+        );
         let measured = response.measured.clone().expect("measured properties");
         assert_eq!(measured.volume_m3, Some(24.0));
         assert_eq!(measured.area_m2, Some(52.0));
@@ -450,7 +453,9 @@ mod tests {
         let err = kernel
             .execute(&request, &CancelToken::never())
             .expect_err("missing step output must fail");
-        assert!(matches!(err, KernelError::InvalidRequest { field, .. } if field == "output.step_path"));
+        assert!(
+            matches!(err, KernelError::InvalidRequest { field, .. } if field == "output.step_path")
+        );
     }
 
     #[test]
@@ -473,7 +478,10 @@ mod tests {
             max_output_bytes: 1024,
         };
         let response = kernel.execute(&request, &CancelToken::never()).unwrap();
-        assert_eq!(response.output_step.as_deref(), Some("C:/bb-test/union.step"));
+        assert_eq!(
+            response.output_step.as_deref(),
+            Some("C:/bb-test/union.step")
+        );
         response.validate_for(&request).unwrap();
     }
 
