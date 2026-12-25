@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use blackbird_cad::assembly_document::{AssemblyDocument, MateKind};
 use blackbird_cad::document::{CadDocument, CadOperation};
 use blackbird_cad::exchange::{
-    format_support_matrix, load_json_with_recovery, plan_exchange, save_json_atomic, ExchangeDirection,
-    ExchangeError, ExchangeFormat,
+    format_support_matrix, load_json_with_recovery, plan_exchange, save_json_atomic,
+    ExchangeDirection, ExchangeError, ExchangeFormat,
 };
 use blackbird_cad::kernel::{
     BooleanOp, GeometryKernel, GeometryOperation, GeometryRequest, MockKernel, OutputSpec,
@@ -22,9 +22,7 @@ use blackbird_cad::mesh_pipeline::{
     CadFaceRecord, EntityReference, EntityTarget, GmshStepRequest, KnownTargets, MeshElementType,
     MeshIdentity, MeshPolicy, MeshQualityThresholds, QualityElementInput,
 };
-use blackbird_cad::sketch_advanced::{
-    AdvPoint, AdvancedConstraint, SketchProfile,
-};
+use blackbird_cad::sketch_advanced::{AdvPoint, AdvancedConstraint, SketchProfile};
 use blackbird_core::CancelToken;
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -53,11 +51,23 @@ fn rectangle_sketch() -> SketchProfile {
         splines: vec![],
         constraints: vec![
             AdvancedConstraint::Horizontal { a: 0, b: 1 },
-            AdvancedConstraint::DistanceX { a: 0, b: 1, value_m: 0.02 },
+            AdvancedConstraint::DistanceX {
+                a: 0,
+                b: 1,
+                value_m: 0.02,
+            },
             AdvancedConstraint::Vertical { a: 1, b: 2 },
-            AdvancedConstraint::DistanceY { a: 1, b: 2, value_m: 0.01 },
+            AdvancedConstraint::DistanceY {
+                a: 1,
+                b: 2,
+                value_m: 0.01,
+            },
             AdvancedConstraint::Vertical { a: 0, b: 3 },
-            AdvancedConstraint::DistanceY { a: 0, b: 3, value_m: 0.01 },
+            AdvancedConstraint::DistanceY {
+                a: 0,
+                b: 3,
+                value_m: 0.01,
+            },
         ],
         ..Default::default()
     }
@@ -215,11 +225,15 @@ fn headless_cad_workflow_runs_end_to_end() {
         &[
             EntityReference {
                 name: "body".into(),
-                target: EntityTarget::PhysicalGroup { group: "solid".into() },
+                target: EntityTarget::PhysicalGroup {
+                    group: "solid".into(),
+                },
             },
             EntityReference {
                 name: "wall".into(),
-                target: EntityTarget::PhysicalGroup { group: "missing_wall".into() },
+                target: EntityTarget::PhysicalGroup {
+                    group: "missing_wall".into(),
+                },
             },
         ],
         &known,
@@ -259,7 +273,10 @@ fn headless_cad_workflow_runs_end_to_end() {
     let hits = assembly.check_interference();
     // AABB overlap pre-screen is explicit about its method.
     for hit in &hits {
-        assert!(hit.method.contains("aabb") || hit.method.contains("AABB"), "{hit:?}");
+        assert!(
+            hit.method.contains("aabb") || hit.method.contains("AABB"),
+            "{hit:?}"
+        );
     }
     let bom = assembly.bill_of_materials().unwrap();
     assert_eq!(bom.rows.len(), 2);
@@ -317,7 +334,10 @@ fn headless_cad_workflow_runs_end_to_end() {
     };
     let response = kernel.execute(&request, &cancel).expect("mock make_box");
     assert!(response.ok);
-    assert_eq!(response.measured.as_ref().and_then(|m| m.volume_m3), Some(6.0));
+    assert_eq!(
+        response.measured.as_ref().and_then(|m| m.volume_m3),
+        Some(6.0)
+    );
     let limited = MockKernel::unsupported("boolean");
     let mut request = GeometryRequest::new(
         "bool-1",
