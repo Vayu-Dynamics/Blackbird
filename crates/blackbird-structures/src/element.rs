@@ -61,7 +61,8 @@ impl BeamSection {
         let iz_m4 = height_z_m * width_y_m.powi(3) / 12.0;
         let a = width_y_m.max(height_z_m);
         let b = width_y_m.min(height_z_m);
-        let j_m4 = a * b.powi(3) * (1.0 / 3.0 - 0.21 * (b / a) * (1.0 - b.powi(4) / (12.0 * a.powi(4))));
+        let j_m4 =
+            a * b.powi(3) * (1.0 / 3.0 - 0.21 * (b / a) * (1.0 - b.powi(4) / (12.0 * a.powi(4))));
         Self {
             area_m2,
             iy_m4,
@@ -149,10 +150,12 @@ fn beam_local_frame(p0: [f64; 3], p1: [f64; 3]) -> Result<(f64, [[f64; 3]; 3]), 
     } else {
         [0.0, 1.0, 0.0]
     };
-    let ey = normalize3(cross3(ref_v, ex))
-        .ok_or_else(|| ElementError::DegenerateGeometry("beam reference frame is singular".into()))?;
-    let ez = normalize3(cross3(ex, ey))
-        .ok_or_else(|| ElementError::DegenerateGeometry("beam reference frame is singular".into()))?;
+    let ey = normalize3(cross3(ref_v, ex)).ok_or_else(|| {
+        ElementError::DegenerateGeometry("beam reference frame is singular".into())
+    })?;
+    let ez = normalize3(cross3(ex, ey)).ok_or_else(|| {
+        ElementError::DegenerateGeometry("beam reference frame is singular".into())
+    })?;
     Ok((len, [ex, ey, ez]))
 }
 
@@ -443,7 +446,6 @@ pub fn tri3_shell_stiffness(
     let b = [y[1] - y[2], y[2] - y[0], y[0] - y[1]];
     let c = [x[2] - x[1], x[0] - x[2], x[1] - x[0]];
 
-
     // Plane-stress constitutive matrix D_m
     let fac_m = e_pa * thickness_m / (1.0 - nu * nu);
     let d_m = [
@@ -645,7 +647,8 @@ pub fn tri3_shell_recover_stress(
     let mut ul = [0.0_f64; 18];
     for blk in 0..6 {
         for d in 0..3 {
-            ul[blk * 3 + d] = u18[blk * 3] * r[d][0] + u18[blk * 3 + 1] * r[d][1] + u18[blk * 3 + 2] * r[d][2];
+            ul[blk * 3 + d] =
+                u18[blk * 3] * r[d][0] + u18[blk * 3 + 1] * r[d][1] + u18[blk * 3 + 2] * r[d][2];
         }
     }
 
@@ -675,7 +678,11 @@ pub fn tri3_shell_recover_stress(
 
     let plane = |ee: f64, nn: f64| {
         let f = ee / (1.0 - nn * nn);
-        [[f, f * nn, 0.0], [f * nn, f, 0.0], [0.0, 0.0, f * 0.5 * (1.0 - nn)]]
+        [
+            [f, f * nn, 0.0],
+            [f * nn, f, 0.0],
+            [0.0, 0.0, f * 0.5 * (1.0 - nn)],
+        ]
     };
     let d0 = plane(e_pa, nu);
     let mut sig_m = [0.0_f64; 3];
@@ -804,9 +811,21 @@ pub fn tet4_stiffness_and_b(
 ) -> Result<Tet4Stiffness, ElementError> {
     // Jacobian matrix J = [x1-x0, x2-x0, x3-x0] (columns)
     let j = [
-        [pts[1][0] - pts[0][0], pts[2][0] - pts[0][0], pts[3][0] - pts[0][0]],
-        [pts[1][1] - pts[0][1], pts[2][1] - pts[0][1], pts[3][1] - pts[0][1]],
-        [pts[1][2] - pts[0][2], pts[2][2] - pts[0][2], pts[3][2] - pts[0][2]],
+        [
+            pts[1][0] - pts[0][0],
+            pts[2][0] - pts[0][0],
+            pts[3][0] - pts[0][0],
+        ],
+        [
+            pts[1][1] - pts[0][1],
+            pts[2][1] - pts[0][1],
+            pts[3][1] - pts[0][1],
+        ],
+        [
+            pts[1][2] - pts[0][2],
+            pts[2][2] - pts[0][2],
+            pts[3][2] - pts[0][2],
+        ],
     ];
     let det = det3(j);
     let vol = det / 6.0;
@@ -826,9 +845,8 @@ pub fn tet4_stiffness_and_b(
     let mut dn = [[0.0_f64; 3]; 4];
     for a in 0..4 {
         for k in 0..3 {
-            dn[a][k] = d_xi[a][0] * inv_j[0][k]
-                + d_xi[a][1] * inv_j[1][k]
-                + d_xi[a][2] * inv_j[2][k];
+            dn[a][k] =
+                d_xi[a][0] * inv_j[0][k] + d_xi[a][1] * inv_j[1][k] + d_xi[a][2] * inv_j[2][k];
         }
     }
 
@@ -930,9 +948,8 @@ fn hex8_b_matrix(
     let mut dn = [[0.0_f64; 3]; 8];
     for a in 0..8 {
         for c in 0..3 {
-            dn[a][c] = inv_j[c][0] * d_nat[a][0]
-                + inv_j[c][1] * d_nat[a][1]
-                + inv_j[c][2] * d_nat[a][2];
+            dn[a][c] =
+                inv_j[c][0] * d_nat[a][0] + inv_j[c][1] * d_nat[a][1] + inv_j[c][2] * d_nat[a][2];
         }
     }
 
@@ -1019,11 +1036,7 @@ pub fn stress_invariants(s: [f64; 6]) -> (f64, [f64; 3], f64) {
             + 6.0 * (s[3].powi(2) + s[4].powi(2) + s[5].powi(2))))
     .sqrt();
 
-    let mut a = [
-        [s[0], s[3], s[5]],
-        [s[3], s[1], s[4]],
-        [s[5], s[4], s[2]],
-    ];
+    let mut a = [[s[0], s[3], s[5]], [s[3], s[1], s[4]], [s[5], s[4], s[2]]];
     // 3x3 cyclic Jacobi symmetric eigenvalues
     for _ in 0..25 {
         let mut p = 0;
@@ -1260,9 +1273,21 @@ pub fn beam2_mass_3d(
 /// Consistent 12x12 mass matrix for a `Tet4` solid element.
 pub fn tet4_mass_3d(pts: [[f64; 3]; 4], rho_kg_m3: f64) -> Result<[[f64; 12]; 12], ElementError> {
     let j = [
-        [pts[1][0] - pts[0][0], pts[2][0] - pts[0][0], pts[3][0] - pts[0][0]],
-        [pts[1][1] - pts[0][1], pts[2][1] - pts[0][1], pts[3][1] - pts[0][1]],
-        [pts[1][2] - pts[0][2], pts[2][2] - pts[0][2], pts[3][2] - pts[0][2]],
+        [
+            pts[1][0] - pts[0][0],
+            pts[2][0] - pts[0][0],
+            pts[3][0] - pts[0][0],
+        ],
+        [
+            pts[1][1] - pts[0][1],
+            pts[2][1] - pts[0][1],
+            pts[3][1] - pts[0][1],
+        ],
+        [
+            pts[1][2] - pts[0][2],
+            pts[2][2] - pts[0][2],
+            pts[3][2] - pts[0][2],
+        ],
     ];
     let vol = det3(j) / 6.0;
     if !vol.is_finite() || vol <= 1e-15 {
@@ -1440,7 +1465,9 @@ pub fn bar2_thermal_2x2(
     let dz = p1[2] - p0[2];
     let len = (dx * dx + dy * dy + dz * dz).sqrt();
     if !len.is_finite() || len <= 1e-12 {
-        return Err(ElementError::DegenerateGeometry("zero-length thermal bar".into()));
+        return Err(ElementError::DegenerateGeometry(
+            "zero-length thermal bar".into(),
+        ));
     }
     let kc = k_w_mk * area_m2 / len;
     let kt = [[kc, -kc], [-kc, kc]];
@@ -1448,7 +1475,6 @@ pub fn bar2_thermal_2x2(
     let ct = [[2.0 * cc, cc], [cc, 2.0 * cc]];
     Ok((kt, ct, len))
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1463,13 +1489,20 @@ mod tests {
         let l = 1.0e-7_f64;
         let small = tri3_local_frame([0.0, 0.0, 0.0], [l, 0.0, 0.0], [0.5 * l, 0.866 * l, 0.0])
             .expect("a 0.1 um equilateral triangle is a valid shell element");
-        assert!(small.area2 > 0.0 && small.area2 < 1.0e-14, "area2 {}", small.area2);
+        assert!(
+            small.area2 > 0.0 && small.area2 < 1.0e-14,
+            "area2 {}",
+            small.area2
+        );
 
         // Same shape scaled up twice must give the same local coordinates: the
         // frame is invariant under a uniform change of units.
         let big = tri3_local_frame([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 0.866, 0.0]).unwrap();
         let ratio = small.x[1] / big.x[1];
-        assert!((ratio - l).abs() < 1e-18, "frame scaled by {ratio}, expected {l}");
+        assert!(
+            (ratio - l).abs() < 1e-18,
+            "frame scaled by {ratio}, expected {l}"
+        );
 
         // A sliver: one edge 1e-12 m against 1.4 m is an aspect of 1e12.
         let sliver = tri3_local_frame([0.0, 0.0, 0.0], [1.0e-12, 0.0, 0.0], [0.0, 1.0, 1.0]);
