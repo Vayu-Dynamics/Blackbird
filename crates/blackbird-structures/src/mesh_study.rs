@@ -469,12 +469,10 @@ pub fn run_mesh_study(
     let restore = doc
         .set_engineering_model(orig_eng)
         .map_err(WorkflowError::Document);
-    let level_results = match outcome {
-        Ok(levels) => {
-            restore.map_err(MeshStudyError::Workflow)?;
-            levels
-        }
-        Err(err) => return Err(err),
+    let level_results = {
+        let levels = outcome?;
+        restore.map_err(MeshStudyError::Workflow)?;
+        levels
     };
 
     let report = evaluate_mesh_study_samples(config, geom_hash, bc_hash, material, level_results)?;
@@ -508,8 +506,10 @@ mod tests {
 
     #[test]
     fn config_rejects_invalid_values_by_field() {
-        let mut cfg = MeshStudyConfig::default();
-        cfg.levels = 2;
+        let mut cfg = MeshStudyConfig {
+            levels: 2,
+            ..Default::default()
+        };
         assert!(matches!(
             cfg.validate().unwrap_err(),
             MeshStudyError::InvalidConfig {
@@ -580,6 +580,73 @@ mod tests {
         assert!(rep.richardson_displacement.is_none());
         assert!(rep.richardson_stress.is_none());
         assert!(!rep.warnings.is_empty());
+    }
+
+    #[test]
+    fn failed_level_restores_original_engineering_model_with_mock_kernel() {
+        use blackbird_cad::document_kernel::{
+            EngineeringModel, MeshSettings, StructuralSetup, ENGINEERING_SCHEMA_VERSION,
+        };
+        use blackbird_cad::kernel::MockKernel;
+
+        let mut doc = CadDocument::new("restore-on-failure");
+        let part_id = doc.add_part("Part");
+        let _ = doc.add_feature(
+            &part_id,
+            "Box",
+            blackbird_cad::document::CadOperation::Box {
+                width_m: 0.05,
+                height_m: 0.02,
+                depth_m: 0.02,
+            },
+            vec![],
+        );
+        let original_eng = EngineeringModel {
+            schema_version: ENGINEERING_SCHEMA_VERSION.into(),
+            material: Some("Al 7075-T6".into()),
+            mesh: Some(MeshSettings {
+                global_size_m: 0.012,
+                min_size_m: Some(0.004),
+                max_size_m: Some(0.02),
+                element_family: "tet4".into(),
+            }),
+            structural: Some(StructuralSetup {
+                fixed_face_names: vec!["FixedSupport_01".into()],
+                force_face_name: Some("LoadFace_01".into()),
+                force_direction: [0.0, -1.0, 0.0],
+                force_magnitude_n: 100.0,
+                face_loads: Vec::new(),
+            }),
+            last_analysis: None,
+        };
+        doc.set_engineering_model(original_eng.clone()).unwrap();
+
+        let cfg = MeshStudyConfig {
+            initial_size_m: 0.006,
+            refinement_factor: 1.5,
+            levels: 3,
+            min_size_m: 0.001,
+            max_size_m: 0.02,
+            ..Default::default()
+        };
+        let kernel = MockKernel::unsupported("make_box");
+        let out_dir = std::env::temp_dir().join("bb_mesh_study_restore_test");
+        let err = run_mesh_study(
+            &mut doc,
+            &part_id,
+            &kernel,
+            &cfg,
+            &out_dir,
+            None,
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, MeshStudyError::Workflow(_)), "got {err:?}");
+        assert_eq!(
+            doc.engineering.as_ref().unwrap(),
+            &original_eng,
+            "failed mesh study must restore original EngineeringModel untouched"
+        );
     }
 
     #[test]
