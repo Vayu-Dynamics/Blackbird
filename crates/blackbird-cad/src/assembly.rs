@@ -169,10 +169,7 @@ fn vehicle_position(component: &ComponentInput) -> Result<Option<[f64; 3]>, CadE
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(v) => {
             let pos: [f64; 3] = serde_json::from_value(v.clone()).map_err(|e| {
-                CadError::InvalidBody(format!(
-                    "component '{}': bad position: {e}",
-                    component.name
-                ))
+                CadError::InvalidBody(format!("component '{}': bad position: {e}", component.name))
             })?;
             if !pos.iter().all(|c| c.is_finite()) {
                 return Err(CadError::InvalidBody(format!(
@@ -249,7 +246,11 @@ pub const ASSEMBLY_MAX_RADIAL: usize = 256;
 /// The realised spacing is `length_m / count`; the caller reports that.
 fn stations_for(length_m: f64, segment_m: f64, floor: usize) -> (usize, bool) {
     let n = (length_m / segment_m).ceil();
-    let n = if n.is_finite() && n > 0.0 { n as usize } else { floor };
+    let n = if n.is_finite() && n > 0.0 {
+        n as usize
+    } else {
+        floor
+    };
     let capped = n > ASSEMBLY_MAX_STATIONS;
     (n.clamp(floor, ASSEMBLY_MAX_STATIONS), capped)
 }
@@ -307,7 +308,8 @@ fn display_wing_params(p: &WingParams) -> (WingParams, String) {
     let mut out = p.clone();
     out.span_stations = span_stations;
     out.chord_points = chord_points;
-    let note = format!(
+    let note =
+        format!(
         "lofted at {span_stations} span stations {} and {} ({}); the assembly declares {} / {}. \
          The declared span count is the VLM n_span, so it sets the solve, not the body",
         station_density(p.span_m, span_stations, ASSEMBLY_SPAN_SEGMENT_M, capped),
@@ -320,8 +322,11 @@ fn display_wing_params(p: &WingParams) -> (WingParams, String) {
 }
 
 fn display_fuselage_params(p: &FuselageParams) -> (FuselageParams, String) {
-    let (axial_stations, capped) = stations_for(p.length_m, ASSEMBLY_AXIAL_SEGMENT_M, p.axial_stations);
-    let radial_points = p.radial_points.clamp(ASSEMBLY_RADIAL_POINTS, ASSEMBLY_MAX_RADIAL);
+    let (axial_stations, capped) =
+        stations_for(p.length_m, ASSEMBLY_AXIAL_SEGMENT_M, p.axial_stations);
+    let radial_points = p
+        .radial_points
+        .clamp(ASSEMBLY_RADIAL_POINTS, ASSEMBLY_MAX_RADIAL);
     let mut out = p.clone();
     out.axial_stations = axial_stations;
     out.radial_points = radial_points;
@@ -336,8 +341,11 @@ fn display_fuselage_params(p: &FuselageParams) -> (FuselageParams, String) {
 }
 
 fn display_nacelle_params(p: &NacelleParams) -> (NacelleParams, String) {
-    let (axial_stations, capped) = stations_for(p.length_m, ASSEMBLY_AXIAL_SEGMENT_M, p.axial_stations);
-    let radial_points = p.radial_points.clamp(ASSEMBLY_RADIAL_POINTS, ASSEMBLY_MAX_RADIAL);
+    let (axial_stations, capped) =
+        stations_for(p.length_m, ASSEMBLY_AXIAL_SEGMENT_M, p.axial_stations);
+    let radial_points = p
+        .radial_points
+        .clamp(ASSEMBLY_RADIAL_POINTS, ASSEMBLY_MAX_RADIAL);
     let mut out = p.clone();
     out.axial_stations = axial_stations;
     out.radial_points = radial_points;
@@ -508,13 +516,13 @@ pub fn build_aircraft(
 
         match component.kind.as_str() {
             "wing" => {
-                let params: WingParams =
-                    serde_json::from_value(params_without_kind(&component)?).map_err(|e| {
-                        CadError::InvalidBody(format!(
-                            "component '{}': bad wing parameters: {}",
-                            component.name, e
-                        ))
-                    })?;
+                let params: WingParams = serde_json::from_value(params_without_kind(&component)?)
+                    .map_err(|e| {
+                    CadError::InvalidBody(format!(
+                        "component '{}': bad wing parameters: {}",
+                        component.name, e
+                    ))
+                })?;
                 let (mesh_params, note) = display_wing_params(&params);
                 built = build_wing(&mesh_params).map_err(|e| {
                     CadError::InvalidBody(format!("component '{}': {}", component.name, e))
@@ -553,8 +561,8 @@ pub fn build_aircraft(
                 representation = "body".to_string();
             }
             "engine" => {
-                let params: EngineParams =
-                    serde_json::from_value(params_without_kind(&component)?).map_err(|e| {
+                let params: EngineParams = serde_json::from_value(params_without_kind(&component)?)
+                    .map_err(|e| {
                         CadError::InvalidBody(format!(
                             "component '{}': bad engine parameters: {}",
                             component.name, e
@@ -631,14 +639,13 @@ pub fn build_aircraft(
                         // The disc sits on the housing's inlet plane in the
                         // housing's own frame, so the pair of written meshes
                         // line up.
-                        disk_mesh = Some(
-                            build_actuator_disk(propeller.radius_m, 0.0).map_err(|e| {
+                        disk_mesh =
+                            Some(build_actuator_disk(propeller.radius_m, 0.0).map_err(|e| {
                                 CadError::InvalidBody(format!(
                                     "component '{}': {}",
                                     component.name, e
                                 ))
-                            })?,
-                        );
+                            })?);
                         representation = "housing+actuator-disk".to_string();
                     }
                     "jet" => {
@@ -653,8 +660,8 @@ pub fn build_aircraft(
                 }
             }
             "rocket" => {
-                let params: RocketParams =
-                    serde_json::from_value(params_without_kind(&component)?).map_err(|e| {
+                let params: RocketParams = serde_json::from_value(params_without_kind(&component)?)
+                    .map_err(|e| {
                         CadError::InvalidBody(format!(
                             "component '{}': bad rocket parameters: {}",
                             component.name, e
@@ -672,8 +679,8 @@ pub fn build_aircraft(
                 representation = "body".to_string();
             }
             "drone" => {
-                let params: DroneParams =
-                    serde_json::from_value(params_without_kind(&component)?).map_err(|e| {
+                let params: DroneParams = serde_json::from_value(params_without_kind(&component)?)
+                    .map_err(|e| {
                         CadError::InvalidBody(format!(
                             "component '{}': bad drone parameters: {}",
                             component.name, e
@@ -739,10 +746,7 @@ pub fn build_aircraft(
     };
     let report_path = out_dir.join("aircraft.build.json");
     let json = serde_json::to_string_pretty(&report).map_err(|e| {
-        CadError::InvalidBody(format!(
-            "could not serialize aircraft build report: {}",
-            e
-        ))
+        CadError::InvalidBody(format!("could not serialize aircraft build report: {}", e))
     })?;
     std::fs::write(&report_path, json).map_err(|source| CadError::Io {
         path: report_path.display().to_string(),
@@ -853,15 +857,12 @@ mod tests {
             );
             let validation_text =
                 std::fs::read_to_string(dir.join(&component.validation_file)).unwrap();
-            let validation: serde_json::Value =
-                serde_json::from_str(&validation_text).unwrap();
+            let validation: serde_json::Value = serde_json::from_str(&validation_text).unwrap();
             assert_eq!(validation["watertight"].as_bool(), Some(true));
             assert_eq!(validation["valid_for_solver"].as_bool(), Some(true));
-            let volume = validation["volume_m3"]
-                .as_f64()
-                .unwrap_or_else(|| {
-                    panic!("validation report for {} has no volume_m3", component.name)
-                });
+            let volume = validation["volume_m3"].as_f64().unwrap_or_else(|| {
+                panic!("validation report for {} has no volume_m3", component.name)
+            });
             assert!(volume > 0.0, "{} has zero volume", component.name);
             assert!(component.volume_m3 > 0.0);
         }
@@ -894,7 +895,10 @@ mod tests {
         assert_eq!(jet_engine.representation, "housing");
         assert_eq!(jet_engine.position_m, Some([0.5, 2.5, 0.0]));
         assert_eq!(propeller_engine.position_m, Some([0.5, -2.5, 0.0]));
-        assert!(report.components[0].position_m.is_none(), "a wing has no declared placement");
+        assert!(
+            report.components[0].position_m.is_none(),
+            "a wing has no declared placement"
+        );
 
         let build_path = dir.join("aircraft.build.json");
         assert!(build_path.exists());
@@ -933,7 +937,10 @@ mod tests {
         let (disk_lo, disk_hi) = extent(&disk);
         let (hous_lo, hous_hi) = extent(&nacelle);
         // The disc straddles the housing inlet (x = 0) and is thin.
-        assert!(disk_lo[0] < 0.0 && disk_hi[0] > 0.0, "disc x {disk_lo:?}..{disk_hi:?}");
+        assert!(
+            disk_lo[0] < 0.0 && disk_hi[0] > 0.0,
+            "disc x {disk_lo:?}..{disk_hi:?}"
+        );
         assert!(
             disk_hi[0] - disk_lo[0] < 0.05,
             "disc thickness {} m is not thin",
@@ -997,7 +1004,11 @@ mod tests {
         });
         let report = build_aircraft(&assembly, &dir).unwrap();
         assert_eq!(report.components.len(), 2);
-        for (comp, pos) in report.components.iter().zip([[0.0, -2.0, 0.0], [0.0, 2.0, 0.5]]) {
+        for (comp, pos) in report
+            .components
+            .iter()
+            .zip([[0.0, -2.0, 0.0], [0.0, 2.0, 0.5]])
+        {
             assert!(comp.volume_m3 > 0.0, "{} volume", comp.name);
             assert_eq!(comp.position_m, Some(pos));
             let validation: serde_json::Value = serde_json::from_str(
@@ -1024,11 +1035,7 @@ mod tests {
         let err = build_aircraft(&assembly, &dir).unwrap_err();
         let message = err.to_string();
         assert!(message.contains("rotor"), "error was: {}", message);
-        assert!(
-            message.contains("unknown kind"),
-            "error was: {}",
-            message
-        );
+        assert!(message.contains("unknown kind"), "error was: {}", message);
     }
 
     #[test]
@@ -1040,11 +1047,7 @@ mod tests {
         });
         let err = build_aircraft(&assembly, &dir).unwrap_err();
         let message = err.to_string();
-        assert!(
-            message.contains("no components"),
-            "error was: {}",
-            message
-        );
+        assert!(message.contains("no components"), "error was: {}", message);
     }
 
     #[test]
@@ -1066,11 +1069,7 @@ mod tests {
         });
         let err = build_aircraft(&assembly, &dir).unwrap_err();
         let message = err.to_string();
-        assert!(
-            message.contains("engine_left"),
-            "error was: {}",
-            message
-        );
+        assert!(message.contains("engine_left"), "error was: {}", message);
 
         let dir = temp_dir("bad_engine_rocket");
         let assembly = json!({
@@ -1176,7 +1175,10 @@ mod tests {
             "a count inside the band needs no clause"
         );
         assert!(note.contains("at 96 ring points"), "{note}");
-        assert!(!note.contains("raised") && !note.contains("capped"), "{note}");
+        assert!(
+            !note.contains("raised") && !note.contains("capped"),
+            "{note}"
+        );
     }
 
     #[test]
@@ -1192,11 +1194,7 @@ mod tests {
         });
         let err = build_aircraft(&assembly, &dir).unwrap_err();
         let message = err.to_string();
-        assert!(
-            message.contains("main_wing"),
-            "error was: {}",
-            message
-        );
+        assert!(message.contains("main_wing"), "error was: {}", message);
         assert!(matches!(err, CadError::InvalidBody(_)));
     }
     /// Cycle 7: assembly JSON refuses typo'd fields at every level
