@@ -78,10 +78,30 @@ mod tests {
     fn rect_profile(w: f64, h: f64) -> SketchProfile {
         SketchProfile {
             points: vec![
-                AdvPoint { id: 0, x: 0.0, y: 0.0, fixed: false },
-                AdvPoint { id: 1, x: w, y: 0.0, fixed: false },
-                AdvPoint { id: 2, x: w, y: h, fixed: false },
-                AdvPoint { id: 3, x: 0.0, y: h, fixed: false },
+                AdvPoint {
+                    id: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    fixed: false,
+                },
+                AdvPoint {
+                    id: 1,
+                    x: w,
+                    y: 0.0,
+                    fixed: false,
+                },
+                AdvPoint {
+                    id: 2,
+                    x: w,
+                    y: h,
+                    fixed: false,
+                },
+                AdvPoint {
+                    id: 3,
+                    x: 0.0,
+                    y: h,
+                    fixed: false,
+                },
             ],
             lines: vec![[0, 1], [1, 2], [2, 3], [3, 0]],
             ..Default::default()
@@ -112,7 +132,9 @@ mod tests {
             .find(|f| f.id == fid)
             .unwrap();
         assert_eq!(feat.op.kind_name(), "extrude_wire");
-        assert!(matches!(feat.op, CadOperation::ExtrudeWire { ref segments, depth_m, .. } if segments.len() == 4 && (depth_m - 0.02).abs() < 1e-12));
+        assert!(
+            matches!(feat.op, CadOperation::ExtrudeWire { ref segments, depth_m, .. } if segments.len() == 4 && (depth_m - 0.02).abs() < 1e-12)
+        );
     }
 
     #[test]
@@ -121,16 +143,9 @@ mod tests {
         let part_id = doc.add_part("Part");
         let mut profile = rect_profile(0.1, 0.05);
         profile.plane = SketchPlane::xz();
-        let err = add_sketch_extrude_feature(
-            &mut doc,
-            &part_id,
-            "Bad",
-            &profile,
-            0.02,
-            false,
-            vec![],
-        )
-        .unwrap_err();
+        let err =
+            add_sketch_extrude_feature(&mut doc, &part_id, "Bad", &profile, 0.02, false, vec![])
+                .unwrap_err();
         assert!(err.to_string().to_lowercase().contains("xy"));
         assert!(doc.part(&part_id).unwrap().features.is_empty());
     }
@@ -149,10 +164,27 @@ mod tests {
             vec![],
         )
         .unwrap();
-        update_sketch_extrude_feature(&mut doc, &part_id, &fid, &rect_profile(0.2, 0.1), 0.03, true)
-            .unwrap();
+        update_sketch_extrude_feature(
+            &mut doc,
+            &part_id,
+            &fid,
+            &rect_profile(0.2, 0.1),
+            0.03,
+            true,
+        )
+        .unwrap();
         let feat = &doc.part(&part_id).unwrap().features[0];
-        assert!(matches!(feat.op, CadOperation::ExtrudeWire { depth_m, symmetric: true, .. } if (depth_m - 0.03).abs() < 1e-12));
-        assert!(update_sketch_extrude_feature(&mut doc, &part_id, "feat-9999", &rect_profile(0.1, 0.05), 0.02, false).is_err());
+        assert!(
+            matches!(feat.op, CadOperation::ExtrudeWire { depth_m, symmetric: true, .. } if (depth_m - 0.03).abs() < 1e-12)
+        );
+        assert!(update_sketch_extrude_feature(
+            &mut doc,
+            &part_id,
+            "feat-9999",
+            &rect_profile(0.1, 0.05),
+            0.02,
+            false
+        )
+        .is_err());
     }
 }
