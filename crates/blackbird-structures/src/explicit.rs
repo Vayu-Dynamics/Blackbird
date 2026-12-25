@@ -71,7 +71,11 @@ pub fn run_sphere_drop_test(
         if pen > 0.0 {
             contact_occurred = true;
         }
-        let f_contact = if pen > 0.0 { k_hertz * pen.powf(1.5) } else { 0.0 };
+        let f_contact = if pen > 0.0 {
+            k_hertz * pen.powf(1.5)
+        } else {
+            0.0
+        };
         peak_force = peak_force.max(f_contact);
         max_pen = max_pen.max(pen);
         let acc = (f_contact - mass_kg * 9.81) / mass_kg;
@@ -287,10 +291,18 @@ mod tests {
         let f_exact = k * delta_max.powf(1.5);
 
         let rel = (res.peak_contact_force_n - f_exact).abs() / f_exact;
-        assert!(rel < 0.02, "F_peak={} vs Hertz {f_exact} (rel {rel})", res.peak_contact_force_n);
+        assert!(
+            rel < 0.02,
+            "F_peak={} vs Hertz {f_exact} (rel {rel})",
+            res.peak_contact_force_n
+        );
         // The penetration peak must also match theory.
         let pen_rel = (res.max_penetration_m - delta_max).abs() / delta_max;
-        assert!(pen_rel < 0.02, "delta_max={} vs {delta_max}", res.max_penetration_m);
+        assert!(
+            pen_rel < 0.02,
+            "delta_max={} vs {delta_max}",
+            res.max_penetration_m
+        );
         // Elastic impact returns most of the incoming speed.
         assert!(
             res.rebound_velocity_mps > 0.9 * v0,
@@ -314,10 +326,14 @@ mod tests {
         assert!(run_sphere_drop_test(-1.0, 1.0, 200.0e9, 0.3, 0.5, 1e-8, 1e-3).is_err());
         assert!(run_sphere_drop_test(0.05, 1.0, 200.0e9, 0.5, 0.5, 1e-8, 1e-3).is_err());
         assert!(run_sphere_drop_test(0.05, 1.0, 200.0e9, 0.3, 0.5, 1e-8, 0.0).is_err());
-        assert!(run_taylor_impact_1d(0.03, 0.003, 0.0, 117e9, 400e6, 0.0, 2.0, 200.0, 20, 1.0, 1e-4)
-            .is_err());
-        assert!(run_taylor_impact_1d(0.03, 0.003, 8930.0, 117e9, 400e6, -1.0, 2.0, 200.0, 20, 1.0, 1e-4)
-            .is_err());
+        assert!(run_taylor_impact_1d(
+            0.03, 0.003, 0.0, 117e9, 400e6, 0.0, 2.0, 200.0, 20, 1.0, 1e-4
+        )
+        .is_err());
+        assert!(run_taylor_impact_1d(
+            0.03, 0.003, 8930.0, 117e9, 400e6, -1.0, 2.0, 200.0, 20, 1.0, 1e-4
+        )
+        .is_err());
     }
 
     /// Taylor (1948) 1D rigid-plastic limit: `Lf/L0 = exp(-rho v0^2 / (2 Y))`.
@@ -327,7 +343,11 @@ mod tests {
         let res = run_taylor_impact_1d(l0, r, rho, e, y, 0.0, 2.0, v0, 40, 1.0, 1.2e-4).unwrap();
         let lf = l0 * (-(rho * v0 * v0) / (2.0 * y)).exp();
         let rel = (res.final_length_m - lf).abs() / lf;
-        assert!(rel < 0.05, "Lf={} vs Taylor {lf} (rel {rel})", res.final_length_m);
+        assert!(
+            rel < 0.05,
+            "Lf={} vs Taylor {lf} (rel {rel})",
+            res.final_length_m
+        );
         // Courant step is half the transit time of one element.
         let expected_dt = 0.5 * (l0 / 40.0) / (e / rho).sqrt();
         assert!((res.courant_dt_s - expected_dt).abs() / expected_dt < 1e-12);
@@ -358,9 +378,10 @@ mod tests {
     fn erosion_counts_elements_once() {
         // Tiny erosion strain so elements fail early; the count must be
         // bounded by the element count and non-zero.
-        let res =
-            run_taylor_impact_1d(0.0324, 0.0032, 8930.0, 117.0e9, 400.0e6, 0.0, 1.0e-4, 200.0, 40, 1.0, 1.2e-4)
-                .unwrap();
+        let res = run_taylor_impact_1d(
+            0.0324, 0.0032, 8930.0, 117.0e9, 400.0e6, 0.0, 1.0e-4, 200.0, 40, 1.0, 1.2e-4,
+        )
+        .unwrap();
         assert!(res.eroded_elements <= 40, "eroded {}", res.eroded_elements);
         assert!(res.eroded_elements > 0, "expected some erosion");
         assert!(res.failure_model.contains("1e-4") || res.failure_model.contains("0.0001"));
@@ -401,11 +422,7 @@ mod tests {
             0.0324, 0.0032, 8930.0, 117.0e9, 400.0e6, 0.0, 0.05, 200.0, 40, 1.0, 1.2e-4,
         )
         .unwrap();
-        assert_eq!(
-            eroding.collapsed_elements, 0,
-            "{}",
-            eroding.failure_model
-        );
+        assert_eq!(eroding.collapsed_elements, 0, "{}", eroding.failure_model);
         assert!(eroding.eroded_elements > 0, "{}", eroding.failure_model);
     }
 }
