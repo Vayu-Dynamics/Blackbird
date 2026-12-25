@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use blackbird_cad::{CadError, CadUnits, load_and_validate_mesh, write_step_ap214};
+use blackbird_cad::{load_and_validate_mesh, write_step_ap214, CadError, CadUnits};
 
 struct TempDir {
     path: PathBuf,
@@ -106,10 +106,14 @@ fn step_roundtrip_preserves_mesh() {
             .join("a320")
             .join("fuselage.stl")
     });
-    assert!(stl_path.is_file(), "STL source not found at {}", stl_path.display());
+    assert!(
+        stl_path.is_file(),
+        "STL source not found at {}",
+        stl_path.display()
+    );
 
-    let original = load_and_validate_mesh(&stl_path, CadUnits::Meters)
-        .expect("source STL must load");
+    let original =
+        load_and_validate_mesh(&stl_path, CadUnits::Meters).expect("source STL must load");
     assert!(
         original.report.valid_for_solver,
         "source STL must be valid, errors: {:?}",
@@ -135,14 +139,17 @@ fn step_roundtrip_preserves_mesh() {
         "written STEP must declare millimetre length units"
     );
 
-    let reloaded = load_and_validate_mesh(&step_path, CadUnits::Meters)
-        .expect("written STEP must load back");
+    let reloaded =
+        load_and_validate_mesh(&step_path, CadUnits::Meters).expect("written STEP must load back");
     assert!(
         reloaded.report.valid_for_solver,
         "reloaded STEP must be valid for solver, errors: {:?}",
         reloaded.report.errors
     );
-    assert!(reloaded.report.watertight, "reloaded STEP must be watertight");
+    assert!(
+        reloaded.report.watertight,
+        "reloaded STEP must be watertight"
+    );
     assert_eq!(
         reloaded.report.triangle_count, original.report.triangle_count,
         "triangle count must survive the STEP round-trip"
@@ -181,7 +188,9 @@ fn writer_marks_file_as_ap214_manifold_solid() {
     let text = std::fs::read_to_string(&out_path).expect("read written STEP");
     assert!(text.contains("MANIFOLD_SOLID_BREP"));
     assert!(text.contains("AUTOMOTIVE_DESIGN"));
-    assert!(text.contains("APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000"));
+    assert!(text.contains(
+        "APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000"
+    ));
     assert!(text.contains("ADVANCED_BREP_SHAPE_REPRESENTATION"));
     assert!(text.contains("CLOSED_SHELL"));
 }
@@ -191,11 +200,7 @@ fn unsupported_step_surface_is_a_clear_parse_error() {
     // Turn the fixture's first PLANE into a CONICAL_SURFACE; the
     // reader must refuse it loudly rather than guess geometry.
     let text = std::fs::read_to_string(fixture("unit_box.step")).expect("read fixture");
-    let mutated = text.replacen(
-        "PLANE('',#33)",
-        "CONICAL_SURFACE('',#33,1.,0.5)",
-        1,
-    );
+    let mutated = text.replacen("PLANE('',#33)", "CONICAL_SURFACE('',#33,1.,0.5)", 1);
     assert_ne!(mutated, text, "fixture mutation must apply");
 
     let dir = TempDir::new("conical");
@@ -221,8 +226,7 @@ fn unsupported_step_surface_is_a_clear_parse_error() {
 
 #[test]
 fn reads_metre_and_inch_declared_units() {
-    let fixture_text =
-        std::fs::read_to_string(fixture("unit_box.step")).expect("read fixture");
+    let fixture_text = std::fs::read_to_string(fixture("unit_box.step")).expect("read fixture");
     let dir = TempDir::new("units");
 
     // Bare SI metre: the 1.0-unit fixture box becomes 1 m per side.
@@ -230,11 +234,16 @@ fn reads_metre_and_inch_declared_units() {
     assert_ne!(metre_text, fixture_text, "metre mutation must apply");
     let metre_path = dir.path.join("metre.step");
     std::fs::write(&metre_path, metre_text).expect("write metre STEP");
-    let metre_mesh = load_and_validate_mesh(&metre_path, CadUnits::Meters)
-        .expect("metre STEP must load");
+    let metre_mesh =
+        load_and_validate_mesh(&metre_path, CadUnits::Meters).expect("metre STEP must load");
     assert!(metre_mesh.report.valid_for_solver);
     for k in 0..3 {
-        assert_close(metre_mesh.report.bbox_max_m[k], 1.0, 1e-12, "metre bbox max");
+        assert_close(
+            metre_mesh.report.bbox_max_m[k],
+            1.0,
+            1e-12,
+            "metre bbox max",
+        );
     }
     assert_close(metre_mesh.report.volume_m3, 1.0, 1e-12, "metre volume");
 
@@ -250,14 +259,22 @@ fn reads_metre_and_inch_declared_units() {
             "#417 = MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#418);\n#418 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\nENDSEC;\nEND-ISO-10303-21;",
             1,
         );
-    assert!(inch_text.contains("CONVERSION_BASED_UNIT"), "inch mutation must apply");
+    assert!(
+        inch_text.contains("CONVERSION_BASED_UNIT"),
+        "inch mutation must apply"
+    );
     let inch_path = dir.path.join("inch.step");
     std::fs::write(&inch_path, inch_text).expect("write inch STEP");
     let inch_mesh =
         load_and_validate_mesh(&inch_path, CadUnits::Meters).expect("inch STEP must load");
     assert!(inch_mesh.report.valid_for_solver);
     for k in 0..3 {
-        assert_close(inch_mesh.report.bbox_max_m[k], 0.0254, 1e-12, "inch bbox max");
+        assert_close(
+            inch_mesh.report.bbox_max_m[k],
+            0.0254,
+            1e-12,
+            "inch bbox max",
+        );
     }
     assert_close(
         inch_mesh.report.volume_m3,
@@ -389,9 +406,7 @@ fn cylinder_step_text(radius_mm: i64, height_mm: i64) -> String {
     let loop_top = push_ent(&mut lines, format!("EDGE_LOOP('',(#{oe_top_disc}))"));
     let loop_lat = push_ent(
         &mut lines,
-        format!(
-            "EDGE_LOOP('',(#{oe_bottom_lat},#{oe_seam_up},#{oe_top_lat},#{oe_seam_down}))"
-        ),
+        format!("EDGE_LOOP('',(#{oe_bottom_lat},#{oe_seam_up},#{oe_top_lat},#{oe_seam_down}))"),
     );
     let bound_bottom = push_ent(
         &mut lines,
@@ -442,9 +457,7 @@ fn cylinder_step_text(radius_mm: i64, height_mm: i64) -> String {
     );
     push_ent(
         &mut lines,
-        format!(
-            "ADVANCED_BREP_SHAPE_REPRESENTATION('',(#{axis_origin},#{manifold}),#{context})"
-        ),
+        format!("ADVANCED_BREP_SHAPE_REPRESENTATION('',(#{axis_origin},#{manifold}),#{context})"),
     );
 
     let mut out = String::from(
@@ -476,8 +489,18 @@ fn reads_cylinder_with_cylindrical_surface() {
     for k in 0..3 {
         let expected_min = [-0.5, -0.5, 0.0][k];
         let expected_max = [0.5, 0.5, 1.0][k];
-        assert_close(mesh.report.bbox_min_m[k], expected_min, 1e-9, "cylinder bbox min");
-        assert_close(mesh.report.bbox_max_m[k], expected_max, 1e-9, "cylinder bbox max");
+        assert_close(
+            mesh.report.bbox_min_m[k],
+            expected_min,
+            1e-9,
+            "cylinder bbox min",
+        );
+        assert_close(
+            mesh.report.bbox_max_m[k],
+            expected_max,
+            1e-9,
+            "cylinder bbox max",
+        );
     }
     // 24 arc steps at 15 degrees: the solid is a 24-gon prism, so
     // the volume is within about 1.2% of the true cylinder volume.
@@ -535,8 +558,8 @@ fn multi_solid_step_roundtrip_concatenates_all_solids() {
     );
     assert_eq!(text.matches("CLOSED_SHELL(").count(), 2);
 
-    let reloaded = load_and_validate_mesh(&out_path, CadUnits::Meters)
-        .expect("two-solid STEP must load back");
+    let reloaded =
+        load_and_validate_mesh(&out_path, CadUnits::Meters).expect("two-solid STEP must load back");
     assert!(
         reloaded.report.valid_for_solver,
         "reloaded two-solid STEP must be valid, errors: {:?}",
@@ -551,6 +574,11 @@ fn multi_solid_step_roundtrip_concatenates_all_solids() {
         reloaded.report.volume_m3
     );
     let span_x = reloaded.report.bbox_max_m[0] - reloaded.report.bbox_min_m[0];
-    assert_close(span_x, single_span_x + 10.0, 1e-6, "bbox x-span over both boxes");
+    assert_close(
+        span_x,
+        single_span_x + 10.0,
+        1e-6,
+        "bbox x-span over both boxes",
+    );
     assert_eq!(reloaded.report.triangle_count, 24);
 }
