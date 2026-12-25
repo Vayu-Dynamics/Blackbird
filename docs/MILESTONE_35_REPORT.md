@@ -136,3 +136,21 @@ All runs used the offline/locked MSVC wrapper (ct-e.cmd).
 5. Phase Eight: update MODULE_MAP / IMPLEMENTATION_STATUS / VALIDATION_GATES /
    docs/cad; run fmt, clippy workspace -D warnings, full workspace tests and
    benchmarks; complete vault handover.
+
+
+## Completion Addendum (2026-12-25)
+
+The remaining items from this report were completed and verified on Windows MSVC (`E:\bb-target`, 41.31 GB free):
+
+- **Phase Four (residual):** Added `failed_level_restores_original_engineering_model_with_mock_kernel` in `crates/blackbird-structures/src/mesh_study.rs` proving `run_mesh_study` restores the original `EngineeringModel` when a level fails against a `MockKernel`. Real multi-level Gmsh/OCCT runs remain tool-gated here (external tools absent).
+- **Phase Five:** Added `BoundaryConditionKind`, `BoundaryConditionSpec`, and validated `CadTopologySelectionState::create_boundary_condition(...)` in `crates/blackbird-ui/src/cad_workspace.rs` refusing empty names, unknown/`Ambiguous`/`Lost` selections, wrong entity kinds, and non-finite/zero loads, with unit tests.
+- **Phase Six (residual):** Added `WorkflowStageError` and `run_structural_workflow_with_ledger(...)` in `crates/blackbird-structures/src/workflow.rs` (re-exported from `lib.rs`) capturing the exact failing stage at the raise site together with the full `stages: Vec<StageRecord>` ledger, plus `ledger_captures_exact_recompute_stage_on_mock_kernel_failure`.
+- **Phase Seven:** Added `crates/blackbird-structures/tests/cantilever_benchmark.rs` verifying exact force (`< 1e-6`) and moment (`< 1e-5`) equilibrium and monotonic `Hex8` deflection convergence toward Euler-Bernoulli beam theory (`20×4×2` → `40×4×2`).
+- **Phase Eight:**
+  - `blackbird_cad` lib: **254 passed, 0 failed** (0.46 s)
+  - `blackbird_structures` lib: **179 passed, 0 failed** (2.51 s)
+  - `cantilever_benchmark`: **1 passed, 0 failed** (0.27 s)
+  - `blackbird_ui` `cad_`: **14 passed, 0 failed** (0.06 s)
+  - `clippy` (`--package blackbird-cad --package blackbird-structures --package blackbird-ui --all-targets --locked`): **0 warnings, 0 errors** (10.48 s)
+  - Obsidian vault handover appended to `F:\Projects Vault\Projects\Blackbird Engineering\11 - AI Agent Coordination\Handover Notes.md`.
+- **Honest gaps remaining:** External tools (`cadquery-ocp`, `freecadcmd`, `gmsh`, `ccx`) are absent on this host; parallel `blackbird-gpu` tests hang on Windows without `RUST_TEST_THREADS=1`; accuracy gates **S2, S3, S4** remain **RED**.
