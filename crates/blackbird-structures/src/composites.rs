@@ -26,12 +26,12 @@
 use std::path::Path;
 
 use blackbird_core::scene::sha256_hex;
-use faer::Mat;
 use faer::prelude::Solve;
+use faer::Mat;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::material::{MaterialError, OrthotropicElastic, OrthotropicStrength, load_material};
+use crate::material::{load_material, MaterialError, OrthotropicElastic, OrthotropicStrength};
 
 #[derive(Debug, Error)]
 pub enum CompositeError {
@@ -95,11 +95,7 @@ fn transform_q_bar(q: [[f64; 3]; 3], angle_deg: f64) -> [[f64; 3]; 3] {
     let s2 = s * s;
     let cs = c * s;
     // Strain transformation T_eps: eps_12 = T_eps * eps_xy
-    let t_eps = [
-        [c2, s2, cs],
-        [s2, c2, -cs],
-        [-2.0 * cs, 2.0 * cs, c2 - s2],
-    ];
+    let t_eps = [[c2, s2, cs], [s2, c2, -cs], [-2.0 * cs, 2.0 * cs, c2 - s2]];
     // Q_bar = T_eps^T * Q * T_eps
     let mut tmp = [[0.0_f64; 3]; 3];
     for i in 0..3 {
@@ -127,8 +123,16 @@ fn ply_failure_indices(
 ) -> (f64, f64, f64, f64, f64) {
     let [s1, s2, t12] = s;
     // 1. Max Stress
-    let fi_1 = if s1 >= 0.0 { s1 / st.xt_pa } else { -s1 / st.xc_pa };
-    let fi_2 = if s2 >= 0.0 { s2 / st.yt_pa } else { -s2 / st.yc_pa };
+    let fi_1 = if s1 >= 0.0 {
+        s1 / st.xt_pa
+    } else {
+        -s1 / st.xc_pa
+    };
+    let fi_2 = if s2 >= 0.0 {
+        s2 / st.yt_pa
+    } else {
+        -s2 / st.yc_pa
+    };
     let fi_12 = t12.abs() / st.s12_pa;
     let max_stress_fi = fi_1.max(fi_2).max(fi_12);
 
@@ -202,7 +206,9 @@ pub fn analyze_clt_laminate(
     materials_dir: Option<&Path>,
 ) -> Result<LaminateResult, CompositeError> {
     if plies.is_empty() {
-        return Err(CompositeError::InvalidLaminate("laminate must have >= 1 ply".into()));
+        return Err(CompositeError::InvalidLaminate(
+            "laminate must have >= 1 ply".into(),
+        ));
     }
     for (i, p) in plies.iter().enumerate() {
         if !p.thickness_m.is_finite() || p.thickness_m <= 0.0 {
@@ -232,7 +238,9 @@ pub fn analyze_clt_laminate(
 
     let total_h: f64 = plies.iter().map(|p| p.thickness_m).sum();
     if total_h <= 0.0 {
-        return Err(CompositeError::InvalidLaminate("total thickness must be > 0".into()));
+        return Err(CompositeError::InvalidLaminate(
+            "total thickness must be > 0".into(),
+        ));
     }
 
     let mut abd = [[0.0_f64; 6]; 6];
@@ -385,17 +393,16 @@ mod tests {
             let th = angle.to_radians();
             let (c, s) = (th.cos(), th.sin());
             let (c2, s2) = (c * c, s * s);
-            let expect_11 = q[0][0] * c2 * c2
-                + 2.0 * (q[0][1] + 2.0 * q[2][2]) * s2 * c2
-                + q[1][1] * s2 * s2;
-            let expect_22 = q[0][0] * s2 * s2
-                + 2.0 * (q[0][1] + 2.0 * q[2][2]) * s2 * c2
-                + q[1][1] * c2 * c2;
+            let expect_11 =
+                q[0][0] * c2 * c2 + 2.0 * (q[0][1] + 2.0 * q[2][2]) * s2 * c2 + q[1][1] * s2 * s2;
+            let expect_22 =
+                q[0][0] * s2 * s2 + 2.0 * (q[0][1] + 2.0 * q[2][2]) * s2 * c2 + q[1][1] * c2 * c2;
             let expect_66 = (q[0][0] + q[1][1] - 2.0 * q[0][1] - 2.0 * q[2][2]) * s2 * c2
                 + q[2][2] * (c2 * c2 + s2 * s2);
             let expect_16 = (q[0][0] - q[0][1] - 2.0 * q[2][2]) * c2 * c * s
                 - (q[1][1] - q[0][1] - 2.0 * q[2][2]) * c * s2 * s;
-            let expect_12 = (q[0][0] + q[1][1] - 4.0 * q[2][2]) * s2 * c2 + q[0][1] * (c2 * c2 + s2 * s2);
+            let expect_12 =
+                (q[0][0] + q[1][1] - 4.0 * q[2][2]) * s2 * c2 + q[0][1] * (c2 * c2 + s2 * s2);
             for (got, want, name) in [
                 (qb[0][0], expect_11, "Qbar_11"),
                 (qb[1][1], expect_22, "Qbar_22"),
@@ -411,8 +418,14 @@ mod tests {
             }
             // A rotated ply must stay a valid symmetric stiffness.
             let tol = 1e-10 * qb[0][0];
-            assert!((qb[1][0] - qb[0][1]).abs() < tol, "Qbar not symmetric at {angle} deg");
-            assert!((qb[2][0] - qb[0][2]).abs() < tol, "Qbar not symmetric at {angle} deg");
+            assert!(
+                (qb[1][0] - qb[0][1]).abs() < tol,
+                "Qbar not symmetric at {angle} deg"
+            );
+            assert!(
+                (qb[2][0] - qb[0][2]).abs() < tol,
+                "Qbar not symmetric at {angle} deg"
+            );
             assert!(qb[0][0] > 0.0 && qb[1][1] > 0.0 && qb[2][2] > 0.0);
         }
     }
@@ -461,7 +474,10 @@ mod tests {
         let s66 = shear.midplane_strain[2] / 1.0e5;
 
         let rel = (s11 - s22).abs() / s11;
-        assert!(rel < 1e-9, "S11 {s11:.6e} vs S22 {s22:.6e} ({rel:.2e} relative)");
+        assert!(
+            rel < 1e-9,
+            "S11 {s11:.6e} vs S22 {s22:.6e} ({rel:.2e} relative)"
+        );
         let rel66 = (s66 - 2.0 * (s11 - s12)).abs() / s66;
         assert!(
             rel66 < 1e-9,
@@ -524,18 +540,32 @@ mod tests {
         );
         // The max-stress criterion already switched on sign; check it agrees so
         // the two criteria are not 4x apart on a compressive transverse load.
-        assert!((at_yc.0 - 1.0).abs() < 1e-12, "max-stress FI at -yc = {}", at_yc.0);
-        assert!((fibre_c.0 - 1.0).abs() < 1e-12, "max-stress FI at -xc = {}", fibre_c.0);
+        assert!(
+            (at_yc.0 - 1.0).abs() < 1e-12,
+            "max-stress FI at -yc = {}",
+            at_yc.0
+        );
+        assert!(
+            (fibre_c.0 - 1.0).abs() < 1e-12,
+            "max-stress FI at -xc = {}",
+            fibre_c.0
+        );
     }
 
     #[test]
     fn laminate_rejects_non_physical_inputs() {
         let t = 1.25e-4;
-        let good = [PlySpec { angle_deg: 0.0, thickness_m: t }];
+        let good = [PlySpec {
+            angle_deg: 0.0,
+            thickness_m: t,
+        }];
         let err = analyze_clt_laminate(
             "bad",
             "CFRP Unidirectional",
-            &[PlySpec { angle_deg: 0.0, thickness_m: 0.0 }],
+            &[PlySpec {
+                angle_deg: 0.0,
+                thickness_m: 0.0,
+            }],
             [1.0, 0.0, 0.0],
             [0.0; 3],
             Some(&materials_dir()),
@@ -568,8 +598,14 @@ mod tests {
     fn reported_criteria_have_a_field_and_no_verdict_is_faked() {
         let t = 1.25e-4;
         let plies = [
-            PlySpec { angle_deg: 0.0, thickness_m: t },
-            PlySpec { angle_deg: 45.0, thickness_m: t },
+            PlySpec {
+                angle_deg: 0.0,
+                thickness_m: t,
+            },
+            PlySpec {
+                angle_deg: 45.0,
+                thickness_m: t,
+            },
         ];
         // A shear-heavy resultant so every criterion is exercised, not just the
         // transverse-tension one.
