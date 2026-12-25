@@ -1,23 +1,30 @@
-//! Interactive CAD/CAE Bracket Workbench panel (Milestone 2, Phase 8).
+//! Interactive CAD/CAE Bracket Workbench panel (Milestone 40–50%).
 //!
 //! Thin `egui` frontend connecting Blackbird's real library modules on ONE
 //! shared `CadDocument` with zero duplicated geometry, meshing, or solver logic:
 //! - Interactive 2D sketcher (`crate::sketch_view::SketchViewState`)
 //! - Sketch -> feature bridge (`blackbird_cad::sketch_feature`)
 //! - Parametric L-bracket & feature tree (`blackbird_structures::workflow`)
-//! - Persistent topology selection (`crate::cad_workspace::CadTopologySelectionState`)
-//! - Mesh study configuration & convergence plot (`blackbird_structures::mesh_study`)
-//! - Analysis freshness tracking (`crate::cad_workspace::AnalysisStatus`)
+//! - Persistent topology selection & rebinding (`crate::cad_workspace`, `blackbird_cad::topological_rebind`)
+//! - Background cancellable execution (`crate::cad_jobs::CadJobHandle`)
+//! - Mesh study configuration & convergence plots (`blackbird_structures::mesh_study`)
+//! - Real saved results reader (`blackbird_structures::workflow::WorkflowResults`)
+//! - Atomic document save + unsaved-change tracking + hash-based freshness
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use blackbird_cad::document::CadDocument;
 use blackbird_cad::sketch_feature::add_sketch_extrude_feature;
 use blackbird_structures::mesh_study::{MeshStudyConfig, MeshStudyReport};
-use blackbird_structures::workflow::{build_l_bracket_document_preview, LBracketParams};
+use blackbird_structures::workflow::{
+    build_l_bracket_document_preview, LBracketParams, WorkflowResults,
+};
 use sha2::{Digest, Sha256};
 
-use crate::cad_workspace::{AnalysisStatus, CadTopologySelectionState, SelectionResolveStatus, TopologyEntityKind};
+use crate::cad_jobs::{CadJobHandle, CadJobOutput, CadJobStage};
+use crate::cad_workspace::{
+    AnalysisStatus, CadTopologySelectionState, SelectionResolveStatus, TopologyEntityKind,
+};
 use crate::design::{Density, Tokens};
 use crate::sketch_view::SketchViewState;
 use crate::styled_plot::{styled_line_plot, StyledPlotConfig};
@@ -65,11 +72,19 @@ pub struct CadPanelState {
     pub part_id: String,
     pub selected_feature_id: Option<String>,
     pub selection: CadTopologySelectionState,
+    pub selection_filter: TopologyEntityKind,
+    pub manual_entity_id: String,
     pub new_selection_name: String,
     pub mesh_study_cfg: MeshStudyConfig,
     pub mesh_study_report: Option<MeshStudyReport>,
     pub analysis_status: AnalysisStatus,
+    pub active_job: Option<CadJobHandle>,
+    pub last_job_stage: Option<CadJobStage>,
+    pub loaded_results: Option<WorkflowResults>,
+    pub results_path_text: String,
+    pub results_out_dir_text: String,
     pub doc_path_text: String,
+    pub is_dirty: bool,
     pub last_message: String,
     pub last_error: Option<String>,
     pub preflight_issues: Vec<String>,
@@ -98,12 +113,11 @@ impl CadPanelState {
         let params = LBracketParams::default();
         let model = build_l_bracket_document_preview(&params)
             .expect("default LBracketParams must always be valid");
-        let mut selection = CadTopologySelectionState::default();
-        selection.select(TopologyEntityKind::Face, "F0", false);
-        let _ = selection.assign_name("FixedSupport_01");
-        selection.select(TopologyEntityKind::Face, "F1", false);
-        let _ = selection.assign_name("LoadFace_01");
-        selection.clear();
+
+        // Do NOT fabricate fake resolved viewport selections (`F0`/`F1`).
+        // Named selections start empty until the user selects real topology
+        // entities or loads a document with persisted topological names.
+        let selection = CadTopologySelectionState::default();
 
         Self {
             tab: CadPanelTab::FeatureTree,
@@ -113,11 +127,19 @@ impl CadPanelState {
             part_id: model.part_id,
             selected_feature_id: None,
             selection,
-            new_selection_name: "PressureFace_01".to_string(),
+            selection_filter: TopologyEntityKind::Face,
+            manual_entity_id: String::new(),
+            new_selection_name: "FixedSupport_01".to_string(),
             mesh_study_cfg: MeshStudyConfig::default(),
             mesh_study_report: None,
             analysis_status: AnalysisStatus::NoAnalysis,
+            active_job: None,
+            last_job_stage: None,
+            loaded_results: None,
+            results_path_text: "target/structural/l_bracket/results.json".to_string(),
+            results_out_dir_text: "target/structural/l_bracket".to_string(),
             doc_path_text: "examples/structural/l_bracket/saved_bracket.bbdoc.json".to_string(),
+            is_dirty: false,
             last_message: "Loaded parametric L-bracket document (preview mode — run exact kernel for B-rep).".to_string(),
             last_error: None,
             preflight_issues: Vec::new(),
@@ -139,6 +161,129 @@ impl CadPanelState {
         self.analysis_status.invalidate_if_changed(&g, &s);
     }
 
+    /// Poll any running background analysis or mesh-study job and ingest its output.
+    pub fn poll_active_job(&mut self) {
+        let Some(job) = self.active_job.as_ref() else {
+            return;
+        };
+        let stage = job.stage();
+        self.last_job_stage = Some(stage.clone());
+        if !stage.is_finished() {
+            return;
+        }
+        let output = job.take_output();
+        self.active_job = None;
+        match (stage, output) {
+            (
+                CadJobStage::Completed,
+                Some(CadJobOutput::Analysis {
+                    results_path,
+                    results,
+                }),
+            ) => {
+                self.results_path_text = results_path.display().to_string();
+                self.loaded_results = Some(*results);
+                self.analysis_status = AnalysisStatus::Current {
+                    geometry_hash: self.geometry_hash(),
+                    setup_hash: self.setup_hash(),
+                };
+                self.last_error = None;
+                self.last_message = format!(
+                    "Analysis completed. Loaded results from '{}'.",
+                    self.results_path_text
+                );
+                self.tab = CadPanelTab::Results;
+            }
+            (CadJobStage::Completed, Some(CadJobOutput::MeshStudy { report })) => {
+                self.mesh_study_report = Some(*report);
+                self.last_error = None;
+                self.last_message = "Mesh convergence study completed.".to_string();
+                self.tab = CadPanelTab::MeshStudy;
+            }
+            (CadJobStage::Failed { message }, _) => {
+                self.analysis_status = AnalysisStatus::Failed {
+                    reason: message.clone(),
+                };
+                self.last_error = Some(message);
+                self.last_message = "Background job failed.".to_string();
+            }
+            (CadJobStage::Cancelled, _) => {
+                self.last_error = None;
+                self.last_message = "Background job cancelled.".to_string();
+            }
+            (other, _) => {
+                self.last_error = Some(format!("Background job finished unexpectedly: {other:?}"));
+            }
+        }
+    }
+
+    /// Start a real background structural analysis through `CadJobHandle::spawn_analysis`.
+    pub fn start_analysis_job(&mut self) -> Result<(), String> {
+        if self.active_job.is_some() {
+            return Err("a background job is already running; cancel or wait for it first".into());
+        }
+        let issues = self.run_preflight();
+        if !issues.is_empty() {
+            let msg = format!("Preflight blocked analysis ({} issue(s)): {}", issues.len(), issues[0]);
+            self.last_error = Some(msg.clone());
+            return Err(msg);
+        }
+        let out_dir = PathBuf::from(self.results_out_dir_text.trim());
+        let handle = CadJobHandle::spawn_analysis(
+            self.doc.clone(),
+            self.part_id.clone(),
+            out_dir,
+            Some(PathBuf::from("data/materials")),
+        )?;
+        self.last_job_stage = Some(handle.stage());
+        self.active_job = Some(handle);
+        self.last_error = None;
+        self.last_message = "Started background structural analysis.".to_string();
+        Ok(())
+    }
+
+    /// Start a real background multi-level mesh study through `CadJobHandle::spawn_mesh_study`.
+    pub fn start_mesh_study_job(&mut self) -> Result<(), String> {
+        if self.active_job.is_some() {
+            return Err("a background job is already running; cancel or wait for it first".into());
+        }
+        if let Err(e) = self.mesh_study_cfg.validate() {
+            let msg = e.to_string();
+            self.last_error = Some(msg.clone());
+            return Err(msg);
+        }
+        let out_dir = PathBuf::from(self.results_out_dir_text.trim()).join("mesh_study");
+        let handle = CadJobHandle::spawn_mesh_study(
+            self.doc.clone(),
+            self.part_id.clone(),
+            self.mesh_study_cfg.clone(),
+            out_dir,
+            Some(PathBuf::from("data/materials")),
+        )?;
+        self.last_job_stage = Some(handle.stage());
+        self.active_job = Some(handle);
+        self.last_error = None;
+        self.last_message = "Started background mesh convergence study.".to_string();
+        Ok(())
+    }
+
+    pub fn cancel_active_job(&mut self) {
+        if let Some(job) = self.active_job.as_ref() {
+            job.cancel();
+            self.last_message = "Cancellation requested — waiting for worker to exit…".to_string();
+        }
+    }
+
+    /// Load a real saved `WorkflowResults` file (`bb-workflow-results/1`) from disk.
+    pub fn load_results_from_path(&mut self, path: &Path) -> Result<(), String> {
+        let loaded = WorkflowResults::load(path).map_err(|e| e.to_string())?;
+        self.results_path_text = path.display().to_string();
+        self.loaded_results = Some(loaded);
+        self.last_error = None;
+        self.last_message = format!("Loaded structural results from '{}'.", path.display());
+        Ok(())
+    }
+
     /// Rebuild the parametric L-bracket document from `self.l_bracket`.
     /// Validates parameters first and leaves the previous document untouched on error.
     pub fn rebuild_l_bracket(&mut self) -> Result<(), String> {
@@ -152,6 +297,7 @@ impl CadPanelState {
             .first()
             .and_then(|p| p.features.first())
             .map(|f| f.id.clone());
+        self.is_dirty = true;
         self.refresh_staleness();
         self.last_error = None;
         self.last_message = format!(
@@ -186,6 +332,7 @@ impl CadPanelState {
         )
         .map_err(|e| e.to_string())?;
         self.selected_feature_id = Some(feat_id.clone());
+        self.is_dirty = true;
         self.refresh_staleness();
         self.last_error = None;
         self.last_message = format!("Added sketch extrusion feature '{feat_id}' to document.");
@@ -205,6 +352,7 @@ impl CadPanelState {
         self.doc
             .set_suppressed(&self.part_id, feature_id, suppressed)
             .map_err(|e| e.to_string())?;
+        self.is_dirty = true;
         self.refresh_staleness();
         self.last_error = None;
         self.last_message = format!(
@@ -216,6 +364,7 @@ impl CadPanelState {
 
     pub fn undo(&mut self) -> Result<(), String> {
         self.doc.undo().map_err(|e| e.to_string())?;
+        self.is_dirty = true;
         self.refresh_staleness();
         self.last_error = None;
         self.last_message = "Document undo applied.".to_string();
@@ -224,20 +373,39 @@ impl CadPanelState {
 
     pub fn redo(&mut self) -> Result<(), String> {
         self.doc.redo().map_err(|e| e.to_string())?;
+        self.is_dirty = true;
         self.refresh_staleness();
         self.last_error = None;
         self.last_message = "Document redo applied.".to_string();
         Ok(())
     }
 
+    /// Atomic document save: writes a sibling temp file, then renames over `path`
+    /// so an interrupted write never corrupts an existing `.bbdoc.json`.
     pub fn save_document(&mut self, path: &PathBuf) -> Result<(), String> {
         let json = self.doc.save_json().map_err(|e| e.to_string())?;
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create dir '{}': {e}", parent.display()))?;
+            }
         }
-        std::fs::write(path, json).map_err(|e| format!("write '{}': {e}", path.display()))?;
+        let tmp = path.with_extension("bbdoc.tmp");
+        std::fs::write(&tmp, json)
+            .map_err(|e| format!("write temp '{}': {e}", tmp.display()))?;
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            // On Windows, `rename` fails if destination exists; remove and retry once.
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+                std::fs::rename(&tmp, path)
+                    .map_err(|e2| format!("atomic replace '{}': {e2}", path.display()))?;
+            } else {
+                return Err(format!("atomic rename '{}': {e}", path.display()));
+            }
+        }
+        self.is_dirty = false;
         self.last_error = None;
-        self.last_message = format!("Saved document to '{}'.", path.display());
+        self.last_message = format!("Saved document atomically to '{}'.", path.display());
         Ok(())
     }
 
@@ -252,6 +420,7 @@ impl CadPanelState {
             .ok_or_else(|| "loaded document contains no parts".to_string())?;
         self.doc = loaded;
         self.part_id = part_id;
+        self.is_dirty = false;
         self.refresh_staleness();
         self.run_preflight();
         self.last_error = None;
@@ -283,8 +452,33 @@ impl CadPanelState {
                         if st.fixed_face_names.is_empty() {
                             issues.push("No fixed support face assigned.".to_string());
                         }
-                        if st.force_face_name.is_none() {
-                            issues.push("No force load face assigned.".to_string());
+                        if st.force_face_name.is_none() && st.face_loads.is_empty() {
+                            issues.push("No force or surface load face assigned.".to_string());
+                        }
+                        // Check if any referenced selection is marked Ambiguous or Lost.
+                        for name in &st.fixed_face_names {
+                            if let Some(sel) =
+                                self.selection.named_selections.iter().find(|s| &s.name == name)
+                            {
+                                if sel.status != SelectionResolveStatus::Resolved {
+                                    issues.push(format!(
+                                        "Fixed support selection '{name}' is {:?}.",
+                                        sel.status
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(fname) = &st.force_face_name {
+                            if let Some(sel) =
+                                self.selection.named_selections.iter().find(|s| &s.name == fname)
+                            {
+                                if sel.status != SelectionResolveStatus::Resolved {
+                                    issues.push(format!(
+                                        "Load selection '{fname}' is {:?}.",
+                                        sel.status
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -307,11 +501,21 @@ impl CadPanelState {
 
     /// Render the interactive CAD/CAE Bracket Workbench window.
     pub fn show(&mut self, ctx: &egui::Context, open: &mut bool, t: &Tokens, density: Density) {
+        self.poll_active_job();
+        if self.active_job.is_some() {
+            ctx.request_repaint();
+        }
+
         let mut window_open = *open;
-        egui::Window::new("CAD/CAE Bracket Workbench")
+        let title = if self.is_dirty {
+            "CAD/CAE Bracket Workbench *"
+        } else {
+            "CAD/CAE Bracket Workbench"
+        };
+        egui::Window::new(title)
             .open(&mut window_open)
-            .default_width(860.0)
-            .default_height(600.0)
+            .default_width(880.0)
+            .default_height(620.0)
             .resizable(true)
             .frame(
                 egui::Frame::window(&ctx.global_style())
@@ -349,9 +553,26 @@ impl CadPanelState {
                 });
                 ui.separator();
 
+                // Active background job banner (honest indeterminate progress)
+                if self.active_job.is_some() {
+                    let stage_label = self
+                        .last_job_stage
+                        .as_ref()
+                        .map(CadJobStage::label)
+                        .unwrap_or("Running…");
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(egui::RichText::new(stage_label).color(t.accent));
+                        if ui_kit::secondary_button(ui, "Cancel", t, density).clicked() {
+                            self.cancel_active_job();
+                        }
+                    });
+                    ui.separator();
+                }
+
                 // Main tab content
                 egui::ScrollArea::vertical()
-                    .max_height(470.0)
+                    .max_height(460.0)
                     .show(ui, |ui| match self.tab {
                         CadPanelTab::Sketch => self.draw_sketch_tab(ui, t, density),
                         CadPanelTab::FeatureTree => self.draw_feature_tree_tab(ui, t, density),
@@ -362,7 +583,7 @@ impl CadPanelState {
                     });
 
                 ui.separator();
-                // Footer: persistence + status line
+                // Footer: persistence + undo/redo + status line
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.doc_path_text)
@@ -394,7 +615,11 @@ impl CadPanelState {
                 if let Some(err) = &self.last_error {
                     ui.label(egui::RichText::new(err).small().color(t.error));
                 } else {
-                    ui.label(egui::RichText::new(&self.last_message).small().color(t.text_secondary));
+                    ui.label(
+                        egui::RichText::new(&self.last_message)
+                            .small()
+                            .color(t.text_secondary),
+                    );
                 }
             });
         *open = window_open;
@@ -419,7 +644,11 @@ impl CadPanelState {
 
     fn draw_feature_tree_tab(&mut self, ui: &mut egui::Ui, t: &Tokens, density: Density) {
         ui_kit::card(ui, t, density, |ui| {
-            ui.label(egui::RichText::new("PARAMETRIC L-BRACKET DIMENSIONS (SI → mm display)").small().color(t.text_muted));
+            ui.label(
+                egui::RichText::new("PARAMETRIC L-BRACKET DIMENSIONS (SI → mm display)")
+                    .small()
+                    .color(t.text_muted),
+            );
             let mut changed = false;
             let mut len_mm = self.l_bracket.base_length_m * 1000.0;
             let mut wid_mm = self.l_bracket.base_width_m * 1000.0;
@@ -506,18 +735,58 @@ impl CadPanelState {
 
     fn draw_topology_tab(&mut self, ui: &mut egui::Ui, t: &Tokens, density: Density) {
         ui_kit::card(ui, t, density, |ui| {
-            ui.label(egui::RichText::new("PERSISTENT TOPOLOGY SELECTIONS").small().color(t.text_muted));
-            for sel in &self.selection.named_selections {
-                let tone = match sel.status {
-                    SelectionResolveStatus::Resolved => BadgeTone::Success,
-                    SelectionResolveStatus::Ambiguous => BadgeTone::Warning,
-                    SelectionResolveStatus::Lost => BadgeTone::Error,
-                };
-                ui.horizontal(|ui| {
-                    ui.monospace(&sel.name);
-                    ui_kit::status_badge(ui, &format!("{:?}", sel.status), tone, t);
-                    ui.small(format!("{:?} · id={}", sel.kind, sel.kernel_id.as_deref().unwrap_or("none")));
-                });
+            ui.label(
+                egui::RichText::new("SELECTION FILTER & PERSISTENT TOPOLOGY SELECTIONS")
+                    .small()
+                    .color(t.text_muted),
+            );
+            ui.horizontal(|ui| {
+                ui.label("Filter:");
+                for kind in [
+                    TopologyEntityKind::Face,
+                    TopologyEntityKind::Edge,
+                    TopologyEntityKind::Vertex,
+                    TopologyEntityKind::Body,
+                ] {
+                    ui.selectable_value(&mut self.selection_filter, kind, format!("{kind:?}"));
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Kernel ID:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.manual_entity_id)
+                        .hint_text("e.g. Face from OCCT topology")
+                        .desired_width(180.0),
+                );
+                if ui_kit::secondary_button(ui, "Select", t, density).clicked() {
+                    let id = self.manual_entity_id.trim();
+                    if !id.is_empty() {
+                        self.selection.select(self.selection_filter, id, false);
+                        self.last_message = format!("Selected {:?} '{id}'.", self.selection_filter);
+                    }
+                }
+            });
+            ui.separator();
+            if self.selection.named_selections.is_empty() {
+                ui.small("No persistent named selections assigned yet. Pick a real B-rep entity in the viewport or enter a kernel topology ID after exact recompute.");
+            } else {
+                for sel in &self.selection.named_selections {
+                    let tone = match sel.status {
+                        SelectionResolveStatus::Resolved => BadgeTone::Success,
+                        SelectionResolveStatus::Ambiguous => BadgeTone::Warning,
+                        SelectionResolveStatus::Lost => BadgeTone::Error,
+                    };
+                    ui.horizontal(|ui| {
+                        ui.monospace(&sel.name);
+                        ui_kit::status_badge(ui, &format!("{:?}", sel.status), tone, t);
+                        ui.small(format!(
+                            "{:?} · id={}",
+                            sel.kind,
+                            sel.kernel_id.as_deref().unwrap_or("none")
+                        ));
+                    });
+                }
             }
             ui.separator();
             ui.horizontal(|ui| {
@@ -526,26 +795,43 @@ impl CadPanelState {
                     if let Err(e) = self.selection.assign_name(self.new_selection_name.trim()) {
                         self.last_error = Some(e);
                     } else {
-                        self.last_message = format!("Assigned persistent name '{}'.", self.new_selection_name.trim());
+                        self.last_error = None;
+                        self.last_message = format!(
+                            "Assigned persistent name '{}'.",
+                            self.new_selection_name.trim()
+                        );
                     }
                 }
                 if ui_kit::secondary_button(ui, "Clear Selection", t, density).clicked() {
                     self.selection.clear();
                 }
             });
-            ui.small("Viewport picking binds to real B-rep topology IDs when exact-kernel OCCT worker is available.");
+            ui.small("No fake placeholder IDs (`F0`/`F1`) are pre-seeded. Unresolved/Ambiguous selections block analysis preflight.");
         });
     }
 
     fn draw_setup_tab(&mut self, ui: &mut egui::Ui, t: &Tokens, density: Density) {
         ui_kit::card(ui, t, density, |ui| {
-            ui.label(egui::RichText::new("MATERIAL & STRUCTURAL SETUP").small().color(t.text_muted));
+            ui.label(
+                egui::RichText::new("MATERIAL, STRUCTURAL SETUP & EXECUTION")
+                    .small()
+                    .color(t.text_muted),
+            );
             let mut mat_changed = false;
             egui::ComboBox::from_label("Material")
                 .selected_text(&self.l_bracket.material)
                 .show_ui(ui, |ui| {
-                    for name in ["Al 7075-T6", "Al 6061-T6", "Steel 4130", "Steel 4340", "Ti-6Al-4V"] {
-                        if ui.selectable_value(&mut self.l_bracket.material, name.to_string(), name).clicked() {
+                    for name in [
+                        "Al 7075-T6",
+                        "Al 6061-T6",
+                        "Steel 4130",
+                        "Steel 4340",
+                        "Ti-6Al-4V",
+                    ] {
+                        if ui
+                            .selectable_value(&mut self.l_bracket.material, name.to_string(), name)
+                            .clicked()
+                        {
                             mat_changed = true;
                         }
                     }
@@ -555,17 +841,42 @@ impl CadPanelState {
                     self.last_error = Some(e);
                 }
             }
-            ui.monospace(format!("Mesh element size: {:.2} mm (tet4)", self.l_bracket.mesh_size_m * 1000.0));
-            ui.monospace(format!("Applied load: {:.1} N on LoadFace_01", self.l_bracket.load_magnitude_n));
+            ui.monospace(format!(
+                "Mesh element size: {:.2} mm (tet4)",
+                self.l_bracket.mesh_size_m * 1000.0
+            ));
+            ui.monospace(format!(
+                "Applied load: {:.1} N on LoadFace_01",
+                self.l_bracket.load_magnitude_n
+            ));
             ui.monospace("Fixed support: FixedSupport_01");
-            if ui_kit::primary_button(ui, "Run Preflight Checks", t, density).clicked() {
-                let issues = self.run_preflight();
-                self.last_message = if issues.is_empty() {
-                    "Preflight OK — setup valid (exact solve requires OCCT + Gmsh external workers).".to_string()
-                } else {
-                    format!("Preflight found {} issue(s).", issues.len())
-                };
-            }
+            ui.horizontal(|ui| {
+                ui.label("Output dir:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.results_out_dir_text).desired_width(260.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                if ui_kit::secondary_button(ui, "Run Preflight Checks", t, density).clicked() {
+                    let issues = self.run_preflight();
+                    self.last_message = if issues.is_empty() {
+                        "Preflight OK — setup valid (exact solve requires OCCT + Gmsh external workers)."
+                            .to_string()
+                    } else {
+                        format!("Preflight found {} issue(s).", issues.len())
+                    };
+                }
+                let can_run = self.active_job.is_none();
+                if ui
+                    .add_enabled(
+                        can_run,
+                        egui::Button::new("Run Structural Analysis"),
+                    )
+                    .clicked()
+                {
+                    let _ = self.start_analysis_job();
+                }
+            });
             for issue in &self.preflight_issues {
                 ui.label(egui::RichText::new(format!("• {issue}")).small().color(t.warning));
             }
@@ -574,32 +885,66 @@ impl CadPanelState {
 
     fn draw_mesh_study_tab(&mut self, ui: &mut egui::Ui, t: &Tokens, density: Density) {
         ui_kit::card(ui, t, density, |ui| {
-            ui.label(egui::RichText::new("AUTOMATED MESH CONVERGENCE CONFIG").small().color(t.text_muted));
+            ui.label(
+                egui::RichText::new("AUTOMATED MESH CONVERGENCE CONFIG")
+                    .small()
+                    .color(t.text_muted),
+            );
             let mut init_mm = self.mesh_study_cfg.initial_size_m * 1000.0;
             if ui_kit::property_slider(ui, "Initial Size", &mut init_mm, 1.5..=15.0, " mm", t).changed() {
                 self.mesh_study_cfg.initial_size_m = init_mm / 1000.0;
             }
-            ui_kit::property_slider(ui, "Refinement Factor", &mut self.mesh_study_cfg.refinement_factor, 1.2..=2.5, "×", t);
-            ui_kit::property_slider(ui, "Disp Tol", &mut self.mesh_study_cfg.displacement_tol_percent, 0.2..=10.0, "%", t);
-            ui_kit::property_slider(ui, "Stress Tol", &mut self.mesh_study_cfg.stress_tol_percent, 0.5..=20.0, "%", t);
+            ui_kit::property_slider(
+                ui,
+                "Refinement Factor",
+                &mut self.mesh_study_cfg.refinement_factor,
+                1.2..=2.5,
+                "×",
+                t,
+            );
+            ui_kit::property_slider(
+                ui,
+                "Disp Tol",
+                &mut self.mesh_study_cfg.displacement_tol_percent,
+                0.2..=10.0,
+                "%",
+                t,
+            );
+            ui_kit::property_slider(
+                ui,
+                "Stress Tol",
+                &mut self.mesh_study_cfg.stress_tol_percent,
+                0.5..=20.0,
+                "%",
+                t,
+            );
             ui.horizontal(|ui| {
                 ui.label("Levels:");
                 for lv in [3usize, 4, 5] {
                     ui.selectable_value(&mut self.mesh_study_cfg.levels, lv, format!("{lv}"));
                 }
             });
-            match self.mesh_study_cfg.validate() {
-                Ok(()) => ui_kit::status_badge(ui, "CONFIG VALID", BadgeTone::Success, t),
-                Err(e) => {
-                    ui.label(egui::RichText::new(e.to_string()).small().color(t.error));
-                    ui_kit::status_badge(ui, "INVALID", BadgeTone::Error, t)
+            ui.horizontal(|ui| {
+                match self.mesh_study_cfg.validate() {
+                    Ok(()) => ui_kit::status_badge(ui, "CONFIG VALID", BadgeTone::Success, t),
+                    Err(e) => {
+                        ui.label(egui::RichText::new(e.to_string()).small().color(t.error));
+                        ui_kit::status_badge(ui, "INVALID", BadgeTone::Error, t)
+                    }
+                };
+                let can_run = self.active_job.is_none() && self.mesh_study_cfg.validate().is_ok();
+                if ui
+                    .add_enabled(can_run, egui::Button::new("Run Mesh Study"))
+                    .clicked()
+                {
+                    let _ = self.start_mesh_study_job();
                 }
-            };
+            });
         });
         if let Some(rep) = &self.mesh_study_report {
             ui.add_space(6.0);
             ui_kit::card(ui, t, density, |ui| {
-                let pts: Vec<(f64, f64)> = rep
+                let disp_pts: Vec<(f64, f64)> = rep
                     .levels
                     .iter()
                     .map(|l| (l.element_count as f64, l.max_displacement_m * 1e6))
@@ -608,11 +953,48 @@ impl CadPanelState {
                     ui,
                     "mesh_study_disp_plot",
                     "max U (µm)",
-                    &pts,
+                    &disp_pts,
                     "element count",
                     "max U (µm)",
-                    &StyledPlotConfig { height: 150.0, ..Default::default() },
+                    &StyledPlotConfig {
+                        height: 140.0,
+                        ..Default::default()
+                    },
                 );
+                let stress_pts: Vec<(f64, f64)> = rep
+                    .levels
+                    .iter()
+                    .map(|l| (l.element_count as f64, l.max_von_mises_pa * 1e-6))
+                    .collect();
+                styled_line_plot(
+                    ui,
+                    "mesh_study_stress_plot",
+                    "max σ_vm (MPa)",
+                    &stress_pts,
+                    "element count",
+                    "max σ_vm (MPa)",
+                    &StyledPlotConfig {
+                        height: 140.0,
+                        ..Default::default()
+                    },
+                );
+                match &rep.richardson_displacement {
+                    Some(rd) => ui.monospace(format!(
+                        "Displacement GCI: {:.3}% (p={:.2}, ext={:.3e} m)",
+                        rd.gci_fine_percent, rd.observed_order, rd.extrapolated_value
+                    )),
+                    None => ui.small("Displacement Richardson/GCI omitted (non-monotonic or insufficient asymptotic range)."),
+                };
+                match &rep.richardson_stress {
+                    Some(rs) => ui.monospace(format!(
+                        "Peak stress GCI: {:.3}% (p={:.2}, ext={:.3e} Pa)",
+                        rs.gci_fine_percent, rs.observed_order, rs.extrapolated_value
+                    )),
+                    None => ui.small("Peak stress Richardson/GCI omitted (possible singularity or non-monotonic sequence)."),
+                };
+                for w in &rep.warnings {
+                    ui.label(egui::RichText::new(format!("⚠ {w}")).small().color(t.warning));
+                }
             });
         } else {
             ui.small("No mesh study executed on this session. External OCCT + Gmsh workers are required for live multi-level refinement.");
@@ -621,12 +1003,19 @@ impl CadPanelState {
 
     fn draw_results_tab(&mut self, ui: &mut egui::Ui, t: &Tokens, density: Density) {
         ui_kit::card(ui, t, density, |ui| {
-            ui.label(egui::RichText::new("ANALYSIS & CONVERGENCE STATUS").small().color(t.text_muted));
+            ui.label(
+                egui::RichText::new("ANALYSIS & CONVERGENCE STATUS")
+                    .small()
+                    .color(t.text_muted),
+            );
             match &self.analysis_status {
                 AnalysisStatus::NoAnalysis => {
-                    ui.label("No structural analysis run yet. Run via `run_structural_workflow` once OCCT + Gmsh are installed.");
+                    ui.label("No structural analysis run yet. Use 'Run Structural Analysis' or load a saved results.json.");
                 }
-                AnalysisStatus::Current { geometry_hash, setup_hash } => {
+                AnalysisStatus::Current {
+                    geometry_hash,
+                    setup_hash,
+                } => {
                     ui_kit::status_badge(ui, "CURRENT", BadgeTone::Success, t);
                     ui.monospace(format!("geom={:.12} setup={:.12}", geometry_hash, setup_hash));
                 }
@@ -638,6 +1027,66 @@ impl CadPanelState {
                     ui_kit::status_badge(ui, "FAILED", BadgeTone::Error, t);
                     ui.label(egui::RichText::new(reason).color(t.error));
                 }
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.results_path_text).desired_width(320.0),
+                );
+                if ui_kit::secondary_button(ui, "Load results.json", t, density).clicked() {
+                    let p = PathBuf::from(self.results_path_text.trim());
+                    if let Err(e) = self.load_results_from_path(&p) {
+                        self.last_error = Some(e);
+                    }
+                }
+            });
+            if let Some(res) = &self.loaded_results {
+                let r = &res.run.results;
+                let force_res = (0..3)
+                    .map(|k| r.reaction_sum_n[k] + r.applied_load_sum_n[k])
+                    .fold(0.0_f64, |acc, v| acc + v * v)
+                    .sqrt();
+                let mom_res = (0..3)
+                    .map(|k| r.reaction_moment_sum_nm[k] + r.applied_load_moment_sum_nm[k])
+                    .fold(0.0_f64, |acc, v| acc + v * v)
+                    .sqrt();
+                ui.separator();
+                ui.monospace(format!("Run ID: {}", res.run.receipt.run_id));
+                ui.monospace(format!(
+                    "Max displacement: {:.4} mm",
+                    r.max_displacement_m * 1e3
+                ));
+                ui.monospace(format!(
+                    "Max von Mises (elemental): {:.2} MPa",
+                    r.max_von_mises_pa * 1e-6
+                ));
+                ui.monospace(format!(
+                    "Equilibrium residual: |ΣF| = {:.3e} N, |ΣM| = {:.3e} N·m",
+                    force_res, mom_res
+                ));
+                let fos_text = res
+                    .failure
+                    .min_safety_factor
+                    .map(|v| format!("{v:.3}"))
+                    .unwrap_or_else(|| "n/a".into());
+                let req_text = res
+                    .failure
+                    .required_safety_factor
+                    .map(|v| format!("{v:.2}"))
+                    .unwrap_or_else(|| "n/a".into());
+                let acc_text = res
+                    .failure
+                    .all_accepted
+                    .map(|v| if v { "yes" } else { "no" })
+                    .unwrap_or("n/a");
+                ui.monospace(format!(
+                    "Failure summary ({:?}): min FoS = {} (req {}), accepted = {}",
+                    res.failure.criterion,
+                    fos_text,
+                    req_text,
+                    acc_text
+                ));
+                ui.small("Stress values shown directly from elemental Tet4 outputs (unaveraged).");
             }
             ui.add_space(4.0);
             ui.small("Note: Independent CalculiX (ccx) verification is not yet executed on hosts without ccx.");
@@ -661,6 +1110,7 @@ mod tests {
 
         panel.l_bracket.base_length_m = 0.100;
         panel.rebuild_l_bracket().unwrap();
+        assert!(panel.is_dirty);
         assert!(panel.analysis_status.is_stale());
         assert!(panel.preflight_issues.is_empty());
 
@@ -681,17 +1131,48 @@ mod tests {
     }
 
     #[test]
-    fn cad_panel_persists_document_round_trip() {
+    fn cad_panel_persists_document_atomically_and_clears_dirty_flag() {
         let mut panel = CadPanelState::new();
         let dir = std::env::temp_dir().join("blackbird_cad_panel_test");
         let path = dir.join("bracket.bbdoc.json");
+        panel.is_dirty = true;
         panel.save_document(&path).unwrap();
+        assert!(!panel.is_dirty);
+        assert!(!path.with_extension("bbdoc.tmp").exists());
+
         panel.l_bracket.hole_count = 3;
         panel.rebuild_l_bracket().unwrap();
+        assert!(panel.is_dirty);
         assert_eq!(panel.doc.parts[0].features.len(), 4);
 
         panel.open_document(&path).unwrap();
+        assert!(!panel.is_dirty);
         assert_eq!(panel.doc.parts[0].features.len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cad_panel_starts_without_fake_selections_and_blocks_lost_references() {
+        let mut panel = CadPanelState::new();
+        assert!(panel.selection.named_selections.is_empty());
+
+        panel.selection.select(TopologyEntityKind::Face, "real_face_id", false);
+        panel.selection.assign_name("FixedSupport_01").unwrap();
+        assert!(panel.run_preflight().is_empty());
+
+        panel.selection.mark_resolution("FixedSupport_01", SelectionResolveStatus::Lost);
+        let issues = panel.run_preflight();
+        assert!(
+            issues.iter().any(|i| i.contains("FixedSupport_01") && i.contains("Lost")),
+            "expected Lost selection to block preflight, got {issues:?}"
+        );
+    }
+
+    #[test]
+    fn cad_panel_refuses_missing_results_file_loudly() {
+        let mut panel = CadPanelState::new();
+        let missing = PathBuf::from("nonexistent/path/results.json");
+        assert!(panel.load_results_from_path(&missing).is_err());
+        assert!(panel.loaded_results.is_none());
     }
 }
