@@ -44,22 +44,46 @@ pub const FILLET_MAX_SEGMENTS: usize = 64;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FeatureOp {
-    ExtrudeBox { width_m: f64, height_m: f64, depth_m: f64 },
+    ExtrudeBox {
+        width_m: f64,
+        height_m: f64,
+        depth_m: f64,
+    },
     /// Prism from a convex XY polygon, extruded along +Z.
-    ExtrudeProfile { polygon_xy: Vec<[f64; 2]>, depth_m: f64 },
+    ExtrudeProfile {
+        polygon_xy: Vec<[f64; 2]>,
+        depth_m: f64,
+    },
     /// Loft through closed rings with equal point counts, capped both ends.
-    Loft { sections: Vec<Vec<[f64; 3]>> },
+    Loft {
+        sections: Vec<Vec<[f64; 3]>>,
+    },
     /// Cylinder from a profile revolve. `segments` is a resolution: it is used
     /// as given, and a value below [`REVOLVE_MIN_SEGMENTS`] or above
     /// [`REVOLVE_MAX_SEGMENTS`] is refused by name.
-    RevolveCylinder { radius_m: f64, height_m: f64, segments: usize },
+    RevolveCylinder {
+        radius_m: f64,
+        height_m: f64,
+        segments: usize,
+    },
     /// Round every convex edge. `segments` is the arc resolution; omitting it
     /// (`0`, from `#[serde(default)]`) uses [`FILLET_DEFAULT_SEGMENTS`], and any
     /// value above [`FILLET_MAX_SEGMENTS`] is refused by name.
-    Fillet { radius_m: f64, #[serde(default)] segments: usize },
-    Chamfer { distance_m: f64 },
-    Shell { thickness_m: f64 },
-    LinearPattern { count: usize, spacing_x_m: f64 },
+    Fillet {
+        radius_m: f64,
+        #[serde(default)]
+        segments: usize,
+    },
+    Chamfer {
+        distance_m: f64,
+    },
+    Shell {
+        thickness_m: f64,
+    },
+    LinearPattern {
+        count: usize,
+        spacing_x_m: f64,
+    },
 }
 
 /// One feature. Unknown JSON fields are refused: there is no `fixed`
@@ -92,17 +116,35 @@ pub struct EvaluatedBody {
 
 type V3 = [f64; 3];
 
-fn sub(a: V3, b: V3) -> V3 { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
-fn add(a: V3, b: V3) -> V3 { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
-fn mul(a: V3, s: f64) -> V3 { [a[0] * s, a[1] * s, a[2] * s] }
-fn dot(a: V3, b: V3) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
-fn cross(a: V3, b: V3) -> V3 {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+fn sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
-fn len(a: V3) -> f64 { dot(a, a).sqrt() }
+fn add(a: V3, b: V3) -> V3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn mul(a: V3, s: f64) -> V3 {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+fn dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: V3, b: V3) -> V3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn len(a: V3) -> f64 {
+    dot(a, a).sqrt()
+}
 fn unit(a: V3) -> V3 {
     let l = len(a);
-    if l > 0.0 { mul(a, 1.0 / l) } else { [0.0; 3] }
+    if l > 0.0 {
+        mul(a, 1.0 / l)
+    } else {
+        [0.0; 3]
+    }
 }
 
 /// Signed volume of a closed triangle mesh (positive for outward winding).
@@ -157,27 +199,46 @@ impl FeatureTree {
 
         for feat in &active {
             match &feat.op {
-                FeatureOp::ExtrudeBox { width_m, height_m, depth_m } => {
+                FeatureOp::ExtrudeBox {
+                    width_m,
+                    height_m,
+                    depth_m,
+                } => {
                     if *width_m <= 0.0 || *height_m <= 0.0 || *depth_m <= 0.0 {
                         return Err(err("ExtrudeBox dimensions must be > 0"));
                     }
-                    append_box(&mut positions, &mut triangles, [0.0, 0.0, 0.0], [*width_m, *height_m, *depth_m]);
+                    append_box(
+                        &mut positions,
+                        &mut triangles,
+                        [0.0, 0.0, 0.0],
+                        [*width_m, *height_m, *depth_m],
+                    );
                     script.push_str(&format!(
                         "shape = Part.makeBox({width_m}, {height_m}, {depth_m})\n"
                     ));
                 }
-                FeatureOp::ExtrudeProfile { polygon_xy, depth_m } => {
+                FeatureOp::ExtrudeProfile {
+                    polygon_xy,
+                    depth_m,
+                } => {
                     if *depth_m <= 0.0 || polygon_xy.len() < 3 {
                         return Err(err("ExtrudeProfile needs >= 3 points and depth > 0"));
                     }
                     append_prism(&mut positions, &mut triangles, polygon_xy, *depth_m)?;
-                    script.push_str(&format!("ExtrudeProfile depth={depth_m} points={}\n", polygon_xy.len()));
+                    script.push_str(&format!(
+                        "ExtrudeProfile depth={depth_m} points={}\n",
+                        polygon_xy.len()
+                    ));
                 }
                 FeatureOp::Loft { sections } => {
                     append_loft(&mut positions, &mut triangles, sections)?;
                     script.push_str(&format!("Loft sections={}\n", sections.len()));
                 }
-                FeatureOp::RevolveCylinder { radius_m, height_m, segments } => {
+                FeatureOp::RevolveCylinder {
+                    radius_m,
+                    height_m,
+                    segments,
+                } => {
                     if *radius_m <= 0.0 || *height_m <= 0.0 {
                         return Err(err("RevolveCylinder dimensions must be > 0"));
                     }
@@ -197,7 +258,13 @@ impl FeatureTree {
                              got {segments}; raise the constant if the extra facets are wanted"
                         )));
                     }
-                    append_cylinder(&mut positions, &mut triangles, *radius_m, *height_m, *segments);
+                    append_cylinder(
+                        &mut positions,
+                        &mut triangles,
+                        *radius_m,
+                        *height_m,
+                        *segments,
+                    );
                     script.push_str(&format!(
                         "c = Part.makeCylinder({radius_m}, {height_m})\nshape = c if shape is None else shape.fuse(c)\n"
                     ));
@@ -291,16 +358,28 @@ fn append_box(pos: &mut Vec<V3>, tris: &mut Vec<[usize; 3]>, min: V3, max: V3) {
     let [x0, y0, z0] = min;
     let [x1, y1, z1] = max;
     pos.extend_from_slice(&[
-        [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
-        [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+        [x0, y0, z0],
+        [x1, y0, z0],
+        [x1, y1, z0],
+        [x0, y1, z0],
+        [x0, y0, z1],
+        [x1, y0, z1],
+        [x1, y1, z1],
+        [x0, y1, z1],
     ]);
     for f in [
-        [0, 2, 1], [0, 3, 2],
-        [4, 5, 6], [4, 6, 7],
-        [0, 1, 5], [0, 5, 4],
-        [2, 3, 7], [2, 7, 6],
-        [0, 4, 7], [0, 7, 3],
-        [1, 2, 6], [1, 6, 5],
+        [0, 2, 1],
+        [0, 3, 2],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 1, 5],
+        [0, 5, 4],
+        [2, 3, 7],
+        [2, 7, 6],
+        [0, 4, 7],
+        [0, 7, 3],
+        [1, 2, 6],
+        [1, 6, 5],
     ] {
         tris.push([base + f[0], base + f[1], base + f[2]]);
     }
@@ -328,7 +407,12 @@ fn append_cylinder(pos: &mut Vec<V3>, tris: &mut Vec<[usize; 3]>, r: f64, h: f64
     }
 }
 
-fn append_prism(pos: &mut Vec<V3>, tris: &mut Vec<[usize; 3]>, poly: &[[f64; 2]], depth: f64) -> Result<(), FeatureTreeError> {
+fn append_prism(
+    pos: &mut Vec<V3>,
+    tris: &mut Vec<[usize; 3]>,
+    poly: &[[f64; 2]],
+    depth: f64,
+) -> Result<(), FeatureTreeError> {
     // Signed area and convexity check (fan caps need a convex polygon).
     let n = poly.len();
     let mut area2 = 0.0;
@@ -381,7 +465,11 @@ fn append_prism(pos: &mut Vec<V3>, tris: &mut Vec<[usize; 3]>, poly: &[[f64; 2]]
     Ok(())
 }
 
-fn append_loft(pos: &mut Vec<V3>, tris: &mut Vec<[usize; 3]>, sections: &[Vec<V3>]) -> Result<(), FeatureTreeError> {
+fn append_loft(
+    pos: &mut Vec<V3>,
+    tris: &mut Vec<[usize; 3]>,
+    sections: &[Vec<V3>],
+) -> Result<(), FeatureTreeError> {
     if sections.len() < 2 {
         return Err(err("Loft needs at least 2 sections"));
     }
@@ -471,7 +559,11 @@ fn extract_faces(positions: &[V3], triangles: &[[usize; 3]]) -> Vec<Face> {
     for tis in edge_tris.values() {
         if tis.len() == 2 {
             let (a, b) = (tis[0], tis[1]);
-            if dot(tri_normal(positions, triangles[a]), tri_normal(positions, triangles[b])) > 0.999 {
+            if dot(
+                tri_normal(positions, triangles[a]),
+                tri_normal(positions, triangles[b]),
+            ) > 0.999
+            {
                 let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
                 if ra != rb {
                     parent[ra] = rb;
@@ -489,7 +581,11 @@ fn extract_faces(positions: &[V3], triangles: &[[usize; 3]]) -> Vec<Face> {
         if tis.len() == 1 {
             let t = triangles[tis[0]];
             let nrm = tri_normal(positions, t);
-            faces.push(Face { verts: vec![t[0], t[1], t[2]], normal: nrm, d: dot(nrm, positions[t[0]]) });
+            faces.push(Face {
+                verts: vec![t[0], t[1], t[2]],
+                normal: nrm,
+                d: dot(nrm, positions[t[0]]),
+            });
             continue;
         }
         // Boundary directed edges of the group (edges used once, in winding direction).
@@ -543,7 +639,11 @@ fn extract_faces(positions: &[V3], triangles: &[[usize; 3]]) -> Vec<Face> {
             nrm = add(nrm, cross(a, b));
         }
         let nrm = unit(nrm);
-        faces.push(Face { verts: loopv, normal: nrm, d: dot(nrm, positions[start]) });
+        faces.push(Face {
+            verts: loopv,
+            normal: nrm,
+            d: dot(nrm, positions[start]),
+        });
     }
     faces
 }
@@ -586,7 +686,11 @@ fn inset_face(positions: &[V3], face: &Face, inset: &[f64]) -> Vec<V3> {
         // the normal side; test with the face centroid instead.
         let m_ccw = cross(face.normal, e);
         let to_centre = sub(face_centroid(face, positions), a);
-        let inward = if dot(m_ccw, to_centre) >= 0.0 { m_ccw } else { mul(m_ccw, -1.0) };
+        let inward = if dot(m_ccw, to_centre) >= 0.0 {
+            m_ccw
+        } else {
+            mul(m_ccw, -1.0)
+        };
         lines.push((add(a, mul(inward, inset[i])), e));
     }
     let mut out = Vec::with_capacity(n);
@@ -630,7 +734,15 @@ fn fan(out_tris: &mut Vec<[usize; 3]>, loopv: &[usize]) {
 }
 
 /// Quad strip between edge segments, oriented outward (away from `away_dir_ref`).
-fn quad(out_tris: &mut Vec<[usize; 3]>, a0: usize, a1: usize, b0: usize, b1: usize, positions: &[V3], outward_ref: V3) {
+fn quad(
+    out_tris: &mut Vec<[usize; 3]>,
+    a0: usize,
+    a1: usize,
+    b0: usize,
+    b1: usize,
+    positions: &[V3],
+    outward_ref: V3,
+) {
     let pa = positions[a0];
     let pb = positions[b0];
     let pc = positions[b1];
@@ -644,7 +756,13 @@ fn quad(out_tris: &mut Vec<[usize; 3]>, a0: usize, a1: usize, b0: usize, b1: usi
     }
 }
 
-fn edge_cut_mesh(positions: &[V3], triangles: &[[usize; 3]], radius: Option<f64>, chamfer_d: Option<f64>, fillet_segments: usize) -> Result<(Vec<V3>, Vec<[usize; 3]>), FeatureTreeError> {
+fn edge_cut_mesh(
+    positions: &[V3],
+    triangles: &[[usize; 3]],
+    radius: Option<f64>,
+    chamfer_d: Option<f64>,
+    fillet_segments: usize,
+) -> Result<(Vec<V3>, Vec<[usize; 3]>), FeatureTreeError> {
     let faces = extract_faces(positions, triangles);
     if faces.is_empty() {
         return Err(err("mesh has no faces to operate on"));
@@ -874,7 +992,15 @@ fn edge_cut_mesh(positions: &[V3], triangles: &[[usize; 3]], radius: Option<f64>
                     }
                 }
                 for s in 0..segs {
-                    quad(&mut out_tris, idx_a[s], idx_a[s + 1], idx_b[s], idx_b[s + 1], &out_pos, outward);
+                    quad(
+                        &mut out_tris,
+                        idx_a[s],
+                        idx_a[s + 1],
+                        idx_b[s],
+                        idx_b[s + 1],
+                        &out_pos,
+                        outward,
+                    );
                 }
                 edge_prof_idx.insert(*key, (idx_a, idx_b));
             } else {
@@ -958,7 +1084,10 @@ fn edge_cut_mesh(positions: &[V3], triangles: &[[usize; 3]], radius: Option<f64>
             let mut cur = start;
             loop {
                 let nbrs = &adj[&cur];
-                let next = nbrs.iter().copied().find(|&x| x != prev && !pts.contains(&x));
+                let next = nbrs
+                    .iter()
+                    .copied()
+                    .find(|&x| x != prev && !pts.contains(&x));
                 match next {
                     Some(n) => {
                         pts.push(n);
@@ -1064,11 +1193,20 @@ fn dedupe_points(positions: Vec<V3>, triangles: Vec<[usize; 3]>) -> (Vec<V3>, Ve
     (positions, tris)
 }
 
-fn chamfer_mesh(positions: &[V3], triangles: &[[usize; 3]], d: f64) -> Result<(Vec<V3>, Vec<[usize; 3]>), FeatureTreeError> {
+fn chamfer_mesh(
+    positions: &[V3],
+    triangles: &[[usize; 3]],
+    d: f64,
+) -> Result<(Vec<V3>, Vec<[usize; 3]>), FeatureTreeError> {
     edge_cut_mesh(positions, triangles, None, Some(d), 1)
 }
 
-fn fillet_mesh(positions: &[V3], triangles: &[[usize; 3]], r: f64, segments: usize) -> Result<(Vec<V3>, Vec<[usize; 3]>), FeatureTreeError> {
+fn fillet_mesh(
+    positions: &[V3],
+    triangles: &[[usize; 3]],
+    r: f64,
+    segments: usize,
+) -> Result<(Vec<V3>, Vec<[usize; 3]>), FeatureTreeError> {
     edge_cut_mesh(positions, triangles, Some(r), None, segments)
 }
 
@@ -1080,7 +1218,12 @@ fn offset_vertex(positions: &[V3], faces: &[Face], v: usize, t: f64, centroid: V
         for j in (i + 1)..incident.len() {
             for k in (j + 1)..incident.len() {
                 let (fa, fb, fc) = (incident[i], incident[j], incident[k]);
-                if let Some(p) = solve3(fa.normal, fb.normal, fc.normal, [fa.d - t, fb.d - t, fc.d - t]) {
+                if let Some(p) = solve3(
+                    fa.normal,
+                    fb.normal,
+                    fc.normal,
+                    [fa.d - t, fb.d - t, fc.d - t],
+                ) {
                     return p;
                 }
             }
@@ -1096,19 +1239,17 @@ fn solve3(a: V3, b: V3, c: V3, rhs: [f64; 3]) -> Option<V3> {
     if det.abs() < 1e-10 {
         return None;
     }
-    let x = (
-        rhs[0] * cross(b, c)[0] + rhs[1] * cross(c, a)[0] + rhs[2] * cross(a, b)[0]
-    ) / det;
-    let y = (
-        rhs[0] * cross(b, c)[1] + rhs[1] * cross(c, a)[1] + rhs[2] * cross(a, b)[1]
-    ) / det;
-    let z = (
-        rhs[0] * cross(b, c)[2] + rhs[1] * cross(c, a)[2] + rhs[2] * cross(a, b)[2]
-    ) / det;
+    let x = (rhs[0] * cross(b, c)[0] + rhs[1] * cross(c, a)[0] + rhs[2] * cross(a, b)[0]) / det;
+    let y = (rhs[0] * cross(b, c)[1] + rhs[1] * cross(c, a)[1] + rhs[2] * cross(a, b)[1]) / det;
+    let z = (rhs[0] * cross(b, c)[2] + rhs[1] * cross(c, a)[2] + rhs[2] * cross(a, b)[2]) / det;
     Some([x, y, z])
 }
 
-fn shell_mesh(positions: &[V3], triangles: &[[usize; 3]], t: f64) -> Result<(Vec<V3>, Vec<[usize; 3]>), FeatureTreeError> {
+fn shell_mesh(
+    positions: &[V3],
+    triangles: &[[usize; 3]],
+    t: f64,
+) -> Result<(Vec<V3>, Vec<[usize; 3]>), FeatureTreeError> {
     let faces = extract_faces(positions, triangles);
     if faces.is_empty() {
         return Err(err("mesh has no faces to shell"));
@@ -1138,7 +1279,9 @@ fn shell_mesh(positions: &[V3], triangles: &[[usize; 3]], t: f64) -> Result<(Vec
         .map(|f| (f.d - dot(f.normal, centroid)).abs())
         .fold(f64::INFINITY, f64::min);
     if t >= min_half {
-        return Err(err("shell thickness must be below half the smallest body width"));
+        return Err(err(
+            "shell thickness must be below half the smallest body width",
+        ));
     }
     // Outer positions reused; inner offset positions appended.
     let mut out_pos: Vec<V3> = positions.to_vec();
@@ -1202,7 +1345,6 @@ mod tests {
         counts.values().all(|&c| c == 2)
     }
 
-
     #[test]
     fn a_fixed_flag_on_a_feature_or_tree_is_refused_not_dropped() {
         // Verdict (refresh cycle 4): FeatureTree/FeatureNode have no
@@ -1241,19 +1383,28 @@ mod tests {
                 FeatureNode {
                     id: "base".into(),
                     suppressed: false,
-                    op: FeatureOp::ExtrudeBox { width_m: 1.0, height_m: 0.5, depth_m: 0.2 },
+                    op: FeatureOp::ExtrudeBox {
+                        width_m: 1.0,
+                        height_m: 0.5,
+                        depth_m: 0.2,
+                    },
                 },
                 FeatureNode {
                     id: "fillet".into(),
                     suppressed: false,
-                    op: FeatureOp::Fillet { radius_m: 0.02, segments: 4 },
+                    op: FeatureOp::Fillet {
+                        radius_m: 0.02,
+                        segments: 4,
+                    },
                 },
             ],
             rollback_index,
         };
 
         // The end of the tree is a real rollback request and still works.
-        let at_end = tree(Some(2)).evaluate().expect("rollback to the end is valid");
+        let at_end = tree(Some(2))
+            .evaluate()
+            .expect("rollback to the end is valid");
         assert_eq!(at_end.active_feature_count, 2);
         let before_end = tree(Some(1)).evaluate().expect("rollback to one feature");
         assert_eq!(before_end.active_feature_count, 1);
@@ -1263,8 +1414,14 @@ mod tests {
             .expect_err("a rollback index of 99 on a two-feature tree");
         let msg = err.to_string();
         assert!(msg.contains("rollback_index"), "{msg}");
-        assert!(msg.contains("99"), "the message must carry the value: {msg}");
-        assert!(msg.contains("2"), "the message must carry the tree size: {msg}");
+        assert!(
+            msg.contains("99"),
+            "the message must carry the value: {msg}"
+        );
+        assert!(
+            msg.contains("2"),
+            "the message must carry the tree size: {msg}"
+        );
     }
 
     #[test]
@@ -1274,17 +1431,27 @@ mod tests {
                 FeatureNode {
                     id: "base".into(),
                     suppressed: false,
-                    op: FeatureOp::ExtrudeBox { width_m: 1.0, height_m: 0.5, depth_m: 0.2 },
+                    op: FeatureOp::ExtrudeBox {
+                        width_m: 1.0,
+                        height_m: 0.5,
+                        depth_m: 0.2,
+                    },
                 },
                 FeatureNode {
                     id: "fillet".into(),
                     suppressed: false,
-                    op: FeatureOp::Fillet { radius_m: 0.02, segments: 4 },
+                    op: FeatureOp::Fillet {
+                        radius_m: 0.02,
+                        segments: 4,
+                    },
                 },
                 FeatureNode {
                     id: "pattern".into(),
                     suppressed: false,
-                    op: FeatureOp::LinearPattern { count: 3, spacing_x_m: 1.5 },
+                    op: FeatureOp::LinearPattern {
+                        count: 3,
+                        spacing_x_m: 1.5,
+                    },
                 },
             ],
             rollback_index: None,
@@ -1295,8 +1462,15 @@ mod tests {
         // strips (4 arc segments * 2 tris * 12 edges = 96) + 8 corner
         // fans (2 tris each = 16) = 124. Three instances = 372.
         assert_eq!(full.triangles.len() % 3, 0);
-        assert!(full.triangles.len() > 36, "fillet must add geometry, tri count {}", full.triangles.len());
-        assert!(is_watertight(&full), "patterned filleted box must stay watertight");
+        assert!(
+            full.triangles.len() > 36,
+            "fillet must add geometry, tri count {}",
+            full.triangles.len()
+        );
+        assert!(
+            is_watertight(&full),
+            "patterned filleted box must stay watertight"
+        );
 
         tree.rollback_index = Some(1);
         let rolled = tree.evaluate().unwrap();
@@ -1308,9 +1482,19 @@ mod tests {
     fn chamfer_cuts_volume_and_stays_watertight() {
         let (w, h, dpt) = (1.0_f64, 0.5_f64, 0.2_f64);
         let plain = FeatureTree {
-            features: vec![FeatureNode { id: "b".into(), suppressed: false, op: FeatureOp::ExtrudeBox { width_m: w, height_m: h, depth_m: dpt } }],
+            features: vec![FeatureNode {
+                id: "b".into(),
+                suppressed: false,
+                op: FeatureOp::ExtrudeBox {
+                    width_m: w,
+                    height_m: h,
+                    depth_m: dpt,
+                },
+            }],
             rollback_index: None,
-        }.evaluate().unwrap();
+        }
+        .evaluate()
+        .unwrap();
         let v0 = vol(&plain);
         assert!((v0 - 0.1).abs() < 1e-9, "box volume {v0}");
         assert!(is_watertight(&plain));
@@ -1318,19 +1502,41 @@ mod tests {
         let cut = 0.02_f64;
         let cham = FeatureTree {
             features: vec![
-                FeatureNode { id: "b".into(), suppressed: false, op: FeatureOp::ExtrudeBox { width_m: w, height_m: h, depth_m: dpt } },
-                FeatureNode { id: "c".into(), suppressed: false, op: FeatureOp::Chamfer { distance_m: cut } },
+                FeatureNode {
+                    id: "b".into(),
+                    suppressed: false,
+                    op: FeatureOp::ExtrudeBox {
+                        width_m: w,
+                        height_m: h,
+                        depth_m: dpt,
+                    },
+                },
+                FeatureNode {
+                    id: "c".into(),
+                    suppressed: false,
+                    op: FeatureOp::Chamfer { distance_m: cut },
+                },
             ],
             rollback_index: None,
-        }.evaluate().unwrap();
-        assert!(is_watertight(&cham), "chamfered box must be watertight: pos={:?} tris={}", cham.positions, cham.triangles.len());
+        }
+        .evaluate()
+        .unwrap();
+        assert!(
+            is_watertight(&cham),
+            "chamfered box must be watertight: pos={:?} tris={}",
+            cham.positions,
+            cham.triangles.len()
+        );
         let v1 = vol(&cham);
         // First-order removal: sum over edges of (0.5 * cut^2 * edge_len),
         // minus corner overlaps (small for cut << dims).
         let edges_len = 4.0 * (w + h + dpt);
         let approx = v0 - 0.5 * cut * cut * edges_len;
         assert!(v1 < v0, "chamfer must remove volume: {v1} vs {v0}");
-        assert!((v1 - approx).abs() / approx < 0.25, "chamfer volume {v1} vs first-order {approx}");
+        assert!(
+            (v1 - approx).abs() / approx < 0.25,
+            "chamfer volume {v1} vs first-order {approx}"
+        );
         // No vertex may sit outside the original box.
         for p in &cham.positions {
             assert!(p[0] >= -1e-9 && p[0] <= w + 1e-9);
@@ -1343,8 +1549,23 @@ mod tests {
     fn fillet_rounds_edges_and_stays_watertight() {
         let tree = FeatureTree {
             features: vec![
-                FeatureNode { id: "b".into(), suppressed: false, op: FeatureOp::ExtrudeBox { width_m: 1.0, height_m: 0.5, depth_m: 0.2 } },
-                FeatureNode { id: "f".into(), suppressed: false, op: FeatureOp::Fillet { radius_m: 0.03, segments: 5 } },
+                FeatureNode {
+                    id: "b".into(),
+                    suppressed: false,
+                    op: FeatureOp::ExtrudeBox {
+                        width_m: 1.0,
+                        height_m: 0.5,
+                        depth_m: 0.2,
+                    },
+                },
+                FeatureNode {
+                    id: "f".into(),
+                    suppressed: false,
+                    op: FeatureOp::Fillet {
+                        radius_m: 0.03,
+                        segments: 5,
+                    },
+                },
             ],
             rollback_index: None,
         };
@@ -1361,8 +1582,20 @@ mod tests {
         let (w, h, dpt, t) = (1.0_f64, 0.5_f64, 0.4_f64, 0.05_f64);
         let tree = FeatureTree {
             features: vec![
-                FeatureNode { id: "b".into(), suppressed: false, op: FeatureOp::ExtrudeBox { width_m: w, height_m: h, depth_m: dpt } },
-                FeatureNode { id: "s".into(), suppressed: false, op: FeatureOp::Shell { thickness_m: t } },
+                FeatureNode {
+                    id: "b".into(),
+                    suppressed: false,
+                    op: FeatureOp::ExtrudeBox {
+                        width_m: w,
+                        height_m: h,
+                        depth_m: dpt,
+                    },
+                },
+                FeatureNode {
+                    id: "s".into(),
+                    suppressed: false,
+                    op: FeatureOp::Shell { thickness_m: t },
+                },
             ],
             rollback_index: None,
         };
@@ -1374,7 +1607,10 @@ mod tests {
         let inner = (w - 2.0 * t) * (h - 2.0 * t) * (dpt - t);
         let expected = outer - inner;
         let v = vol(&body);
-        assert!((v - expected).abs() / expected < 0.05, "shell material volume {v} vs {expected}");
+        assert!(
+            (v - expected).abs() / expected < 0.05,
+            "shell material volume {v} vs {expected}"
+        );
     }
 
     #[test]
@@ -1382,33 +1618,71 @@ mod tests {
         // Right triangle prism: area 0.5 * 0.4 * 0.3 = 0.06, depth 0.5 -> 0.03.
         let prism = FeatureTree {
             features: vec![FeatureNode {
-                id: "p".into(), suppressed: false,
-                op: FeatureOp::ExtrudeProfile { polygon_xy: vec![[0.0, 0.0], [0.4, 0.0], [0.0, 0.3]], depth_m: 0.5 },
+                id: "p".into(),
+                suppressed: false,
+                op: FeatureOp::ExtrudeProfile {
+                    polygon_xy: vec![[0.0, 0.0], [0.4, 0.0], [0.0, 0.3]],
+                    depth_m: 0.5,
+                },
             }],
             rollback_index: None,
-        }.evaluate().unwrap();
+        }
+        .evaluate()
+        .unwrap();
         assert!(is_watertight(&prism));
-        assert!((vol(&prism) - 0.03).abs() < 1e-9, "prism volume {}", vol(&prism));
+        assert!(
+            (vol(&prism) - 0.03).abs() < 1e-9,
+            "prism volume {}",
+            vol(&prism)
+        );
 
         // Loft two unit squares 0.3 apart: volume 0.3.
-        let ring = |z: f64| vec![[-0.5, -0.5, z], [0.5, -0.5, z], [0.5, 0.5, z], [-0.5, 0.5, z]];
+        let ring = |z: f64| {
+            vec![
+                [-0.5, -0.5, z],
+                [0.5, -0.5, z],
+                [0.5, 0.5, z],
+                [-0.5, 0.5, z],
+            ]
+        };
         let loft = FeatureTree {
             features: vec![FeatureNode {
-                id: "l".into(), suppressed: false,
-                op: FeatureOp::Loft { sections: vec![ring(0.0), ring(0.3)] },
+                id: "l".into(),
+                suppressed: false,
+                op: FeatureOp::Loft {
+                    sections: vec![ring(0.0), ring(0.3)],
+                },
             }],
             rollback_index: None,
-        }.evaluate().unwrap();
+        }
+        .evaluate()
+        .unwrap();
         assert!(is_watertight(&loft));
-        assert!((vol(&loft) - 0.3).abs() < 1e-9, "loft volume {}", vol(&loft));
+        assert!(
+            (vol(&loft) - 0.3).abs() < 1e-9,
+            "loft volume {}",
+            vol(&loft)
+        );
     }
 
     #[test]
     fn oversize_chamfer_is_rejected() {
         let tree = FeatureTree {
             features: vec![
-                FeatureNode { id: "b".into(), suppressed: false, op: FeatureOp::ExtrudeBox { width_m: 1.0, height_m: 0.5, depth_m: 0.2 } },
-                FeatureNode { id: "c".into(), suppressed: false, op: FeatureOp::Chamfer { distance_m: 0.06 } },
+                FeatureNode {
+                    id: "b".into(),
+                    suppressed: false,
+                    op: FeatureOp::ExtrudeBox {
+                        width_m: 1.0,
+                        height_m: 0.5,
+                        depth_m: 0.2,
+                    },
+                },
+                FeatureNode {
+                    id: "c".into(),
+                    suppressed: false,
+                    op: FeatureOp::Chamfer { distance_m: 0.06 },
+                },
             ],
             rollback_index: None,
         };
@@ -1416,8 +1690,20 @@ mod tests {
         assert!(tree.evaluate().is_ok());
         let bad = FeatureTree {
             features: vec![
-                FeatureNode { id: "b".into(), suppressed: false, op: FeatureOp::ExtrudeBox { width_m: 1.0, height_m: 0.5, depth_m: 0.2 } },
-                FeatureNode { id: "c".into(), suppressed: false, op: FeatureOp::Chamfer { distance_m: 0.11 } },
+                FeatureNode {
+                    id: "b".into(),
+                    suppressed: false,
+                    op: FeatureOp::ExtrudeBox {
+                        width_m: 1.0,
+                        height_m: 0.5,
+                        depth_m: 0.2,
+                    },
+                },
+                FeatureNode {
+                    id: "c".into(),
+                    suppressed: false,
+                    op: FeatureOp::Chamfer { distance_m: 0.11 },
+                },
             ],
             rollback_index: None,
         };
@@ -1561,7 +1847,11 @@ mod tests {
         let base = || FeatureNode {
             id: "base".into(),
             suppressed: false,
-            op: FeatureOp::ExtrudeBox { width_m: 1.0, height_m: 0.5, depth_m: 0.2 },
+            op: FeatureOp::ExtrudeBox {
+                width_m: 1.0,
+                height_m: 0.5,
+                depth_m: 0.2,
+            },
         };
         let tree = FeatureTree {
             features: vec![
@@ -1569,22 +1859,35 @@ mod tests {
                 FeatureNode {
                     id: "fillet".into(),
                     suppressed: true,
-                    op: FeatureOp::Fillet { radius_m: 0.02, segments: 4 },
+                    op: FeatureOp::Fillet {
+                        radius_m: 0.02,
+                        segments: 4,
+                    },
                 },
             ],
             rollback_index: None,
         };
         let body = tree.evaluate().unwrap();
         assert_eq!(body.active_feature_count, 1);
-        assert_eq!(body.triangles.len(), 12, "a suppressed fillet must not add geometry");
+        assert_eq!(
+            body.triangles.len(),
+            12,
+            "a suppressed fillet must not add geometry"
+        );
 
         let all_suppressed = FeatureTree {
-            features: vec![FeatureNode { suppressed: true, ..base() }],
+            features: vec![FeatureNode {
+                suppressed: true,
+                ..base()
+            }],
             rollback_index: None,
         };
         let err = all_suppressed
             .evaluate()
             .expect_err("an all-suppressed tree must fail loudly");
-        assert!(err.to_string().contains("all features are suppressed"), "{err}");
+        assert!(
+            err.to_string().contains("all features are suppressed"),
+            "{err}"
+        );
     }
 }
