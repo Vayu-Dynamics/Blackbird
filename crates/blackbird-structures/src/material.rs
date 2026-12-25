@@ -28,7 +28,10 @@ pub enum MaterialError {
     #[error("unknown material '{name}' (searched in '{dir}')")]
     NotFound { name: String, dir: String },
     #[error("material '{name}' is missing required property block '{property}'")]
-    MissingProperty { name: String, property: &'static str },
+    MissingProperty {
+        name: String,
+        property: &'static str,
+    },
     #[error("material '{name}' has invalid property '{property}': {reason}")]
     InvalidProperty {
         name: String,
@@ -238,9 +241,7 @@ impl MaterialRecord {
                     return Err(MaterialError::InvalidProperty {
                         name: rec.name,
                         property: "appearance",
-                        reason: format!(
-                            "metallic {metallic} must be finite and in 0.0..=1.0"
-                        ),
+                        reason: format!("metallic {metallic} must be finite and in 0.0..=1.0"),
                     });
                 }
             }
@@ -270,7 +271,12 @@ impl MaterialRecord {
             name: self.name.clone(),
             property: "elastic",
         })?;
-        if !el.e_pa.is_finite() || el.e_pa <= 0.0 || !el.nu.is_finite() || el.nu <= -1.0 || el.nu >= 0.5 {
+        if !el.e_pa.is_finite()
+            || el.e_pa <= 0.0
+            || !el.nu.is_finite()
+            || el.nu <= -1.0
+            || el.nu >= 0.5
+        {
             return Err(MaterialError::InvalidProperty {
                 name: self.name.clone(),
                 property: "elastic",
@@ -281,14 +287,14 @@ impl MaterialRecord {
     }
 
     pub fn require_strength(&self) -> Result<IsotropicStrength, MaterialError> {
-        let st = self.strength.clone().ok_or_else(|| MaterialError::MissingProperty {
-            name: self.name.clone(),
-            property: "strength",
-        })?;
-        for (field, v) in [
-            ("yield_pa", st.yield_pa),
-            ("ultimate_pa", st.ultimate_pa),
-        ] {
+        let st = self
+            .strength
+            .clone()
+            .ok_or_else(|| MaterialError::MissingProperty {
+                name: self.name.clone(),
+                property: "strength",
+            })?;
+        for (field, v) in [("yield_pa", st.yield_pa), ("ultimate_pa", st.ultimate_pa)] {
             if !v.is_finite() || v <= 0.0 {
                 return Err(MaterialError::InvalidProperty {
                     name: self.name.clone(),
@@ -314,10 +320,7 @@ impl MaterialRecord {
                 reason: format!("alpha_per_k must be finite, got {}", th.alpha_per_k),
             });
         }
-        for (field, v) in [
-            ("k_w_mk", th.k_w_mk),
-            ("cp_j_kgk", th.cp_j_kgk),
-        ] {
+        for (field, v) in [("k_w_mk", th.k_w_mk), ("cp_j_kgk", th.cp_j_kgk)] {
             if !v.is_finite() || v <= 0.0 {
                 return Err(MaterialError::InvalidProperty {
                     name: self.name.clone(),
@@ -511,10 +514,12 @@ impl MaterialRecord {
                 reason: format!("stated shift must be finite, got {shift_k}"),
             });
         }
-        let reference_k = self.references_k.ok_or_else(|| MaterialError::MissingProperty {
-            name: self.name.clone(),
-            property: "references_k",
-        })?;
+        let reference_k = self
+            .references_k
+            .ok_or_else(|| MaterialError::MissingProperty {
+                name: self.name.clone(),
+                property: "references_k",
+            })?;
         if !reference_k.is_finite() || reference_k <= 0.0 {
             return Err(MaterialError::InvalidProperty {
                 name: self.name.clone(),
@@ -588,13 +593,14 @@ impl MaterialRecord {
 }
 
 fn normalize_key(s: &str) -> String {
-    s.trim()
-        .to_ascii_lowercase()
-        .replace([' ', '-'], "_")
+    s.trim().to_ascii_lowercase().replace([' ', '-'], "_")
 }
 
 /// Resolves a material by name or file stem from `materials_dir` (defaults to `"materials"`).
-pub fn load_material(name: &str, materials_dir: Option<&Path>) -> Result<MaterialRecord, MaterialError> {
+pub fn load_material(
+    name: &str,
+    materials_dir: Option<&Path>,
+) -> Result<MaterialRecord, MaterialError> {
     let dir = materials_dir
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("materials"));
@@ -767,7 +773,9 @@ mod tests {
         let raw = r#"{"schema_version":"0.1.0","name":"X","category":"metal","source":"test","rho_kg_m3":1000.0,"appearance":{"base_color_rgb":[0.5,0.5,0.5],"roughness":0.5,"alpha":1.2}}"#;
         let err = MaterialRecord::from_json_str(raw, "inline").unwrap_err();
         match err {
-            MaterialError::InvalidProperty { property, reason, .. } => {
+            MaterialError::InvalidProperty {
+                property, reason, ..
+            } => {
                 assert_eq!(property, "appearance");
                 assert!(reason.contains("alpha"), "reason: {reason}");
             }
@@ -790,10 +798,15 @@ mod tests {
     /// small: the consumers divide by these numbers.
     #[test]
     fn rejects_non_physical_property_blocks() {
-        let rec = inline(r#""orthotropic_elastic":{"e1_pa":0.0,"e2_pa":1e10,"g12_pa":1e9,"nu12":0.3}"#);
-        assert!(rec.require_orthotropic_elastic().is_err(), "E1 = 0 must be refused");
+        let rec =
+            inline(r#""orthotropic_elastic":{"e1_pa":0.0,"e2_pa":1e10,"g12_pa":1e9,"nu12":0.3}"#);
+        assert!(
+            rec.require_orthotropic_elastic().is_err(),
+            "E1 = 0 must be refused"
+        );
 
-        let rec = inline(r#""orthotropic_elastic":{"e1_pa":1e10,"e2_pa":1e10,"g12_pa":1e9,"nu12":1.0}"#);
+        let rec =
+            inline(r#""orthotropic_elastic":{"e1_pa":1e10,"e2_pa":1e10,"g12_pa":1e9,"nu12":1.0}"#);
         let err = rec.require_orthotropic_elastic().unwrap_err();
         assert!(err.to_string().contains("nu12"), "unexpected: {err}");
 
@@ -819,13 +832,17 @@ mod tests {
             r#""sn_curve":[{"cycles":1e4,"stress_amplitude_pa":1.0e8},{"cycles":1e5,"stress_amplitude_pa":1.5e8}]"#,
         );
         let err = rec.require_sn_curve().unwrap_err();
-        assert!(err.to_string().contains("stress_amplitude_pa"), "unexpected: {err}");
+        assert!(
+            err.to_string().contains("stress_amplitude_pa"),
+            "unexpected: {err}"
+        );
 
         // A flat endurance plateau is physical and must still pass.
         let rec = inline(
             r#""sn_curve":[{"cycles":1e4,"stress_amplitude_pa":1.5e8},{"cycles":1e7,"stress_amplitude_pa":1.0e8},{"cycles":1e9,"stress_amplitude_pa":1.0e8}]"#,
         );
-        rec.require_sn_curve().expect("a flat runout plateau is valid");
+        rec.require_sn_curve()
+            .expect("a flat runout plateau is valid");
     }
 
     /// The shipped database must pass the same checks it is served through.
@@ -836,13 +853,15 @@ mod tests {
                 mat.require_isotropic_elastic().expect("elastic block");
             }
             if mat.orthotropic_elastic.is_some() {
-                mat.require_orthotropic_elastic().expect("orthotropic elastic block");
+                mat.require_orthotropic_elastic()
+                    .expect("orthotropic elastic block");
             }
             if mat.strength.is_some() {
                 mat.require_strength().expect("strength block");
             }
             if mat.orthotropic_strength.is_some() {
-                mat.require_orthotropic_strength().expect("orthotropic strength block");
+                mat.require_orthotropic_strength()
+                    .expect("orthotropic strength block");
             }
             if mat.thermal.is_some() {
                 mat.require_thermal().expect("thermal block");
@@ -896,10 +915,13 @@ mod tests {
         for (raw, typo) in [
             (r#"{"kind":"fixed","nodes":[0],"nodez":[1]}"#, "nodez"),
             (r#"{"kind":"pinned","nodes":[0],"axis":1}"#, "axis"),
-            (r#"{"kind":"symmetry","nodes":[0],"axis":1,"axsi":2}"#, "axsi"),
+            (
+                r#"{"kind":"symmetry","nodes":[0],"axis":1,"axsi":2}"#,
+                "axsi",
+            ),
         ] {
-            let err = serde_json::from_str::<ConstraintPreset>(raw)
-                .expect_err("preset typo must refuse");
+            let err =
+                serde_json::from_str::<ConstraintPreset>(raw).expect_err("preset typo must refuse");
             assert!(err.to_string().contains(typo), "{typo}: {err}");
         }
         serde_json::from_str::<ConstraintPreset>(r#"{"kind":"symmetry","nodes":[0],"axis":1}"#)
@@ -984,7 +1006,10 @@ mod tests {
             category: "test".to_string(),
             source: "unit test".to_string(),
             rho_kg_m3: 2700.0,
-            elastic: Some(IsotropicElastic { e_pa: 71.7e9, nu: 0.33 }),
+            elastic: Some(IsotropicElastic {
+                e_pa: 71.7e9,
+                nu: 0.33,
+            }),
             orthotropic_elastic: None,
             strength: Some(IsotropicStrength {
                 yield_pa: 503e6,
@@ -1000,8 +1025,14 @@ mod tests {
             }),
             references_k: Some(293.15),
             sn_curve: Some(vec![
-                SnPoint { cycles: 1.0e3, stress_amplitude_pa: 400e6 },
-                SnPoint { cycles: 1.0e6, stress_amplitude_pa: 150e6 },
+                SnPoint {
+                    cycles: 1.0e3,
+                    stress_amplitude_pa: 400e6,
+                },
+                SnPoint {
+                    cycles: 1.0e6,
+                    stress_amplitude_pa: 150e6,
+                },
             ]),
             weakness: None,
             appearance: None,
@@ -1011,10 +1042,14 @@ mod tests {
     #[test]
     fn absent_temperature_shift_keeps_every_bit() {
         let rec = record_with_reference();
-        let out = rec.at_temperature(TemperatureShift::Absent).expect("absent shift");
+        let out = rec
+            .at_temperature(TemperatureShift::Absent)
+            .expect("absent shift");
         assert_eq!(out, rec, "no stated shift must return the record unchanged");
         // And a stated zero shift is the identity on the numbers.
-        let out0 = rec.at_temperature(TemperatureShift::Stated(0.0)).expect("zero shift");
+        let out0 = rec
+            .at_temperature(TemperatureShift::Stated(0.0))
+            .expect("zero shift");
         assert_eq!(out0, rec);
     }
 
@@ -1032,14 +1067,22 @@ mod tests {
             el.e_pa
         );
         let st = shifted.strength.expect("strength");
-        assert!((st.yield_pa - 503e6 * factor).abs() < 1.0, "yield scaled: {}", st.yield_pa);
+        assert!(
+            (st.yield_pa - 503e6 * factor).abs() < 1.0,
+            "yield scaled: {}",
+            st.yield_pa
+        );
         assert!(
             (st.ultimate_pa - 572e6 * factor).abs() < 1.0,
             "ultimate scaled: {}",
             st.ultimate_pa
         );
         let th = shifted.thermal.expect("thermal");
-        assert!((th.k_w_mk - 130.0 * factor).abs() < 1e-9, "k scaled: {}", th.k_w_mk);
+        assert!(
+            (th.k_w_mk - 130.0 * factor).abs() < 1e-9,
+            "k scaled: {}",
+            th.k_w_mk
+        );
         // Density, Poisson's ratio and thermal expansion are outside the
         // stated scaling and must not move.
         assert_eq!(shifted.rho_kg_m3, rec.rho_kg_m3);
