@@ -66,7 +66,9 @@ pub enum AdvSketchError {
     BadPlaneFrame(String),
     #[error("sketch plane attached to a face needs a non-empty persistent face reference")]
     FacePlaneWithoutReference,
-    #[error("world point is {offset_m:.3e} m off the sketch plane (limit {PLANE_OFFSET_TOL_M:.1e} m)")]
+    #[error(
+        "world point is {offset_m:.3e} m off the sketch plane (limit {PLANE_OFFSET_TOL_M:.1e} m)"
+    )]
     PointOffPlane { offset_m: f64 },
     #[error("sketch profile line {line} is zero-length")]
     ZeroLengthLine { line: usize },
@@ -78,7 +80,9 @@ pub enum AdvSketchError {
     InvalidArc { arc: usize, reason: String },
     #[error("sketch profile has unsupported {kind} entity {index}; only lines, arcs and circles form closed profiles")]
     UnsupportedProfileEntity { kind: String, index: usize },
-    #[error("sketch constraints {a} and {b} reference the same geometry with conflicting parameters")]
+    #[error(
+        "sketch constraints {a} and {b} reference the same geometry with conflicting parameters"
+    )]
     OverlappingContours { a: usize, b: usize },
     #[error("exact wire extraction refused: {0}")]
     ExactWireRefused(String),
@@ -203,7 +207,13 @@ impl SketchPlane {
         if !matches!(self.kind.as_str(), "xy" | "xz" | "yz" | "custom" | "face") {
             return Err(AdvSketchError::UnknownPlaneKind(self.kind.clone()));
         }
-        if self.origin_m.iter().chain(self.x_axis.iter()).chain(self.y_axis.iter()).any(|v| !v.is_finite()) {
+        if self
+            .origin_m
+            .iter()
+            .chain(self.x_axis.iter())
+            .chain(self.y_axis.iter())
+            .any(|v| !v.is_finite())
+        {
             return Err(AdvSketchError::BadPlaneFrame(
                 "origin and axes must be finite".to_string(),
             ));
@@ -240,12 +250,7 @@ impl SketchPlane {
                 )));
             }
         }
-        if self.kind == "face"
-            && self
-                .face_ref
-                .as_deref()
-                .is_none_or(|r| r.trim().is_empty())
-        {
+        if self.kind == "face" && self.face_ref.as_deref().is_none_or(|r| r.trim().is_empty()) {
             return Err(AdvSketchError::FacePlaneWithoutReference);
         }
         Ok(())
@@ -281,7 +286,11 @@ impl SketchPlane {
                 field: "world_point".to_string(),
             });
         }
-        let d = [p[0] - self.origin_m[0], p[1] - self.origin_m[1], p[2] - self.origin_m[2]];
+        let d = [
+            p[0] - self.origin_m[0],
+            p[1] - self.origin_m[1],
+            p[2] - self.origin_m[2],
+        ];
         let offset = dot3(d, n).abs();
         if offset > PLANE_OFFSET_TOL_M {
             return Err(AdvSketchError::PointOffPlane { offset_m: offset });
@@ -418,26 +427,94 @@ pub type LineRef = [usize; 2];
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AdvancedConstraint {
-    Coincident { a: usize, b: usize },
-    Horizontal { a: usize, b: usize },
-    Vertical { a: usize, b: usize },
-    Parallel { line_a: LineRef, line_b: LineRef },
-    Perpendicular { line_a: LineRef, line_b: LineRef },
-    Collinear { a: usize, b: usize, c: usize },
-    TangentLineCircle { line: LineRef, circle: usize },
-    Concentric { circle_a: usize, circle_b: usize },
-    EqualRadius { circle_a: usize, circle_b: usize },
-    EqualLength { line_a: LineRef, line_b: LineRef },
-    Symmetric { a: usize, b: usize, axis: LineRef },
-    Midpoint { point: usize, a: usize, b: usize },
-    PointOnLine { point: usize, line: LineRef },
-    DistanceX { a: usize, b: usize, value_m: f64 },
-    DistanceY { a: usize, b: usize, value_m: f64 },
-    Distance { a: usize, b: usize, value_m: f64 },
-    Radius { circle: usize, value_m: f64 },
-    Diameter { circle: usize, value_m: f64 },
-    Angle { line_a: LineRef, line_b: LineRef, value_deg: f64 },
-    Fixed { point: usize, x_m: f64, y_m: f64 },
+    Coincident {
+        a: usize,
+        b: usize,
+    },
+    Horizontal {
+        a: usize,
+        b: usize,
+    },
+    Vertical {
+        a: usize,
+        b: usize,
+    },
+    Parallel {
+        line_a: LineRef,
+        line_b: LineRef,
+    },
+    Perpendicular {
+        line_a: LineRef,
+        line_b: LineRef,
+    },
+    Collinear {
+        a: usize,
+        b: usize,
+        c: usize,
+    },
+    TangentLineCircle {
+        line: LineRef,
+        circle: usize,
+    },
+    Concentric {
+        circle_a: usize,
+        circle_b: usize,
+    },
+    EqualRadius {
+        circle_a: usize,
+        circle_b: usize,
+    },
+    EqualLength {
+        line_a: LineRef,
+        line_b: LineRef,
+    },
+    Symmetric {
+        a: usize,
+        b: usize,
+        axis: LineRef,
+    },
+    Midpoint {
+        point: usize,
+        a: usize,
+        b: usize,
+    },
+    PointOnLine {
+        point: usize,
+        line: LineRef,
+    },
+    DistanceX {
+        a: usize,
+        b: usize,
+        value_m: f64,
+    },
+    DistanceY {
+        a: usize,
+        b: usize,
+        value_m: f64,
+    },
+    Distance {
+        a: usize,
+        b: usize,
+        value_m: f64,
+    },
+    Radius {
+        circle: usize,
+        value_m: f64,
+    },
+    Diameter {
+        circle: usize,
+        value_m: f64,
+    },
+    Angle {
+        line_a: LineRef,
+        line_b: LineRef,
+        value_deg: f64,
+    },
+    Fixed {
+        point: usize,
+        x_m: f64,
+        y_m: f64,
+    },
 }
 
 impl AdvancedConstraint {
@@ -496,8 +573,7 @@ impl AdvancedConstraint {
             | Self::Angle { line_a, line_b, .. } => vec![ln(line_a), ln(line_b)],
             Self::Collinear { a, b, c } => vec![pt(*a), pt(*b), pt(*c)],
             Self::TangentLineCircle { line, circle } => vec![ln(line), circ(*circle)],
-            Self::Concentric { circle_a, circle_b }
-            | Self::EqualRadius { circle_a, circle_b } => {
+            Self::Concentric { circle_a, circle_b } | Self::EqualRadius { circle_a, circle_b } => {
                 vec![circ(*circle_a), circ(*circle_b)]
             }
             Self::Symmetric { a, b, axis } => vec![pt(*a), pt(*b), ln(axis)],
@@ -524,8 +600,14 @@ impl AdvancedConstraint {
             | Self::Diameter { value_m, .. } => one("value_m", *value_m),
             Self::Angle { value_deg, .. } => one("value_deg", *value_deg),
             Self::Fixed { x_m, y_m, .. } => vec![
-                ConstraintParameter { name: "x_m".to_string(), value: *x_m },
-                ConstraintParameter { name: "y_m".to_string(), value: *y_m },
+                ConstraintParameter {
+                    name: "x_m".to_string(),
+                    value: *x_m,
+                },
+                ConstraintParameter {
+                    name: "y_m".to_string(),
+                    value: *y_m,
+                },
             ],
             _ => Vec::new(),
         }
@@ -650,7 +732,9 @@ fn finite_field(name: &str, v: f64) -> Result<(), AdvSketchError> {
     if v.is_finite() {
         Ok(())
     } else {
-        Err(AdvSketchError::NonFinite { field: name.to_string() })
+        Err(AdvSketchError::NonFinite {
+            field: name.to_string(),
+        })
     }
 }
 
@@ -683,10 +767,13 @@ impl SketchProfile {
     /// whose start or end is coincident with the centre, whose endpoint radii
     /// disagree, or whose sweep is zero is refused by name.
     fn arc_geometry(&self, index: usize) -> Result<(f64, f64, f64, f64, f64), AdvSketchError> {
-        let a = self.arcs.get(index).ok_or_else(|| AdvSketchError::InvalidArc {
-            arc: index,
-            reason: format!("arc index out of range ({} arc(s))", self.arcs.len()),
-        })?;
+        let a = self
+            .arcs
+            .get(index)
+            .ok_or_else(|| AdvSketchError::InvalidArc {
+                arc: index,
+                reason: format!("arc index out of range ({} arc(s))", self.arcs.len()),
+            })?;
         let (cx, cy) = self.xy(a.center)?;
         let (sx, sy) = self.xy(a.start)?;
         let (ex, ey) = self.xy(a.end)?;
@@ -766,7 +853,10 @@ impl SketchProfile {
             self.point_index(e.center)?;
             for (field, v) in [("ellipse.rx_m", e.rx_m), ("ellipse.ry_m", e.ry_m)] {
                 if !v.is_finite() || v <= 0.0 {
-                    return Err(AdvSketchError::BadValue { field: field.to_string(), value: v });
+                    return Err(AdvSketchError::BadValue {
+                        field: field.to_string(),
+                        value: v,
+                    });
                 }
             }
         }
@@ -812,9 +902,8 @@ impl SketchProfile {
     }
 
     fn check_constraint_refs(&self, c: &AdvancedConstraint) -> Result<(), AdvSketchError> {
-        let check_pt = |id: usize| -> Result<(), AdvSketchError> {
-            self.point_index(id).map(|_| ())
-        };
+        let check_pt =
+            |id: usize| -> Result<(), AdvSketchError> { self.point_index(id).map(|_| ()) };
         let check_line = |l: &LineRef| -> Result<(), AdvSketchError> {
             check_pt(l[0])?;
             check_pt(l[1])
@@ -824,8 +913,7 @@ impl SketchProfile {
                 check_pt(*a)?;
                 check_pt(*b)
             }
-            AdvancedConstraint::Horizontal { a, b }
-            | AdvancedConstraint::Vertical { a, b } => {
+            AdvancedConstraint::Horizontal { a, b } | AdvancedConstraint::Vertical { a, b } => {
                 check_pt(*a)?;
                 check_pt(*b)
             }
@@ -835,7 +923,11 @@ impl SketchProfile {
                 check_line(line_a)?;
                 check_line(line_b)
             }
-            AdvancedConstraint::Angle { line_a, line_b, value_deg } => {
+            AdvancedConstraint::Angle {
+                line_a,
+                line_b,
+                value_deg,
+            } => {
                 check_line(line_a)?;
                 check_line(line_b)?;
                 finite_field("value_deg", *value_deg)
@@ -924,13 +1016,21 @@ impl SketchProfile {
                     res.push(pb.0 - pa.0);
                 }
                 AdvancedConstraint::Parallel { line_a, line_b } => {
-                    let (a1, a2, b1, b2) =
-                        (pt(line_a[0])?, pt(line_a[1])?, pt(line_b[0])?, pt(line_b[1])?);
+                    let (a1, a2, b1, b2) = (
+                        pt(line_a[0])?,
+                        pt(line_a[1])?,
+                        pt(line_b[0])?,
+                        pt(line_b[1])?,
+                    );
                     res.push((a2.0 - a1.0) * (b2.1 - b1.1) - (a2.1 - a1.1) * (b2.0 - b1.0));
                 }
                 AdvancedConstraint::Perpendicular { line_a, line_b } => {
-                    let (a1, a2, b1, b2) =
-                        (pt(line_a[0])?, pt(line_a[1])?, pt(line_b[0])?, pt(line_b[1])?);
+                    let (a1, a2, b1, b2) = (
+                        pt(line_a[0])?,
+                        pt(line_a[1])?,
+                        pt(line_b[0])?,
+                        pt(line_b[1])?,
+                    );
                     res.push((a2.0 - a1.0) * (b2.0 - b1.0) + (a2.1 - a1.1) * (b2.1 - b1.1));
                 }
                 AdvancedConstraint::Collinear { a, b, c: cid } => {
@@ -960,8 +1060,12 @@ impl SketchProfile {
                     res.push(self.circle(*circle_a)?.radius_m - self.circle(*circle_b)?.radius_m);
                 }
                 AdvancedConstraint::EqualLength { line_a, line_b } => {
-                    let (a1, a2, b1, b2) =
-                        (pt(line_a[0])?, pt(line_a[1])?, pt(line_b[0])?, pt(line_b[1])?);
+                    let (a1, a2, b1, b2) = (
+                        pt(line_a[0])?,
+                        pt(line_a[1])?,
+                        pt(line_b[0])?,
+                        pt(line_b[1])?,
+                    );
                     res.push(len(a1, a2) - len(b1, b2));
                 }
                 AdvancedConstraint::Symmetric { a, b, axis } => {
@@ -998,9 +1102,17 @@ impl SketchProfile {
                 AdvancedConstraint::Diameter { circle, value_m } => {
                     res.push(2.0 * self.circle(*circle)?.radius_m - value_m);
                 }
-                AdvancedConstraint::Angle { line_a, line_b, value_deg } => {
-                    let (a1, a2, b1, b2) =
-                        (pt(line_a[0])?, pt(line_a[1])?, pt(line_b[0])?, pt(line_b[1])?);
+                AdvancedConstraint::Angle {
+                    line_a,
+                    line_b,
+                    value_deg,
+                } => {
+                    let (a1, a2, b1, b2) = (
+                        pt(line_a[0])?,
+                        pt(line_a[1])?,
+                        pt(line_b[0])?,
+                        pt(line_b[1])?,
+                    );
                     let va = (a2.0 - a1.0, a2.1 - a1.1);
                     let vb = (b2.0 - b1.0, b2.1 - b1.1);
                     let current = (va.0 * vb.1 - va.1 * vb.0).atan2(va.0 * vb.0 + va.1 * vb.1);
@@ -1296,17 +1408,11 @@ impl SketchProfile {
                     continue;
                 };
                 let step_norm = dx.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-                let saved: Vec<(Var, f64)> =
-                    vars.iter().map(|&v| (v, self.get_var(v))).collect();
+                let saved: Vec<(Var, f64)> = vars.iter().map(|&v| (v, self.get_var(v))).collect();
                 for (col, &v) in vars.iter().enumerate() {
                     self.set_var(v, saved[col].1 + dx[col]);
                 }
-                let cost_new = self
-                    .residuals()?
-                    .iter()
-                    .map(|v| v * v)
-                    .sum::<f64>()
-                    .sqrt();
+                let cost_new = self.residuals()?.iter().map(|v| v * v).sum::<f64>().sqrt();
                 if cost_new.is_finite() && cost_new <= cost * (1.0 + 1e-14) {
                     lambda = (lambda * 0.3).max(LM_LAMBDA_MIN);
                     accepted = true;
@@ -1401,9 +1507,23 @@ impl SketchProfile {
         // Duplicate lines by point pair or by coordinates.
         for i in 0..edges.len() {
             for j in (i + 1)..edges.len() {
-                if let (ProfileEdge::Line { index: i0, a: a0, b: b0, .. }, ProfileEdge::Line { index: i1, a: a1, b: b1, .. }) = (&edges[i], &edges[j]) {
-                    let same = near2(*a0, *a1) && near2(*b0, *b1)
-                        || near2(*a0, *b1) && near2(*b0, *a1);
+                if let (
+                    ProfileEdge::Line {
+                        index: i0,
+                        a: a0,
+                        b: b0,
+                        ..
+                    },
+                    ProfileEdge::Line {
+                        index: i1,
+                        a: a1,
+                        b: b1,
+                        ..
+                    },
+                ) = (&edges[i], &edges[j])
+                {
+                    let same =
+                        near2(*a0, *a1) && near2(*b0, *b1) || near2(*a0, *b1) && near2(*b0, *a1);
                     if same {
                         return Err(AdvSketchError::DuplicateEntity {
                             kind: "line".to_string(),
@@ -1441,7 +1561,27 @@ impl SketchProfile {
         // Duplicate arcs (same endpoints or same centre/angles/radius).
         for i in 0..edges.len() {
             for j in (i + 1)..edges.len() {
-                if let (ProfileEdge::Arc { index: i0, cx: cx0, cy: cy0, r: r0, start_deg: s0, end_deg: e0, .. }, ProfileEdge::Arc { index: i1, cx: cx1, cy: cy1, r: r1, start_deg: s1, end_deg: e1, .. }) = (&edges[i], &edges[j]) {
+                if let (
+                    ProfileEdge::Arc {
+                        index: i0,
+                        cx: cx0,
+                        cy: cy0,
+                        r: r0,
+                        start_deg: s0,
+                        end_deg: e0,
+                        ..
+                    },
+                    ProfileEdge::Arc {
+                        index: i1,
+                        cx: cx1,
+                        cy: cy1,
+                        r: r1,
+                        start_deg: s1,
+                        end_deg: e1,
+                        ..
+                    },
+                ) = (&edges[i], &edges[j])
+                {
                     if near2((*cx0, *cy0), (*cx1, *cy1))
                         && (*r0 - *r1).abs() <= PROFILE_EPS
                         && ((*s0 - *s1).abs() <= 1e-9 && (*e0 - *e1).abs() <= 1e-9
@@ -1488,7 +1628,14 @@ impl SketchProfile {
         for e in &edges {
             match e {
                 ProfileEdge::Line { a, b, .. } => curves_geom.push(CurveGeom::Seg(*a, *b)),
-                ProfileEdge::Arc { cx, cy, r, start_deg, sweep_deg, .. } => {
+                ProfileEdge::Arc {
+                    cx,
+                    cy,
+                    r,
+                    start_deg,
+                    sweep_deg,
+                    ..
+                } => {
                     curves_geom.push(CurveGeom::Arc {
                         center: (*cx, *cy),
                         radius: *r,
@@ -1801,15 +1948,9 @@ impl SketchProfile {
                 let forward = *s == from;
                 let to = if forward { *e } else { *s };
                 let (start_rad, sweep_rad) = if forward {
-                    (
-                        start_deg.to_radians(),
-                        sweep_deg.to_radians(),
-                    )
+                    (start_deg.to_radians(), sweep_deg.to_radians())
                 } else {
-                    (
-                        end_deg.to_radians(),
-                        -sweep_deg.to_radians(),
-                    )
+                    (end_deg.to_radians(), -sweep_deg.to_radians())
                 };
                 let area = arc_area_contribution(*cx, *cy, *r, start_rad, sweep_rad);
                 let n = ((sweep_rad.abs().to_degrees() / 10.0).ceil() as usize).clamp(4, 96);
@@ -1947,7 +2088,10 @@ fn shared_endpoints(
 }
 
 fn point_on_arc(p: (f64, f64), center: (f64, f64), start_deg: f64, sweep_deg: f64) -> bool {
-    let ang = (p.1 - center.1).atan2(p.0 - center.0).to_degrees().rem_euclid(360.0);
+    let ang = (p.1 - center.1)
+        .atan2(p.0 - center.0)
+        .to_degrees()
+        .rem_euclid(360.0);
     let delta = (ang - start_deg).rem_euclid(360.0);
     let tol = 1e-6;
     delta <= sweep_deg + tol || delta >= 360.0 - tol
@@ -2023,12 +2167,7 @@ fn seg_circle_hits(
     out
 }
 
-fn circle_circle_hits(
-    c1: (f64, f64),
-    r1: f64,
-    c2: (f64, f64),
-    r2: f64,
-) -> Vec<(f64, f64)> {
+fn circle_circle_hits(c1: (f64, f64), r1: f64, c2: (f64, f64), r2: f64) -> Vec<(f64, f64)> {
     let dx = c2.0 - c1.0;
     let dy = c2.1 - c1.1;
     let d = dx.hypot(dy);
@@ -2083,11 +2222,20 @@ fn curve_hits(a: &CurveGeom, b: &CurveGeom) -> Vec<(f64, f64)> {
             .filter(|p| point_on_arc(*p, *center, *start_deg, *sweep_deg))
             .collect(),
         (
-            CurveGeom::Circle { center: c1, radius: r1 },
-            CurveGeom::Circle { center: c2, radius: r2 },
+            CurveGeom::Circle {
+                center: c1,
+                radius: r1,
+            },
+            CurveGeom::Circle {
+                center: c2,
+                radius: r2,
+            },
         ) => circle_circle_hits(*c1, *r1, *c2, *r2),
         (
-            CurveGeom::Circle { center: c1, radius: r1 },
+            CurveGeom::Circle {
+                center: c1,
+                radius: r1,
+            },
             CurveGeom::Arc {
                 center,
                 radius,
@@ -2102,7 +2250,10 @@ fn curve_hits(a: &CurveGeom, b: &CurveGeom) -> Vec<(f64, f64)> {
                 start_deg,
                 sweep_deg,
             },
-            CurveGeom::Circle { center: c1, radius: r1 },
+            CurveGeom::Circle {
+                center: c1,
+                radius: r1,
+            },
         ) => circle_circle_hits(*c1, *r1, *center, *radius)
             .into_iter()
             .filter(|p| point_on_arc(*p, *center, *start_deg, *sweep_deg))
@@ -2122,9 +2273,7 @@ fn curve_hits(a: &CurveGeom, b: &CurveGeom) -> Vec<(f64, f64)> {
             },
         ) => circle_circle_hits(*c1, *r1, *c2, *r2)
             .into_iter()
-            .filter(|p| {
-                point_on_arc(*p, *c1, *s1, *w1) && point_on_arc(*p, *c2, *s2, *w2)
-            })
+            .filter(|p| point_on_arc(*p, *c1, *s1, *w1) && point_on_arc(*p, *c2, *s2, *w2))
             .collect(),
     }
 }
@@ -2220,11 +2369,23 @@ mod tests {
             splines: vec![],
             constraints: vec![
                 AdvancedConstraint::Horizontal { a: 0, b: 1 },
-                AdvancedConstraint::DistanceX { a: 0, b: 1, value_m: 2.0 },
+                AdvancedConstraint::DistanceX {
+                    a: 0,
+                    b: 1,
+                    value_m: 2.0,
+                },
                 AdvancedConstraint::Vertical { a: 1, b: 2 },
-                AdvancedConstraint::DistanceY { a: 1, b: 2, value_m: 1.0 },
+                AdvancedConstraint::DistanceY {
+                    a: 1,
+                    b: 2,
+                    value_m: 1.0,
+                },
                 AdvancedConstraint::Vertical { a: 0, b: 3 },
-                AdvancedConstraint::DistanceY { a: 0, b: 3, value_m: 1.0 },
+                AdvancedConstraint::DistanceY {
+                    a: 0,
+                    b: 3,
+                    value_m: 1.0,
+                },
             ],
             ..Default::default()
         };
@@ -2237,7 +2398,10 @@ mod tests {
         assert!(prof.closed);
         assert_eq!(prof.loops.len(), 1);
         assert_eq!(prof.loops[0].kind, "outer");
-        assert!((prof.loops[0].signed_area_m2 - 2.0).abs() < 1e-9, "{prof:?}");
+        assert!(
+            (prof.loops[0].signed_area_m2 - 2.0).abs() < 1e-9,
+            "{prof:?}"
+        );
     }
 
     #[test]
@@ -2249,21 +2413,43 @@ mod tests {
                 pt(2, 2.0, 3.0, false), // circle centre, free
             ],
             lines: vec![[0, 1]],
-            circles: vec![SketchCircle { center: 2, radius_m: 0.4, construction: false }],
+            circles: vec![SketchCircle {
+                center: 2,
+                radius_m: 0.4,
+                construction: false,
+            }],
             arcs: vec![],
             ellipses: vec![],
             splines: vec![],
             constraints: vec![
-                AdvancedConstraint::TangentLineCircle { line: [0, 1], circle: 0 },
-                AdvancedConstraint::DistanceX { a: 0, b: 2, value_m: 2.0 },
-                AdvancedConstraint::DistanceY { a: 0, b: 2, value_m: 1.0 },
-                AdvancedConstraint::Diameter { circle: 0, value_m: 2.0 },
+                AdvancedConstraint::TangentLineCircle {
+                    line: [0, 1],
+                    circle: 0,
+                },
+                AdvancedConstraint::DistanceX {
+                    a: 0,
+                    b: 2,
+                    value_m: 2.0,
+                },
+                AdvancedConstraint::DistanceY {
+                    a: 0,
+                    b: 2,
+                    value_m: 1.0,
+                },
+                AdvancedConstraint::Diameter {
+                    circle: 0,
+                    value_m: 2.0,
+                },
             ],
             ..Default::default()
         };
         let rep = sk.solve(200, 1e-9).expect("tangent solves");
         assert!(rep.converged, "{rep:?}");
-        assert!((sk.circles[0].radius_m - 1.0).abs() < 1e-9, "{:?}", sk.circles);
+        assert!(
+            (sk.circles[0].radius_m - 1.0).abs() < 1e-9,
+            "{:?}",
+            sk.circles
+        );
         assert!((sk.points[2].y - 1.0).abs() < 1e-9);
     }
 
@@ -2283,9 +2469,20 @@ mod tests {
             ellipses: vec![],
             splines: vec![],
             constraints: vec![
-                AdvancedConstraint::Symmetric { a: 2, b: 3, axis: [0, 1] },
-                AdvancedConstraint::Midpoint { point: 4, a: 2, b: 3 },
-                AdvancedConstraint::PointOnLine { point: 4, line: [0, 1] },
+                AdvancedConstraint::Symmetric {
+                    a: 2,
+                    b: 3,
+                    axis: [0, 1],
+                },
+                AdvancedConstraint::Midpoint {
+                    point: 4,
+                    a: 2,
+                    b: 3,
+                },
+                AdvancedConstraint::PointOnLine {
+                    point: 4,
+                    line: [0, 1],
+                },
             ],
             ..Default::default()
         };
@@ -2293,9 +2490,17 @@ mod tests {
         // lands at (-1, 0); point 4 is its midpoint on the axis.
         let rep = sk.solve(200, 1e-9).expect("symmetric solve");
         assert!(rep.converged, "{rep:?}");
-        assert!((sk.points[4].x + 1.0).abs() < 1e-9, "midpoint x = {}", sk.points[4].x);
+        assert!(
+            (sk.points[4].x + 1.0).abs() < 1e-9,
+            "midpoint x = {}",
+            sk.points[4].x
+        );
         assert!(sk.points[4].y.abs() < 1e-9);
-        assert!((sk.points[3].x + 1.0).abs() < 1e-9, "mirror x = {}", sk.points[3].x);
+        assert!(
+            (sk.points[3].x + 1.0).abs() < 1e-9,
+            "mirror x = {}",
+            sk.points[3].x
+        );
         assert!(sk.points[3].y.abs() < 1e-9, "mirror y = {}", sk.points[3].y);
     }
 
@@ -2321,15 +2526,27 @@ mod tests {
                     line_b: [2, 3],
                     value_deg: 90.0,
                 },
-                AdvancedConstraint::Distance { a: 2, b: 3, value_m: 2.0 },
+                AdvancedConstraint::Distance {
+                    a: 2,
+                    b: 3,
+                    value_m: 2.0,
+                },
                 AdvancedConstraint::Collinear { a: 0, b: 4, c: 5 },
             ],
             ..Default::default()
         };
         let rep = sk.solve(200, 1e-9).expect("angle solves");
         assert!(rep.converged, "{rep:?}");
-        assert!((sk.points[3].x - 0.0).abs() < 1e-7, "x = {}", sk.points[3].x);
-        assert!((sk.points[3].y - 2.0).abs() < 1e-6, "y = {}", sk.points[3].y);
+        assert!(
+            (sk.points[3].x - 0.0).abs() < 1e-7,
+            "x = {}",
+            sk.points[3].x
+        );
+        assert!(
+            (sk.points[3].y - 2.0).abs() < 1e-6,
+            "y = {}",
+            sk.points[3].y
+        );
         // Collinear points 0, 4, 5.
         let cross = sk.points[4].x * sk.points[5].y - sk.points[4].y * sk.points[5].x;
         assert!(cross.abs() < 1e-8, "cross = {cross}");
@@ -2358,8 +2575,16 @@ mod tests {
         let mut over = SketchProfile {
             points: vec![pt(0, 0.0, 0.0, true), pt(1, 2.0, 0.0, true)],
             constraints: vec![
-                AdvancedConstraint::Distance { a: 0, b: 1, value_m: 2.0 },
-                AdvancedConstraint::Distance { a: 0, b: 1, value_m: 2.0 },
+                AdvancedConstraint::Distance {
+                    a: 0,
+                    b: 1,
+                    value_m: 2.0,
+                },
+                AdvancedConstraint::Distance {
+                    a: 0,
+                    b: 1,
+                    value_m: 2.0,
+                },
             ],
             ..Default::default()
         };
@@ -2390,36 +2615,62 @@ mod tests {
     #[test]
     fn circle_constraints_cover_concentric_equal_and_negative_radius() {
         let mut sk = SketchProfile {
-            points: vec![
-                pt(0, 0.0, 0.0, true),
-                pt(1, 0.4, -0.3, false),
-            ],
+            points: vec![pt(0, 0.0, 0.0, true), pt(1, 0.4, -0.3, false)],
             circles: vec![
-                SketchCircle { center: 0, radius_m: 1.0, construction: false },
-                SketchCircle { center: 1, radius_m: 0.6, construction: false },
+                SketchCircle {
+                    center: 0,
+                    radius_m: 1.0,
+                    construction: false,
+                },
+                SketchCircle {
+                    center: 1,
+                    radius_m: 0.6,
+                    construction: false,
+                },
             ],
             constraints: vec![
-                AdvancedConstraint::Concentric { circle_a: 0, circle_b: 1 },
-                AdvancedConstraint::EqualRadius { circle_a: 0, circle_b: 1 },
+                AdvancedConstraint::Concentric {
+                    circle_a: 0,
+                    circle_b: 1,
+                },
+                AdvancedConstraint::EqualRadius {
+                    circle_a: 0,
+                    circle_b: 1,
+                },
             ],
             ..Default::default()
         };
         let rep = sk.solve(100, 1e-9).expect("concentric solves");
         assert!(rep.converged);
         assert!((sk.points[1].x).abs() < 1e-9 && (sk.points[1].y).abs() < 1e-9);
-        assert!((sk.circles[0].radius_m - 0.8).abs() < 1e-9, "{:?}", sk.circles);
-        assert!((sk.circles[1].radius_m - 0.8).abs() < 1e-9, "{:?}", sk.circles);
+        assert!(
+            (sk.circles[0].radius_m - 0.8).abs() < 1e-9,
+            "{:?}",
+            sk.circles
+        );
+        assert!(
+            (sk.circles[1].radius_m - 0.8).abs() < 1e-9,
+            "{:?}",
+            sk.circles
+        );
 
         let mut bad = SketchProfile {
             points: vec![pt(0, 0.0, 0.0, true)],
-            circles: vec![SketchCircle { center: 0, radius_m: 0.5, construction: false }],
+            circles: vec![SketchCircle {
+                center: 0,
+                radius_m: 0.5,
+                construction: false,
+            }],
             constraints: vec![AdvancedConstraint::Radius {
                 circle: 0,
                 value_m: -1.0,
             }],
             ..Default::default()
         };
-        assert!(matches!(bad.solve(10, 1e-9), Err(AdvSketchError::BadValue { .. })));
+        assert!(matches!(
+            bad.solve(10, 1e-9),
+            Err(AdvSketchError::BadValue { .. })
+        ));
     }
 
     #[test]
@@ -2464,7 +2715,9 @@ mod tests {
         // Remove one edge: the two dangling corners have degree 1.
         let mut open = sk.clone();
         open.lines.pop();
-        let err = open.validate_profile().expect_err("open profile must refuse");
+        let err = open
+            .validate_profile()
+            .expect_err("open profile must refuse");
         assert!(matches!(err, AdvSketchError::OpenProfile(_, 1)), "{err}");
     }
 
@@ -2478,11 +2731,32 @@ mod tests {
                 pt(3, 0.0, 1.0, false),
             ],
             lines: vec![[0, 1], [1, 2]],
-            circles: vec![SketchCircle { center: 0, radius_m: 2.0, construction: false }],
-            arcs: vec![SketchArc { center: 0, start: 1, end: 3, construction: false }],
-            ellipses: vec![SketchEllipse { center: 0, rx_m: 2.0, ry_m: 1.0, construction: false }],
-            splines: vec![SketchSpline { control_points: vec![0, 1, 2], closed: false, construction: false }],
-            constraints: vec![AdvancedConstraint::Radius { circle: 0, value_m: 2.0 }],
+            circles: vec![SketchCircle {
+                center: 0,
+                radius_m: 2.0,
+                construction: false,
+            }],
+            arcs: vec![SketchArc {
+                center: 0,
+                start: 1,
+                end: 3,
+                construction: false,
+            }],
+            ellipses: vec![SketchEllipse {
+                center: 0,
+                rx_m: 2.0,
+                ry_m: 1.0,
+                construction: false,
+            }],
+            splines: vec![SketchSpline {
+                control_points: vec![0, 1, 2],
+                closed: false,
+                construction: false,
+            }],
+            constraints: vec![AdvancedConstraint::Radius {
+                circle: 0,
+                value_m: 2.0,
+            }],
             ..Default::default()
         };
         sk.validate().expect("valid entities");
@@ -2492,11 +2766,17 @@ mod tests {
 
         let mut bad_spline = sk.clone();
         bad_spline.splines[0].control_points = vec![0, 1];
-        assert!(matches!(bad_spline.validate(), Err(AdvSketchError::BadSpline(2))));
+        assert!(matches!(
+            bad_spline.validate(),
+            Err(AdvSketchError::BadSpline(2))
+        ));
 
         let mut bad_ellipse = sk.clone();
         bad_ellipse.ellipses[0].rx_m = -1.0;
-        assert!(matches!(bad_ellipse.validate(), Err(AdvSketchError::BadValue { .. })));
+        assert!(matches!(
+            bad_ellipse.validate(),
+            Err(AdvSketchError::BadValue { .. })
+        ));
 
         // Unknown field in JSON is refused, not ignored.
         let bad_json = json.replace("\"closed\":false", "\"closed\":false,\"mystery\":1");
@@ -2509,25 +2789,83 @@ mod tests {
             AdvancedConstraint::Coincident { a: 0, b: 1 },
             AdvancedConstraint::Horizontal { a: 0, b: 1 },
             AdvancedConstraint::Vertical { a: 0, b: 1 },
-            AdvancedConstraint::Parallel { line_a: [0, 1], line_b: [0, 1] },
-            AdvancedConstraint::Perpendicular { line_a: [0, 1], line_b: [0, 1] },
+            AdvancedConstraint::Parallel {
+                line_a: [0, 1],
+                line_b: [0, 1],
+            },
+            AdvancedConstraint::Perpendicular {
+                line_a: [0, 1],
+                line_b: [0, 1],
+            },
             AdvancedConstraint::Collinear { a: 0, b: 1, c: 2 },
-            AdvancedConstraint::TangentLineCircle { line: [0, 1], circle: 0 },
-            AdvancedConstraint::Concentric { circle_a: 0, circle_b: 1 },
-            AdvancedConstraint::EqualRadius { circle_a: 0, circle_b: 1 },
-            AdvancedConstraint::EqualLength { line_a: [0, 1], line_b: [0, 1] },
-            AdvancedConstraint::Symmetric { a: 0, b: 1, axis: [0, 1] },
-            AdvancedConstraint::Midpoint { point: 0, a: 1, b: 2 },
-            AdvancedConstraint::PointOnLine { point: 0, line: [1, 2] },
-            AdvancedConstraint::DistanceX { a: 0, b: 1, value_m: 1.0 },
-            AdvancedConstraint::DistanceY { a: 0, b: 1, value_m: 1.0 },
-            AdvancedConstraint::Distance { a: 0, b: 1, value_m: 1.0 },
-            AdvancedConstraint::Radius { circle: 0, value_m: 1.0 },
-            AdvancedConstraint::Diameter { circle: 0, value_m: 1.0 },
-            AdvancedConstraint::Angle { line_a: [0, 1], line_b: [0, 1], value_deg: 45.0 },
-            AdvancedConstraint::Fixed { point: 0, x_m: 0.0, y_m: 0.0 },
+            AdvancedConstraint::TangentLineCircle {
+                line: [0, 1],
+                circle: 0,
+            },
+            AdvancedConstraint::Concentric {
+                circle_a: 0,
+                circle_b: 1,
+            },
+            AdvancedConstraint::EqualRadius {
+                circle_a: 0,
+                circle_b: 1,
+            },
+            AdvancedConstraint::EqualLength {
+                line_a: [0, 1],
+                line_b: [0, 1],
+            },
+            AdvancedConstraint::Symmetric {
+                a: 0,
+                b: 1,
+                axis: [0, 1],
+            },
+            AdvancedConstraint::Midpoint {
+                point: 0,
+                a: 1,
+                b: 2,
+            },
+            AdvancedConstraint::PointOnLine {
+                point: 0,
+                line: [1, 2],
+            },
+            AdvancedConstraint::DistanceX {
+                a: 0,
+                b: 1,
+                value_m: 1.0,
+            },
+            AdvancedConstraint::DistanceY {
+                a: 0,
+                b: 1,
+                value_m: 1.0,
+            },
+            AdvancedConstraint::Distance {
+                a: 0,
+                b: 1,
+                value_m: 1.0,
+            },
+            AdvancedConstraint::Radius {
+                circle: 0,
+                value_m: 1.0,
+            },
+            AdvancedConstraint::Diameter {
+                circle: 0,
+                value_m: 1.0,
+            },
+            AdvancedConstraint::Angle {
+                line_a: [0, 1],
+                line_b: [0, 1],
+                value_deg: 45.0,
+            },
+            AdvancedConstraint::Fixed {
+                point: 0,
+                x_m: 0.0,
+                y_m: 0.0,
+            },
         ];
-        let sk = SketchProfile { constraints, ..Default::default() };
+        let sk = SketchProfile {
+            constraints,
+            ..Default::default()
+        };
         let kinds = sk.constraint_kinds();
         assert_eq!(kinds.len(), 20, "{kinds:?}");
     }
@@ -2545,14 +2883,20 @@ mod tests {
         ));
         let mut bad = SketchProfile {
             points: vec![pt(0, 0.0, 0.0, true)],
-            constraints: vec![AdvancedConstraint::Radius { circle: 3, value_m: 1.0 }],
+            constraints: vec![AdvancedConstraint::Radius {
+                circle: 3,
+                value_m: 1.0,
+            }],
             ..Default::default()
         };
         assert!(matches!(
             bad.solve(10, 1e-9),
             Err(AdvSketchError::UnknownCircle { index: 3, .. })
         ));
-        let mut tol = SketchProfile { points: vec![pt(0, 0.0, 0.0, true)], ..Default::default() };
+        let mut tol = SketchProfile {
+            points: vec![pt(0, 0.0, 0.0, true)],
+            ..Default::default()
+        };
         assert!(matches!(
             tol.solve(10, 0.0),
             Err(AdvSketchError::BadTolerance(_))
