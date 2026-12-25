@@ -1528,7 +1528,7 @@ mod tests {
         let exact_volume = test_volume_with_groups(&[("g", 1.0, [0.0; 3], 4)]);
         let near_volume = test_volume_with_groups(&[("g", 1.04, [0.0, 0.0, 0.009], 4)]);
         let exact =
-            map_cad_faces_to_surface_groups_with_policy(&[face.clone()], &exact_volume, &policy)
+            map_cad_faces_to_surface_groups_with_policy(std::slice::from_ref(&face), &exact_volume, &policy)
                 .unwrap()[&1]
                 .clone();
         let near = map_cad_faces_to_surface_groups_with_policy(&[face], &near_volume, &policy)
