@@ -238,7 +238,9 @@ pub struct IsotropicAllowables {
 
 /// Reads isotropic strength from the material record. Missing strength or
 /// non-positive values are refused; no handbook values are filled in.
-pub fn isotropic_allowables(material: &MaterialRecord) -> Result<IsotropicAllowables, FailureError> {
+pub fn isotropic_allowables(
+    material: &MaterialRecord,
+) -> Result<IsotropicAllowables, FailureError> {
     let st = material.require_strength()?;
     for (name, value) in [("yield_pa", st.yield_pa), ("ultimate_pa", st.ultimate_pa)] {
         if !value.is_finite() || value <= 0.0 {
@@ -303,8 +305,8 @@ pub fn principal_stresses_pa(s: [f64; 6]) -> [f64; 3] {
     let p1 = txy * txy + tyz * tyz + tzx * tzx;
     let i1 = sx + sy + sz;
     let i2 = sx * sy + sy * sz + sz * sx - p1;
-    let det = sx * (sy * sz - tyz * tyz) - txy * (txy * sz - tyz * tzx)
-        + tzx * (txy * tyz - sy * tzx);
+    let det =
+        sx * (sy * sz - tyz * tyz) - txy * (txy * sz - tyz * tzx) + tzx * (txy * tyz - sy * tzx);
     let q = (i1 * i1 - 3.0 * i2) / 9.0;
     let r = (2.0 * i1.powi(3) - 9.0 * i1 * i2 + 27.0 * det) / 54.0;
     if q <= 0.0 {
@@ -438,9 +440,9 @@ pub fn assess_failure(
         .fold(None, |acc: Option<f64>, sf| {
             Some(acc.map_or(sf, |a| a.min(sf)))
         });
-    let all_accepted = policy.required_safety_factor.and_then(|required| {
-        min_safety_factor.map(|min_sf| min_sf >= required)
-    });
+    let all_accepted = policy
+        .required_safety_factor
+        .and_then(|required| min_safety_factor.map(|min_sf| min_sf >= required));
     Ok(FailureReport {
         criterion: policy.criterion,
         elements,
@@ -488,7 +490,9 @@ pub fn assess_laminate_failure(
     }
     let utilisation = 1.0 / factor;
     let safety_factor = Some(factor);
-    let accepted = required_first_ply_factor.zip(safety_factor).map(|(req, sf)| sf >= req);
+    let accepted = required_first_ply_factor
+        .zip(safety_factor)
+        .map(|(req, sf)| sf >= req);
     Ok(FailureAssessment {
         element_id: 0,
         criterion: FailureCriterion::CompositeLaminate,
@@ -497,7 +501,12 @@ pub fn assess_laminate_failure(
         governing_stress_pa: laminate
             .plies
             .iter()
-            .map(|p| p.stress_12_pa.iter().map(|v| v.abs()).fold(0.0_f64, f64::max))
+            .map(|p| {
+                p.stress_12_pa
+                    .iter()
+                    .map(|v| v.abs())
+                    .fold(0.0_f64, f64::max)
+            })
             .fold(0.0_f64, f64::max),
         allowables: vec![AllowableProvenance {
             material: material.name.clone(),
@@ -514,9 +523,7 @@ pub fn assess_laminate_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::material::{
-        IsotropicElastic, IsotropicStrength, MATERIAL_SCHEMA_VERSION,
-    };
+    use crate::material::{IsotropicElastic, IsotropicStrength, MATERIAL_SCHEMA_VERSION};
 
     fn test_material() -> MaterialRecord {
         MaterialRecord {
@@ -644,6 +651,8 @@ mod tests {
         assert!((shear[0] - 5.0).abs() < 1e-12);
         assert!((shear[1]).abs() < 1e-12);
         assert!((shear[2] + 5.0).abs() < 1e-12);
-        assert!((von_mises_pa([0.0, 0.0, 0.0, 5.0, 0.0, 0.0]) - 3.0_f64.sqrt() * 5.0).abs() < 1e-12);
+        assert!(
+            (von_mises_pa([0.0, 0.0, 0.0, 5.0, 0.0, 0.0]) - 3.0_f64.sqrt() * 5.0).abs() < 1e-12
+        );
     }
 }
