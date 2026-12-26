@@ -1,9 +1,19 @@
 Project Blackbird
-Copyright 2026 Kalpajit Bepary
+Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics).
+All Rights Reserved.
 
-This product includes software developed by Kalpajit Bepary as part of
-Project Blackbird (https://github.com/Vayu-Dynamics/Blackbird).
+This Software is proprietary / source-available and governed by the
+Project Blackbird License Agreement in LICENSE.txt
+(https://github.com/Vayu-Dynamics/Blackbird), unless a separate written
+license from Kalpajit Bepary or Vayu Dynamics governs your use.
 
-Under the terms of the Apache License, Version 2.0 (Section 4(d)) and the
-MIT License, any redistribution or derivative work must retain this
-attribution notice naming Kalpajit Bepary and Project Blackbird.
+Mandatory Attribution:
+Any permitted evaluation, published benchmark, research paper, or approved
+redistribution must prominently retain this notice and credit:
+  Kalpajit Bepary — Project Blackbird (Vayu Dynamics)
+  https://github.com/Vayu-Dynamics/Blackbird
+
+Prior Releases:
+Versions distributed before the adoption of LICENSE.txt were released
+under MIT OR Apache-2.0; those prior copies remain subject to the terms
+accompanying those earlier releases.
