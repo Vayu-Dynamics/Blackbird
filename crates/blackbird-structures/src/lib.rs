@@ -5,6 +5,7 @@
 
 pub mod assemble;
 pub mod buckling;
+pub mod calculix;
 pub mod composites;
 pub mod constitutive;
 pub mod convergence;
@@ -32,6 +33,10 @@ pub mod verify;
 pub mod volmesh;
 pub mod workflow;
 
+pub use calculix::{
+    discover_calculix, parse_calculix_dat, render_calculix_deck, run_calculix, write_calculix_deck,
+    CalculixDeckSummary, CalculixElementStress, CalculixError, CalculixResults, BLACKBIRD_CCX_ENV,
+};
 pub use constitutive::{CurveBranch, StressStrainCurve, StressStrainPoint};
 pub use convergence::{
     assess_convergence, ConvergenceError, ConvergenceReport, ConvergenceSample, ConvergenceStatus,

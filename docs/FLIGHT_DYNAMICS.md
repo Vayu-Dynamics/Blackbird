@@ -18,11 +18,12 @@ collision physics in `blackbird-rigid`. State:
 | Control surfaces with position/rate limits and first-order lag, saturation reported | **built + unit-gated** |
 | Thrust/fuel-burn seam (`PropulsionModel`) with one simple engine model | **built + unit-gated** |
 | Straight-and-level trim (`[alpha, elevator, throttle]`, damped Newton, residual report) | **built + unit-gated** |
-| Linearisation + longitudinal/lateral eigenvalues (short period, phugoid, Dutch roll, roll modes) | **design-only** (removed from this slice; not claimed) |
+| Linearisation + eigenvalues (9-state central-difference Jacobian) | **built + unit-gated** (modes unlabelled; see §4) |
 | Autopilot / control-block layer | **design-only** (C2: only after open-loop + trim are stable) |
 | JSBSim XML subset / state exchange adapters | **design-only** (C3) |
 | Gust transport into the flight model | **design-only** (only a constant NED wind vector is accepted) |
-| Scene / CLI / GUI integration | not built; library seam only |
+| CLI integration (`flight trim|simulate|linearise --params <json>`) | **built + CLI-gated** |
+| Scene / GUI integration | not built; library seam only |
 
 ## 2. Conventions (C1)
 
@@ -96,9 +97,39 @@ iteration and reports the residual. Convergence means residual norm
 `h = 2000 m`, `fuel = 1500 kg`: `alpha = 3.1239 deg`,
 `elevator = -2.6033 deg`, `throttle = 0.0237`, 3 iterations, converged.
 
+## 4a. Linearisation and CLI
+
+`FlightModel::linearise` / `linearise_with_step` take a central-difference
+Jacobian about an operating point over the classical 9-state perturbation
+vector `[u, v, w, p, q, r, phi, theta, psi]` (body velocities, body rates,
+3-2-1 Euler angles), with eigenvalues from nalgebra's Schur-based
+`complex_eigenvalues`, sorted by real part descending. Position and fuel
+are not perturbation states: north/east never feed back, altitude feeds
+back only through density (frozen at the operating altitude), and fuel
+burn is a slow drift, not a flight mode. Controls and wind are held fixed
+(open loop; there is no autopilot yet). Euler-rate rows use the exact
+3-2-1 kinematic relation, not the quaternion derivative. Steps are
+`h_i = rel_step * (scale_i + |x_i|)` with stated scales (1 m/s, 0.01
+rad/s, 0.01 rad); `rel_step` outside `(0, 0.01]`, pitch at the Euler
+singularity, a non-finite state, and a perturbed state leaving the aero
+envelope are all refused by name. Eigenvalues are **not** labelled
+short-period/phugoid/Dutch-roll: that naming needs a sourced reference
+aircraft. On the synthetic example at trim (120 m/s, 2000 m) they are
+approximately `+0.006`, `0`, `-0.007 +- 0.111j`, `-0.375 +- 3.225j`,
+`-0.899 +- 3.051j`, `-7.374` 1/s — plausible shapes, not a validation.
+
+CLI: `blackbird flight trim|simulate|linearise --params <file.json>`
+(JSON on stdout, named refusals with non-zero exit; unknown params fields
+refused at every level). The params file embeds the core model/state/
+control types plus optional `trim`/`simulate` blocks and a constant NED
+wind; see `examples/flight/transport_trim.json` (synthetic, labelled in
+the file). `linearise --at-trim` linearises about the converged trim
+point and refuses if trim did not converge. `simulate` refuses more than
+1,000,000 steps in one JSON document, by name.
+
 ## 5. Validation gates in this slice
 
-`cargo test -p blackbird-core --lib flight` — 9 tests, measured passing:
+`cargo test -p blackbird-core --lib flight::` — 13 tests, measured passing:
 
 | Gate (C4) | Result |
 |---|---|
@@ -108,6 +139,8 @@ iteration and reports the residual. Convergence means residual norm
 | Coordinated-turn steady relation (`psi_dot = g tan(phi) / V`) | body accelerations and rate accelerations zero to `1e-8` at the turn state; integrated 2 s: heading rate within `1e-4` rad/s, altitude within 0.05 m, speed within `1e-4` m/s (axisymmetric inertia, moments zeroed) |
 | Static trim residuals and bounded controls | residual `< 1e-7`, converged in 3 iterations |
 | Known stability derivative signs | `CL_alpha > 0`, `Cm_alpha < 0`, `Cm_q < 0`, `Cl_p < 0`, `Cn_r < 0`, `Cl_beta < 0`, `Cn_beta > 0`; finite-difference `CL_alpha` matches to `1e-6` at `h = 1e-4` and `1e-5` |
+| Linearisation vs analytic rows | at level attitude `d(u_dot)/d(theta) = -g`, `d(v_dot)/d(phi) = +g`, other attitude entries 0, Euler rows exact unit rows (all to `1e-5`/`1e-6`); at trim the derivative vector is ~0 (`<1e-6`), Jacobian/eigenvalues finite, `d(q_dot)/d(w) < 0`, `d(p_dot)/d(p) < 0`; bad step / Euler singularity / non-finite state refused by name |
+| CLI trim/simulate/linearise | `cli_integration::flight_trim_simulate_linearise_and_refusals`: happy paths on `examples/flight/transport_trim.json` (trim converged, alpha 3.124 deg; 101 samples, fuel burns; 9x9 Jacobian with `d(u_dot)/d(theta) = -g`, 9 finite eigenvalues) plus bad-step/bad-airspeed/typo-field/missing-file refusals |
 | Invalid inputs / envelope refusals | alpha, Mach, beta envelopes; bad inertia; bad `dt`; out-of-fuel; non-finite command/wind; bad trim airspeed — all refused by name |
 | Control saturation, rate limit, lag | position/rate saturation reported; first-order lag settles within `1e-6` of the command |
 | Fuel burn, replay determinism, RK4 order | replay bit-identical; burn within ±10 % of the trim-altitude fuel flow over 1 s; time-step refinement ratio `16.20` for `h = 0.02 → 0.01` (`h = 0.00025` reference) |
@@ -115,10 +148,9 @@ iteration and reports the residual. Convergence means residual norm
 **Not met / not attempted (stated honestly):**
 
 - Short-period, phugoid, Dutch-roll, roll-mode comparisons against a
-  published linear model — **design-only**. Linearisation was drafted in
-  this slice and removed before commit because its implementation was
-  not sound; it needs a clean implementation and a sourced reference
-  aircraft definition before it can be a gate.
+  published linear model — **not attempted**. The linearisation itself is
+  built and gated against analytic rows (above); labelling/comparing its
+  modes still needs a sourced reference aircraft definition.
 - Long-run state boundedness and gust response — not gated.
 - Mass/inertia change beyond linear mass scaling (e.g. payload at a
   station) — not modelled.
@@ -126,13 +158,10 @@ iteration and reports the residual. Convergence means residual norm
 
 ## 6. Open items for the next slices
 
-1. Clean linearisation (central differences over the 14-state RHS,
-   projected to longitudinal `[u, w, q, theta]` and lateral
-   `[v, p, r, phi, psi]`, with Euler-rate kinematics derived directly
-   from the 3-2-1 relation rather than from the quaternion derivative),
-   then a mode comparison against a cited reference.
+1. Mode comparison of the built 9-state linearisation against a cited
+   reference aircraft (eigenvalues are currently unlabelled).
 2. A documented aircraft schema + a minimal JSBSim XML subset mapping
    (C3), retaining unsupported properties in diagnostics.
 3. Gust model input (reuse `blackbird-core::wind` Dryden field through
    the same environment seam) once a flight-dynamics scene exists.
-4. Scene/CLI integration only after the model and its gates are stable.
+4. Scene/GUI integration (CLI is built) once a flight-dynamics scene exists.

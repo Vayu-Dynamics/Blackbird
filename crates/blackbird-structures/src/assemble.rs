@@ -35,6 +35,11 @@ pub enum AssembleError {
     DofOutOfBounds(usize, usize),
     #[error("missing section/thickness for {0}")]
     MissingSection(&'static str),
+    #[error(
+        "symmetry constraint preset axis = {axis}; use 0 (x), 1 (y) or 2 (z) \
+         (refusing instead of clamping to a different axis than named)"
+    )]
+    BadSymmetryAxis { axis: usize },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -122,10 +127,14 @@ pub struct AssembledSystem {
     pub dirichlet: Vec<DirichletBc>,
 }
 
+/// Expand constraint presets into Dirichlet BCs. A symmetry axis above 2
+/// names no translational DOF, so it is refused by name
+/// ([`AssembleError::BadSymmetryAxis`]) rather than clamped onto the z axis,
+/// which would silently constrain a different plane than the scene named.
 pub fn expand_constraint_presets(
     presets: &[ConstraintPreset],
     dof_per_node: usize,
-) -> Vec<DirichletBc> {
+) -> Result<Vec<DirichletBc>, AssembleError> {
     let mut out = Vec::new();
     for p in presets {
         match p {
@@ -152,7 +161,10 @@ pub fn expand_constraint_presets(
                 }
             }
             ConstraintPreset::Symmetry { nodes, axis } => {
-                let ax = (*axis).min(2);
+                if *axis > 2 {
+                    return Err(AssembleError::BadSymmetryAxis { axis: *axis });
+                }
+                let ax = *axis;
                 for &node in nodes {
                     out.push(DirichletBc {
                         node,
@@ -174,7 +186,7 @@ pub fn expand_constraint_presets(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Loads name their target by element `id` — the same id results report —
@@ -560,7 +572,7 @@ pub fn assemble_static_system(
     }
 
     let mut all_bcs = dirichlet.to_vec();
-    all_bcs.extend(expand_constraint_presets(constraint_presets, dof_per_node));
+    all_bcs.extend(expand_constraint_presets(constraint_presets, dof_per_node)?);
 
     for bc in &all_bcs {
         if bc.node >= mesh.nodes.len() {
@@ -1093,5 +1105,103 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, AssembleError::InvalidLoad(_)), "{err}");
         assert!(err.to_string().contains("no rotational DOFs"), "{err}");
+    }
+
+    /// A symmetry axis above 2 names no translational DOF. It used to be
+    /// clamped with `.min(2)`, silently constraining the z plane instead of
+    /// the plane the scene named; it is now refused by name, both from
+    /// `expand_constraint_presets` and through `assemble_static_system`,
+    /// while the valid axes 0/1/2 expand exactly as before.
+    #[test]
+    fn symmetry_axis_above_two_is_refused_by_name_not_clamped() {
+        for dof_per_node in [3, 6] {
+            let err = expand_constraint_presets(
+                &[ConstraintPreset::Symmetry {
+                    nodes: vec![0],
+                    axis: 3,
+                }],
+                dof_per_node,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, AssembleError::BadSymmetryAxis { axis: 3 }),
+                "{err}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("symmetry"), "{msg}");
+            assert!(msg.contains("axis = 3"), "{msg}");
+            assert!(msg.contains("0 (x), 1 (y) or 2 (z)"), "{msg}");
+        }
+
+        // Valid axes still work: translational DOF = axis on a 3-DOF mesh,
+        // plus the two rotations about the in-plane axes on a 6-DOF mesh.
+        for axis in 0..=2 {
+            let bcs = expand_constraint_presets(
+                &[ConstraintPreset::Symmetry {
+                    nodes: vec![4, 5],
+                    axis,
+                }],
+                3,
+            )
+            .unwrap();
+            assert_eq!(
+                bcs.iter().map(|bc| (bc.node, bc.dof)).collect::<Vec<_>>(),
+                vec![(4, axis), (5, axis)]
+            );
+            assert!(bcs.iter().all(|bc| bc.value == 0.0));
+
+            let bcs6 = expand_constraint_presets(
+                &[ConstraintPreset::Symmetry {
+                    nodes: vec![4],
+                    axis,
+                }],
+                6,
+            )
+            .unwrap();
+            let mut dofs: Vec<usize> = bcs6.iter().map(|bc| bc.dof).collect();
+            dofs.sort_unstable();
+            let mut expected = vec![axis];
+            expected.extend((0..3).filter(|r| *r != axis).map(|r| 3 + r));
+            expected.sort_unstable();
+            assert_eq!(dofs, expected, "axis {axis} on a 6-DOF mesh");
+        }
+
+        // The refusal also propagates through assembly, so a scene carrying
+        // axis 3 cannot reach the solver as a z-symmetry solve.
+        let mesh = StructMesh {
+            nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            elements: vec![ElementRecord {
+                id: 0,
+                kind: ElementKind::Bar2,
+                nodes: vec![0, 1],
+                physical_tag: None,
+            }],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        let err = assemble_static_system(
+            &mesh,
+            &material(),
+            &SectionConfig {
+                bar_area_m2: Some(1.0e-4),
+                ..Default::default()
+            },
+            &[],
+            &[ConstraintPreset::Symmetry {
+                nodes: vec![0],
+                axis: 3,
+            }],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, AssembleError::BadSymmetryAxis { axis: 3 }),
+            "{err}"
+        );
     }
 }

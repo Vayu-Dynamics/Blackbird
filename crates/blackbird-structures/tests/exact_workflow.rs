@@ -16,7 +16,10 @@ use blackbird_cad::document_kernel::{
 };
 use blackbird_cad::kernel::discover_external_kernel;
 use blackbird_core::cancel::CancelToken;
-use blackbird_structures::run_structural_workflow;
+use blackbird_structures::{
+    discover_calculix, load_material, run_calculix, run_mesh_study, run_structural_workflow,
+    write_calculix_deck, MeshStudyConfig, WorkflowResults, MESH_STUDY_SCHEMA,
+};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -522,5 +525,403 @@ fn boolean_operations_run_through_the_exact_kernel() {
             topo.volume_m3
         );
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Builds the exact plate-with-hole document shared by the mesh-study and
+/// CalculiX-comparison tests: 80x40x10 mm plate, 10 mm through-hole,
+/// persistent `fixed_end`/`load_end` face anchors. Engineering model
+/// (material/mesh/structural setup) is left to the caller.
+fn plate_with_hole_doc(
+    kernel: &dyn blackbird_cad::GeometryKernel,
+    dir: &Path,
+    cancel: &CancelToken,
+) -> (CadDocument, String) {
+    let mut doc = CadDocument::new("bracket-demo");
+    let part = doc.add_part("Bracket");
+    let base = doc
+        .add_feature(
+            &part,
+            "Plate",
+            CadOperation::Extrude {
+                polygon_xy: rectangle_plate(),
+                depth_m: 0.01,
+                symmetric: false,
+            },
+            vec![],
+        )
+        .unwrap();
+    let first = doc
+        .recompute_exact(&part, kernel, &dir.join("cad-first"), cancel)
+        .expect("exact plate recompute");
+    let topo = first.topology.as_ref().unwrap();
+    assert!(topo.valid && topo.solid_count == 1);
+    let fixed_face = find_face(&first, |f| f.centroid_m[0] < 1e-6);
+    let load_face = find_face(&first, |f| (f.centroid_m[0] - 0.08).abs() < 1e-6);
+    doc.anchor_exact_face_by_id("fixed_end", topo, fixed_face, Some(base.clone()))
+        .unwrap();
+    doc.anchor_exact_face_by_id("load_end", topo, load_face, Some(base.clone()))
+        .unwrap();
+    doc.add_feature(
+        &part,
+        "MountingHole",
+        CadOperation::HoleAt {
+            center_xy_m: [0.04, 0.02],
+            diameter_m: 0.01,
+            depth_m: 0.01,
+            through_all: true,
+        },
+        vec![base.clone()],
+    )
+    .unwrap();
+    let exact = doc
+        .recompute_exact(&part, kernel, &dir.join("cad"), cancel)
+        .expect("exact plate-with-hole recompute");
+    let topo = exact.topology.as_ref().unwrap();
+    assert!(topo.valid && topo.solid_count == 1);
+    for name in ["fixed_end", "load_end"] {
+        assert!(
+            exact.names.iter().any(|r| matches!(
+                r,
+                NameResolution::Resolved { name: n, .. } if n == name
+            )),
+            "persistent name '{name}' was not resolved: {:?}",
+            exact.names
+        );
+    }
+    (doc, part)
+}
+
+fn plate_engineering_model(global_size_m: f64) -> EngineeringModel {
+    EngineeringModel {
+        schema_version: ENGINEERING_SCHEMA_VERSION.into(),
+        material: Some("Al 7075-T6".into()),
+        mesh: Some(MeshSettings {
+            global_size_m,
+            min_size_m: Some(0.002),
+            max_size_m: Some(0.006),
+            element_family: "tet4".into(),
+        }),
+        structural: Some(StructuralSetup {
+            fixed_face_names: vec!["fixed_end".into()],
+            force_face_name: Some("load_end".into()),
+            force_direction: [0.0, -1.0, 0.0],
+            force_magnitude_n: 120.0,
+            face_loads: Vec::new(),
+        }),
+        last_analysis: None,
+    }
+}
+
+/// Recorded real 4-level mesh convergence study for the exact plate-with-hole
+/// workflow (40% maturity gap). Same document as
+/// `exact_bracket_workflow_end_to_end`: 80x40x10 mm plate, 10 mm through-hole,
+/// persistent `fixed_end`/`load_end` face anchors, Al 7075-T6, 120 N -Y face
+/// load. Levels are 6 / 4 / 2.67 / 1.78 mm (initial size 6 mm, refinement
+/// factor 1.5): the fourth, finer level was added because the recorded
+/// 3-level run left peak displacement NotConverged (~2.5% change between the
+/// two finest levels against the unchanged 2% tolerance; see
+/// docs/MILESTONE_40_REPORT.md). Convergence status and Richardson/GCI are
+/// reported honestly as measured; this test does not assert that the study
+/// converged, and the tolerances are not loosened to force a pass.
+#[test]
+fn exact_plate_four_level_mesh_study() {
+    let Some(kernel) = discover_external_kernel() else {
+        eprintln!(
+            "SKIP exact_plate_four_level_mesh_study: no exact geometry worker found (freecadcmd on PATH or Python with cadquery-ocp; run scripts/setup-external-tools.ps1)"
+        );
+        return;
+    };
+    if !gmsh_python_available() {
+        eprintln!(
+            "SKIP exact_plate_four_level_mesh_study: no Python interpreter with the gmsh module (run scripts/setup-external-tools.ps1)"
+        );
+        return;
+    }
+
+    let dir = temp_dir("mesh-study");
+    let cancel = CancelToken::never();
+
+    // Same plate-with-hole document as exact_bracket_workflow_end_to_end.
+    let (mut doc, part) = plate_with_hole_doc(&kernel, &dir, &cancel);
+
+    let original_mesh_size_m = 0.004;
+    doc.set_engineering_model(plate_engineering_model(original_mesh_size_m))
+        .unwrap();
+
+    let config = MeshStudyConfig {
+        initial_size_m: 0.006,
+        refinement_factor: 1.5,
+        levels: 4,
+        min_size_m: 0.001,
+        max_size_m: 0.02,
+        element_family: "tet4".into(),
+        max_elements: 250_000,
+        displacement_tol_percent: 2.0,
+        stress_tol_percent: 5.0,
+    };
+    let out_dir = dir.join("mesh-study");
+    let material_dir = materials_dir();
+    let report = run_mesh_study(
+        &mut doc,
+        &part,
+        &kernel,
+        &config,
+        &out_dir,
+        Some(&material_dir),
+        &cancel,
+    )
+    .expect("real 4-level mesh study");
+
+    assert_eq!(report.schema_version, MESH_STUDY_SCHEMA);
+    assert_eq!(report.levels.len(), 4, "study must record 4 levels");
+    // 6 mm / 1.5^3 = 1.78 mm finest level, continuing the recorded ratio.
+    assert!(
+        (report.levels[3].mesh_size_m - 0.006 / 1.5_f64.powi(3)).abs() < 1e-12,
+        "finest mesh size {} m",
+        report.levels[3].mesh_size_m
+    );
+    for level in &report.levels {
+        eprintln!(
+            "mesh study {}: h={:.6e} m elements={} nodes={} maxU={:.6e} m maxVM={:.6e} Pa force_residual={:.6e} N moment_residual={:.6e} N m",
+            level.label,
+            level.mesh_size_m,
+            level.element_count,
+            level.node_count,
+            level.max_displacement_m,
+            level.max_von_mises_pa,
+            level.force_residual_n,
+            level.moment_residual_nm,
+        );
+        assert!(
+            level.max_displacement_m.is_finite() && level.max_displacement_m > 0.0,
+            "{} max displacement {}",
+            level.label,
+            level.max_displacement_m
+        );
+        assert!(
+            level.max_von_mises_pa.is_finite() && level.max_von_mises_pa > 0.0,
+            "{} max von Mises {}",
+            level.label,
+            level.max_von_mises_pa
+        );
+        assert!(
+            level.force_residual_n < 1e-3,
+            "{} force residual {} N",
+            level.label,
+            level.force_residual_n
+        );
+    }
+    for pair in report.levels.windows(2) {
+        assert!(
+            pair[1].element_count > pair[0].element_count,
+            "element count must strictly increase ({} -> {})",
+            pair[0].element_count,
+            pair[1].element_count
+        );
+        assert!(
+            pair[1].mesh_size_m < pair[0].mesh_size_m,
+            "mesh size must strictly decrease ({} -> {})",
+            pair[0].mesh_size_m,
+            pair[1].mesh_size_m
+        );
+    }
+    assert!(
+        out_dir.join("mesh_study.json").is_file(),
+        "mesh_study.json must be written under the out dir"
+    );
+    // Honest status only: recorded, not asserted converged.
+    assert!(matches!(
+        report.overall_status,
+        blackbird_structures::ConvergenceStatus::Converged
+            | blackbird_structures::ConvergenceStatus::NotConverged
+    ));
+    eprintln!(
+        "mesh study overall_status={:?} displacement_status={:?} stress_status={:?}",
+        report.overall_status,
+        report.displacement_convergence.status,
+        report.stress_convergence.status,
+    );
+    eprintln!(
+        "mesh study finest-pair change: displacement={:.4}% (tol {:.1}%) stress={:.4}% (tol {:.1}%)",
+        report.displacement_convergence.displacement_change_percent,
+        config.displacement_tol_percent,
+        report.stress_convergence.stress_change_percent,
+        config.stress_tol_percent,
+    );
+    match &report.richardson_displacement {
+        Some(r) => eprintln!(
+            "mesh study richardson displacement: extrapolated={:.6e} m observed_order={:.4} gci_fine={:.4}%",
+            r.extrapolated_value, r.observed_order, r.gci_fine_percent
+        ),
+        None => eprintln!("mesh study richardson displacement: omitted (non-monotonic)"),
+    }
+    match &report.richardson_stress {
+        Some(r) => eprintln!(
+            "mesh study richardson stress: extrapolated={:.6e} Pa observed_order={:.4} gci_fine={:.4}%",
+            r.extrapolated_value, r.observed_order, r.gci_fine_percent
+        ),
+        None => eprintln!("mesh study richardson stress: omitted (non-monotonic)"),
+    }
+
+    // The study must restore the caller's engineering model mesh size.
+    let restored = doc
+        .engineering
+        .as_ref()
+        .and_then(|eng| eng.mesh.as_ref())
+        .expect("engineering mesh settings after study");
+    assert_eq!(restored.global_size_m, original_mesh_size_m);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Independent CalculiX (`ccx`) comparison for the exact plate-with-hole
+/// workflow (40% maturity gap): the same scene the workflow solved (same
+/// Gmsh Tet4 mesh, fixed-face nodes, face-load nodal forces, Al 7075-T6
+/// isotropic elasticity) is exported as a C3D4 deck and solved by the real
+/// external `ccx`; peak displacement / von Mises / reactions must agree.
+/// Skips with an explicit reason when kernel, Gmsh, or ccx is unavailable;
+/// never substitutes a mock.
+#[test]
+fn exact_plate_calculix_independent_comparison() {
+    let Some(kernel) = discover_external_kernel() else {
+        eprintln!(
+            "SKIP exact_plate_calculix_independent_comparison: no exact geometry worker found (freecadcmd on PATH or Python with cadquery-ocp; run scripts/setup-external-tools.ps1)"
+        );
+        return;
+    };
+    if !gmsh_python_available() {
+        eprintln!(
+            "SKIP exact_plate_calculix_independent_comparison: no Python interpreter with the gmsh module (run scripts/setup-external-tools.ps1)"
+        );
+        return;
+    }
+    let Some(ccx) = discover_calculix() else {
+        eprintln!(
+            "SKIP exact_plate_calculix_independent_comparison: no CalculiX ccx found (set BLACKBIRD_CCX to the ccx executable or put ccx on PATH)"
+        );
+        return;
+    };
+
+    let dir = temp_dir("calculix");
+    let cancel = CancelToken::never();
+    let (mut doc, part) = plate_with_hole_doc(&kernel, &dir, &cancel);
+    doc.set_engineering_model(plate_engineering_model(0.004))
+        .unwrap();
+
+    let material_dir = materials_dir();
+    let report = run_structural_workflow(
+        &mut doc,
+        &part,
+        &kernel,
+        &dir.join("workflow"),
+        Some(&material_dir),
+        &cancel,
+    )
+    .expect("workflow with aluminium");
+    let blackbird = &report.run.results;
+    assert!(blackbird.max_displacement_m > 0.0);
+    assert!(blackbird.max_von_mises_pa > 0.0);
+
+    // The saved results file carries the exact scene that was solved.
+    let saved = WorkflowResults::load(&report.results_path).expect("load saved workflow results");
+    let scene = &saved.scene;
+    assert_eq!(
+        scene.mesh.nodes.len(),
+        blackbird.nodal_displacements_m.len()
+    );
+    let material = load_material(&scene.material, Some(&material_dir)).expect("load material");
+
+    let deck_path = dir.join("ccx").join("plate.inp");
+    let summary = write_calculix_deck(scene, &material, &deck_path).expect("write ccx deck");
+    assert_eq!(summary.node_count, scene.mesh.nodes.len());
+    assert_eq!(summary.element_count, scene.mesh.elements.len());
+    let ccx_results = run_calculix(&ccx, &deck_path, scene.mesh.nodes.len()).expect("run real ccx");
+    assert_eq!(
+        ccx_results.nodal_displacements_m.len(),
+        scene.mesh.nodes.len()
+    );
+
+    // Same mesh/BCs/loads, both constant-strain Tet4/C3D4 linear elasticity:
+    // the only expected differences are solver arithmetic and the ~7
+    // significant digits of the ccx .dat file, so agreement should be far
+    // tighter than these bounds; they are guards against a deck/scene
+    // mismatch, not fitted to the measurement.
+    let disp_rel = (ccx_results.max_displacement_m - blackbird.max_displacement_m).abs()
+        / blackbird.max_displacement_m;
+    let ccx_max_vm = ccx_results
+        .max_von_mises_pa
+        .expect("ccx .dat must report element stresses");
+    let vm_rel = (ccx_max_vm - blackbird.max_von_mises_pa).abs() / blackbird.max_von_mises_pa;
+    // Stronger than peak-only: worst per-node displacement vector difference,
+    // relative to Blackbird's peak displacement.
+    let worst_node_rel = ccx_results
+        .nodal_displacements_m
+        .iter()
+        .zip(blackbird.nodal_displacements_m.iter())
+        .map(|(a, b)| {
+            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+                / blackbird.max_displacement_m
+        })
+        .fold(0.0_f64, f64::max);
+    eprintln!(
+        "calculix comparison: elements={} nodes={} blackbird maxU={:.6e} m maxVM={:.6e} Pa; ccx ({}) maxU={:.6e} m maxVM={:.6e} Pa; rel diff disp={:.3e} vm={:.3e} worst-node={:.3e}",
+        scene.mesh.elements.len(),
+        scene.mesh.nodes.len(),
+        blackbird.max_displacement_m,
+        blackbird.max_von_mises_pa,
+        ccx.display(),
+        ccx_results.max_displacement_m,
+        ccx_max_vm,
+        disp_rel,
+        vm_rel,
+        worst_node_rel,
+    );
+    assert!(
+        disp_rel < 0.02,
+        "ccx vs Blackbird max displacement rel diff {disp_rel:.3e} exceeds 2%"
+    );
+    assert!(
+        vm_rel < 0.05,
+        "ccx vs Blackbird max von Mises rel diff {vm_rel:.3e} exceeds 5%"
+    );
+    assert!(
+        worst_node_rel < 0.02,
+        "worst per-node displacement rel diff {worst_node_rel:.3e} exceeds 2% of peak"
+    );
+
+    // Equilibrium and reactions from the ccx nodal-force block: the sum over
+    // all nodes is the residual; the sum over fixed-preset nodes must match
+    // Blackbird's reaction sum (the -120 N applied load balances to +120 N).
+    let force_sum = ccx_results
+        .force_sum_n
+        .expect("ccx .dat must report nodal forces");
+    let nodal_forces = ccx_results.nodal_forces_n.as_ref().unwrap();
+    let mut ccx_reaction = [0.0_f64; 3];
+    for preset in &scene.constraint_presets {
+        if let blackbird_structures::assemble::ConstraintPreset::Fixed { nodes } = preset {
+            for &node in nodes {
+                for axis in 0..3 {
+                    ccx_reaction[axis] += nodal_forces[node][axis];
+                }
+            }
+        }
+    }
+    eprintln!(
+        "calculix forces: sum={force_sum:?} N ccx_reaction={ccx_reaction:?} N blackbird_reaction={:?} N",
+        blackbird.reaction_sum_n
+    );
+    assert!(
+        force_sum.iter().all(|f| f.abs() < 1e-3),
+        "ccx force equilibrium residual {force_sum:?} N"
+    );
+    for axis in 0..3 {
+        assert!(
+            (ccx_reaction[axis] - blackbird.reaction_sum_n[axis]).abs() < 1e-3,
+            "ccx reaction {ccx_reaction:?} vs Blackbird {:?}",
+            blackbird.reaction_sum_n
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

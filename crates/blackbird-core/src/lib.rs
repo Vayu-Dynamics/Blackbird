@@ -44,7 +44,9 @@ pub use atmosphere::{AtmosphereCondition, AtmosphereState};
 pub use flight::{
     evaluate_aero, AeroDerivativeTable, AeroForces, Attitude, ControlInputs, ControlStep,
     ControlSurface, FlightDerivative, FlightEnvironment, FlightError, FlightModel, FlightState,
-    MassProperties, PropulsionModel, SimpleEngine, TrimResult, FLIGHT_GRAVITY_M_S2,
+    Linearisation, LinearisationEigenvalue, MassProperties, PropulsionModel, SimpleEngine,
+    TrimResult, DEFAULT_LINEARISATION_REL_STEP, FLIGHT_GRAVITY_M_S2,
+    LINEARISATION_DERIVATIVE_LABELS, LINEARISATION_STATE_LABELS, MAX_LINEARISATION_REL_STEP,
 };
 pub use governor::{AllocationPlan, GovernorError, HardwareTier, VramBudget};
 pub use named_selection::{

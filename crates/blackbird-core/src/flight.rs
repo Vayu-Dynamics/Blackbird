@@ -38,11 +38,16 @@
 //! - Fixed-step RK4 only in this slice. Determinism is pinned by a replay
 //!   test.
 //!
+//! Linearisation about an operating point (central differences over the
+//! 9-state perturbation vector, with eigenvalues) is built below; naming
+//! the resulting modes (short-period / phugoid / Dutch roll) against a
+//! sourced reference aircraft is not.
+//!
 //! **Not built here** (design-only, named so nobody assumes otherwise):
-//! linearisation and mode analysis (short-period / phugoid / Dutch roll),
 //! a control allocator or autopilot, wind shear/gust transport into the
-//! model beyond a constant NED wind vector, and any handling-qualities
-//! assessment. Those need their own measured gates before they are claimed.
+//! model beyond a constant NED wind vector, JSBSim mapping, and any
+//! handling-qualities assessment. Those need their own measured gates
+//! before they are claimed.
 
 use nalgebra::{DMatrix, Matrix3, Vector3};
 use serde::{Deserialize, Serialize};
@@ -96,6 +101,16 @@ pub enum FlightError {
     TrimNoConvergence { iterations: usize, residual: f64 },
     #[error("trim needs a positive airspeed, got {0} m/s")]
     BadTrimAirspeed(f64),
+    #[error(
+        "linearisation relative step must be finite and in (0, 0.01], got {0}; \
+         a larger step is not a perturbation"
+    )]
+    BadLinearisationStep(f64),
+    #[error(
+        "linearisation refused at pitch theta={theta_rad} rad: the 3-2-1 Euler-rate \
+         kinematics are singular at theta = +-pi/2"
+    )]
+    EulerSingularity { theta_rad: f64 },
 }
 
 impl From<AtmosphereError> for FlightError {
@@ -110,6 +125,7 @@ impl From<AtmosphereError> for FlightError {
 
 /// Body-to-NED attitude quaternion `q = w + x i + y j + z k`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Attitude {
     /// Scalar part.
     pub w: f64,
@@ -250,6 +266,7 @@ impl Attitude {
 
 /// Body-axis mass properties at a stated reference mass.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MassProperties {
     /// Reference mass at which the tensor below is stated [kg].
     pub reference_mass_kg: f64,
@@ -314,6 +331,7 @@ impl MassProperties {
 /// body axes follow the module conventions. Non-dimensional rates are
 /// `p_hat = p b / (2 V)`, `q_hat = q c / (2 V)` and `r_hat = r b / (2 V)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AeroDerivativeTable {
     /// Reference wing area [m^2].
     pub reference_area_m2: f64,
@@ -604,6 +622,7 @@ pub fn evaluate_aero(
 
 /// One reversible control surface with limits, rate limit and first-order lag.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ControlSurface {
     /// Current position [rad].
     pub position_rad: f64,
@@ -688,6 +707,7 @@ impl ControlSurface {
 
 /// Commanded control positions. Angles are radians; throttle is `[0, 1]`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ControlInputs {
     /// Elevator stick command [rad] (positive trailing-edge down, nose up).
     pub elevator_rad: f64,
@@ -739,6 +759,7 @@ pub trait PropulsionModel {
 /// and density ratio, fuel flow proportional to thrust plus a linear throttle
 /// term. Numbers are supplied by the caller, nothing is built in.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SimpleEngine {
     /// Sea-level maximum static thrust [N].
     pub max_thrust_n: f64,
@@ -788,6 +809,7 @@ impl SimpleEngine {
 
 /// Full 6-DoF aircraft state.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FlightState {
     /// NED position [m].
     pub position_ned_m: [f64; 3],
@@ -1279,6 +1301,263 @@ impl FlightModel {
             iterations,
             converged: norm(&f) <= 1e-9,
             state,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linearisation (C18): central-difference Jacobian + eigenvalues
+// ---------------------------------------------------------------------------
+
+/// Labels of the 9-state perturbation vector, in order.
+pub const LINEARISATION_STATE_LABELS: [&str; 9] = [
+    "u_m_s",
+    "v_m_s",
+    "w_m_s",
+    "p_rad_s",
+    "q_rad_s",
+    "r_rad_s",
+    "phi_rad",
+    "theta_rad",
+    "psi_rad",
+];
+
+/// Labels of the perturbation derivative vector, in order.
+pub const LINEARISATION_DERIVATIVE_LABELS: [&str; 9] = [
+    "u_dot_m_s2",
+    "v_dot_m_s2",
+    "w_dot_m_s2",
+    "p_dot_rad_s2",
+    "q_dot_rad_s2",
+    "r_dot_rad_s2",
+    "phi_dot_rad_s",
+    "theta_dot_rad_s",
+    "psi_dot_rad_s",
+];
+
+/// Default relative central-difference step for [`FlightModel::linearise`].
+pub const DEFAULT_LINEARISATION_REL_STEP: f64 = 1e-6;
+
+/// Largest accepted relative step; beyond this a finite difference is a
+/// secant over a manoeuvre, not a perturbation Jacobian.
+pub const MAX_LINEARISATION_REL_STEP: f64 = 0.01;
+
+/// Per-variable step scales: the finite-difference step for variable `i` is
+/// `rel_step * (scale_i + |x_i|)`. The scales are a stated numerical
+/// convention (1 m/s for body velocities, 0.01 rad/s for rates, 0.01 rad
+/// for Euler angles) so a variable sitting at exactly zero still gets a
+/// step; they are not a floor on any physical quantity.
+const LINEARISATION_STEP_SCALES: [f64; 9] = [1.0, 1.0, 1.0, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01];
+
+/// `|cos(theta)|` below this is refused as the Euler singularity: the
+/// 3-2-1 Euler rates divide by `cos(theta)`, so nearer than ~1e-6 to
+/// `theta = +-pi/2` the linearised kinematics are numerical noise, and
+/// the refusal names the pitch instead of returning it.
+const EULER_SINGULARITY_COS_MIN: f64 = 1e-6;
+
+/// One eigenvalue of the linearised system [1/s].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct LinearisationEigenvalue {
+    /// Real part [1/s] (negative = decaying).
+    pub real: f64,
+    /// Imaginary part [1/s] (non-zero = oscillatory, `|imag| / (2 pi)` Hz).
+    pub imag: f64,
+}
+
+/// A linearisation of the flight model about one operating point:
+/// `delta_x_dot = jacobian * delta_x` for the 9-state perturbation
+/// vector in [`LINEARISATION_STATE_LABELS`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Linearisation {
+    /// Perturbation state labels, in order.
+    pub state_labels: Vec<&'static str>,
+    /// Perturbation derivative labels, in order.
+    pub derivative_labels: Vec<&'static str>,
+    /// The operating point the Jacobian was taken at, in state-label order.
+    pub operating_point: [f64; 9],
+    /// The (nonlinear) derivative at the operating point, in
+    /// derivative-label order. At a trim point the velocity/rate rows are
+    /// ~0; they are reported, not assumed.
+    pub derivative_at_point: [f64; 9],
+    /// The central-difference step used for each state variable.
+    pub steps: [f64; 9],
+    /// Row-major Jacobian: `jacobian[row][col] = d(derivative_row)/d(state_col)`.
+    pub jacobian: Vec<Vec<f64>>,
+    /// Eigenvalues of the Jacobian [1/s], sorted by real part descending
+    /// (then imaginary part descending) so the output order is stable.
+    /// They are not labelled short-period/phugoid/Dutch-roll: that naming
+    /// needs a sourced reference aircraft, which this slice does not have.
+    pub eigenvalues: Vec<LinearisationEigenvalue>,
+}
+
+impl FlightModel {
+    /// The 9-state perturbation derivative at perturbation vector `x`,
+    /// holding position, fuel, controls and wind at the operating point.
+    ///
+    /// Velocity/rate rows come from the full nonlinear
+    /// [`FlightModel::derivatives`]; Euler-rate rows use the exact 3-2-1
+    /// kinematic relation rather than differentiating the quaternion
+    /// (whose 4 components carry a unit-norm constraint a 9-state
+    /// Jacobian must not pretend is a free state).
+    fn perturbation_derivative(
+        &self,
+        base: &FlightState,
+        x: &[f64; 9],
+        controls: &ControlInputs,
+        env: &FlightEnvironment,
+    ) -> Result<[f64; 9], FlightError> {
+        let (phi, theta, psi) = (x[6], x[7], x[8]);
+        if theta.cos().abs() < EULER_SINGULARITY_COS_MIN {
+            return Err(FlightError::EulerSingularity { theta_rad: theta });
+        }
+        let state = FlightState {
+            position_ned_m: base.position_ned_m,
+            velocity_body_m_s: [x[0], x[1], x[2]],
+            attitude: Attitude::from_euler(phi, theta, psi),
+            omega_body_rad_s: [x[3], x[4], x[5]],
+            fuel_kg: base.fuel_kg,
+            time_s: base.time_s,
+        };
+        let d = self.derivatives(&state, controls, env)?;
+        let (p, q, r) = (x[3], x[4], x[5]);
+        let (sin_phi, cos_phi) = phi.sin_cos();
+        let lateral = q * sin_phi + r * cos_phi;
+        Ok([
+            d[3],
+            d[4],
+            d[5],
+            d[10],
+            d[11],
+            d[12],
+            p + lateral * theta.tan(),
+            q * cos_phi - r * sin_phi,
+            lateral / theta.cos(),
+        ])
+    }
+
+    /// Linearises about `state` with controls and wind held fixed, using
+    /// [`DEFAULT_LINEARISATION_REL_STEP`]. See
+    /// [`FlightModel::linearise_with_step`] for the state-vector choice.
+    pub fn linearise(
+        &self,
+        state: &FlightState,
+        controls: &ControlInputs,
+        env: &FlightEnvironment,
+    ) -> Result<Linearisation, FlightError> {
+        self.linearise_with_step(state, controls, env, DEFAULT_LINEARISATION_REL_STEP)
+    }
+
+    /// Central-difference Jacobian and eigenvalues about an operating point.
+    ///
+    /// # State vector, and what is held fixed
+    ///
+    /// The perturbation state is the classical 9-state set
+    /// `[u, v, w, p, q, r, phi, theta, psi]` (body velocities, body rates,
+    /// 3-2-1 Euler angles). Position and fuel are **not** perturbation
+    /// states: north/east position never feeds back into the derivatives,
+    /// altitude feeds back only through air density (a second-order
+    /// effect on perturbation modes, frozen here at the operating
+    /// altitude), and fuel burn is a slow mass drift, not a flight mode.
+    /// Including them would add near-zero eigenvalues that say nothing
+    /// about stability. Controls and wind are held at the given values
+    /// (open-loop linearisation; there is no autopilot to close the loop
+    /// with yet). A perturbed state that leaves the aero validity
+    /// envelope is refused by name (`OutOfEnvelope`) rather than
+    /// extrapolated, exactly as in [`FlightModel::derivatives`].
+    ///
+    /// Steps are central differences with per-variable scaling
+    /// `h_i = rel_step * (scale_i + |x_i|)`; see
+    /// `LINEARISATION_STEP_SCALES`. `rel_step` must be finite and in
+    /// `(0, MAX_LINEARISATION_REL_STEP]`.
+    pub fn linearise_with_step(
+        &self,
+        state: &FlightState,
+        controls: &ControlInputs,
+        env: &FlightEnvironment,
+        rel_step: f64,
+    ) -> Result<Linearisation, FlightError> {
+        if !rel_step.is_finite() || rel_step <= 0.0 || rel_step > MAX_LINEARISATION_REL_STEP {
+            return Err(FlightError::BadLinearisationStep(rel_step));
+        }
+        self.validate()?;
+        state.validate()?;
+        controls.validate()?;
+        env.validate()?;
+        let (phi, theta, psi) = state.attitude.to_euler()?;
+        if theta.cos().abs() < EULER_SINGULARITY_COS_MIN {
+            return Err(FlightError::EulerSingularity { theta_rad: theta });
+        }
+        let x0: [f64; 9] = [
+            state.velocity_body_m_s[0],
+            state.velocity_body_m_s[1],
+            state.velocity_body_m_s[2],
+            state.omega_body_rad_s[0],
+            state.omega_body_rad_s[1],
+            state.omega_body_rad_s[2],
+            phi,
+            theta,
+            psi,
+        ];
+        let derivative_at_point = self.perturbation_derivative(state, &x0, controls, env)?;
+        let mut steps = [0.0_f64; 9];
+        let mut jacobian = vec![vec![0.0_f64; 9]; 9];
+        for col in 0..9 {
+            let h = rel_step * (LINEARISATION_STEP_SCALES[col] + x0[col].abs());
+            steps[col] = h;
+            let mut xp = x0;
+            xp[col] += h;
+            let mut xm = x0;
+            xm[col] -= h;
+            let fp = self.perturbation_derivative(state, &xp, controls, env)?;
+            let fm = self.perturbation_derivative(state, &xm, controls, env)?;
+            for row in 0..9 {
+                let value = (fp[row] - fm[row]) / (2.0 * h);
+                if !value.is_finite() {
+                    return Err(FlightError::NonFiniteState {
+                        field: "linearisation jacobian",
+                        value,
+                    });
+                }
+                jacobian[row][col] = value;
+            }
+        }
+        let matrix = DMatrix::from_fn(9, 9, |row, col| jacobian[row][col]);
+        let mut eigenvalues: Vec<LinearisationEigenvalue> = matrix
+            .complex_eigenvalues()
+            .iter()
+            .map(|z| LinearisationEigenvalue {
+                real: z.re,
+                imag: z.im,
+            })
+            .collect();
+        if eigenvalues.len() != 9
+            || eigenvalues
+                .iter()
+                .any(|z| !z.real.is_finite() || !z.imag.is_finite())
+        {
+            return Err(FlightError::NonFiniteState {
+                field: "linearisation eigenvalues",
+                value: f64::NAN,
+            });
+        }
+        eigenvalues.sort_by(|a, b| {
+            b.real
+                .partial_cmp(&a.real)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    b.imag
+                        .partial_cmp(&a.imag)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+        Ok(Linearisation {
+            state_labels: LINEARISATION_STATE_LABELS.to_vec(),
+            derivative_labels: LINEARISATION_DERIVATIVE_LABELS.to_vec(),
+            operating_point: x0,
+            derivative_at_point,
+            steps,
+            jacobian,
+            eigenvalues,
         })
     }
 }
@@ -1924,5 +2203,135 @@ mod tests {
         println!("RK4 refinement: h=0.02 err {e1:.3e}, h=0.01 err {e2:.3e}, ratio {ratio:.2}");
         // Fourth order: halving the step cuts the error by about 16.
         assert!(ratio > 10.0, "RK4 refinement ratio {ratio} too small");
+    }
+
+    #[test]
+    fn linearisation_matches_analytic_gravity_and_euler_kinematics() {
+        // Level attitude, zero rates, zero wind: several Jacobian entries
+        // are known exactly, independent of the aero table.
+        // - Gravity in body axes is g*(-sin theta, cos theta sin phi,
+        //   cos theta cos phi), and aero/thrust do not depend on attitude,
+        //   so d(u_dot)/d(theta) = -g, d(v_dot)/d(phi) = +g, and the other
+        //   attitude derivatives of u_dot/v_dot/w_dot vanish at level.
+        // - Euler rates at phi = theta = 0 are (p, q, r) exactly, so the
+        //   last three Jacobian rows are unit rows on the rate columns.
+        let model = test_model();
+        let state = FlightState {
+            position_ned_m: [0.0, 0.0, -2000.0],
+            velocity_body_m_s: [120.0, 0.0, 6.0],
+            attitude: Attitude::identity(),
+            omega_body_rad_s: [0.0, 0.0, 0.0],
+            fuel_kg: 1500.0,
+            time_s: 0.0,
+        };
+        let lin = model
+            .linearise(
+                &state,
+                &ControlInputs::default(),
+                &FlightEnvironment::default(),
+            )
+            .unwrap();
+        assert_eq!(lin.state_labels.len(), 9);
+        assert_eq!(lin.jacobian.len(), 9);
+        assert!(lin.jacobian.iter().all(|row| row.len() == 9));
+        let g = model.gravity_m_s2;
+        let j = &lin.jacobian;
+        // Columns: 0..2 u/v/w, 3..5 p/q/r, 6 phi, 7 theta, 8 psi.
+        assert!(
+            (j[0][7] + g).abs() < 1e-5,
+            "d(u_dot)/d(theta) = {}",
+            j[0][7]
+        );
+        assert!((j[1][6] - g).abs() < 1e-5, "d(v_dot)/d(phi) = {}", j[1][6]);
+        for (row, col) in [(0, 6), (0, 8), (1, 7), (1, 8), (2, 6), (2, 7), (2, 8)] {
+            assert!(
+                j[row][col].abs() < 1e-5,
+                "jacobian[{row}][{col}] = {} should vanish at level attitude",
+                j[row][col]
+            );
+        }
+        for (row, rate_col) in [(6, 3), (7, 4), (8, 5)] {
+            for (col, value) in j[row].iter().enumerate() {
+                let want = if col == rate_col { 1.0 } else { 0.0 };
+                assert!(
+                    (value - want).abs() < 1e-6,
+                    "euler row {row} col {col}: {value} != {want}"
+                );
+            }
+        }
+        assert_eq!(lin.eigenvalues.len(), 9);
+        assert!(lin
+            .eigenvalues
+            .iter()
+            .all(|z| z.real.is_finite() && z.imag.is_finite()));
+        // Sorted by real part descending.
+        assert!(lin.eigenvalues.windows(2).all(|w| w[0].real >= w[1].real));
+    }
+
+    #[test]
+    fn linearisation_at_trim_has_zero_derivative_and_finite_modes() {
+        let model = test_model();
+        let trim = model.trim_level(120.0, 2000.0, 1500.0).unwrap();
+        assert!(trim.converged, "trim residual {:?}", trim.force_residual);
+        let controls = ControlInputs {
+            elevator_rad: trim.elevator_rad,
+            aileron_rad: 0.0,
+            rudder_rad: 0.0,
+            throttle: trim.throttle,
+        };
+        let lin = model
+            .linearise(&trim.state, &controls, &FlightEnvironment::default())
+            .unwrap();
+        // Velocity and rate derivatives vanish at trim; Euler rates are
+        // zero because the rates are zero. Position derivative is not
+        // part of the perturbation vector (see linearise_with_step docs).
+        for (i, value) in lin.derivative_at_point.iter().enumerate() {
+            assert!(value.abs() < 1e-6, "derivative row {i} at trim = {value}");
+        }
+        assert!(lin.jacobian.iter().flatten().all(|v| v.is_finite()));
+        assert_eq!(lin.eigenvalues.len(), 9);
+        // Physical sign check on the pitch stiffness entry:
+        // d(q_dot)/d(w) < 0 for a statically stable aircraft (Cm_alpha < 0
+        // and alpha grows with w).
+        assert!(
+            lin.jacobian[4][2] < 0.0,
+            "d(q_dot)/d(w) = {} should be negative",
+            lin.jacobian[4][2]
+        );
+        // Roll damping: d(p_dot)/d(p) < 0 (Cl_p < 0).
+        assert!(
+            lin.jacobian[3][3] < 0.0,
+            "d(p_dot)/d(p) = {} should be negative",
+            lin.jacobian[3][3]
+        );
+    }
+
+    #[test]
+    fn linearisation_refuses_bad_step_singularity_and_non_finite_state() {
+        let model = test_model();
+        let state = steady_state(&model, 120.0, 2000.0, 1500.0);
+        let controls = ControlInputs::default();
+        let env = FlightEnvironment::default();
+        for bad_step in [0.0, -1e-6, f64::NAN, f64::INFINITY, 0.5] {
+            let err = model
+                .linearise_with_step(&state, &controls, &env, bad_step)
+                .unwrap_err();
+            assert!(
+                matches!(err, FlightError::BadLinearisationStep(_)),
+                "step {bad_step}: {err}"
+            );
+            assert!(err.to_string().contains("linearisation"), "{err}");
+        }
+        // Pitch at the Euler singularity is refused by name, not returned
+        // as a Jacobian full of 1/cos(theta) noise.
+        let mut vertical = state;
+        vertical.attitude = Attitude::from_euler(0.0, std::f64::consts::FRAC_PI_2, 0.0);
+        let err = model.linearise(&vertical, &controls, &env).unwrap_err();
+        assert!(matches!(err, FlightError::EulerSingularity { .. }), "{err}");
+        // A non-finite state field is refused by name.
+        let mut nan_state = state;
+        nan_state.velocity_body_m_s[0] = f64::NAN;
+        let err = model.linearise(&nan_state, &controls, &env).unwrap_err();
+        assert!(matches!(err, FlightError::NonFiniteState { .. }), "{err}");
     }
 }

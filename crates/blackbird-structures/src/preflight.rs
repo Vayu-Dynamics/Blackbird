@@ -218,10 +218,14 @@ pub fn preflight_struct_scene(
     }
 
     let mut all_bcs = scene.dirichlet_bcs.clone();
-    all_bcs.extend(expand_constraint_presets(
-        &scene.constraint_presets,
-        dof_per_node,
-    ));
+    // Expand per preset: a bad symmetry axis is already named above as the
+    // `bad_symmetry_axis` blocker, so skip just that preset here instead of
+    // dropping the valid presets from the checks below (or clamping it).
+    for preset in &scene.constraint_presets {
+        if let Ok(bcs) = expand_constraint_presets(std::slice::from_ref(preset), dof_per_node) {
+            all_bcs.extend(bcs);
+        }
+    }
 
     // Two conditions on the same (node, DOF) with different values are
     // contradictory; the solver would apply them in arbitrary order.

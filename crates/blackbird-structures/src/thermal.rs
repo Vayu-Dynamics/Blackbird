@@ -347,7 +347,7 @@ pub fn run_modal_analysis(
     all_bcs.extend(expand_constraint_presets(
         &scene.constraint_presets,
         dof_per_node,
-    ));
+    )?);
 
     let eig = solve_generalized_eigen(
         &sys.k_global,

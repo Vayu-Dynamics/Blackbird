@@ -1,0 +1,121 @@
+{
+  "controls": {
+    "aileron_rad": 0.0,
+    "elevator_rad": -0.0454,
+    "rudder_rad": 0.0,
+    "throttle": 0.0237
+  },
+  "model": {
+    "aero": {
+      "alpha0_rad": 0.0,
+      "alpha_band_deg": [
+        -5.0,
+        15.0
+      ],
+      "beta_band_deg": 15.0,
+      "cd0": 0.02,
+      "cd_k": 0.05,
+      "cl0": 0.2,
+      "cl_alpha": 5.0,
+      "cl_beta": -0.08,
+      "cl_da": 0.12,
+      "cl_dr": 0.01,
+      "cl_moment0": 0.0,
+      "cl_p": -0.45,
+      "cl_r": 0.1,
+      "cm0": 0.0,
+      "cm_alpha": -1.0,
+      "cm_de": -1.2,
+      "cm_q": -12.0,
+      "cn0": 0.0,
+      "cn_beta": 0.15,
+      "cn_da": -0.01,
+      "cn_dr": -0.07,
+      "cn_p": -0.02,
+      "cn_r": -0.12,
+      "cy0": 0.0,
+      "cy_beta": -0.8,
+      "cy_da": 0.0,
+      "cy_dr": 0.2,
+      "mach_max": 0.7,
+      "mean_chord_m": 2.0,
+      "reference_area_m2": 30.0,
+      "reference_span_m": 16.0
+    },
+    "aileron": {
+      "limit_rad": 0.35,
+      "position_rad": 0.0,
+      "rate_limit_rad_s": 1.5,
+      "time_constant_s": 0.05
+    },
+    "dry_mass_kg": 9000.0,
+    "elevator": {
+      "limit_rad": 0.35,
+      "position_rad": 0.0,
+      "rate_limit_rad_s": 0.6,
+      "time_constant_s": 0.05
+    },
+    "engine": {
+      "idle_fuel_flow_kg_s": 0.05,
+      "max_thrust_n": 60000.0,
+      "rated_density_kg_m3": 1.225,
+      "tsfc_kg_per_n_s": 1.8e-05
+    },
+    "gravity_m_s2": 9.80665,
+    "mass_properties": {
+      "ixx": 12000.0,
+      "ixz": 500.0,
+      "iyy": 40000.0,
+      "izz": 45000.0,
+      "reference_mass_kg": 9000.0
+    },
+    "rudder": {
+      "limit_rad": 0.4,
+      "position_rad": 0.0,
+      "rate_limit_rad_s": 1.0,
+      "time_constant_s": 0.05
+    },
+    "temperature_offset_k": 0.0
+  },
+  "name": "synthetic transport-like example",
+  "note": "Synthetic derivative set for exercising flight trim/simulate/linearise; not a validated aircraft. Signs follow the usual conventions (CL_alpha > 0, Cm_alpha < 0, Cn_beta > 0, Cl_p < 0).",
+  "simulate": {
+    "dt_s": 0.01,
+    "duration_s": 1.0
+  },
+  "state": {
+    "attitude": {
+      "w": 1.0,
+      "x": 0.0,
+      "y": 0.0,
+      "z": 0.0
+    },
+    "fuel_kg": 1500.0,
+    "omega_body_rad_s": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "position_ned_m": [
+      0.0,
+      0.0,
+      -2000.0
+    ],
+    "time_s": 0.0,
+    "velocity_body_m_s": [
+      119.82,
+      0.0,
+      6.54
+    ]
+  },
+  "trim": {
+    "airspeed_m_s": 120.0,
+    "altitude_m": 2000.0,
+    "fuel_kg": 1500.0
+  },
+  "wind_ned_m_s": [
+    0.0,
+    0.0,
+    0.0
+  ]
+}

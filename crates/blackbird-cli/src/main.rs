@@ -417,6 +417,12 @@ enum Commands {
         #[command(subcommand)]
         action: CfdCommands,
     },
+    /// 6-DoF flight dynamics: trim, simulate, linearise (JSON params file,
+    /// e.g. examples/flight/transport_trim.json)
+    Flight {
+        #[command(subcommand)]
+        action: FlightCommands,
+    },
     /// Phase P6 Multiphysics solvers (CHT, FWH/Helmholtz acoustics, Maxwell EMAG, 2-way FSI)
     Multiphysics {
         #[command(subcommand)]
@@ -928,6 +934,51 @@ enum CfdCommands {
         /// Optional CSV profile output (x_m,rho_kg_m3,u_m_s,p_pa)
         #[arg(long)]
         csv_out: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum FlightCommands {
+    /// Straight-and-level trim (alpha/elevator/throttle) for a flight
+    /// params JSON file; airspeed/altitude/fuel come from the file's
+    /// `trim` block or state unless overridden
+    Trim {
+        /// Flight params JSON (model/state/controls; see
+        /// examples/flight/transport_trim.json)
+        #[arg(long)]
+        params: PathBuf,
+        #[arg(long, allow_negative_numbers = true)]
+        airspeed: Option<f64>,
+        #[arg(long, allow_negative_numbers = true)]
+        altitude: Option<f64>,
+        #[arg(long, allow_negative_numbers = true)]
+        fuel: Option<f64>,
+    },
+    /// Fixed-step RK4 simulation from the params file's state/controls;
+    /// dt/duration come from its `simulate` block unless overridden
+    Simulate {
+        /// Flight params JSON (model/state/controls; see
+        /// examples/flight/transport_trim.json)
+        #[arg(long)]
+        params: PathBuf,
+        #[arg(long, allow_negative_numbers = true)]
+        dt: Option<f64>,
+        #[arg(long, allow_negative_numbers = true)]
+        duration: Option<f64>,
+    },
+    /// Open-loop linearisation (9-state Jacobian + eigenvalues) about the
+    /// params file's state, or about its trim point with --at-trim
+    Linearise {
+        /// Flight params JSON (model/state/controls; see
+        /// examples/flight/transport_trim.json)
+        #[arg(long)]
+        params: PathBuf,
+        /// Relative central-difference step, in (0, 0.01]
+        #[arg(long, allow_negative_numbers = true)]
+        rel_step: Option<f64>,
+        /// Linearise about the converged trim point instead of `state`
+        #[arg(long)]
+        at_trim: bool,
     },
 }
 
@@ -3196,6 +3247,7 @@ fn run_cli() -> Result<()> {
             LiveCommands::Cylinder { frames } => cmd_live_cylinder(frames),
         },
         Commands::Cfd { action } => cmd_cfd(action),
+        Commands::Flight { action } => cmd_flight(action),
         Commands::Multiphysics { action } => cmd_multiphysics(action),
         Commands::Opt { action } => cmd_opt(action),
         Commands::Cluster { action } => cmd_cluster(action),
@@ -3532,6 +3584,294 @@ fn cmd_cfd(action: CfdCommands) -> Result<()> {
                 },
                 "diagnostics": serde_json::to_value(&run.diagnostics)?,
                 "csv_out": csv_out.as_ref().map(|p| p.display().to_string()),
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// `flight trim|simulate|linearise`: 6-DoF flight dynamics (C18) over a JSON
+// params file. The core model/state/control types already derive serde, so
+// the params file embeds them directly; only the model wrapper (which
+// carries an atmosphere condition) and the run blocks are CLI-side.
+// ---------------------------------------------------------------------------
+
+/// One flight params file: model + state + controls + optional run blocks.
+/// Unknown fields are refused at every level (`deny_unknown_fields` here
+/// and on the core types), so a typo names itself instead of being dropped.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FlightParams {
+    /// Optional label echoed in the output (provenance, not physics).
+    #[serde(default)]
+    name: Option<String>,
+    /// Optional provenance note echoed in the output.
+    #[serde(default)]
+    note: Option<String>,
+    model: FlightModelParams,
+    state: blackbird_core::FlightState,
+    #[serde(default)]
+    controls: blackbird_core::ControlInputs,
+    /// Constant NED wind [m/s].
+    #[serde(default)]
+    wind_ned_m_s: [f64; 3],
+    /// Straight-and-level trim request; absent means derive airspeed /
+    /// altitude / fuel from `state`.
+    #[serde(default)]
+    trim: Option<FlightTrimParams>,
+    /// Simulation request; absent means dt 0.01 s for 1.0 s.
+    #[serde(default)]
+    simulate: Option<FlightSimulateParams>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FlightModelParams {
+    dry_mass_kg: f64,
+    mass_properties: blackbird_core::MassProperties,
+    aero: blackbird_core::AeroDerivativeTable,
+    elevator: blackbird_core::ControlSurface,
+    aileron: blackbird_core::ControlSurface,
+    rudder: blackbird_core::ControlSurface,
+    engine: blackbird_core::SimpleEngine,
+    /// Delta-ISA temperature offset [K]; density/sound speed themselves
+    /// come from the ISA model at the state's altitude.
+    #[serde(default)]
+    temperature_offset_k: f64,
+    #[serde(default = "default_flight_gravity")]
+    gravity_m_s2: f64,
+}
+
+fn default_flight_gravity() -> f64 {
+    blackbird_core::FLIGHT_GRAVITY_M_S2
+}
+
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FlightTrimParams {
+    airspeed_m_s: f64,
+    altitude_m: f64,
+    fuel_kg: f64,
+}
+
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FlightSimulateParams {
+    dt_s: f64,
+    duration_s: f64,
+}
+
+/// Upper bound on `flight simulate` samples in one JSON document; past it
+/// the run is refused by name instead of emitting an unbounded document.
+const MAX_FLIGHT_SIMULATE_STEPS: usize = 1_000_000;
+
+impl FlightParams {
+    fn model(&self) -> blackbird_core::FlightModel {
+        blackbird_core::FlightModel {
+            dry_mass_kg: self.model.dry_mass_kg,
+            mass_properties: self.model.mass_properties,
+            aero: self.model.aero.clone(),
+            elevator: self.model.elevator,
+            aileron: self.model.aileron,
+            rudder: self.model.rudder,
+            engine: self.model.engine,
+            atmosphere: blackbird_core::AtmosphereCondition {
+                geometric_altitude_m: 0.0,
+                pressure_altitude_m: 0.0,
+                temperature_offset_k: self.model.temperature_offset_k,
+            },
+            gravity_m_s2: self.model.gravity_m_s2,
+        }
+    }
+
+    fn env(&self) -> blackbird_core::FlightEnvironment {
+        blackbird_core::FlightEnvironment {
+            wind_ned_m_s: self.wind_ned_m_s,
+        }
+    }
+
+    /// Trim request with flag overrides applied over the params block,
+    /// which itself defaults to the state's speed/altitude/fuel.
+    fn trim_request(
+        &self,
+        airspeed: Option<f64>,
+        altitude: Option<f64>,
+        fuel: Option<f64>,
+    ) -> FlightTrimParams {
+        let v = self.state.velocity_body_m_s;
+        let derived = FlightTrimParams {
+            airspeed_m_s: (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt(),
+            altitude_m: -self.state.position_ned_m[2],
+            fuel_kg: self.state.fuel_kg,
+        };
+        let base = self.trim.unwrap_or(derived);
+        FlightTrimParams {
+            airspeed_m_s: airspeed.unwrap_or(base.airspeed_m_s),
+            altitude_m: altitude.unwrap_or(base.altitude_m),
+            fuel_kg: fuel.unwrap_or(base.fuel_kg),
+        }
+    }
+}
+
+fn load_flight_params(path: &Path) -> Result<FlightParams> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading flight params {}", path.display()))?;
+    let params: FlightParams = serde_json::from_str(&text).with_context(|| {
+        format!(
+            "parsing flight params {} (model/state/controls JSON; see \
+             examples/flight/transport_trim.json)",
+            path.display()
+        )
+    })?;
+    // Validate up front so a bad model/state refuses by name before any
+    // command-specific work, whichever subcommand was asked for.
+    params
+        .model()
+        .validate()
+        .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    Ok(params)
+}
+
+fn cmd_flight(action: FlightCommands) -> Result<()> {
+    match action {
+        FlightCommands::Trim {
+            params,
+            airspeed,
+            altitude,
+            fuel,
+        } => {
+            let loaded = load_flight_params(&params)?;
+            let request = loaded.trim_request(airspeed, altitude, fuel);
+            let trim = loaded
+                .model()
+                .trim_level(request.airspeed_m_s, request.altitude_m, request.fuel_kg)
+                .map_err(|e| anyhow::anyhow!("flight trim: {e}"))?;
+            let out = serde_json::json!({
+                "command": "flight trim",
+                "params": params.display().to_string(),
+                "name": loaded.name,
+                "note": loaded.note,
+                "request": {
+                    "airspeed_m_s": request.airspeed_m_s,
+                    "altitude_m": request.altitude_m,
+                    "fuel_kg": request.fuel_kg,
+                },
+                "trim": trim,
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        FlightCommands::Simulate {
+            params,
+            dt,
+            duration,
+        } => {
+            let loaded = load_flight_params(&params)?;
+            let base = loaded.simulate.unwrap_or(FlightSimulateParams {
+                dt_s: 0.01,
+                duration_s: 1.0,
+            });
+            let dt_s = dt.unwrap_or(base.dt_s);
+            let duration_s = duration.unwrap_or(base.duration_s);
+            if !dt_s.is_finite() || dt_s <= 0.0 {
+                anyhow::bail!("flight simulate: dt_s must be finite and positive, got {dt_s} s");
+            }
+            if !duration_s.is_finite() || duration_s < 0.0 {
+                anyhow::bail!(
+                    "flight simulate: duration_s must be finite and non-negative, \
+                     got {duration_s} s"
+                );
+            }
+            let steps = (duration_s / dt_s).round();
+            if steps > MAX_FLIGHT_SIMULATE_STEPS as f64 {
+                anyhow::bail!(
+                    "flight simulate: duration_s/dt_s = {steps} steps exceeds the \
+                     {MAX_FLIGHT_SIMULATE_STEPS}-step bound for one JSON document; \
+                     increase dt_s or shorten duration_s"
+                );
+            }
+            let samples = loaded
+                .model()
+                .simulate(
+                    &loaded.state,
+                    &loaded.controls,
+                    &loaded.env(),
+                    dt_s,
+                    duration_s,
+                )
+                .map_err(|e| anyhow::anyhow!("flight simulate: {e}"))?;
+            let out = serde_json::json!({
+                "command": "flight simulate",
+                "params": params.display().to_string(),
+                "name": loaded.name,
+                "note": loaded.note,
+                "dt_s": dt_s,
+                "duration_s": duration_s,
+                "controls": loaded.controls,
+                "wind_ned_m_s": loaded.wind_ned_m_s,
+                "sample_count": samples.len(),
+                "initial": samples.first(),
+                "final": samples.last(),
+                "samples": samples,
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        FlightCommands::Linearise {
+            params,
+            rel_step,
+            at_trim,
+        } => {
+            let loaded = load_flight_params(&params)?;
+            let model = loaded.model();
+            let (state, controls) = if at_trim {
+                let request = loaded.trim_request(None, None, None);
+                let trim = model
+                    .trim_level(request.airspeed_m_s, request.altitude_m, request.fuel_kg)
+                    .map_err(|e| anyhow::anyhow!("flight linearise --at-trim: {e}"))?;
+                if !trim.converged {
+                    anyhow::bail!(
+                        "flight linearise --at-trim: trim did not converge \
+                         (force residual {:?}, moment residual {}); refusing to \
+                         linearise about a point that is not a trim point",
+                        trim.force_residual,
+                        trim.moment_residual
+                    );
+                }
+                (
+                    trim.state,
+                    blackbird_core::ControlInputs {
+                        elevator_rad: trim.elevator_rad,
+                        aileron_rad: 0.0,
+                        rudder_rad: 0.0,
+                        throttle: trim.throttle,
+                    },
+                )
+            } else {
+                (loaded.state, loaded.controls)
+            };
+            let rel_step = rel_step.unwrap_or(blackbird_core::DEFAULT_LINEARISATION_REL_STEP);
+            let linearisation = model
+                .linearise_with_step(&state, &controls, &loaded.env(), rel_step)
+                .map_err(|e| anyhow::anyhow!("flight linearise: {e}"))?;
+            let out = serde_json::json!({
+                "command": "flight linearise",
+                "params": params.display().to_string(),
+                "name": loaded.name,
+                "note": loaded.note,
+                "at_trim": at_trim,
+                "rel_step": rel_step,
+                "state": state,
+                "controls": controls,
+                "wind_ned_m_s": loaded.wind_ned_m_s,
+                "linearisation": linearisation,
+                "eigenvalue_note": "eigenvalues of the 9-state open-loop Jacobian \
+                    [u,v,w,p,q,r,phi,theta,psi] with position/fuel/controls/wind \
+                    held fixed; not labelled short-period/phugoid/Dutch-roll \
+                    (that naming needs a sourced reference aircraft)",
             });
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())

@@ -294,7 +294,7 @@ pub fn run_linear_buckling(
     all_bcs.extend(expand_constraint_presets(
         &scene.constraint_presets,
         dof_per_node,
-    ));
+    )?);
     let mut is_constrained = vec![false; n_dof];
     for bc in &all_bcs {
         let gdof = bc.node * dof_per_node + bc.dof;

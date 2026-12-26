@@ -4228,3 +4228,117 @@ fn cad_inspect_and_render_agent_art_path() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--color"));
 }
+
+#[test]
+fn flight_trim_simulate_linearise_and_refusals() {
+    let dir = temp_dir("flight");
+    let params = repo_path(&["examples", "flight", "transport_trim.json"]);
+    let params_arg = params.to_str().expect("utf-8 path");
+
+    // Trim: converged, small alpha/elevator, bounded throttle.
+    let out = assert_ok(
+        &run(&dir, &["flight", "trim", "--params", params_arg]),
+        "flight trim",
+    );
+    assert_eq!(out["command"], "flight trim");
+    assert_eq!(out["trim"]["converged"], true, "{out}");
+    let alpha_deg = out["trim"]["alpha_rad"].as_f64().unwrap().to_degrees();
+    assert!(
+        (alpha_deg - 3.124).abs() < 0.01,
+        "trim alpha {alpha_deg} deg"
+    );
+    let throttle = out["trim"]["throttle"].as_f64().unwrap();
+    assert!((0.0..=1.0).contains(&throttle), "throttle {throttle}");
+
+    // Simulate: 1 s at dt 0.01 from the params block, fuel burns down.
+    let out = assert_ok(
+        &run(&dir, &["flight", "simulate", "--params", params_arg]),
+        "flight simulate",
+    );
+    assert_eq!(out["sample_count"], 101, "{out}");
+    assert_eq!(out["samples"].as_array().unwrap().len(), 101);
+    let fuel0 = out["initial"]["fuel_kg"].as_f64().unwrap();
+    let fuel1 = out["final"]["fuel_kg"].as_f64().unwrap();
+    assert!(fuel1 < fuel0, "fuel {fuel0} -> {fuel1}");
+    assert!((out["final"]["time_s"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+
+    // Linearise at trim: 9x9 Jacobian, 9 finite eigenvalues, derivative
+    // at the point ~0, gravity entry d(u_dot)/d(theta) = -g.
+    let out = assert_ok(
+        &run(
+            &dir,
+            &["flight", "linearise", "--params", params_arg, "--at-trim"],
+        ),
+        "flight linearise --at-trim",
+    );
+    let lin = &out["linearisation"];
+    assert_eq!(lin["state_labels"].as_array().unwrap().len(), 9);
+    assert_eq!(lin["state_labels"][0], "u_m_s");
+    assert_eq!(lin["state_labels"][8], "psi_rad");
+    let jacobian = lin["jacobian"].as_array().unwrap();
+    assert_eq!(jacobian.len(), 9);
+    assert!(jacobian
+        .iter()
+        .all(|row| row.as_array().unwrap().len() == 9));
+    let du_dtheta = jacobian[0][7].as_f64().unwrap();
+    assert!(
+        (du_dtheta + 9.80665).abs() < 1e-4,
+        "d(u_dot)/d(theta) {du_dtheta}"
+    );
+    let eigenvalues = lin["eigenvalues"].as_array().unwrap();
+    assert_eq!(eigenvalues.len(), 9);
+    assert!(eigenvalues.iter().all(
+        |z| z["real"].as_f64().unwrap().is_finite() && z["imag"].as_f64().unwrap().is_finite()
+    ));
+    assert!(lin["derivative_at_point"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|v| v.as_f64().unwrap().abs() < 1e-6));
+
+    // Invalid inputs refuse by name with a non-zero exit: bad step,
+    // bad airspeed, unknown params field, missing file.
+    let err = assert_fails(
+        &run(
+            &dir,
+            &[
+                "flight",
+                "linearise",
+                "--params",
+                params_arg,
+                "--rel-step",
+                "0.5",
+            ],
+        ),
+        "flight linearise bad rel-step",
+    );
+    assert!(err.contains("linearisation relative step"), "stderr: {err}");
+    let err = assert_fails(
+        &run(
+            &dir,
+            &["flight", "trim", "--params", params_arg, "--airspeed", "-5"],
+        ),
+        "flight trim bad airspeed",
+    );
+    assert!(err.contains("airspeed"), "stderr: {err}");
+    let typo = write(
+        &dir,
+        "typo.json",
+        &std::fs::read_to_string(&params)
+            .unwrap()
+            .replace("\"dry_mass_kg\"", "\"dry_mas_kg\""),
+    );
+    let err = assert_fails(
+        &run(
+            &dir,
+            &["flight", "trim", "--params", typo.to_str().unwrap()],
+        ),
+        "flight trim typo field",
+    );
+    assert!(err.contains("dry_mas_kg"), "stderr: {err}");
+    let err = assert_fails(
+        &run(&dir, &["flight", "trim", "--params", "no_such_file.json"]),
+        "flight trim missing params",
+    );
+    assert!(err.contains("no_such_file.json"), "stderr: {err}");
+}
