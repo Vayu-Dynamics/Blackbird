@@ -1,3 +1,20 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
+/*
+    Technical Specification — Multi-Level Mesh Refinement & Convergence Orchestration.
+
+    Numerical contract:
+    - Evaluates each refinement level independently through `run_structural_workflow`
+      and restores the caller's `EngineeringModel` on both success and failure.
+    - Computes Roache Grid Convergence Index (GCI, Fs = 1.25) and Richardson extrapolation
+      only for monotonic sequences with finite, plausible apparent order (`0 < p <= 10.0`).
+    - Flags effective isotropic ratio `r = (N_fine / N_mid)^(1/3)` assumptions and omits
+      GCI whenever non-monotonicity or corner stress singularities invalidate extrapolation.
+*/
+
 //! Automated multi-level mesh refinement and convergence orchestration (Milestone 40% Phase 5).
 //!
 //! Wraps [`crate::convergence::assess_convergence`] and
