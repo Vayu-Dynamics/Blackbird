@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! CAD -> CAE linkage test (Milestones 5-6): real material record -> failure
 //! assessment -> postprocess view/probes -> DOF budget -> extended material
 //! packet. Headless, deterministic, no solver run and no fabricated data.
