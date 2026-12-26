@@ -185,16 +185,68 @@ def prism(profile, depth, z0, direction):
     return shape
 
 
-def arc_point(center, radius, angle_deg, z):
-    a = math.radians(float(angle_deg))
+FRAME_ORTHO_TOL = 1e-9
+
+
+def plane_frame(op):
+    # Sketch-plane frame snapshot; absent means identity XY (old requests).
+    # Validated defensively by name: never normalised or projected.
+    raw = op.get('frame')
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError('frame must be an object with origin_m, x_axis, y_axis')
+
+    def vec3(key, default):
+        value = raw.get(key, default)
+        try:
+            items = [float(v) for v in value]
+        except (TypeError, ValueError):
+            raise ValueError('frame %s must be three finite numbers' % key)
+        if len(items) != 3 or not all(math.isfinite(v) for v in items):
+            raise ValueError('frame %s must be three finite numbers' % key)
+        return items
+
+    origin = vec3('origin_m', [0.0, 0.0, 0.0])
+    x_axis = vec3('x_axis', [1.0, 0.0, 0.0])
+    y_axis = vec3('y_axis', [0.0, 1.0, 0.0])
+    for key, axis in (('x_axis', x_axis), ('y_axis', y_axis)):
+        length = math.sqrt(sum(v * v for v in axis))
+        if abs(length - 1.0) > FRAME_ORTHO_TOL:
+            raise ValueError(
+                'frame %s length is %.6e, expected 1' % (key, length))
+    dot = sum(a * b for a, b in zip(x_axis, y_axis))
+    if abs(dot) > FRAME_ORTHO_TOL:
+        raise ValueError(
+            'frame x_axis and y_axis are not orthogonal (dot %.6e)' % dot)
+    normal = [
+        x_axis[1] * y_axis[2] - x_axis[2] * y_axis[1],
+        x_axis[2] * y_axis[0] - x_axis[0] * y_axis[2],
+        x_axis[0] * y_axis[1] - x_axis[1] * y_axis[0],
+    ]
+    return origin, x_axis, y_axis, normal
+
+
+def frame_point(frame, u, v):
+    origin, x_axis, y_axis, _normal = frame
     return gp_Pnt(
-        float(center[0]) + radius * math.cos(a),
-        float(center[1]) + radius * math.sin(a),
-        z,
+        origin[0] + u * x_axis[0] + v * y_axis[0],
+        origin[1] + u * x_axis[1] + v * y_axis[1],
+        origin[2] + u * x_axis[2] + v * y_axis[2],
     )
 
 
-def wire_from_segments(segments, z):
+def arc_point(center, radius, angle_deg, frame):
+    a = math.radians(float(angle_deg))
+    return frame_point(
+        frame,
+        float(center[0]) + radius * math.cos(a),
+        float(center[1]) + radius * math.sin(a),
+    )
+
+
+def wire_from_segments(segments, frame):
+    _origin, x_axis, _y_axis, normal = frame
     mw = BRepBuilderAPI_MakeWire()
     for seg in segments:
         kind = seg.get('kind')
@@ -202,8 +254,8 @@ def wire_from_segments(segments, z):
             start = seg['start']
             end = seg['end']
             edge_builder = BRepBuilderAPI_MakeEdge(
-                gp_Pnt(float(start[0]), float(start[1]), z),
-                gp_Pnt(float(end[0]), float(end[1]), z),
+                frame_point(frame, float(start[0]), float(start[1])),
+                frame_point(frame, float(end[0]), float(end[1])),
             )
         elif kind == 'arc':
             center = seg['center']
@@ -213,9 +265,9 @@ def wire_from_segments(segments, z):
             sweep = (a1 - a0) % 360.0
             if sweep <= 1e-9 or sweep >= 360.0 - 1e-9:
                 raise ValueError('arc segment sweep must be strictly between 0 and 360 degrees')
-            p0 = arc_point(center, radius, a0, z)
-            pm = arc_point(center, radius, a0 + 0.5 * sweep, z)
-            p1 = arc_point(center, radius, a1, z)
+            p0 = arc_point(center, radius, a0, frame)
+            pm = arc_point(center, radius, a0 + 0.5 * sweep, frame)
+            p1 = arc_point(center, radius, a1, frame)
             curve = GC_MakeArcOfCircle(p0, pm, p1).Value()
             edge_builder = BRepBuilderAPI_MakeEdge(curve)
         elif kind == 'circle':
@@ -223,7 +275,11 @@ def wire_from_segments(segments, z):
             radius = float(seg['radius_m'])
             if radius <= 0.0:
                 raise ValueError('circle radius_m must be positive')
-            axis = gp_Ax2(gp_Pnt(float(center[0]), float(center[1]), z), gp_Dir(0.0, 0.0, 1.0))
+            axis = gp_Ax2(
+                frame_point(frame, float(center[0]), float(center[1])),
+                gp_Dir(*normal),
+                gp_Dir(*x_axis),
+            )
             circle = GC_MakeCircle(axis, radius).Value()
             edge_builder = BRepBuilderAPI_MakeEdge(circle)
         else:
@@ -238,9 +294,14 @@ def wire_from_segments(segments, z):
     return mw.Wire()
 
 
-def segments_prism(segments, depth, z0, direction):
-    face = BRepBuilderAPI_MakeFace(wire_from_segments(segments, z0)).Face()
-    vec = gp_Vec(0.0, 0.0, direction * depth)
+def segments_prism(segments, depth, frame, direction):
+    face = BRepBuilderAPI_MakeFace(wire_from_segments(segments, frame)).Face()
+    normal = frame[3]
+    vec = gp_Vec(
+        direction * depth * normal[0],
+        direction * depth * normal[1],
+        direction * depth * normal[2],
+    )
     shape = BRepPrimAPI_MakePrism(face, vec).Shape()
     return shape
 
@@ -563,10 +624,11 @@ def run(req):
             raise ValueError("unknown boolean mode '%s'" % mode)
     elif name == 'extrude_wire':
         depth = positive(op, 'depth_m')
+        origin, x_axis, y_axis, normal = plane_frame(op)
         if op.get('symmetric'):
-            shape = segments_prism(op['segments'], depth, -0.5 * depth, 1.0)
-        else:
-            shape = segments_prism(op['segments'], depth, 0.0, 1.0)
+            origin = [o - 0.5 * depth * n for o, n in zip(origin, normal)]
+        frame = (origin, x_axis, y_axis, normal)
+        shape = segments_prism(op['segments'], depth, frame, 1.0)
     elif name == 'pocket' or name == 'pocket_wire' or name == 'hole':
         base = read_step(op['base_step'])
         bmin, bmax = bbox(base)
@@ -581,7 +643,15 @@ def run(req):
         if name == 'pocket':
             tool = prism(op['profile_xy_m'], depth + clearance, ztop + clearance, -1.0)
         elif name == 'pocket_wire':
-            tool = segments_prism(op['segments'], depth + clearance, ztop + clearance, -1.0)
+            # Pocket wires keep the identity XY frame on the top face,
+            # cut along -normal, exactly as before plane frames existed.
+            pocket_frame = (
+                [0.0, 0.0, ztop + clearance],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            )
+            tool = segments_prism(op['segments'], depth + clearance, pocket_frame, -1.0)
         else:
             diameter = positive(op, 'diameter_m')
             cx, cy = op['center_xy_m']

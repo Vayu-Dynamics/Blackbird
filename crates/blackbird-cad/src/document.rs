@@ -22,6 +22,8 @@ use thiserror::Error;
 
 use crate::feature_tree::{self, FeatureNode, FeatureOp, FeatureTree};
 
+pub use crate::plane_frame::PlaneFrame;
+
 /// Version of the persisted document schema. Unknown versions are refused.
 pub const DOCUMENT_SCHEMA_VERSION: &str = "0.1.0";
 pub const MAX_FEATURES_PER_PART: usize = 4096;
@@ -107,9 +109,11 @@ pub enum SupportLevel {
     DesignOnly,
 }
 
-/// One edge of a closed planar sketch profile in the XY plane (metres).
+/// One edge of a closed planar sketch profile in local sketch-plane
+/// coordinates (metres); the owning operation's [`PlaneFrame`] places it in
+/// world space (identity XY for a plain XY sketch).
 ///
-/// Angles are degrees, counter-clockwise from +X. An `Arc` sweeps
+/// Angles are degrees, counter-clockwise from the local +X axis. An `Arc` sweeps
 /// counter-clockwise from `start_deg` to `end_deg` with a positive sweep
 /// strictly below 360 degrees; a full turn is a `Circle`, which must be the
 /// only segment in its wire. These profiles are evaluated by the exact kernel
@@ -313,11 +317,19 @@ pub enum CadOperation {
         depth_m: f64,
         symmetric: bool,
     },
-    /// Curved closed-wire profile extruded along +Z (exact kernel only).
+    /// Curved closed-wire profile extruded along its sketch-plane normal
+    /// (exact kernel only). `segments` are in local sketch coordinates;
+    /// `frame` is a snapshot of the sketch plane taken when the feature
+    /// was derived — it is not re-resolved against a face or datum, so
+    /// editing the source sketch re-derives it. The identity XY frame
+    /// (extrusion along +Z) is the serde default and is skipped when
+    /// serializing, keeping existing XY documents byte-identical.
     ExtrudeWire {
         segments: Vec<WireSegment>,
         depth_m: f64,
         symmetric: bool,
+        #[serde(default, skip_serializing_if = "PlaneFrame::is_identity")]
+        frame: PlaneFrame,
     },
     Revolve {
         radius_m: f64,
@@ -646,9 +658,19 @@ impl CadOperation {
                 pos(feature, "depth_m", *depth_m)
             }
             Self::ExtrudeWire {
-                segments, depth_m, ..
+                segments,
+                depth_m,
+                frame,
+                ..
             } => {
                 validate_wire_segments(feature, "segments", segments)?;
+                frame
+                    .validate()
+                    .map_err(|message| DocumentError::InvalidFeatureParameter {
+                        feature: feature.to_string(),
+                        field: "frame".into(),
+                        message,
+                    })?;
                 pos(feature, "depth_m", *depth_m)
             }
             Self::PocketWireAt {
@@ -3595,6 +3617,7 @@ mod tests {
                     }],
                     depth_m: 0.01,
                     symmetric: false,
+                    frame: PlaneFrame::identity(),
                 },
                 vec![],
             )
@@ -3620,6 +3643,7 @@ mod tests {
                 segments: vec![],
                 depth_m: 0.01,
                 symmetric: false,
+                frame: PlaneFrame::identity(),
             }
             .kind_name(),
             "extrude_wire"
@@ -3638,6 +3662,7 @@ mod tests {
                 segments: vec![],
                 depth_m: 0.01,
                 symmetric: false,
+                frame: PlaneFrame::identity(),
             }
             .support_level(),
             SupportLevel::DesignOnly
@@ -3662,6 +3687,84 @@ mod tests {
     }
 
     #[test]
+    fn extrude_wire_frame_is_additive_and_identity_is_byte_compatible() {
+        // Old JSON without a frame field loads as the identity XY frame.
+        let old: CadOperation = serde_json::from_str(
+            r#"{"kind":"extrude_wire","segments":[{"kind":"circle","center":[0.0,0.0],"radius_m":0.01}],"depth_m":0.02,"symmetric":false}"#,
+        )
+        .unwrap();
+        match &old {
+            CadOperation::ExtrudeWire { frame, .. } => assert!(frame.is_identity()),
+            other => panic!("unexpected operation {other:?}"),
+        }
+        // An identity frame serializes without the field, byte-identical
+        // to the pre-frame document format.
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            r#"{"kind":"extrude_wire","segments":[{"kind":"circle","center":[0.0,0.0],"radius_m":0.01}],"depth_m":0.02,"symmetric":false}"#
+        );
+        // A non-identity frame round-trips through JSON.
+        let xz: CadOperation = serde_json::from_str(
+            r#"{"kind":"extrude_wire","segments":[{"kind":"circle","center":[0.0,0.0],"radius_m":0.01}],"depth_m":0.02,"symmetric":true,"frame":{"origin_m":[0.0,0.0,0.0],"x_axis":[1.0,0.0,0.0],"y_axis":[0.0,0.0,1.0]}}"#,
+        )
+        .unwrap();
+        match &xz {
+            CadOperation::ExtrudeWire { frame, .. } => {
+                assert_eq!(*frame, PlaneFrame::xz());
+            }
+            other => panic!("unexpected operation {other:?}"),
+        }
+        let back: CadOperation =
+            serde_json::from_str(&serde_json::to_string(&xz).unwrap()).unwrap();
+        assert_eq!(back, xz);
+    }
+
+    #[test]
+    fn invalid_extrude_wire_frames_are_refused_without_mutating_the_document() {
+        let circle = || {
+            vec![WireSegment::Circle {
+                center: [0.0, 0.0],
+                radius_m: 0.01,
+            }]
+        };
+        let mut non_unit = PlaneFrame::identity();
+        non_unit.x_axis = [2.0, 0.0, 0.0];
+        let mut non_orthogonal = PlaneFrame::identity();
+        non_orthogonal.y_axis = [1.0, 0.0, 0.0];
+        let mut nan_origin = PlaneFrame::identity();
+        nan_origin.origin_m = [f64::NAN, 0.0, 0.0];
+        for (frame, needle) in [
+            (non_unit, "x_axis length"),
+            (non_orthogonal, "not orthogonal"),
+            (nan_origin, "finite"),
+        ] {
+            let mut doc = CadDocument::new("doc");
+            let part = doc.add_part("Part1");
+            let err = doc
+                .add_feature(
+                    &part,
+                    "BadFrame",
+                    CadOperation::ExtrudeWire {
+                        segments: circle(),
+                        depth_m: 0.01,
+                        symmetric: false,
+                        frame,
+                    },
+                    vec![],
+                )
+                .unwrap_err();
+            match err {
+                DocumentError::InvalidFeatureParameter { field, message, .. } => {
+                    assert_eq!(field, "frame");
+                    assert!(message.contains(needle), "{message} vs {needle}");
+                }
+                other => panic!("expected InvalidFeatureParameter, got {other:?}"),
+            }
+            assert!(doc.part(&part).unwrap().features.is_empty());
+        }
+    }
+
+    #[test]
     fn malformed_wire_profiles_are_refused_by_the_document() {
         let mut doc = CadDocument::new("doc");
         let part = doc.add_part("Part1");
@@ -3682,6 +3785,7 @@ mod tests {
                     ],
                     depth_m: 0.01,
                     symmetric: false,
+                    frame: PlaneFrame::identity(),
                 },
                 vec![],
             )

@@ -1037,7 +1037,8 @@ impl CadPanelState {
             .parse()
             .map_err(|_| format!("invalid extrude depth '{}'", self.sketch.extrude_depth_buffer))?;
         // Validate before mutating anything: a refused profile (e.g.
-        // non-XY plane) must leave the document untouched.
+        // multi-loop or an invalid plane frame) must leave the document
+        // untouched. Any valid sketch plane extrudes along its normal.
         self.sketch
             .editor
             .profile

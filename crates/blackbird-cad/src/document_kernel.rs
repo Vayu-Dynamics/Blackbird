@@ -721,11 +721,13 @@ impl CadDocument {
                     segments,
                     depth_m,
                     symmetric,
+                    frame,
                 } => {
                     op = Some(GeometryOperation::ExtrudeWire {
                         segments: kernel_wire_segments(segments),
                         depth_m: *depth_m,
                         symmetric: *symmetric,
+                        frame: *frame,
                     });
                 }
                 CadOperation::PocketWireAt {

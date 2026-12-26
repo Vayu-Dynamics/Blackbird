@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use super::error::KernelError;
 
+pub use crate::plane_frame::PlaneFrame;
+
 pub const PROTOCOL_ID: &str = "bb-geom/1";
 pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 pub const MIN_TIMEOUT_MS: u64 = 1;
@@ -128,9 +130,11 @@ impl BooleanOp {
     }
 }
 
-/// One edge of a closed planar sketch profile in the XY plane (metres).
+/// One edge of a closed planar sketch profile in local sketch-plane
+/// coordinates (metres); the operation's [`PlaneFrame`] places it in world
+/// space (identity XY for a plain XY sketch).
 ///
-/// Angles are degrees, counter-clockwise from +X. An `Arc` sweeps
+/// Angles are degrees, counter-clockwise from the local +X axis. An `Arc` sweeps
 /// counter-clockwise from `start_deg` to `end_deg` with a positive sweep
 /// strictly below 360 degrees; a full turn is a `Circle`. A `Circle` must be
 /// the only segment in its wire (it is already closed).
@@ -199,13 +203,18 @@ pub enum GeometryOperation {
         #[serde(default)]
         symmetric: bool,
     },
-    /// Curved sketch profile (a closed wire of lines/arcs or a single circle in
-    /// the XY plane, metres) extruded along +Z.
+    /// Curved sketch profile (a closed wire of lines/arcs or a single circle
+    /// in local sketch-plane coordinates, metres) extruded along the frame
+    /// normal `x_axis x y_axis`. `frame` is a snapshot of the sketch plane;
+    /// the identity XY frame (extrusion along +Z) is the serde default and
+    /// is skipped when serializing, so existing requests stay byte-identical.
     ExtrudeWire {
         segments: Vec<WireSegment>,
         depth_m: f64,
         #[serde(default)]
         symmetric: bool,
+        #[serde(default, skip_serializing_if = "PlaneFrame::is_identity")]
+        frame: PlaneFrame,
     },
     /// Subtractive curved-profile pocket cut downward from the base solid's top
     /// (maximum Z) face.
@@ -391,9 +400,18 @@ impl GeometryOperation {
                 require_step_output(output)
             }
             Self::ExtrudeWire {
-                segments, depth_m, ..
+                segments,
+                depth_m,
+                frame,
+                ..
             } => {
                 validate_wire_segments("operation.segments", segments)?;
+                frame
+                    .validate()
+                    .map_err(|message| KernelError::InvalidRequest {
+                        field: "operation.frame".into(),
+                        message,
+                    })?;
                 positive("operation.depth_m", *depth_m)?;
                 require_step_output(output)
             }
@@ -1485,6 +1503,7 @@ mod tests {
             segments: stadium_segments(),
             depth_m: 0.01,
             symmetric: false,
+            frame: PlaneFrame::identity(),
         });
         let json = serde_json::to_string(&request).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -1535,6 +1554,7 @@ mod tests {
             segments: stadium_segments(),
             depth_m: 0.01,
             symmetric: false,
+            frame: PlaneFrame::identity(),
         }));
         assert!(!caps.supports_operation(&GeometryOperation::PocketWire {
             base_step: "base.step".into(),
@@ -1548,12 +1568,75 @@ mod tests {
     }
 
     #[test]
+    fn extrude_wire_frame_round_trips_and_invalid_frames_are_refused_by_name() {
+        // XZ frame serializes, deserializes and validates.
+        let request = wire_request(GeometryOperation::ExtrudeWire {
+            segments: stadium_segments(),
+            depth_m: 0.02,
+            symmetric: false,
+            frame: PlaneFrame::xz(),
+        });
+        request.validate().unwrap();
+        let json = serde_json::to_string(&request).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value["operation"]["frame"]["y_axis"],
+            serde_json::json!([0.0, 0.0, 1.0])
+        );
+        let back: GeometryRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, request);
+
+        // Old request JSON without a frame field loads as identity, and an
+        // identity frame serializes without the field (byte-compatible).
+        let old_op: GeometryOperation = serde_json::from_str(
+            r#"{"op":"extrude_wire","segments":[{"kind":"circle","center":[0.0,0.0],"radius_m":0.01}],"depth_m":0.02,"symmetric":false}"#,
+        )
+        .unwrap();
+        match &old_op {
+            GeometryOperation::ExtrudeWire { frame, .. } => assert!(frame.is_identity()),
+            other => panic!("unexpected operation {other:?}"),
+        }
+        assert_eq!(
+            serde_json::to_string(&old_op).unwrap(),
+            r#"{"op":"extrude_wire","segments":[{"kind":"circle","center":[0.0,0.0],"radius_m":0.01}],"depth_m":0.02,"symmetric":false}"#
+        );
+
+        // Invalid frames fail protocol validation naming operation.frame.
+        let mut non_unit = PlaneFrame::identity();
+        non_unit.y_axis = [0.0, 0.5, 0.0];
+        let mut non_orthogonal = PlaneFrame::identity();
+        non_orthogonal.y_axis = [1.0, 0.0, 0.0];
+        let mut nan_origin = PlaneFrame::identity();
+        nan_origin.origin_m = [0.0, 0.0, f64::NAN];
+        for (frame, needle) in [
+            (non_unit, "y_axis length"),
+            (non_orthogonal, "not orthogonal"),
+            (nan_origin, "finite"),
+        ] {
+            let request = wire_request(GeometryOperation::ExtrudeWire {
+                segments: stadium_segments(),
+                depth_m: 0.02,
+                symmetric: false,
+                frame,
+            });
+            match request.validate().unwrap_err() {
+                KernelError::InvalidRequest { field, message } => {
+                    assert_eq!(field, "operation.frame");
+                    assert!(message.contains(needle), "{message} vs {needle}");
+                }
+                other => panic!("expected InvalidRequest, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn malformed_wire_profiles_are_refused_naming_the_segments_field() {
         let check = |segments: Vec<WireSegment>, needle: &str| {
             let mut request = wire_request(GeometryOperation::ExtrudeWire {
                 segments,
                 depth_m: 0.01,
                 symmetric: false,
+                frame: PlaneFrame::identity(),
             });
             let err = request.validate().unwrap_err();
             match err {
@@ -1644,6 +1727,7 @@ mod tests {
             }],
             depth_m: 0.01,
             symmetric: false,
+            frame: PlaneFrame::identity(),
         });
         assert!(matches!(
             request.validate().unwrap_err(),

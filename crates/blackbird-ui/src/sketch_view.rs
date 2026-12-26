@@ -731,17 +731,28 @@ mod tests {
         assert_eq!(wire.len(), 4);
         reopened.extrude_depth_buffer = "0.01".into();
         match reopened.extrude_from_buffer().unwrap() {
-            CadOperation::ExtrudeWire { segments, depth_m, symmetric } => {
+            CadOperation::ExtrudeWire {
+                segments,
+                depth_m,
+                symmetric,
+                frame,
+            } => {
                 assert_eq!(segments.len(), 4);
                 assert!((depth_m - 0.01).abs() < 1e-15);
                 assert!(!symmetric);
+                assert!(frame.is_identity());
             }
             other => panic!("unexpected {other:?}"),
         }
-        // Non-XY plane refuses exact extrude by name.
+        // A non-XY plane extrudes along its own normal: the operation
+        // carries the XZ frame.
         reopened.set_plane(SketchPlane::xz()).unwrap();
-        let err = reopened.extrude_from_buffer().unwrap_err();
-        assert!(err.contains("exact_wire_refused"), "{err}");
+        match reopened.extrude_from_buffer().unwrap() {
+            CadOperation::ExtrudeWire { frame, .. } => {
+                assert_eq!(frame, blackbird_cad::PlaneFrame::xz());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
         reopened.extrude_depth_buffer = "0".into();
         let err = reopened.extrude_from_buffer().unwrap_err();
         assert!(err.contains("bad_value"), "{err}");

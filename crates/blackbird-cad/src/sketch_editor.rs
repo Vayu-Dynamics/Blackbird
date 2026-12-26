@@ -2351,11 +2351,15 @@ mod tests {
         let text = ed.to_json().unwrap();
         let again = SketchEditor::from_json(&text).unwrap();
         assert_eq!(again.profile, ed.profile);
-        // A non-XY plane refuses exact wire extraction by name.
-        assert_eq!(
-            error_code(&ed.exact_wire_segments().unwrap_err()),
-            "exact_wire_refused"
-        );
+        // A non-XY plane extracts the same local wire; the plane travels
+        // as the extrude operation's frame.
+        assert_eq!(ed.exact_wire_segments().unwrap().len(), 4);
+        match ed.extrude_operation(0.01, false).unwrap() {
+            CadOperation::ExtrudeWire { frame, .. } => {
+                assert_eq!(frame, crate::plane_frame::PlaneFrame::xz());
+            }
+            other => panic!("unexpected operation {other:?}"),
+        }
         // Unknown JSON field refused by serde deny_unknown_fields.
         assert!(SketchEditor::from_json(r#"{"points":[],"bogus":1}"#).is_err());
         let _ = std::fs::remove_dir_all(&dir);
@@ -2383,7 +2387,7 @@ mod tests {
     }
 
     #[test]
-    fn extruding_requires_single_xy_contour_and_positive_finite_depth() {
+    fn extruding_requires_single_contour_and_positive_finite_depth() {
         let (ed, _) = constrained_rectangle();
         let op = ed.extrude_operation(0.01, false).unwrap();
         match op {
@@ -2391,10 +2395,12 @@ mod tests {
                 segments,
                 depth_m,
                 symmetric,
+                frame,
             } => {
                 assert_eq!(segments.len(), 4);
                 assert!((depth_m - 0.01).abs() < 1e-15);
                 assert!(!symmetric);
+                assert!(frame.is_identity());
             }
             other => panic!("unexpected operation {other:?}"),
         }

@@ -298,8 +298,18 @@ impl SketchPlane {
         Ok([dot3(d, self.x_axis), dot3(d, self.y_axis)])
     }
 
-    /// True only for the XY plane at the origin with canonical axes — the one
-    /// frame the current exact wire protocol extrudes along +Z.
+    /// The plane as a shared [`crate::plane_frame::PlaneFrame`] snapshot for
+    /// a derived `ExtrudeWire` operation. The snapshot carries origin and
+    /// axes only; a face-attached plane is not re-resolved later.
+    pub fn frame(&self) -> crate::plane_frame::PlaneFrame {
+        crate::plane_frame::PlaneFrame {
+            origin_m: self.origin_m,
+            x_axis: self.x_axis,
+            y_axis: self.y_axis,
+        }
+    }
+
+    /// True only for the XY plane at the origin with canonical axes.
     pub fn is_identity_xy(&self) -> bool {
         self.kind == "xy"
             && self.origin_m.iter().all(|v| v.abs() <= PLANE_ORTHO_TOL)
@@ -1820,21 +1830,19 @@ impl SketchProfile {
         })
     }
 
-    /// Extracts the sketch profile as the exact kernel's closed XY-plane wire.
+    /// Extracts the sketch profile as the exact kernel's closed wire in
+    /// local sketch-plane coordinates. The plane itself travels separately
+    /// as the operation's frame (see [`Self::extrude_wire_operation`]), so
+    /// XY, XZ, YZ, custom and offset planes all extract the same segments.
     ///
     /// Refuses by name anything the `bb-geom/1` wire protocol cannot express:
-    /// a non-XY plane, more than one contour, inner holes, clockwise arcs, or
-    /// unsupported curved entities (ellipses/splines). Construction geometry is
-    /// ignored. Output is validated with the same rule as the kernel protocol.
+    /// an invalid plane frame, more than one contour, inner holes, clockwise
+    /// arcs, or unsupported curved entities (ellipses/splines). Construction
+    /// geometry is ignored. Output is validated with the same rule as the
+    /// kernel protocol.
     pub fn exact_wire_segments(&self) -> Result<Vec<crate::document::WireSegment>, AdvSketchError> {
         use crate::document::WireSegment;
         self.validate()?;
-        if !self.plane.is_identity_xy() {
-            return Err(AdvSketchError::ExactWireRefused(format!(
-                "sketch plane kind '{}' is not the XY plane at the origin; the exact wire protocol extrudes along +Z only",
-                self.plane.kind
-            )));
-        }
         let report = self.validate_profile()?;
         if report.loops.len() != 1 || report.outer_loops != 1 || report.hole_loops != 0 {
             return Err(AdvSketchError::ExactWireRefused(format!(
@@ -1894,7 +1902,9 @@ impl SketchProfile {
     }
 
     /// Builds the exact kernel `ExtrudeWire` operation for this profile with a
-    /// positive finite depth. Refuses non-finite/non-positive depths and any
+    /// positive finite depth, carrying a snapshot of the sketch plane as the
+    /// operation frame so extrusion runs along the plane normal. Refuses
+    /// non-finite/non-positive depths, an invalid plane frame, and any
     /// profile `exact_wire_segments` refuses.
     pub fn extrude_wire_operation(
         &self,
@@ -1908,10 +1918,13 @@ impl SketchProfile {
             });
         }
         let segments = self.exact_wire_segments()?;
+        let frame = self.plane.frame();
+        frame.validate().map_err(AdvSketchError::BadPlaneFrame)?;
         Ok(crate::document::CadOperation::ExtrudeWire {
             segments,
             depth_m,
             symmetric,
+            frame,
         })
     }
 

@@ -265,6 +265,7 @@ fn curved_wire_extrude_and_pocket_are_exact() {
             }],
             depth_m: 0.02,
             symmetric: false,
+            frame: blackbird_cad::PlaneFrame::identity(),
         },
         vec![],
     )
@@ -322,6 +323,7 @@ fn curved_wire_extrude_and_pocket_are_exact() {
             ],
             depth_m: 0.01,
             symmetric: false,
+            frame: blackbird_cad::PlaneFrame::identity(),
         },
         vec![],
     )
@@ -382,6 +384,181 @@ fn curved_wire_extrude_and_pocket_are_exact() {
         .faces
         .iter()
         .any(|f| f.surface_type.contains("Cylinder")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plane_frame_wire_extrudes_are_exact() {
+    // Plan 12H §8.3 slice D2: XZ/YZ/offset-XY sketch planes extrude along
+    // their frame normal through the document -> kernel mapping.
+    use blackbird_cad::document::WireSegment;
+    use blackbird_cad::PlaneFrame;
+    let kernel = require_kernel!("plane_frame_wire_extrudes_are_exact");
+    let dir = temp_dir("plane_frame");
+    let cancel = CancelToken::never();
+
+    let rect_wire = |w: f64, h: f64| {
+        vec![
+            WireSegment::Line {
+                start: [0.0, 0.0],
+                end: [w, 0.0],
+            },
+            WireSegment::Line {
+                start: [w, 0.0],
+                end: [w, h],
+            },
+            WireSegment::Line {
+                start: [w, h],
+                end: [0.0, h],
+            },
+            WireSegment::Line {
+                start: [0.0, h],
+                end: [0.0, 0.0],
+            },
+        ]
+    };
+    let run = |tag: &str, frame: PlaneFrame, symmetric: bool| {
+        let mut doc = CadDocument::new(tag);
+        let part = doc.add_part("Part");
+        doc.add_feature(
+            &part,
+            "PlaneExtrude",
+            CadOperation::ExtrudeWire {
+                segments: rect_wire(0.10, 0.05),
+                depth_m: 0.02,
+                symmetric,
+                frame,
+            },
+            vec![],
+        )
+        .unwrap();
+        let report = doc
+            .recompute_exact(&part, &kernel, &dir.join(tag), &cancel)
+            .expect("plane-frame extrude through kernel");
+        let topo = report.topology.as_ref().unwrap().clone();
+        assert!(topo.valid && topo.solid_count == 1, "{tag}: {topo:?}");
+        assert_eq!(topo.faces.len(), 6, "{tag}");
+        let expected = 0.10 * 0.05 * 0.02;
+        assert!(
+            (topo.volume_m3 - expected).abs() / expected < 1e-6,
+            "{tag}: {} vs {expected}",
+            topo.volume_m3
+        );
+        topo
+    };
+    let assert_bbox =
+        |tag: &str, topo: &blackbird_cad::kernel::KernelTopology, min: [f64; 3], max: [f64; 3]| {
+            for i in 0..3 {
+                assert!(
+                    (topo.bbox_min_m[i] - min[i]).abs() < 1e-6,
+                    "{tag} bbox_min[{i}] {} vs {}",
+                    topo.bbox_min_m[i],
+                    min[i]
+                );
+                assert!(
+                    (topo.bbox_max_m[i] - max[i]).abs() < 1e-6,
+                    "{tag} bbox_max[{i}] {} vs {}",
+                    topo.bbox_max_m[i],
+                    max[i]
+                );
+            }
+        };
+
+    // XZ rectangle: local x -> world X, local y -> world Z, normal -Y, so
+    // a non-symmetric 0.02 extrusion occupies y[-0.02, 0].
+    let xz = run("xz", PlaneFrame::xz(), false);
+    assert_bbox("xz", &xz, [0.0, -0.02, 0.0], [0.10, 0.0, 0.05]);
+
+    // YZ rectangle, symmetric: normal +X, so x[-0.01, 0.01], local x ->
+    // world Y, local y -> world Z.
+    let yz = run("yz", PlaneFrame::yz(), true);
+    assert_bbox("yz", &yz, [-0.01, 0.0, 0.0], [0.01, 0.10, 0.05]);
+
+    // Offset XY plane at z = 0.03 extrudes to z[0.03, 0.05].
+    let mut offset = PlaneFrame::identity();
+    offset.origin_m = [0.0, 0.0, 0.03];
+    let off = run("offset_xy", offset, false);
+    assert_bbox("offset_xy", &off, [0.0, 0.0, 0.03], [0.10, 0.05, 0.05]);
+
+    // Curved wires transform too: an XZ stadium (lines + semicircular
+    // arcs) and an XZ circle keep their exact areas, extruded along -Y.
+    let run_wire = |tag: &str, segments: Vec<WireSegment>, expected_volume: f64, faces: usize| {
+        let mut doc = CadDocument::new(tag);
+        let part = doc.add_part("Part");
+        doc.add_feature(
+            &part,
+            "PlaneWire",
+            CadOperation::ExtrudeWire {
+                segments,
+                depth_m: 0.02,
+                symmetric: false,
+                frame: PlaneFrame::xz(),
+            },
+            vec![],
+        )
+        .unwrap();
+        let report = doc
+            .recompute_exact(&part, &kernel, &dir.join(tag), &cancel)
+            .expect("XZ curved wire through kernel");
+        let topo = report.topology.as_ref().unwrap().clone();
+        assert!(topo.valid && topo.solid_count == 1, "{tag}: {topo:?}");
+        assert_eq!(topo.faces.len(), faces, "{tag}");
+        assert!(
+            (topo.volume_m3 - expected_volume).abs() / expected_volume < 1e-6,
+            "{tag}: {} vs {expected_volume}",
+            topo.volume_m3
+        );
+        topo
+    };
+    let stadium = run_wire(
+        "xz_stadium",
+        vec![
+            WireSegment::Line {
+                start: [0.0, 0.0],
+                end: [0.02, 0.0],
+            },
+            WireSegment::Arc {
+                center: [0.02, 0.01],
+                radius_m: 0.01,
+                start_deg: -90.0,
+                end_deg: 90.0,
+            },
+            WireSegment::Line {
+                start: [0.02, 0.02],
+                end: [0.0, 0.02],
+            },
+            WireSegment::Arc {
+                center: [0.0, 0.01],
+                radius_m: 0.01,
+                start_deg: 90.0,
+                end_deg: 270.0,
+            },
+        ],
+        (0.02 * 0.02 + std::f64::consts::PI * 0.01 * 0.01) * 0.02,
+        6,
+    );
+    assert_bbox(
+        "xz_stadium",
+        &stadium,
+        [-0.01, -0.02, 0.0],
+        [0.03, 0.0, 0.02],
+    );
+    let circle = run_wire(
+        "xz_circle",
+        vec![WireSegment::Circle {
+            center: [0.0, 0.0],
+            radius_m: 0.01,
+        }],
+        std::f64::consts::PI * 0.01 * 0.01 * 0.02,
+        3,
+    );
+    assert_bbox(
+        "xz_circle",
+        &circle,
+        [-0.01, -0.02, -0.01],
+        [0.01, 0.0, 0.01],
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

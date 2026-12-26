@@ -3,8 +3,10 @@
 //! Inserts a validated [`SketchProfile`] into a [`CadDocument`] as a
 //! `CadOperation::ExtrudeWire` feature (and optionally resolves its sketch
 //! plane name through a [`TopologicalNameStore`]) without duplicating the
-//! wire validator or adding a second document schema. Multi-loop/hole and
-//! non-XY sketches fail loudly through [`SketchProfile::extrude_wire_operation`].
+//! wire validator or adding a second document schema. The sketch plane
+//! (XY, XZ, YZ, custom or offset) travels as the operation's frame
+//! snapshot; multi-loop/hole sketches and invalid plane frames fail loudly
+//! through [`SketchProfile::extrude_wire_operation`].
 
 use crate::document::{CadDocument, CadOperation, DocumentError};
 use crate::sketch_advanced::{AdvSketchError, SketchProfile};
@@ -165,16 +167,68 @@ mod tests {
     }
 
     #[test]
-    fn non_xy_plane_sketch_is_refused_without_mutating_the_document() {
-        let mut doc = CadDocument::new("m2-refuse");
+    fn xz_plane_sketch_extrudes_with_xz_frame_and_round_trips_json() {
+        let mut doc = CadDocument::new("d2-xz");
         let part_id = doc.add_part("Part");
         let mut profile = rect_profile(0.1, 0.05);
         profile.plane = SketchPlane::xz();
+        let fid = add_sketch_extrude_feature(
+            &mut doc,
+            &part_id,
+            "XZ Base",
+            &profile,
+            0.02,
+            false,
+            vec![],
+        )
+        .unwrap();
+        let feat = doc
+            .part(&part_id)
+            .unwrap()
+            .features
+            .iter()
+            .find(|f| f.id == fid)
+            .unwrap();
+        match &feat.op {
+            CadOperation::ExtrudeWire { frame, .. } => {
+                assert_eq!(*frame, crate::plane_frame::PlaneFrame::xz());
+            }
+            other => panic!("unexpected operation {other:?}"),
+        }
+        // The frame survives save/reopen and is covered by the document
+        // hash (hash is over the serialized document).
+        let saved = doc.save_json().unwrap();
+        assert!(saved.contains("\"frame\""), "{saved}");
+        let reloaded = CadDocument::load_json(&saved).unwrap();
+        assert_eq!(reloaded.document_hash(), doc.document_hash());
+        match &reloaded.part(&part_id).unwrap().features[0].op {
+            CadOperation::ExtrudeWire { frame, .. } => {
+                assert_eq!(*frame, crate::plane_frame::PlaneFrame::xz());
+            }
+            other => panic!("unexpected operation {other:?}"),
+        }
+    }
+
+    #[test]
+    fn invalid_plane_frame_sketch_is_refused_without_mutating_the_document() {
+        let mut doc = CadDocument::new("d2-refuse");
+        let part_id = doc.add_part("Part");
+        let mut profile = rect_profile(0.1, 0.05);
+        // Hand-built invalid frame (non-unit x_axis) bypassing the
+        // SketchPlane constructors, as a corrupt saved sketch could.
+        profile.plane = SketchPlane {
+            kind: "custom".to_string(),
+            origin_m: [0.0, 0.0, 0.0],
+            x_axis: [2.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+            face_ref: None,
+        };
         let err =
             add_sketch_extrude_feature(&mut doc, &part_id, "Bad", &profile, 0.02, false, vec![])
                 .unwrap_err();
-        assert!(err.to_string().to_lowercase().contains("xy"));
+        assert!(err.to_string().contains("x_axis"), "{err}");
         assert!(doc.part(&part_id).unwrap().features.is_empty());
+        assert!(doc.sketches.is_empty());
     }
 
     #[test]

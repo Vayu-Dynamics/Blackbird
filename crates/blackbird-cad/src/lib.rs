@@ -47,6 +47,7 @@ pub mod kernel;
 pub mod mates;
 pub mod mesh_pipeline;
 pub mod picking;
+pub mod plane_frame;
 pub mod selection;
 pub mod sketch;
 pub mod sketch_advanced;
@@ -65,6 +66,7 @@ pub use kernel::{
     MeasuredProperties, MockKernel, OutputSpec, RequestLimits, TessellationProvenance,
     PROTOCOL_ID,
 };
+pub use plane_frame::PlaneFrame;
 pub use step::{write_step_ap214, write_step_ap214_parts};
 pub use step_brep::{
     build_brep_edit_script, build_step_export_script, edit_brep_external, export_step_external,
