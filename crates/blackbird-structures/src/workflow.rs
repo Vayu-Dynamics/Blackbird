@@ -1,3 +1,20 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
+/*
+    Technical Specification — End-to-End CAD-to-FEA Structural Workflow.
+
+    Stage pipeline (`WorkflowStage::ORDER`):
+    - ValidateConfig -> RecomputeExact -> VolumeMesh -> FaceAssociation -> Material ->
+      BoundaryConditions -> Solve -> Equilibrium -> FailureAssessment -> ResultPersistence.
+    - Consistent nodal forces integrate `TotalForce`, `UniformPressure`, and `Traction`
+      over `Tri3`/`Quad4` boundary groups and verify both force and moment equilibrium.
+    - `run_structural_workflow_with_ledger` records the exact failing stage at the raise
+      site; earlier stages remain `Completed` and later stages remain `Pending`.
+*/
+
 //! One integrated engineering workflow: exact CAD -> Gmsh volume mesh ->
 //! material -> supports and loads on mapped CAD faces -> linear static solve
 //! -> failure/factor-of-safety assessment -> persisted results.
