@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! CAD C1 (STEP AP203/AP214/AP242 import) & C6 (B-rep editing) via external
 //! CLI processes (`freecadcmd` or `gmsh`), never linked into Blackbird.
 //!
