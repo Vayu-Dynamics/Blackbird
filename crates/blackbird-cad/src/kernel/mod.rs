@@ -27,7 +27,7 @@ pub use occt::{occt_capabilities, occt_driver_script, OCCT_BACKEND};
 pub use protocol::{
     BooleanOp, GeometryOperation, GeometryRequest, GeometryResponse, KernelCapabilities,
     KernelEdge, KernelFace, KernelTopology, MeasuredProperties, OutputSpec, RequestLimits,
-    ResponseError, TessellationOptions, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_MS,
+    ResponseError, TessellationOptions, TessellationProvenance, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_MS,
     MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, PROTOCOL_ID,
 };
 

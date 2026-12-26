@@ -874,8 +874,28 @@ pub struct GeometryResponse {
     /// Absent for old workers; an absent report is `None`, never invented.
     #[serde(default)]
     pub topology: Option<KernelTopology>,
+    /// Triangle-to-source-face provenance for `output_tessellation`
+    /// (plan 12H §7.1). Additive: absent for old workers and for backends
+    /// that cannot report it, which is the explicit unavailable state —
+    /// picking then refuses by name instead of guessing face identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tessellation_provenance: Option<TessellationProvenance>,
     #[serde(default)]
     pub error: Option<ResponseError>,
+}
+
+/// Provenance of a tessellation: `triangle_face_ids[i]` is the kernel face
+/// id (as in [`KernelFace::kernel_id`]) of the B-rep face whose triangulation
+/// emitted triangle `i` of the tessellation output, in output order. The
+/// producer must emit triangles face by face in exactly this order; a
+/// consumer must never infer this mapping from ordering heuristics.
+/// Validated in [`GeometryResponse::validate_for`]: length must equal
+/// `tessellation_triangles`, and every id must name a face of the topology
+/// reported in the same response, binding provenance to that geometry.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TessellationProvenance {
+    pub triangle_face_ids: Vec<usize>,
 }
 
 /// One kernel face with a geometric signature used for persistent naming.
@@ -943,6 +963,7 @@ impl GeometryResponse {
             tessellation_triangles: None,
             measured: None,
             topology: None,
+            tessellation_provenance: None,
             error: Some(ResponseError {
                 code: code.into(),
                 message: message.into(),
@@ -996,6 +1017,9 @@ impl GeometryResponse {
             if let Some(topology) = &self.topology {
                 validate_topology(topology)?;
             }
+            if let Some(provenance) = &self.tessellation_provenance {
+                validate_tessellation_provenance(self, provenance)?;
+            }
         } else {
             match &self.error {
                 Some(err) if !err.code.trim().is_empty() => {}
@@ -1042,6 +1066,43 @@ impl GeometryResponse {
             }
         }
     }
+}
+
+fn validate_tessellation_provenance(
+    response: &GeometryResponse,
+    provenance: &TessellationProvenance,
+) -> Result<(), KernelError> {
+    if response.output_tessellation.is_none() {
+        return Err(KernelError::InvalidOutput(
+            "tessellation_provenance reported without an output_tessellation".into(),
+        ));
+    }
+    let Some(triangles) = response.tessellation_triangles else {
+        return Err(KernelError::InvalidOutput(
+            "tessellation_provenance reported without tessellation_triangles;              its length cannot be checked against the tessellation"
+                .into(),
+        ));
+    };
+    if provenance.triangle_face_ids.len() != triangles {
+        return Err(KernelError::InvalidOutput(format!(
+            "tessellation_provenance has {} triangle face ids for {triangles} tessellation triangles",
+            provenance.triangle_face_ids.len()
+        )));
+    }
+    let Some(topology) = &response.topology else {
+        return Err(KernelError::InvalidOutput(
+            "tessellation_provenance reported without topology; its face ids              cannot be bound to the geometry they came from"
+                .into(),
+        ));
+    };
+    for (index, face_id) in provenance.triangle_face_ids.iter().enumerate() {
+        if !topology.faces.iter().any(|face| face.kernel_id == *face_id) {
+            return Err(KernelError::InvalidOutput(format!(
+                "tessellation_provenance triangle {index} names kernel face id {face_id},                  which is not a face of the reported topology"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_topology(topology: &KernelTopology) -> Result<(), KernelError> {
@@ -1251,6 +1312,7 @@ mod tests {
             tessellation_triangles: None,
             measured: None,
             topology: None,
+            tessellation_provenance: None,
             error: None,
         };
         assert!(matches!(
@@ -1276,6 +1338,7 @@ mod tests {
             tessellation_triangles: None,
             measured: None,
             topology: None,
+            tessellation_provenance: None,
             error: None,
         };
         assert!(matches!(
@@ -1309,6 +1372,7 @@ mod tests {
             tessellation_triangles: None,
             measured: None,
             topology: None,
+            tessellation_provenance: None,
             error: None,
         };
         assert!(matches!(
@@ -1343,6 +1407,7 @@ mod tests {
                 ..Default::default()
             }),
             topology: None,
+            tessellation_provenance: None,
             error: None,
         };
         assert!(matches!(
@@ -1583,6 +1648,90 @@ mod tests {
         assert!(matches!(
             request.validate().unwrap_err(),
             KernelError::InvalidRequest { ref field, .. } if field == "operation.segments"
+        ));
+    }
+
+    #[test]
+    fn tessellation_provenance_is_additive_and_validated() {
+        // Old worker response JSON (no provenance field) still loads, as the
+        // explicit unavailable state.
+        let old: GeometryResponse = serde_json::from_str(
+            r#"{"protocol":"bb-geom/1","request_id":"req-1","backend":"occt-python-external",
+                "ok":true,"output_tessellation":"/tmp/a.stl","tessellation_triangles":2}"#,
+        )
+        .unwrap();
+        assert!(old.tessellation_provenance.is_none());
+
+        let mut request = GeometryRequest::new(
+            "req-1",
+            GeometryOperation::Tessellate {
+                input_step: "/tmp/a.step".into(),
+            },
+        );
+        request.output = OutputSpec {
+            step_path: None,
+            stl_path: Some("/tmp/a.stl".into()),
+        };
+        let face = |kernel_id: usize| KernelFace {
+            kernel_id,
+            surface_type: "Plane".into(),
+            area_m2: 1.0,
+            centroid_m: [0.0; 3],
+            normal: [0.0, 0.0, 1.0],
+            edge_ids: vec![],
+            adjacent_face_ids: vec![],
+        };
+        let mut response = GeometryResponse {
+            protocol: PROTOCOL_ID.into(),
+            request_id: "req-1".into(),
+            backend: "occt-python-external".into(),
+            backend_version: None,
+            ok: true,
+            capabilities: None,
+            output_step: None,
+            output_tessellation: Some("/tmp/a.stl".into()),
+            tessellation_triangles: Some(2),
+            measured: None,
+            topology: Some(KernelTopology {
+                valid: true,
+                solid_count: 1,
+                volume_m3: 1.0,
+                area_m2: 6.0,
+                bbox_min_m: [0.0; 3],
+                bbox_max_m: [1.0; 3],
+                faces: vec![face(1), face(2)],
+                edges: vec![],
+            }),
+            tessellation_provenance: Some(TessellationProvenance {
+                triangle_face_ids: vec![2, 1],
+            }),
+            error: None,
+        };
+        response.validate_for(&request).unwrap();
+
+        // Length mismatch, unknown face id, and unbound (no topology)
+        // provenance are each refused; none is truncated or repaired.
+        response.tessellation_provenance = Some(TessellationProvenance {
+            triangle_face_ids: vec![1],
+        });
+        assert!(matches!(
+            response.validate_for(&request).unwrap_err(),
+            KernelError::InvalidOutput(_)
+        ));
+        response.tessellation_provenance = Some(TessellationProvenance {
+            triangle_face_ids: vec![1, 99],
+        });
+        assert!(matches!(
+            response.validate_for(&request).unwrap_err(),
+            KernelError::InvalidOutput(_)
+        ));
+        response.tessellation_provenance = Some(TessellationProvenance {
+            triangle_face_ids: vec![1, 2],
+        });
+        response.topology = None;
+        assert!(matches!(
+            response.validate_for(&request).unwrap_err(),
+            KernelError::InvalidOutput(_)
         ));
     }
 }

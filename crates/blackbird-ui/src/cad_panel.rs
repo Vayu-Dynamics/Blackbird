@@ -1785,6 +1785,55 @@ mod tests {
     }
 
     #[test]
+    fn picked_face_forms_named_selection_that_passes_b1_preflight() {
+        // Plan 12H §7 slice C1: a provenance-checked face pick, applied to
+        // the selection state and named, must satisfy the same fail-closed
+        // B1 preflight shape as manual kernel-ID entry.
+        use blackbird_cad::kernel::TessellationProvenance;
+        use blackbird_cad::picking::{pick_face, PickRay, PickableTessellation};
+        use blackbird_cad::selection::SelectionKind;
+
+        let tessellation = PickableTessellation {
+            part_id: "bracket".into(),
+            geometry_revision: "rev-1".into(),
+            positions_m: vec![
+                [0.0, 0.0, 0.0],
+                [0.1, 0.0, 0.0],
+                [0.1, 0.1, 0.0],
+                [0.0, 0.1, 0.0],
+            ],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+            provenance: Some(TessellationProvenance {
+                triangle_face_ids: vec![3, 3],
+            }),
+        };
+        let pick = pick_face(
+            &tessellation,
+            "bracket",
+            "rev-1",
+            &PickRay::new([0.025, 0.025, 0.05], [0.0, 0.0, -1.0]).unwrap(),
+            SelectionKind::Face,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(pick.kernel_id, "F3");
+
+        let mut panel = CadPanelState::new();
+        panel.selection.apply_face_pick(&pick, false);
+        panel.selection.assign_name("FixedSupport_01").unwrap();
+        assign_face(&mut panel, "LoadFace_01", "kernel_face_load");
+        let named = &panel.selection.named_selections[0];
+        assert_eq!(named.kind, TopologyEntityKind::Face);
+        assert_eq!(named.kernel_id.as_deref(), Some("F3"));
+        assert_eq!(named.status, SelectionResolveStatus::Resolved);
+        assert!(
+            panel.run_preflight().is_empty(),
+            "{:?}",
+            panel.preflight_issues
+        );
+    }
+
+    #[test]
     fn cad_panel_rebuilds_bracket_suppresses_feature_and_invalidates_analysis() {
         let mut panel = valid_panel();
         assert_eq!(panel.doc.parts[0].features.len(), 3);

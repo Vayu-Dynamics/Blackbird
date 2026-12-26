@@ -195,6 +195,7 @@ fn response_stub(request: &GeometryRequest) -> GeometryResponse {
         tessellation_triangles: None,
         measured: None,
         topology: None,
+        tessellation_provenance: None,
         error: None,
     }
 }

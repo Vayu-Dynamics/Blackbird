@@ -429,3 +429,94 @@ fn sketch_profile_extrudes_to_exact_solid_through_editor_bridge() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn exact_tessellation_provenance_picks_the_top_face() {
+    // Plan 12H §7 slice C1: with the OCCT worker, the exact tessellation
+    // must carry triangle-to-face provenance bound to the report topology,
+    // and a downward ray through the top face centre must pick that face.
+    // Other backends legitimately report no provenance (explicit
+    // unavailable); that is asserted as such, never as a pick.
+    use blackbird_cad::picking::{pick_face, PickError, PickRay};
+    use blackbird_cad::selection::SelectionKind;
+
+    let kernel = require_kernel!("exact_tessellation_provenance_picks_the_top_face");
+    let dir = temp_dir("picking");
+    let mut doc = CadDocument::new("picking");
+    let part = doc.add_part("Part");
+    doc.add_feature(
+        &part,
+        "Plate",
+        CadOperation::Extrude {
+            polygon_xy: rect(0.05, 0.02),
+            depth_m: 0.008,
+            symmetric: false,
+        },
+        vec![],
+    )
+    .unwrap();
+    let report = doc
+        .recompute_exact(&part, &kernel, &dir, &CancelToken::never())
+        .expect("extrude through kernel");
+    let tessellation = report
+        .pickable_tessellation()
+        .expect("report carries shape and body hash");
+    let ray = PickRay::new([0.025, 0.01, 0.05], [0.0, 0.0, -1.0]).unwrap();
+    if !report.backend.contains("occt") {
+        let err = pick_face(
+            &tessellation,
+            &part,
+            &tessellation.geometry_revision.clone(),
+            &ray,
+            SelectionKind::Face,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, PickError::ProvenanceUnavailable { .. }),
+            "backend {} without provenance must refuse by name, got {err}",
+            report.backend
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let provenance = report
+        .tessellation_provenance
+        .as_ref()
+        .expect("OCCT tessellation carries provenance");
+    assert_eq!(
+        provenance.triangle_face_ids.len(),
+        tessellation.triangles.len()
+    );
+    let pick = pick_face(
+        &tessellation,
+        &part,
+        &tessellation.geometry_revision.clone(),
+        &ray,
+        SelectionKind::Face,
+    )
+    .unwrap()
+    .expect("downward ray hits the plate");
+    let topology = report.topology.as_ref().unwrap();
+    let picked_face = topology
+        .faces
+        .iter()
+        .find(|face| face.kernel_id == pick.kernel_face_id)
+        .expect("picked face is in the report topology");
+    assert!(
+        (picked_face.centroid_m[2] - 0.008).abs() < 1e-9,
+        "picked face centroid {:?} is not the top face",
+        picked_face.centroid_m
+    );
+    assert!((pick.point_m[2] - 0.008).abs() < 1e-9, "{:?}", pick.point_m);
+    // The same tessellation against a newer revision refuses as stale.
+    let err = pick_face(
+        &tessellation,
+        &part,
+        "newer-revision",
+        &ray,
+        SelectionKind::Face,
+    )
+    .unwrap_err();
+    assert!(matches!(err, PickError::StaleRevision { .. }), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

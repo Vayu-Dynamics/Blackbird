@@ -227,6 +227,17 @@ impl CadTopologySelectionState {
         self.active_items.clear();
     }
 
+    /// Applies a resolved viewport face pick (plan 12H §7) as the active
+    /// selection. The pick already carries provenance-checked kernel face
+    /// identity; this only records it in the same shape manual kernel-ID
+    /// entry produces, so `assign_name` and B1 preflight see no difference.
+    /// The viewport click that produces a pick is not wired yet (the CAD
+    /// panel does not display an exact tessellation); this is the headless
+    /// end of that chain.
+    pub fn apply_face_pick(&mut self, pick: &blackbird_cad::picking::FacePick, multi: bool) {
+        self.select(TopologyEntityKind::Face, pick.kernel_id.clone(), multi);
+    }
+
     /// Assign a persistent engineering name to the currently selected entity.
     pub fn assign_name(&mut self, name: impl Into<String>) -> Result<(), String> {
         let n = name.into();

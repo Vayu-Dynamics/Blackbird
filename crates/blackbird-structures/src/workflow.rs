@@ -1433,6 +1433,7 @@ mod tests {
             topology: Some(topology),
             step_path: Some("synthetic.step".into()),
             body_hash: None,
+            tessellation_provenance: None,
             names: vec![
                 NameResolution::Resolved {
                     name: "FixedSupport_01".into(),

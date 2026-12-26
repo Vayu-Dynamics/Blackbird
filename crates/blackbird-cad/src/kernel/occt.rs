@@ -402,30 +402,71 @@ def topology(shape):
 
 
 def tessellate(shape, out_stl, tess):
+    """Write the display STL and its triangle-to-face provenance.
+
+    Triangles are emitted face by face in the same indexed-map enumeration
+    topology() uses for kernel_id, so triangle_face_ids[i] is by
+    construction the kernel face id that produced STL triangle i. Face
+    location transforms are applied to triangulation nodes and reversed
+    faces get flipped winding so normals point out of the solid. If any
+    face has no triangulation, provenance cannot be generated honestly:
+    fall back to StlAPI_Writer and return None provenance (the explicit
+    unavailable state; picking then refuses by name).
+    """
     linear = float(tess.get('linear_deflection_m', 0.001))
     angular = float(tess.get('angular_deflection_rad', 0.25))
     BRepMesh_IncrementalMesh(shape, linear, False, angular, True)
-    writer = StlAPI_Writer()
-    writer.ASCIIMode = True
-    ok = writer.Write(shape, out_stl)
     faces_map = TopTools_IndexedMapOfShape()
     TopExp.MapShapes_s(shape, TopAbs_FACE, faces_map)
-    triangles = 0
     from OCP.TopLoc import TopLoc_Location
     from OCP.BRep import BRep_Tool
+    triangles = []
+    triangle_face_ids = []
     for i in range(1, faces_map.Extent() + 1):
         face = TopoDS.Face_s(faces_map.FindKey(i))
         loc = TopLoc_Location()
         tri = BRep_Tool.Triangulation_s(face, loc)
-        if tri is not None:
-            try:
-                triangles += int(tri.NbTriangles())
-            except Exception:
-                pass
-    if not ok:
-        raise RuntimeError('STL write failed for %s' % out_stl)
-    return triangles
-
+        if tri is None or tri.NbTriangles() == 0:
+            writer = StlAPI_Writer()
+            writer.ASCIIMode = True
+            if not writer.Write(shape, out_stl):
+                raise RuntimeError('STL write failed for %s' % out_stl)
+            total = 0
+            for j in range(1, faces_map.Extent() + 1):
+                other_loc = TopLoc_Location()
+                other = BRep_Tool.Triangulation_s(
+                    TopoDS.Face_s(faces_map.FindKey(j)), other_loc)
+                if other is not None:
+                    total += int(other.NbTriangles())
+            return total, None
+        trsf = loc.Transformation()
+        nodes = []
+        for n in range(1, tri.NbNodes() + 1):
+            point = tri.Node(n).Transformed(trsf)
+            nodes.append((point.X(), point.Y(), point.Z()))
+        reversed_face = face.Orientation() == TopAbs_REVERSED
+        for t in range(1, tri.NbTriangles() + 1):
+            a, b, c = tri.Triangle(t).Get()
+            if reversed_face:
+                b, c = c, b
+            triangles.append((nodes[a - 1], nodes[b - 1], nodes[c - 1]))
+            triangle_face_ids.append(i)
+    with open(out_stl, 'w', encoding='ascii') as f:
+        f.write('solid blackbird-tessellation\n')
+        for a, b, c in triangles:
+            ux, uy, uz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+            vx, vy, vz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+            nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+            length = math.sqrt(nx * nx + ny * ny + nz * nz)
+            if length > 0.0:
+                nx, ny, nz = nx / length, ny / length, nz / length
+            f.write(' facet normal %.17g %.17g %.17g\n' % (nx, ny, nz))
+            f.write('  outer loop\n')
+            for point in (a, b, c):
+                f.write('   vertex %.17g %.17g %.17g\n' % point)
+            f.write('  endloop\n endfacet\n')
+        f.write('endsolid blackbird-tessellation\n')
+    return len(triangles), triangle_face_ids
 
 def capabilities():
     return {
@@ -625,10 +666,16 @@ def run(req):
         if not out_stl:
             raise ValueError('output.stl_path is required')
         base = read_step(op['input_step'])
-        tris = tessellate(base, out_stl, req.get('tessellation') or {})
-        return {'protocol': PROTOCOL, 'request_id': req['request_id'], 'backend': BACKEND,
+        tris, triangle_face_ids = tessellate(base, out_stl, req.get('tessellation') or {})
+        resp = {'protocol': PROTOCOL, 'request_id': req['request_id'], 'backend': BACKEND,
                 'backend_version': backend_version(), 'ok': True, 'output_tessellation': out_stl,
                 'tessellation_triangles': tris}
+        if triangle_face_ids is not None:
+            # Topology of this same shape binds the provenance face ids to
+            # the geometry they came from (protocol validation enforces it).
+            resp['topology'] = topology(base)
+            resp['tessellation_provenance'] = {'triangle_face_ids': triangle_face_ids}
+        return resp
     else:
         raise ValueError("unsupported operation '%s'" % name)
 

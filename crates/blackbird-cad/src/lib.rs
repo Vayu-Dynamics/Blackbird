@@ -46,6 +46,7 @@ pub mod inspect_render;
 pub mod kernel;
 pub mod mates;
 pub mod mesh_pipeline;
+pub mod picking;
 pub mod selection;
 pub mod sketch;
 pub mod sketch_advanced;
@@ -61,7 +62,8 @@ pub use kernel::{
     discover_external_kernel, BooleanOp, ExternalDriver, ExternalKernel, ExternalKernelConfig,
     GeometryKernel, GeometryOperation, GeometryRequest, GeometryResponse, KernelCapabilities,
     KernelEdge, KernelError, KernelFace, KernelHealth, KernelInfo, KernelProbe, KernelTopology,
-    MeasuredProperties, MockKernel, OutputSpec, RequestLimits, PROTOCOL_ID,
+    MeasuredProperties, MockKernel, OutputSpec, RequestLimits, TessellationProvenance,
+    PROTOCOL_ID,
 };
 pub use step::{write_step_ap214, write_step_ap214_parts};
 pub use step_brep::{

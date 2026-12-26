@@ -897,6 +897,7 @@ mod tests {
             tessellation_triangles: None,
             measured: None,
             topology: None,
+            tessellation_provenance: None,
             error: None,
         };
         response.validate_for(&request).unwrap();

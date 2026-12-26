@@ -22,8 +22,9 @@ use crate::document::{
 };
 use crate::kernel::{
     BooleanOp, GeometryKernel, GeometryOperation, GeometryRequest, KernelError, KernelFace,
-    KernelTopology, OutputSpec, TessellationOptions,
+    KernelTopology, OutputSpec, TessellationOptions, TessellationProvenance,
 };
+use crate::picking::PickableTessellation;
 
 pub const ENGINEERING_SCHEMA_VERSION: &str = "bb-engineering/1";
 
@@ -452,10 +453,95 @@ pub struct ExactRecomputeReport {
     pub step_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_hash: Option<String>,
+    /// Triangle-to-kernel-face provenance for `shape` (plan 12H §7.1),
+    /// present only when the kernel reported it *and* it bound cleanly to
+    /// this report's topology and triangle count. `None` is the explicit
+    /// unavailable state: viewport face picking refuses by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tessellation_provenance: Option<TessellationProvenance>,
     /// Persistent-name resolution against the final kernel topology.
     #[serde(default)]
     pub names: Vec<NameResolution>,
     pub backend: String,
+}
+
+/// Signature tolerances for binding tessellation provenance to the feature
+/// topology. The tessellation is produced from a STEP reload of the same
+/// solid, so matching faces agree to numerical noise; anything looser would
+/// risk binding a triangle to the wrong face.
+pub const PROVENANCE_AREA_REL_TOLERANCE: f64 = 1e-6;
+pub const PROVENANCE_CENTROID_TOLERANCE_M: f64 = 1e-6;
+pub const PROVENANCE_NORMAL_MIN_DOT: f64 = 1.0 - 1e-6;
+
+/// Returns the provenance to carry on the report: `Ok(Some)` bound,
+/// `Ok(None)` when the kernel reported none (explicit unavailable), or
+/// `Err(reason)` when reported provenance does not bind to this shape /
+/// topology and must be dropped rather than trusted.
+fn bind_tessellation_provenance(
+    tess_response: &crate::kernel::GeometryResponse,
+    topology: &KernelTopology,
+    loaded_triangles: usize,
+) -> Result<Option<TessellationProvenance>, String> {
+    let Some(provenance) = &tess_response.tessellation_provenance else {
+        return Ok(None);
+    };
+    if provenance.triangle_face_ids.len() != loaded_triangles {
+        return Err(format!(
+            "{} provenance face ids for {loaded_triangles} loaded triangles",
+            provenance.triangle_face_ids.len()
+        ));
+    }
+    let Some(tess_topology) = &tess_response.topology else {
+        return Err("kernel reported provenance without its topology".into());
+    };
+    if tess_topology.faces.len() != topology.faces.len() {
+        return Err(format!(
+            "tessellation topology has {} faces, feature topology has {}",
+            tess_topology.faces.len(),
+            topology.faces.len()
+        ));
+    }
+    for tess_face in &tess_topology.faces {
+        let Some(face) = topology
+            .faces
+            .iter()
+            .find(|face| face.kernel_id == tess_face.kernel_id)
+        else {
+            return Err(format!(
+                "tessellation face id {} is not in the feature topology",
+                tess_face.kernel_id
+            ));
+        };
+        let area_scale = face.area_m2.abs().max(tess_face.area_m2.abs());
+        if area_scale == 0.0
+            || (face.area_m2 - tess_face.area_m2).abs() > PROVENANCE_AREA_REL_TOLERANCE * area_scale
+        {
+            return Err(format!(
+                "face {} area differs between tessellation and feature topology ({} vs {} m2)",
+                face.kernel_id, tess_face.area_m2, face.area_m2
+            ));
+        }
+        let centroid_gap = (0..3)
+            .map(|axis| (face.centroid_m[axis] - tess_face.centroid_m[axis]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        if centroid_gap > PROVENANCE_CENTROID_TOLERANCE_M {
+            return Err(format!(
+                "face {} centroid differs by {centroid_gap} m between tessellation and feature topology",
+                face.kernel_id
+            ));
+        }
+        let normal_dot: f64 = (0..3)
+            .map(|axis| face.normal[axis] * tess_face.normal[axis])
+            .sum();
+        if normal_dot < PROVENANCE_NORMAL_MIN_DOT {
+            return Err(format!(
+                "face {} normal differs between tessellation and feature topology (dot {normal_dot})",
+                face.kernel_id
+            ));
+        }
+    }
+    Ok(Some(provenance.clone()))
 }
 
 fn feature_status(
@@ -473,6 +559,24 @@ fn feature_status(
         detail,
         kernel_operation,
         step_path,
+    }
+}
+
+impl ExactRecomputeReport {
+    /// The display tessellation as a pickable surface, stamped with this
+    /// report's part id and `body_hash` as geometry revision. `None` when
+    /// the report carries no shape or no revision stamp; provenance may
+    /// still be absent inside, in which case picking refuses by name.
+    pub fn pickable_tessellation(&self) -> Option<PickableTessellation> {
+        let shape = self.shape.as_ref()?;
+        let geometry_revision = self.body_hash.clone()?;
+        Some(PickableTessellation {
+            part_id: self.part_id.clone(),
+            geometry_revision,
+            positions_m: shape.positions_m.clone(),
+            triangles: shape.triangles.clone(),
+            provenance: self.tessellation_provenance.clone(),
+        })
     }
 }
 
@@ -906,13 +1010,32 @@ impl CadDocument {
         // seams on curved (filleted/cylindrical) faces, which is reported in
         // `closed` and in the evaluator note rather than hidden or promoted
         // to solid invalidity.
-        let tessellation_note = if validated.report.watertight {
+        let mut tessellation_note = if validated.report.watertight {
             String::new()
         } else {
             format!(
                 "; display tessellation not watertight ({} boundary edges, {} non-manifold edges; exact solid topology is valid)",
                 validated.report.boundary_edges, validated.report.non_manifold_edges
             )
+        };
+        // Bind tessellation provenance (plan 12H §7.1) only when it provably
+        // describes this shape and this topology: same triangle count as
+        // the loaded STL, and the topology reported with the tessellation
+        // (of the STEP-reloaded shape) matching the feature topology face
+        // for face by signature. A STEP round trip is not guaranteed to
+        // preserve face enumeration, so an unmatched binding is dropped to
+        // the explicit unavailable state with a note — never trusted.
+        let tessellation_provenance = match bind_tessellation_provenance(
+            &tess_response,
+            &topology,
+            validated.triangles.len(),
+        ) {
+            Ok(provenance) => provenance,
+            Err(reason) => {
+                tessellation_note
+                    .push_str(&format!("; face-picking provenance unavailable: {reason}"));
+                None
+            }
         };
         let shape = EvaluatedShape {
             positions_m: validated.vertices_m,
@@ -962,6 +1085,7 @@ impl CadDocument {
             topology: Some(topology),
             step_path: Some(path_string(&step_path)),
             body_hash: Some(body_hash),
+            tessellation_provenance,
             names,
             backend: info.backend,
         })
@@ -1077,6 +1201,80 @@ mod tests {
             force_magnitude_n: 0.0,
             face_loads,
         }
+    }
+
+    #[test]
+    fn tessellation_provenance_binds_only_on_exact_signature_match() {
+        use crate::kernel::GeometryResponse;
+        let face = |kernel_id: usize, centroid_m: [f64; 3]| KernelFace {
+            kernel_id,
+            surface_type: "Plane".into(),
+            area_m2: 0.01,
+            centroid_m,
+            normal: [0.0, 0.0, 1.0],
+            edge_ids: vec![],
+            adjacent_face_ids: vec![],
+        };
+        let topology = KernelTopology {
+            valid: true,
+            solid_count: 1,
+            volume_m3: 0.001,
+            area_m2: 0.02,
+            bbox_min_m: [0.0; 3],
+            bbox_max_m: [0.1; 3],
+            faces: vec![face(1, [0.0, 0.0, 0.0]), face(2, [0.0, 0.0, 0.1])],
+            edges: vec![],
+        };
+        let response = |provenance: Option<TessellationProvenance>,
+                        tess_topology: Option<KernelTopology>| {
+            GeometryResponse {
+                protocol: crate::kernel::PROTOCOL_ID.into(),
+                request_id: "tess".into(),
+                backend: "occt-python-external".into(),
+                backend_version: None,
+                ok: true,
+                capabilities: None,
+                output_step: None,
+                output_tessellation: Some("/tmp/a.stl".into()),
+                tessellation_triangles: Some(2),
+                measured: None,
+                topology: tess_topology,
+                tessellation_provenance: provenance,
+                error: None,
+            }
+        };
+        let provenance = TessellationProvenance {
+            triangle_face_ids: vec![1, 2],
+        };
+        // Exact match binds; absent provenance is the unavailable state.
+        assert_eq!(
+            bind_tessellation_provenance(
+                &response(Some(provenance.clone()), Some(topology.clone())),
+                &topology,
+                2
+            )
+            .unwrap(),
+            Some(provenance.clone())
+        );
+        assert_eq!(
+            bind_tessellation_provenance(&response(None, None), &topology, 2).unwrap(),
+            None
+        );
+        // Triangle-count mismatch (loaded STL differs) drops provenance.
+        assert!(bind_tessellation_provenance(
+            &response(Some(provenance.clone()), Some(topology.clone())),
+            &topology,
+            3
+        )
+        .is_err());
+        // STEP-reload enumeration drift (face signatures swapped) drops it.
+        let mut drifted = topology.clone();
+        drifted.faces[0].centroid_m = [0.0, 0.0, 0.1];
+        drifted.faces[1].centroid_m = [0.0, 0.0, 0.0];
+        let err =
+            bind_tessellation_provenance(&response(Some(provenance), Some(drifted)), &topology, 2)
+                .unwrap_err();
+        assert!(err.contains("centroid"), "{err}");
     }
 
     #[test]
