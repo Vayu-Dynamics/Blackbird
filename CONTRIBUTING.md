@@ -8,7 +8,8 @@ All contributors and participants are expected to follow [CODE_OF_CONDUCT.md](CO
 
 ## Licensing & Attribution
 
-- All contributions must be dual-licensed under **MIT OR Apache-2.0** (`license.workspace = true`), matching [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE), and [NOTICE](NOTICE).
+- All code files must carry the canonical copyright and license header pointing to [LICENSE.txt](LICENSE.txt). Run `python3 scripts/apply_license_headers.py --check` before opening a pull request.
+- Contributors retain ownership of their own contributions while granting Kalpajit Bepary / Vayu Dynamics the rights necessary to maintain, license, and distribute Project Blackbird under [LICENSE.txt](LICENSE.txt) and separate written agreements (see [NOTICE](NOTICE)).
 - **Oracle boundary**: GPL/LGPL/AGPL tools (such as SU2, OpenFOAM, OpenLB, waLBerla, XFOIL, AVL, Gmsh, FreeCAD, OpenSW) are external validators or separate child CLI processes only. Never link, vendor, or copy their code into Blackbird crates.
 - **No non-commercial code**: Never copy code from custom non-commercial projects (such as FluidX3D). Implement algorithms strictly from open, published literature.
 - **Do-not-take dependencies**: Respect the banned-crate list in [AGENTS.md](AGENTS.md) §4 (e.g., `occt-sys`, `opencascade-rs`, `fornjot`, `lbm-rs`, `hdf5`, `vulkano`, `rust-cuda`, etc.).
