@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! XPBD evolution with persistent manifolds (steps R3 + R5): the
 //! single-threaded loop from the take-plan §3.1/§6, implemented
 //! from Müller et al. (XPBD, 2016), Bender et al. (PBD course
