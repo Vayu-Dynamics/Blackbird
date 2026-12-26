@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! Phase P8: Unified ANSYS Workbench + SolidWorks UI Studio panel.
 //! Thin UI adapter: holds user parameters, 2D canvases, `egui_plot` charts,
 //! and pushes generated 3D meshes / scalar fields into `BlackbirdApp`'s
