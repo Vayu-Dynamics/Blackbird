@@ -1,3 +1,20 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
+/*
+    Technical Specification — CalculiX (ccx) Independent External Validator Bridge.
+
+    Oracle boundary & formulation parity:
+    - Invokes CalculiX strictly as an external child process communicating via Abaqus-format
+      `.inp` decks and `.dat` text outputs; zero GPL code is linked or vendored.
+    - Maps `Tet4` -> `C3D4` and `Hex8` -> `C3D8` (standard Abaqus node ordering). Any load,
+      element, or material property not faithfully representable fails loudly by name.
+    - Note: `.dat` outputs carry ~7 significant digits; Blackbird reports `Hex8`
+      element-center stress whereas `ccx` reports integration-point stresses.
+*/
+
 //! CalculiX (`ccx`) independent-comparison support: export a structural
 //! scene as an Abaqus-format `.inp` deck, run the external `ccx` solver as a
 //! separate process, and parse its `.dat` output.
