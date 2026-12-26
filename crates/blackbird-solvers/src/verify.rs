@@ -1,4 +1,9 @@
-﻿//! Canonical CPU verification cases for Phase 0:
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
+//! Canonical CPU verification cases for Phase 0:
 //! 1. Poiseuille channel flow (analytic parabolic profile)
 //! 2. Flat-plate Blasius skin friction (Cf within 3%)
 //! 3. Lid-driven cavity at Re = 100 (Ghia, Ghia & Shin 1982 centerline tables)
