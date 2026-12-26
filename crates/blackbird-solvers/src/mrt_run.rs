@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! D3Q19 MRT channel run (row 6 gate): moment-space collision on the
 //! same channel as the BGK solver. The moment basis is the standard
 //! 19x19 basis from the public LBM literature (d'Humieres et al. 2002);
