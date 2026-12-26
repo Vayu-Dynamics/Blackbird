@@ -2,7 +2,7 @@
 name = "blackbird-mcp"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [features]
 # Same split as the CLI: `all-builtins` ships the first-party slot table,
