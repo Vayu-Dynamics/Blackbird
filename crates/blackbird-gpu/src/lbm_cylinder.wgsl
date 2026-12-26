@@ -1,6 +1,24 @@
-// Clean-room D3Q19 BGK LBM compute shader for live cylinder vortex shedding
-// (inlet velocity x=0, zero-gradient outlet x=nx-1, free-slip top/bottom y=0/ny-1,
-// bounce-back solid cylinder flag=1, momentum-exchange force output).
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
+/*
+    D3Q19 BGK Cylinder Vortex-Shedding Compute Kernel.
+
+    Clean-room double-buffered (`f_in` -> `f_out`) LBM solver for live 2D/quasi-3D
+    bluff-body vortex shedding around a circular cylinder.
+
+    Boundary & diagnostic conventions:
+    - Cell flags: 0 = fluid, 1 = solid cylinder (half-way bounce-back),
+      2 = velocity inlet (`x = 0`), 3 = zero-gradient outlet (`x = nx - 1`);
+      top and bottom boundaries (`y = 0` and `y = ny - 1`) are free-slip.
+    - `macro_out` stores `(ux, uy, fx_cyl, fy_cyl)` per cell for real-time rendering
+      and momentum-exchange force integration; `rho_out` records cell density for
+      mass-conservation diagnostics.
+    - `rho_floor` is supplied by the host (`MIN_LATTICE_RHO`) so GPU and CPU fallback
+      paths enforce identical density-failure thresholds.
+*/
 
 struct CylParams {
     nx: u32,
