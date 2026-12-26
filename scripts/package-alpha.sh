@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+# Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+# (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+# Kalpajit Bepary or Vayu Dynamics governs your use.
+
 # Package the Linux alpha tarball: blackbird CLI exe + optional blackbird-ui
 # GUI exe + quickstart + README + example scenes + licence files, staged under
 # $OUT_DIR/blackbird-alpha-linux-x64 and archived to
@@ -59,7 +64,7 @@ cp docs/ALPHA_QUICKSTART.md "$STAGE/QUICKSTART.md"
 cp README.md "$STAGE/README.md"
 cp crates/blackbird-core/templates/first_flight_naca0012.json "$STAGE/examples/first_flight_naca0012.json"
 cp cases/wing_vlm_re1e6/scene.json "$STAGE/examples/wing_vlm_re1e6.json"
-for f in LICENSE-MIT LICENSE-APACHE NOTICE; do
+for f in LICENSE.txt NOTICE; do
   if [ -f "$f" ]; then cp "$f" "$STAGE/$f"; fi
 done
 
