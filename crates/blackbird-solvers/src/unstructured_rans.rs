@@ -1,3 +1,25 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
+/*
+    Technical Specification — Unstructured Cell-Centered FVM RANS Solver.
+
+    Discretization & coupling:
+    - Imports Gmsh `.msh` v2 meshes with named physical groups (`inlet`, `outlet`,
+      `wall`, `symmetry`, `farfield`); malformed indices, untagged groups, and
+      non-positive cell volumes fail loudly with structured diagnostics.
+    - Pressure-velocity coupling uses SIMPLE with sparse Gauss-Seidel relaxation
+      and non-orthogonal face diffusion decomposition (`face_diffusion_parts`).
+    - Turbulence closures: Spalart-Allmaras and k-omega SST transport on
+      unstructured cell volumes.
+
+    Verification status:
+    - Mesh import (S1) is run-proven; force integration (S2) and 3-grid study (S3)
+      check symmetry and numerical convergence, not external experimental validation.
+*/
+
 //! Phase P4c (S1–S3, S6–S7): Cell-centred unstructured FVM RANS solver
 //! importing Gmsh `.msh` v2 meshes with named boundary conditions (`inlet`,
 //! `outlet`, `wall`, `symmetry`, `farfield`), SIMPLE pressure-velocity coupling
