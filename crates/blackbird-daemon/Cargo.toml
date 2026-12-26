@@ -2,7 +2,7 @@
 name = "blackbird-daemon"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 # The systemd unit `deploy/systemd/blackbird-d.service` names this binary, so it
 # must exist. The build puts it at `target/release/blackbird-d`.
