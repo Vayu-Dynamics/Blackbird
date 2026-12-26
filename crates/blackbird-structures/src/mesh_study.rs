@@ -348,8 +348,13 @@ pub fn evaluate_mesh_study_samples(
         );
     }
 
-    let overall_status = if disp_report.status == ConvergenceStatus::Converged
-        && stress_report.status == ConvergenceStatus::Converged
+    // Per-quantity verdicts at each quantity's own tolerance: the
+    // displacement report is assessed at the displacement tolerance, so its
+    // coupled `status` would also fail on a stress change that is inside
+    // the (looser) stress tolerance. Judge displacement by
+    // `displacement_status` and stress by `stress_status` instead.
+    let overall_status = if disp_report.displacement_status == ConvergenceStatus::Converged
+        && stress_report.stress_status == ConvergenceStatus::Converged
     {
         ConvergenceStatus::Converged
     } else {
@@ -582,6 +587,54 @@ mod tests {
         assert!(rep.richardson_displacement.is_none());
         assert!(rep.richardson_stress.is_none());
         assert!(!rep.warnings.is_empty());
+    }
+
+    #[test]
+    fn overall_status_uses_per_quantity_statuses_at_separate_tolerances() {
+        // Default tolerances: displacement 2%, stress 5%. Finest-pair
+        // changes: displacement 1.69% (inside 2%), stress 4.0% (inside 5%
+        // but over the 2% displacement tolerance), both sequences with
+        // shrinking increments. The displacement report's coupled `status`
+        // fails on the stress change; the overall verdict must not.
+        let cfg = MeshStudyConfig::default();
+        let levels = vec![
+            lvl("coarse", 0.006, 1_000, 94.0, 88.0),
+            lvl("medium", 0.004, 3_000, 98.31, 96.0),
+            lvl("fine", 0.0026, 9_000, 100.0, 100.0),
+        ];
+        let rep = evaluate_mesh_study_samples(&cfg, "g1", "b1", "Al 7075-T6", levels).unwrap();
+        assert_eq!(
+            rep.displacement_convergence.displacement_status,
+            ConvergenceStatus::Converged
+        );
+        assert_eq!(
+            rep.displacement_convergence.status,
+            ConvergenceStatus::NotConverged,
+            "coupled status at the 2% criterion still fails on the 4% stress change"
+        );
+        assert_eq!(
+            rep.stress_convergence.stress_status,
+            ConvergenceStatus::Converged
+        );
+        assert_eq!(rep.overall_status, ConvergenceStatus::Converged);
+
+        // Stress change 8.0% is over its own 5% tolerance: overall fails
+        // even though displacement is converged at 2%.
+        let levels = vec![
+            lvl("coarse", 0.006, 1_000, 94.0, 76.0),
+            lvl("medium", 0.004, 3_000, 98.31, 92.0),
+            lvl("fine", 0.0026, 9_000, 100.0, 100.0),
+        ];
+        let rep = evaluate_mesh_study_samples(&cfg, "g1", "b1", "Al 7075-T6", levels).unwrap();
+        assert_eq!(
+            rep.displacement_convergence.displacement_status,
+            ConvergenceStatus::Converged
+        );
+        assert_eq!(
+            rep.stress_convergence.stress_status,
+            ConvergenceStatus::NotConverged
+        );
+        assert_eq!(rep.overall_status, ConvergenceStatus::NotConverged);
     }
 
     #[test]

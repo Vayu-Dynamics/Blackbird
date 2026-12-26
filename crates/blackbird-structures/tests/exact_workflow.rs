@@ -739,8 +739,8 @@ fn exact_plate_four_level_mesh_study() {
     eprintln!(
         "mesh study overall_status={:?} displacement_status={:?} stress_status={:?}",
         report.overall_status,
-        report.displacement_convergence.status,
-        report.stress_convergence.status,
+        report.displacement_convergence.displacement_status,
+        report.stress_convergence.stress_status,
     );
     eprintln!(
         "mesh study finest-pair change: displacement={:.4}% (tol {:.1}%) stress={:.4}% (tol {:.1}%)",

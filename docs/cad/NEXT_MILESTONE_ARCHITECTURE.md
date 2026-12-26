@@ -404,7 +404,10 @@ arrow to its code.
   max_von_mises_pa }`, `ConvergenceStatus::{Converged, NotConverged}`,
   `ConvergenceReport { criterion_percent, levels, finest_label,
   displacement_change_percent, stress_change_percent,
-  observed_order_displacement, observed_order_stress, status, note }`,
+  observed_order_displacement, observed_order_stress,
+  displacement_status, stress_status, status, note }`
+  (per-quantity statuses judge only their own quantity; `status` requires
+  both),
   `assess_convergence(&[ConvergenceSample], criterion_percent)`;
   5 unit tests.
 - Missing: automation that runs the same workflow at ≥3 mesh sizes and feeds

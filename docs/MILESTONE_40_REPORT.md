@@ -195,13 +195,20 @@ omitted because the stress increments do not shrink monotonically
 (consistent with the finer mesh resolving a stress concentration the
 coarser levels under-resolved; the peak location is not recorded per
 level, so that mechanism is a hypothesis, not a measurement).
-`displacement_status` also still reads NotConverged: as implemented,
-`assess_convergence` judges *both* displacement and stress changes (and
-both sequences' settledness) against the single criterion it is given,
-so the displacement report at 2% also fails on the 8.5453% stress change.
-Whether the per-quantity reports should judge only their own quantity is
-a separate semantics decision; it was not changed in this slice, and the
-overall verdict would remain NotConverged either way because of stress.
+In the recorded run above `displacement_status` also read NotConverged:
+as then implemented, `assess_convergence` judged *both* displacement and
+stress changes (and both sequences' settledness) against the single
+criterion it was given, so the displacement report at 2% also failed on
+the 8.5453% stress change. That semantics has since been fixed:
+`ConvergenceReport` now carries per-quantity `displacement_status` /
+`stress_status` (each judging only its own change and settledness at the
+report's criterion), the overall `status` still requires both, and a mesh
+study's `overall_status` combines the displacement verdict at the
+displacement tolerance with the stress verdict at the stress tolerance.
+Re-evaluating the recorded numbers under the new semantics (not a new
+run): `displacement_status` would read Converged (1.6889% inside 2%,
+increments shrinking), `stress_status` NotConverged, and the overall
+verdict remains NotConverged because of stress.
 Displacement uncertainty is also not yet small: Richardson extrapolated
 peak displacement is 6.934573e-6 m with GCI fine 4.9937%, above the 2%
 tolerance, so a further finer level (and a recorded peak-stress

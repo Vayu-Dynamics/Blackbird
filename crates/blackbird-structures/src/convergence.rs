@@ -5,11 +5,15 @@
 //! - the relative change between the two finest levels (percent),
 //! - the observed order of accuracy for a monotonic three-or-more-level
 //!   sequence (using element-count refinement `r = (N_fine / N_coarse)^(1/3)`),
-//! - a [`ConvergenceStatus`] against a caller criterion.
+//! - a [`ConvergenceStatus`] against a caller criterion: one per quantity
+//!   (`displacement_status`, `stress_status`, each judging only its own
+//!   change and settledness) plus an overall `status` that requires both.
 //!
 //! This module assesses numbers a solver run produced; it does not run meshes
 //! or invent missing levels. A stress peak at a singularity may not converge
-//! even while displacement does; the report says so in its `note`.
+//! even while displacement does; the per-quantity statuses keep that visible
+//! instead of failing the displacement label for a stress jump, and the
+//! report says so in its `note`.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -48,6 +52,15 @@ pub struct ConvergenceReport {
     /// three levels exist or the sequence is not monotonic.
     pub observed_order_displacement: Option<f64>,
     pub observed_order_stress: Option<f64>,
+    /// Displacement alone against `criterion_percent`: its own change at or
+    /// below the criterion and (for three or more levels) its own sequence
+    /// not unsettled. A stress jump does not fail this label.
+    pub displacement_status: ConvergenceStatus,
+    /// Peak von Mises stress alone against `criterion_percent`, on the same
+    /// per-quantity terms as `displacement_status`.
+    pub stress_status: ConvergenceStatus,
+    /// Overall verdict: `Converged` only when both per-quantity statuses
+    /// are `Converged` at this report's single criterion.
     pub status: ConvergenceStatus,
     pub note: String,
 }
@@ -178,9 +191,11 @@ fn observed_order(levels: &[(usize, f64)]) -> Option<f64> {
 /// Assesses a coarse-to-fine sequence of mesh levels.
 ///
 /// Relative change is `|finest - previous| / finest * 100` for each peak
-/// value. The status is `Converged` only when both changes are at or below
-/// `criterion_percent` and (for three or more levels) the last change does
-/// not grow or reverse sign against the previous one.
+/// value. Each per-quantity status (`displacement_status`, `stress_status`)
+/// is `Converged` only when that quantity's own change is at or below
+/// `criterion_percent` and (for three or more levels) its own last change
+/// does not grow or reverse sign against the previous one. The overall
+/// `status` is `Converged` only when both per-quantity statuses are.
 pub fn assess_convergence(
     samples: &[ConvergenceSample],
     criterion_percent: f64,
@@ -199,23 +214,28 @@ pub fn assess_convergence(
         relative_change(previous.max_displacement_m, finest.max_displacement_m);
     let stress_change_percent = relative_change(previous.max_von_mises_pa, finest.max_von_mises_pa);
 
-    let mut converged = displacement_change_percent <= criterion_percent
-        && stress_change_percent <= criterion_percent;
     let mut notes: Vec<String> = Vec::new();
+    let mut displacement_unsettled = false;
+    let mut stress_unsettled = false;
 
     if n >= 3 {
         let d0 = previous.max_displacement_m - samples[n - 3].max_displacement_m;
         let d1 = finest.max_displacement_m - previous.max_displacement_m;
         let s0 = previous.max_von_mises_pa - samples[n - 3].max_von_mises_pa;
         let s1 = finest.max_von_mises_pa - previous.max_von_mises_pa;
-        let displacement_unsettled =
+        displacement_unsettled =
             d0 != 0.0 && d1 != 0.0 && (d0.signum() != d1.signum() || d1.abs() > d0.abs());
-        let stress_unsettled =
+        stress_unsettled =
             s0 != 0.0 && s1 != 0.0 && (s0.signum() != s1.signum() || s1.abs() > s0.abs());
-        if displacement_unsettled || stress_unsettled {
-            converged = false;
+        if displacement_unsettled {
             notes.push(
-                "changes grow or reverse sign between the last levels; refining further is not shown to converge"
+                "displacement changes grow or reverse sign between the last levels; refining further is not shown to converge"
+                    .into(),
+            );
+        }
+        if stress_unsettled {
+            notes.push(
+                "stress changes grow or reverse sign between the last levels; refining further is not shown to converge"
                     .into(),
             );
         }
@@ -236,6 +256,18 @@ pub fn assess_convergence(
         .map(|s| (s.element_count, s.max_von_mises_pa))
         .collect();
 
+    let displacement_status =
+        if displacement_change_percent <= criterion_percent && !displacement_unsettled {
+            ConvergenceStatus::Converged
+        } else {
+            ConvergenceStatus::NotConverged
+        };
+    let stress_status = if stress_change_percent <= criterion_percent && !stress_unsettled {
+        ConvergenceStatus::Converged
+    } else {
+        ConvergenceStatus::NotConverged
+    };
+
     Ok(ConvergenceReport {
         criterion_percent,
         levels: n,
@@ -244,7 +276,11 @@ pub fn assess_convergence(
         stress_change_percent,
         observed_order_displacement: observed_order(&displacement_levels),
         observed_order_stress: observed_order(&stress_levels),
-        status: if converged {
+        displacement_status,
+        stress_status,
+        status: if displacement_status == ConvergenceStatus::Converged
+            && stress_status == ConvergenceStatus::Converged
+        {
             ConvergenceStatus::Converged
         } else {
             ConvergenceStatus::NotConverged
@@ -330,6 +366,74 @@ mod tests {
     }
 
     #[test]
+    fn per_quantity_statuses_are_decoupled() {
+        // (a) Displacement change inside the criterion, stress change over
+        // it: the displacement label must not fail for the stress jump
+        // (the recorded 4-level study: 1.69% displacement vs a 2% tolerance
+        // read NotConverged purely because stress jumped 8.55%).
+        let stress_jumps = vec![
+            sample("coarse", 1_000, 99.0, 100.0),
+            sample("medium", 8_000, 99.75, 109.0),
+            sample("fine", 64_000, 99.9375, 118.0),
+        ];
+        let report = assess_convergence(&stress_jumps, 2.0).unwrap();
+        assert!(report.displacement_change_percent <= 2.0);
+        assert!(report.stress_change_percent > 2.0);
+        assert_eq!(report.displacement_status, ConvergenceStatus::Converged);
+        assert_eq!(report.stress_status, ConvergenceStatus::NotConverged);
+        assert_eq!(report.status, ConvergenceStatus::NotConverged);
+
+        // (b) Mirror case: stress settled inside the criterion,
+        // displacement change over it.
+        let displacement_jumps = vec![
+            sample("coarse", 1_000, 100.0, 198.0),
+            sample("medium", 8_000, 109.0, 199.5),
+            sample("fine", 64_000, 118.0, 199.875),
+        ];
+        let report = assess_convergence(&displacement_jumps, 2.0).unwrap();
+        assert!(report.displacement_change_percent > 2.0);
+        assert!(report.stress_change_percent <= 2.0);
+        assert_eq!(report.displacement_status, ConvergenceStatus::NotConverged);
+        assert_eq!(report.stress_status, ConvergenceStatus::Converged);
+        assert_eq!(report.status, ConvergenceStatus::NotConverged);
+    }
+
+    #[test]
+    fn unsettled_stress_does_not_fail_settled_displacement() {
+        // Both finest-pair changes are inside the criterion, but the stress
+        // sequence reverses sign while displacement shrinks monotonically:
+        // only the stress label fails, and the note names stress alone.
+        let levels = vec![
+            sample("coarse", 1_000, 99.0, 100.0),
+            sample("medium", 8_000, 99.75, 101.0),
+            sample("fine", 64_000, 99.9375, 100.9),
+        ];
+        let report = assess_convergence(&levels, 1.0).unwrap();
+        assert!(report.displacement_change_percent <= 1.0);
+        assert!(report.stress_change_percent <= 1.0);
+        assert_eq!(report.displacement_status, ConvergenceStatus::Converged);
+        assert_eq!(report.stress_status, ConvergenceStatus::NotConverged);
+        assert_eq!(report.status, ConvergenceStatus::NotConverged);
+        assert!(
+            report.note.contains("stress changes grow or reverse sign"),
+            "{}",
+            report.note
+        );
+        assert!(
+            report.note.contains("not shown to converge"),
+            "{}",
+            report.note
+        );
+        assert!(
+            !report
+                .note
+                .contains("displacement changes grow or reverse sign"),
+            "{}",
+            report.note
+        );
+    }
+
+    #[test]
     fn invalid_inputs_are_refused_naming_level_and_field() {
         let good = sample("ok", 1_000, 1.0, 1.0);
         assert_eq!(
@@ -402,6 +506,8 @@ mod tests {
         let json = serde_json::to_string(&report).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["status"], "converged");
+        assert_eq!(value["displacement_status"], "converged");
+        assert_eq!(value["stress_status"], "converged");
         assert!(value["observed_order_displacement"].is_null());
         let back: ConvergenceReport = serde_json::from_str(&json).unwrap();
         assert_eq!(back, report);
