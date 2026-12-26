@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! VRAM / Memory Budget Governor for all hardware tiers:
 //! - Discrete GPU (RTX 3050 6 GB): 5,233 MB usable, 5,000 MB hard limit
 //! - Integrated GPU (shared system RAM): pool = min(25% RAM, 4 GB), single-run cap ~2 GB on 16 GB
