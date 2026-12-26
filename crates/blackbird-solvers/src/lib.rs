@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! Aerodynamic & fluid dynamics solvers for Project Blackbird:
 //! - Phase 0: 2D linear-vorticity panel method + integral boundary layer (`panel_2d`)
 //! - Phase 0: NeuralFoil MLP second opinion (`neuralfoil`)
