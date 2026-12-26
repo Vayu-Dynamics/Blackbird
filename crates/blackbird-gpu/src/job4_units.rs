@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! Job 4 lattice-to-SI unit conversion (original clean-room implementation).
 //! Standard LBM scaling (public literature / FluidX3D DOCUMENTATION
 //! "Unit Conversion" feature fact, rho_lbm = 1): choose a physical length
