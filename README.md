@@ -6,7 +6,7 @@ It does the actual maths — panel methods, vortex lattice, RANS, LBM, FEA,
 rigid bodies, circuits and more — and prints deterministic JSON results
 with SHA-256 receipts. The GUI is optional.
 
-Open source (`MIT OR Apache-2.0`), Windows and Linux, designed to run on
+Proprietary / Source-Available (see [LICENSE.txt](LICENSE.txt)), Windows and Linux, designed to run on
 modest hardware (integrated graphics included, no dedicated GPU required).
 
 **New here?** Start with the 5-minute quickstart:
@@ -128,9 +128,13 @@ learning path.
 
 ## License & Attribution
 
-Project Blackbird is dual-licensed under **MIT OR Apache-2.0** ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
+Copyright (c) 2026 **Kalpajit Bepary — Project Blackbird (Vayu Dynamics)**. All Rights Reserved.
 
-Anyone is free to use, modify, and distribute this software (including for commercial or academic purposes), provided you **retain the copyright and attribution notices** mentioning **Kalpajit Bepary** and **Project Blackbird** as specified in [NOTICE](NOTICE), [LICENSE-MIT](LICENSE-MIT), and [LICENSE-APACHE](LICENSE-APACHE) (Section 4(d)).
+Use of Project Blackbird is governed by the **Project Blackbird License Agreement** in [LICENSE.txt](LICENSE.txt), unless a separate written license from Kalpajit Bepary or Vayu Dynamics governs your use.
+
+- **Evaluation, learning & academic research**: permitted under the terms of [LICENSE.txt](LICENSE.txt), provided you retain all copyright notices, file headers, `LICENSE.txt`, and [NOTICE](NOTICE), and credit **Kalpajit Bepary — Project Blackbird (Vayu Dynamics)**.
+- **Commercial use, redistribution, or rebranding**: requires a separate written license agreement.
+- **Prior releases**: copies distributed prior to `LICENSE.txt` remain governed by the `MIT OR Apache-2.0` terms accompanying those earlier releases.
 
 ## Contributing & Community
 
