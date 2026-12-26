@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! MCP server (`blackbird-mcp`) serving JSON-RPC over stdio (default) or
 //! HTTP (`--listen`, see [`http`]) for the same tool surface:
 //! - `run.submit`, `run.status`, `run.results`, `run.cancel` (via `PersistentJobQueue`)
