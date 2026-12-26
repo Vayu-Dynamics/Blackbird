@@ -1,15 +1,29 @@
-// Clean-room D3Q19 SRT/TRT LBM compute shader with FP16 storage + FP32 arithmetic
-// Single-buffer in-place Esoteric-Pull streaming (Lehmann 2022, Computation 10(6):92).
-// Requires SHADER_F16. Storage split into f_lo (q=0..9) and f_hi (q=10..18)
-// so each binding stays well below max_storage_buffer_binding_size at 384^3.
-// FP16 scheme (Job 2): FP16S-style range-shifted storage in public LBM
-// literature - stored value is (f - w_q), decoded as f16 + w_q, so stored
-// deviations sit near zero where FP16 spacing is finest. Hardware convert
-// via WGSL f16 casts; all arithmetic stays FP32. No custom FP16C format:
-// the shifted scheme passes the accuracy gate (see docs/FLUIDX3D_PARITY.md).
-// Collision mode 1 = TRT per Ginzburg et al. (public literature).
-// Job 3 mirrors lbm_d3q19.wgsl: flags 5/6 inlet/outlet, Guo volume force,
-// Smagorinsky-Lilly effective rates (magic parameter kept under LES).
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
+/*
+    D3Q19 Lattice-Boltzmann Compute Kernel (Range-Shifted FP16 Storage, FP32 Math).
+
+    Clean-room implementation of single-buffer, in-place Esoteric-Pull streaming
+    [Lehmann 2022, Computation 10(6):92] requiring WGSL SHADER_F16 (enable f16).
+
+    Precision & memory layout:
+    - Populations are split into f_lo (q = 0..9) and f_hi (q = 10..18) so each
+      binding remains within max_storage_buffer_binding_size at 384^3 lattices.
+    - Range-shifted storage encodes (f - w_q) as IEEE f16 and decodes f16 + w_q
+      back into FP32 before arithmetic. Centering deviations near zero maximizes
+      mantissa precision near equilibrium where flow perturbations reside.
+    - All collision, moment, forcing, and LES computations execute strictly in FP32.
+
+    Collision & boundary parity:
+    - Mirrors lbm_d3q19.wgsl: SRT (collision_mode == 0), TRT (collision_mode == 1,
+      [Ginzburg et al.]), Smagorinsky-Lilly LES keeping Lambda = 3/16, Guo volume
+      forcing [Guo et al. 2002], and cell flags 0/1/2/5/6.
+    - Validation notes: see docs/FLUIDX3D_PARITY.md.
+*/
+
 enable f16;
 
 struct LbmParams {
