@@ -9,9 +9,13 @@
 //! - Background cancellable execution (`crate::cad_jobs::CadJobHandle`)
 //! - Mesh study configuration & convergence plots (`blackbird_structures::mesh_study`)
 //! - Real saved results reader (`blackbird_structures::workflow::WorkflowResults`)
-//! - Atomic document save + unsaved-change tracking + hash-based freshness
+//! - Safe document save (validated temp file, then replacement that never
+//!   destroys the only valid copy) + unsaved-change tracking + hash-based
+//!   freshness
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use blackbird_cad::document::CadDocument;
 use blackbird_cad::sketch_feature::add_sketch_extrude_feature;
@@ -191,6 +195,335 @@ fn hash_bytes_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Safe document save (plan 12H §6.1)
+//
+// Algorithm: serialize, write to a uniquely named temp file in the
+// destination directory (`create_new`, so concurrent saves cannot collide),
+// flush + `sync_all`, close, parse-validate the temp file with
+// `CadDocument::load_json`, and only then replace the destination. The old
+// destination is preserved until the new file is fully ready; on any failure
+// the temp file is cleaned up and the previous document is untouched.
+//
+// Replacement: on Unix, `rename` within one directory atomically replaces
+// the destination. On Windows `rename` cannot replace an existing file, so
+// `replace_via_backup` moves the destination to a unique backup name first,
+// renames the temp into place, restores the backup if that fails, and deletes
+// the backup only after success. That sequence is NOT atomic and is never
+// described as such; its guarantee is narrower and sufficient: no failure
+// path destroys the only valid copy. The old code removed the destination
+// and retried the rename, which could lose the previous document outright.
+//
+// Stale-backup policy: a `.bbdoc-backup-*` sibling exists only during the
+// Windows replacement, or afterwards if the process died mid-sequence or
+// backup cleanup/restore failed — in the failure cases the returned error
+// names the backup path, and recovery is renaming it back over the
+// destination. Backups are never auto-deleted by a later save: a leftover
+// backup may be the sole valid copy, so only a human (or a successful
+// replacement that created it) may remove one.
+
+/// Stage at which a document save failed (plan §6.1 item 11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveStage {
+    Serialize,
+    Prepare,
+    Write,
+    Flush,
+    Validate,
+    /// Only constructed by the Windows replacement sequence (and its tests).
+    #[allow(dead_code)]
+    Backup,
+    Replace,
+    /// Only constructed by the Windows replacement sequence (and its tests);
+    /// temp-cleanup failures on other paths are appended to the stage error.
+    #[allow(dead_code)]
+    Cleanup,
+}
+
+impl SaveStage {
+    fn label(self) -> &'static str {
+        match self {
+            SaveStage::Serialize => "serialize",
+            SaveStage::Prepare => "prepare",
+            SaveStage::Write => "write",
+            SaveStage::Flush => "flush",
+            SaveStage::Validate => "validate",
+            SaveStage::Backup => "backup",
+            SaveStage::Replace => "replace",
+            SaveStage::Cleanup => "cleanup",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SaveError {
+    stage: SaveStage,
+    message: String,
+}
+
+impl SaveError {
+    fn new(stage: SaveStage, message: String) -> Self {
+        Self { stage, message }
+    }
+}
+
+impl std::fmt::Display for SaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "save failed during {} stage: {}",
+            self.stage.label(),
+            self.message
+        )
+    }
+}
+
+impl std::error::Error for SaveError {}
+
+static SAVE_NAME_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Unique sibling path for `path` (temp or backup). Uniqueness comes from
+/// pid + a process-wide counter + a nanosecond timestamp; callers still use
+/// `create_new`/existence checks so a collision can never overwrite a file.
+fn unique_sibling_path(path: &Path, kind: &str) -> PathBuf {
+    let counter = SAVE_NAME_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "document".to_string());
+    let name = format!(
+        ".{file_name}.bbdoc-{kind}-{}-{counter}-{nanos:x}",
+        std::process::id()
+    );
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+/// Create the temp file with `create_new`, retrying on the (practically
+/// impossible) name collision instead of truncating someone else's file.
+fn create_unique_temp(path: &Path) -> Result<(PathBuf, std::fs::File), SaveError> {
+    for _ in 0..128 {
+        let tmp = unique_sibling_path(path, "tmp");
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(SaveError::new(
+                    SaveStage::Prepare,
+                    format!("create temp file '{}': {e}", tmp.display()),
+                ))
+            }
+        }
+    }
+    Err(SaveError::new(
+        SaveStage::Prepare,
+        format!(
+            "could not allocate a unique temp file beside '{}'",
+            path.display()
+        ),
+    ))
+}
+
+/// Windows replacement sequence (see module comment above): never deletes
+/// the sole valid copy. Compiled on all platforms under `test` so the
+/// failure paths are exercised on Linux CI too; `rename` is injectable
+/// solely so tests can force each step to fail.
+#[cfg(any(windows, test))]
+fn replace_via_backup(
+    tmp: &Path,
+    path: &Path,
+    rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), SaveError> {
+    if std::fs::symlink_metadata(path).is_err() {
+        // No existing destination: a plain rename cannot lose anything.
+        return rename(tmp, path).map_err(|e| {
+            SaveError::new(
+                SaveStage::Replace,
+                format!(
+                    "rename temp '{}' to '{}': {e}",
+                    tmp.display(),
+                    path.display()
+                ),
+            )
+        });
+    }
+    // Pick a backup name that does not exist yet, so the backup rename can
+    // never overwrite an earlier (possibly sole-copy) backup.
+    let mut backup = unique_sibling_path(path, "backup");
+    for _ in 0..128 {
+        if std::fs::symlink_metadata(&backup).is_err() {
+            break;
+        }
+        backup = unique_sibling_path(path, "backup");
+    }
+    rename(path, &backup).map_err(|e| {
+        SaveError::new(
+            SaveStage::Backup,
+            format!(
+                "move current document '{}' to backup '{}': {e} (document untouched)",
+                path.display(),
+                backup.display()
+            ),
+        )
+    })?;
+    match rename(tmp, path) {
+        Ok(()) => {
+            std::fs::remove_file(&backup).map_err(|e| {
+                SaveError::new(
+                    SaveStage::Cleanup,
+                    format!(
+                        "document was saved to '{}', but deleting backup '{}' failed: {e}; \
+                         the backup is a stale copy of the previous document and may be removed manually",
+                        path.display(),
+                        backup.display()
+                    ),
+                )
+            })
+        }
+        Err(e) => match rename(&backup, path) {
+            Ok(()) => Err(SaveError::new(
+                SaveStage::Replace,
+                format!(
+                    "rename temp '{}' to '{}': {e} (previous document restored from backup)",
+                    tmp.display(),
+                    path.display()
+                ),
+            )),
+            Err(restore_err) => Err(SaveError::new(
+                SaveStage::Replace,
+                format!(
+                    "rename temp '{}' to '{}': {e}; restoring the previous document also \
+                     failed ({restore_err}) — the previous document is preserved at backup \
+                     '{}', rename it back to recover",
+                    tmp.display(),
+                    path.display(),
+                    backup.display()
+                ),
+            )),
+        },
+    }
+}
+
+fn replace_destination(tmp: &Path, path: &Path) -> Result<(), SaveError> {
+    #[cfg(windows)]
+    {
+        replace_via_backup(tmp, path, &|from, to| std::fs::rename(from, to))
+    }
+    #[cfg(not(windows))]
+    {
+        // Same-directory rename atomically replaces the destination on Unix.
+        std::fs::rename(tmp, path).map_err(|e| {
+            SaveError::new(
+                SaveStage::Replace,
+                format!(
+                    "rename temp '{}' over '{}': {e} (previous document untouched)",
+                    tmp.display(),
+                    path.display()
+                ),
+            )
+        })
+    }
+}
+
+/// Write `json` to a validated temp file beside `path`, then replace `path`.
+/// Split from serialization so tests can drive the real write/validate/
+/// replace path with deliberately invalid content.
+fn write_validated_document_file(path: &Path, json: &str) -> Result<(), SaveError> {
+    if path.file_name().is_none() {
+        return Err(SaveError::new(
+            SaveStage::Prepare,
+            format!("destination '{}' has no file name", path.display()),
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                SaveError::new(
+                    SaveStage::Prepare,
+                    format!("create destination directory '{}': {e}", parent.display()),
+                )
+            })?;
+        }
+    }
+    let (tmp, mut file) = create_unique_temp(path)?;
+    let result = (|| -> Result<(), SaveError> {
+        file.write_all(json.as_bytes()).map_err(|e| {
+            SaveError::new(
+                SaveStage::Write,
+                format!("write temp file '{}': {e}", tmp.display()),
+            )
+        })?;
+        file.flush().map_err(|e| {
+            SaveError::new(
+                SaveStage::Flush,
+                format!("flush temp file '{}': {e}", tmp.display()),
+            )
+        })?;
+        file.sync_all().map_err(|e| {
+            SaveError::new(
+                SaveStage::Flush,
+                format!("sync temp file '{}': {e}", tmp.display()),
+            )
+        })?;
+        drop(file);
+        // Parse-validate what is actually on disk before it may replace the
+        // previous document.
+        let raw = std::fs::read_to_string(&tmp).map_err(|e| {
+            SaveError::new(
+                SaveStage::Validate,
+                format!("read back temp file '{}': {e}", tmp.display()),
+            )
+        })?;
+        CadDocument::load_json(&raw).map_err(|e| {
+            SaveError::new(
+                SaveStage::Validate,
+                format!(
+                    "temp file '{}' does not parse as a valid document: {e} \
+                     (previous document untouched)",
+                    tmp.display()
+                ),
+            )
+        })?;
+        replace_destination(&tmp, path)
+    })();
+    if let Err(mut err) = result {
+        // Best-effort temp cleanup; a cleanup failure is reported in the
+        // message but never masks the original stage error. The temp file
+        // may already be gone (e.g. renamed into place before a backup
+        // cleanup failure), which is not an error.
+        match std::fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                err.message = format!(
+                    "{}; also failed to clean up temp file '{}': {e}",
+                    err.message,
+                    tmp.display()
+                );
+            }
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn save_document_file(doc: &CadDocument, path: &Path) -> Result<(), SaveError> {
+    let json = doc
+        .save_json()
+        .map_err(|e| SaveError::new(SaveStage::Serialize, format!("serialize document: {e}")))?;
+    write_validated_document_file(path, &json)
 }
 
 impl Default for CadPanelState {
@@ -478,36 +811,66 @@ impl CadPanelState {
         Ok(())
     }
 
-    /// Atomic document save: writes a sibling temp file, then renames over `path`
-    /// so an interrupted write never corrupts an existing `.bbdoc.json`.
-    pub fn save_document(&mut self, path: &PathBuf) -> Result<(), String> {
-        let json = self.doc.save_json().map_err(|e| e.to_string())?;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("create dir '{}': {e}", parent.display()))?;
-            }
-        }
-        let tmp = path.with_extension("bbdoc.tmp");
-        std::fs::write(&tmp, json)
-            .map_err(|e| format!("write temp '{}': {e}", tmp.display()))?;
-        if let Err(e) = std::fs::rename(&tmp, path) {
-            // On Windows, `rename` fails if destination exists; remove and retry once.
-            if path.exists() {
-                let _ = std::fs::remove_file(path);
-                std::fs::rename(&tmp, path)
-                    .map_err(|e2| format!("atomic replace '{}': {e2}", path.display()))?;
+    /// Mirror the panel's active sketch into `doc.sketches[0]` (plan §6.2:
+    /// sketch state used to live only in the editor and was lost on
+    /// save/reopen). An empty editor clears slot 0; sketches beyond slot 0
+    /// are preserved untouched. Runs before serialization, so a failed save
+    /// still leaves the in-memory document consistent with the editor.
+    fn sync_active_sketch_into_document(&mut self) {
+        let profile = &self.sketch.editor.profile;
+        let has_content = !profile.points.is_empty()
+            || !profile.lines.is_empty()
+            || !profile.circles.is_empty()
+            || !profile.arcs.is_empty()
+            || !profile.ellipses.is_empty()
+            || !profile.splines.is_empty()
+            || !profile.construction_lines.is_empty()
+            || !profile.constraints.is_empty();
+        if has_content {
+            let profile = profile.clone();
+            if self.doc.sketches.is_empty() {
+                self.doc.sketches.push(profile);
             } else {
-                return Err(format!("atomic rename '{}': {e}", path.display()));
+                self.doc.sketches[0] = profile;
             }
+        } else if !self.doc.sketches.is_empty() {
+            self.doc.sketches.remove(0);
         }
+    }
+
+    /// Safe document save (plan §6.1; algorithm and stale-backup policy are
+    /// documented above `SaveStage`). No failed save path can destroy the
+    /// only valid copy of the previous document, and errors name the stage
+    /// that failed.
+    ///
+    /// Serialization audit (§6.2), honestly: `CadDocument` persists schema
+    /// version, parts (source reference + units + sha256, parameters,
+    /// feature tree with parameters/suppression/rollback), active part,
+    /// sketches (entities/constraints/plane; slot 0 synced from the editor
+    /// above), topological name anchors (face/edge/vertex rebinding
+    /// metadata), engineering model (material, mesh settings, supports/
+    /// loads/face loads, last-analysis record) and `next_serial`. Known
+    /// gaps, not invented here: the UI named-selection list
+    /// (`selection.named_selections`) is panel state and does not persist
+    /// (only the document's topological anchors do); L-bracket parameters
+    /// and mesh-study config are panel state (their effect persists via
+    /// features/engineering); there is no document-level units field (only
+    /// per-source units) and no geometry-revision stamp (freshness is the
+    /// panel's runtime hash comparison); undo/redo stacks are runtime-only
+    /// by design.
+    pub fn save_document(&mut self, path: &Path) -> Result<(), String> {
+        self.sync_active_sketch_into_document();
+        save_document_file(&self.doc, path).map_err(|e| e.to_string())?;
         self.is_dirty = false;
         self.last_error = None;
-        self.last_message = format!("Saved document atomically to '{}'.", path.display());
+        self.last_message = format!(
+            "Saved document to '{}' (validated temp file, then replaced).",
+            path.display()
+        );
         Ok(())
     }
 
-    pub fn open_document(&mut self, path: &PathBuf) -> Result<(), String> {
+    pub fn open_document(&mut self, path: &Path) -> Result<(), String> {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| format!("read '{}': {e}", path.display()))?;
         let loaded = CadDocument::load_json(&raw).map_err(|e| e.to_string())?;
@@ -516,7 +879,13 @@ impl CadPanelState {
             .first()
             .map(|p| p.id.clone())
             .ok_or_else(|| "loaded document contains no parts".to_string())?;
+        // Restore the active sketch (slot 0) into the editor; documents
+        // saved before sketches persisted simply open with an empty sketch.
+        let profile = loaded.sketches.first().cloned().unwrap_or_default();
         self.doc = loaded;
+        self.sketch.editor.profile = profile;
+        self.sketch.editor.selection.clear();
+        self.sketch.selected_constraint = None;
         self.part_id = part_id;
         self.is_dirty = false;
         self.refresh_staleness();
@@ -1448,7 +1817,7 @@ mod tests {
     }
 
     #[test]
-    fn cad_panel_persists_document_atomically_and_clears_dirty_flag() {
+    fn cad_panel_persists_document_safely_and_clears_dirty_flag() {
         let mut panel = CadPanelState::new();
         let dir = std::env::temp_dir().join("blackbird_cad_panel_test");
         let path = dir.join("bracket.bbdoc.json");
@@ -1465,6 +1834,218 @@ mod tests {
         panel.open_document(&path).unwrap();
         assert!(!panel.is_dirty);
         assert_eq!(panel.doc.parts[0].features.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn save_test_dir(name: &str) -> PathBuf {
+        let dir = unique_sibling_path(
+            &std::env::temp_dir().join(format!("{name}.bbdoc.json")),
+            "testdir",
+        );
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn dir_entry_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn save_round_trip_preserves_features_engineering_anchors_and_sketch() {
+        let dir = save_test_dir("round_trip");
+        let path = dir.join("bracket.bbdoc.json");
+        let mut panel = valid_panel();
+        // Persisted topological anchor (the UI named-selection list itself
+        // is panel state and honestly does not persist; see save_document).
+        let mut anchor = face_anchor(Some(panel.doc.parts[0].features[0].id.clone()));
+        anchor.name = "FixedSupport_01".to_string();
+        panel
+            .doc
+            .topological_names
+            .anchors
+            .insert("FixedSupport_01".to_string(), anchor);
+        panel
+            .sketch
+            .editor
+            .add_rectangle([0.0, 0.0], [0.05, 0.03])
+            .unwrap();
+        let expected_profile = panel.sketch.editor.profile.clone();
+        assert!(!expected_profile.points.is_empty());
+        let expected_parts = panel.doc.parts.clone();
+        let expected_engineering = panel.doc.engineering.clone();
+        let expected_hash = panel.geometry_hash();
+
+        panel.save_document(&path).unwrap();
+        // Temp file cleaned up: only the destination remains.
+        assert_eq!(dir_entry_names(&dir), vec!["bracket.bbdoc.json"]);
+        let saved_bytes = std::fs::read(&path).unwrap();
+        assert!(String::from_utf8_lossy(&saved_bytes).contains("\"sketches\""));
+
+        let mut reopened = CadPanelState::new();
+        reopened.open_document(&path).unwrap();
+        assert_eq!(reopened.doc.parts, expected_parts);
+        assert_eq!(reopened.doc.engineering, expected_engineering);
+        assert_eq!(reopened.geometry_hash(), expected_hash);
+        assert!(reopened
+            .doc
+            .topological_names
+            .anchors
+            .contains_key("FixedSupport_01"));
+        assert_eq!(reopened.sketch.editor.profile, expected_profile);
+        assert_eq!(reopened.doc.sketches.len(), 1);
+
+        // Deterministic: re-saving the reopened document is byte-identical.
+        let path2 = dir.join("bracket2.bbdoc.json");
+        reopened.save_document(&path2).unwrap();
+        assert_eq!(std::fs::read(&path2).unwrap(), saved_bytes);
+
+        // Clearing the sketch clears the persisted slot on the next save.
+        reopened.sketch.editor.profile = Default::default();
+        reopened.save_document(&path).unwrap();
+        let cleared = std::fs::read_to_string(&path).unwrap();
+        assert!(!cleared.contains("\"sketches\""));
+        let mut reopened2 = CadPanelState::new();
+        reopened2.open_document(&path).unwrap();
+        assert!(reopened2.sketch.editor.profile.points.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn document_without_sketches_field_still_loads() {
+        // Pre-§6.2 documents have no `sketches` key; the additive field must
+        // default instead of refusing the file.
+        let panel = CadPanelState::new();
+        let json = panel.doc.save_json().unwrap();
+        assert!(!json.contains("\"sketches\""));
+        let loaded = CadDocument::load_json(&json).unwrap();
+        assert!(loaded.sketches.is_empty());
+    }
+
+    #[test]
+    fn failed_validation_leaves_old_file_byte_identical_and_cleans_temp() {
+        let dir = save_test_dir("failed_validation");
+        let path = dir.join("bracket.bbdoc.json");
+        let old = b"previous valid document bytes\n";
+        std::fs::write(&path, old).unwrap();
+
+        let err = write_validated_document_file(&path, "{ this is not a document").unwrap_err();
+        assert_eq!(err.stage, SaveStage::Validate);
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        assert_eq!(dir_entry_names(&dir), vec!["bracket.bbdoc.json"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unique_temp_names_do_not_collide() {
+        let dir = save_test_dir("unique_temp");
+        let path = dir.join("bracket.bbdoc.json");
+        let (tmp1, _f1) = create_unique_temp(&path).unwrap();
+        let (tmp2, _f2) = create_unique_temp(&path).unwrap();
+        assert_ne!(tmp1, tmp2);
+        assert!(tmp1.exists() && tmp2.exists());
+        assert_eq!(tmp1.parent(), Some(dir.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_replacement_success_and_failure_paths_preserve_old_document() {
+        let dir = save_test_dir("backup_replace");
+        let path = dir.join("bracket.bbdoc.json");
+        let tmp = dir.join("new.tmp");
+        let old = b"old document";
+        let new = b"new document";
+
+        // Success: new content in place, no backup or temp left behind.
+        std::fs::write(&path, old).unwrap();
+        std::fs::write(&tmp, new).unwrap();
+        replace_via_backup(&tmp, &path, &|a, b| std::fs::rename(a, b)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), new);
+        assert_eq!(dir_entry_names(&dir), vec!["bracket.bbdoc.json"]);
+
+        // Temp->destination rename fails: backup is restored byte-identical.
+        std::fs::write(&path, old).unwrap();
+        std::fs::write(&tmp, new).unwrap();
+        let tmp_clone = tmp.clone();
+        let err = replace_via_backup(&tmp, &path, &move |a, b| {
+            if a == tmp_clone.as_path() {
+                Err(std::io::Error::other("forced replace failure"))
+            } else {
+                std::fs::rename(a, b)
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.stage, SaveStage::Replace);
+        assert!(err.message.contains("restored"), "{}", err.message);
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        assert_eq!(
+            dir_entry_names(&dir),
+            vec!["bracket.bbdoc.json", "new.tmp"],
+            "backup must be gone after restore"
+        );
+
+        // Restore also fails: the old document survives at the named backup.
+        std::fs::write(&path, old).unwrap();
+        std::fs::write(&tmp, new).unwrap();
+        let path_clone = path.clone();
+        let err = replace_via_backup(&tmp, &path, &move |a, b| {
+            if b == path_clone.as_path() {
+                Err(std::io::Error::other("forced failure into destination"))
+            } else {
+                std::fs::rename(a, b)
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.stage, SaveStage::Replace);
+        assert!(
+            err.message.contains("preserved at backup"),
+            "{}",
+            err.message
+        );
+        assert!(!path.exists());
+        let backup_name = dir_entry_names(&dir)
+            .into_iter()
+            .find(|n| n.contains("bbdoc-backup"))
+            .expect("backup file must remain");
+        assert_eq!(std::fs::read(dir.join(&backup_name)).unwrap(), old);
+        std::fs::remove_file(dir.join(&backup_name)).unwrap();
+
+        // Backup step itself fails: destination untouched, stage is Backup.
+        std::fs::write(&path, old).unwrap();
+        std::fs::write(&tmp, new).unwrap();
+        let err = replace_via_backup(&tmp, &path, &|_, _| {
+            Err(std::io::Error::other("forced backup failure"))
+        })
+        .unwrap_err();
+        assert_eq!(err.stage, SaveStage::Backup);
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+
+        // No existing destination: plain rename, nothing to lose.
+        std::fs::remove_file(&path).unwrap();
+        replace_via_backup(&tmp, &path, &|a, b| std::fs::rename(a, b)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), new);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn failed_unix_replacement_leaves_destination_and_cleans_temp() {
+        // Destination is an existing directory: the rename must fail, the
+        // directory must survive, and no temp file may be left behind.
+        let dir = save_test_dir("failed_replace");
+        let path = dir.join("bracket.bbdoc.json");
+        std::fs::create_dir_all(&path).unwrap();
+        let mut panel = CadPanelState::new();
+        panel.is_dirty = true;
+        let err = panel.save_document(&path).unwrap_err();
+        assert!(err.contains("replace stage"), "{err}");
+        assert!(path.is_dir());
+        assert!(panel.is_dirty, "failed save must not clear the dirty flag");
+        assert_eq!(dir_entry_names(&dir), vec!["bracket.bbdoc.json"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

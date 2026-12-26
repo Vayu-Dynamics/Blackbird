@@ -1613,6 +1613,16 @@ pub struct CadDocument {
     /// so old document hashes do not move.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engineering: Option<crate::document_kernel::EngineeringModel>,
+    /// Persistent sketches (entities, constraints, plane attachment), plan
+    /// 12H §6.2: sketch state used to live only in the UI editor and was
+    /// lost on save/reopen. Additive and compatible: absent in old
+    /// documents (defaults to empty) and omitted when empty, so existing
+    /// document bytes/hashes do not move. Index 0 is the UI panel's active
+    /// sketch; further entries are preserved untouched by the panel.
+    /// Deliberately outside the undo snapshot: sketch edits have their own
+    /// editor undo stack, and a document undo must not revert the sketch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sketches: Vec<crate::sketch_advanced::SketchProfile>,
     pub next_serial: u64,
     #[serde(skip)]
     undo_stack: Vec<CadDocumentState>,
@@ -1638,6 +1648,7 @@ impl CadDocument {
             active_part: None,
             topological_names: TopologicalNameStore::default(),
             engineering: None,
+            sketches: Vec::new(),
             next_serial: 1,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
