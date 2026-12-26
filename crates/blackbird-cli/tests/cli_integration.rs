@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! End-to-end CLI integration tests: the real `blackbird` binary, run in
 //! temp dirs, asserting exit codes, that stdout is clean parseable JSON
 //! (diagnostics belong on stderr), and that error text names the file /
