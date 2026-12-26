@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! Job 4 force-field extraction (original clean-room implementation).
 //! Momentum-exchange boundary forces are standard public LBM literature
 //! (Ladd 1994 momentum exchange; see also Lehmann 2022 for the GPU
