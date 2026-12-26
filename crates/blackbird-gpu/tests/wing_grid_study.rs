@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! GPU wing case (Phase 2 gate input): NACA 0012 finite wing by external LBM.
 //!
 //! The wing is an extruded NACA 0012 section (chord 1 m, span 2 m, aspect
