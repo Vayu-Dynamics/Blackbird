@@ -7,7 +7,8 @@
 
 ## 1. What this project is
 
-Project Blackbird is an open-source (`MIT OR Apache-2.0`), headless-first
+Project Blackbird is a proprietary / source-available (`LICENSE.txt`,
+All Rights Reserved), headless-first
 aerodynamics and fluid-dynamics simulator in Rust. It is built for two users:
 human engineers and AI agents. JSON on stdout, files, and stdio is the main
 interface. The GUI is optional.
@@ -108,7 +109,7 @@ Do not run the full suite for a docs-only change.
 
 ## 4. Non-negotiable rules
 
-1. **Licence**: `MIT OR Apache-2.0` in every crate (`license.workspace = true`).
+1. **Licence**: `license-file = "LICENSE.txt"` (`All Rights Reserved`, governed by `LICENSE.txt` and `NOTICE`) in every crate (`license-file.workspace = true`). Prior releases distributed under `MIT OR Apache-2.0` remain governed by those earlier terms.
 2. **Oracle boundary**: GPL/LGPL tools — SU2, OpenFOAM, OpenLB, waLBerla,
    XFOIL, AVL, Gmsh, FreeCAD — are external validators or separate CLI
    processes only. Never link, vendor, or copy them. Their numbers may be
