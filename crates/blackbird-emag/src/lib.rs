@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! Phase P6.4: Electromagnetics (Maxwell-FEM) -- 2D Tri3 magnetostatics
 //! (`curl(1/mu * curl A_z) = J_z`), quasi-static eddy-current skin depth,
 //! Lorentz `J x B` force density, and the Maxwell stress force and torque
