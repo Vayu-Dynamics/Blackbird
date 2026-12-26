@@ -1,3 +1,20 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
+/*
+    Technical Specification — 2D Linear-Vorticity Panel + Integral Boundary Layer.
+
+    Mathematical formulation:
+    - Clean-room streamfunction panel method coupled to an integral boundary layer
+      following Drela [1989] (no XFOIL code linked, vendored, or copied).
+    - Valid strictly for attached subsonic flow (`M <= MAX_KT_MACH = 0.85` under
+      Karman-Tsien compressibility correction); no shock model is included.
+    - Trailing-edge decambering provides inviscid-viscous coupling; separation is
+      explicitly reported via `attached_flow = false` rather than fabricating post-stall lift.
+*/
+
 //! Clean-room 2D linear-vorticity streamfunction panel method + coupled
 //! integral boundary layer (Drela 1989 formulation, zero XFOIL code).
 //!
