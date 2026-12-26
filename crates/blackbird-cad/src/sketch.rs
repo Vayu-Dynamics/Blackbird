@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! Phase P7.1: SolidWorks-style 2D parametric sketcher and constraint solver.
 //! Levenberg–Marquardt over geometric and dimensional constraints, with
 //! adaptive damping, step rejection, and a rank-based remaining-mobility count.
