@@ -1,3 +1,8 @@
+# Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+# Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+# (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+# Kalpajit Bepary or Vayu Dynamics governs your use.
+
 param(
     [string]$Exe = "target\release\blackbird.exe",
     [string]$UiExe = "target\release\blackbird-ui.exe",
@@ -60,7 +65,7 @@ try {
     Copy-Item -LiteralPath "README.md" -Destination (Join-Path $stage "README.md")
     Copy-Item -LiteralPath "crates\blackbird-core\templates\first_flight_naca0012.json" -Destination (Join-Path $stage "examples\first_flight_naca0012.json")
     Copy-Item -LiteralPath "cases\wing_vlm_re1e6\scene.json" -Destination (Join-Path $stage "examples\wing_vlm_re1e6.json")
-    foreach ($f in @("LICENSE-MIT", "LICENSE-APACHE", "NOTICE")) {
+    foreach ($f in @("LICENSE.txt", "NOTICE")) {
         if (Test-Path -LiteralPath $f) { Copy-Item -LiteralPath $f -Destination (Join-Path $stage $f) }
     }
 
