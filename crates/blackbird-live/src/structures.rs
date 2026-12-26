@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! Phase L3: Live structures — Constant-dt Newmark-beta (single `faer` LU
 //! factorization + triangular solve per step) and modal superposition steppers,
 //! plus slow-rate Hertzian sphere-sphere contact verification.
