@@ -563,6 +563,62 @@ mod tests {
         assert!(store.vertex_anchors.is_empty());
     }
 
+    fn store_with_legacy_inward_normal_anchor() -> TopologicalNameStore {
+        // Pre-C3-fix anchor: a reversed face stored with its inward normal.
+        let mut store = TopologicalNameStore::default();
+        let mut stored = face("Face1", 1.0, [0.0, 0.0, 0.5]);
+        stored.normal = [0.0, 0.0, -1.0];
+        store.anchor_face("top", &stored).unwrap();
+        store
+    }
+
+    #[test]
+    fn legacy_opposite_normal_anchor_resolves_and_refreshes() {
+        let mut store = store_with_legacy_inward_normal_anchor();
+        // Post-fix rebuild: same face, corrected outward normal.
+        let rebuilt = face("Face9", 1.0, [0.0, 0.0, 0.5]);
+        let report = rebind_names_after_rebuild(&mut store, &[rebuilt]);
+        assert!(report.all_resolved(), "{report:?}");
+        assert_eq!((report.resolved, report.rebound), (1, 1));
+        assert_eq!(report.rebuild_id_for("top"), Some("Face9"));
+        // The refresh self-heals the stored normal and bumps generation.
+        let anchor = store.anchors.get("top").unwrap();
+        assert_eq!(anchor.normal, [0.0, 0.0, 1.0]);
+        assert_eq!(anchor.generation, 1);
+    }
+
+    #[test]
+    fn legacy_opposite_normal_with_moved_centroid_does_not_resolve() {
+        let mut store = store_with_legacy_inward_normal_anchor();
+        // Centroid moved 5e-4 m: inside the general 1e-3 m tolerance but
+        // far outside the legacy near-exact 1e-6 m requirement, so the
+        // opposite normal must not resolve through the migration path.
+        let rebuilt = face("Face9", 1.0, [0.0005, 0.0, 0.5]);
+        let report = rebind_names_after_rebuild(&mut store, &[rebuilt]);
+        assert_eq!((report.resolved, report.lost), (0, 1));
+        assert_eq!(report.lost_names, vec!["top".to_string()]);
+        // Anchor is left unchanged for a later matching rebuild.
+        let anchor = store.anchors.get("top").unwrap();
+        assert_eq!(anchor.normal, [0.0, 0.0, -1.0]);
+        assert_eq!(anchor.generation, 0);
+    }
+
+    #[test]
+    fn exact_normal_candidate_beats_legacy_opposite_normal_candidate() {
+        let mut store = store_with_legacy_inward_normal_anchor();
+        // Both candidates match area/centroid/adjacency/feature exactly;
+        // one carries the stored (legacy inward) normal, the other the
+        // opposite (corrected) normal. The exact-normal candidate's score
+        // must win by more than the ambiguity margin, not tie as ambiguous.
+        let mut exact = face("FaceExact", 1.0, [0.0, 0.0, 0.5]);
+        exact.normal = [0.0, 0.0, -1.0];
+        let legacy = face("FaceLegacy", 1.0, [0.0, 0.0, 0.5]);
+        let report = rebind_names_after_rebuild(&mut store, &[legacy, exact]);
+        assert!(report.all_resolved(), "{report:?}");
+        assert_eq!((report.resolved, report.ambiguous), (1, 0));
+        assert_eq!(report.rebuild_id_for("top"), Some("FaceExact"));
+    }
+
     #[test]
     fn edge_and_vertex_anchors_save_reopen_with_generation() {
         let mut store = store_with_edge_and_vertex();

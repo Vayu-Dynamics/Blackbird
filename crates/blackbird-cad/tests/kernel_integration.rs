@@ -520,3 +520,93 @@ fn exact_tessellation_provenance_picks_the_top_face() {
     assert!(matches!(err, PickError::StaleRevision { .. }), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn exact_topology_face_normals_point_outward() {
+    // Plan 12H slice C3: BRepGProp_Face.Normal already accounts for
+    // TopAbs_REVERSED; the driver must not flip it again. Every topology
+    // face normal of an extruded plate must point away from the solid
+    // centre, with the bottom face at -z and the top face at +z. A
+    // non-OCCT backend is reported as an explicit skip, never faked.
+    let kernel = require_kernel!("exact_topology_face_normals_point_outward");
+    let dir = temp_dir("outward_normals");
+    let mut doc = CadDocument::new("outward_normals");
+    let part = doc.add_part("Part");
+    doc.add_feature(
+        &part,
+        "Plate",
+        CadOperation::Extrude {
+            polygon_xy: rect(0.05, 0.02),
+            depth_m: 0.008,
+            symmetric: false,
+        },
+        vec![],
+    )
+    .unwrap();
+    let report = doc
+        .recompute_exact(&part, &kernel, &dir, &CancelToken::never())
+        .expect("extrude through kernel");
+    if !report.backend.contains("occt") {
+        eprintln!(
+            "SKIP exact_topology_face_normals_point_outward: backend {} is not OCCT, outward-normal check unavailable",
+            report.backend
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let topo = report.topology.as_ref().unwrap();
+    assert!(topo.valid && topo.solid_count == 1);
+    assert_eq!(topo.faces.len(), 6);
+    let centre = [
+        0.5 * (topo.bbox_min_m[0] + topo.bbox_max_m[0]),
+        0.5 * (topo.bbox_min_m[1] + topo.bbox_max_m[1]),
+        0.5 * (topo.bbox_min_m[2] + topo.bbox_max_m[2]),
+    ];
+    for face in &topo.faces {
+        let outward = [
+            face.centroid_m[0] - centre[0],
+            face.centroid_m[1] - centre[1],
+            face.centroid_m[2] - centre[2],
+        ];
+        let dot =
+            face.normal[0] * outward[0] + face.normal[1] * outward[1] + face.normal[2] * outward[2];
+        assert!(
+            dot > 0.0,
+            "face {} centroid {:?} normal {:?} points inward (dot {dot})",
+            face.kernel_id,
+            face.centroid_m,
+            face.normal
+        );
+    }
+    let bottom = topo
+        .faces
+        .iter()
+        .min_by(|a, b| a.centroid_m[2].total_cmp(&b.centroid_m[2]))
+        .unwrap();
+    assert!(
+        bottom.centroid_m[2].abs() < 1e-9,
+        "bottom centroid {:?}",
+        bottom.centroid_m
+    );
+    assert!(
+        bottom.normal[2] < -0.999 && bottom.normal[0].abs() < 1e-6 && bottom.normal[1].abs() < 1e-6,
+        "bottom face normal {:?} is not -z",
+        bottom.normal
+    );
+    let top = topo
+        .faces
+        .iter()
+        .max_by(|a, b| a.centroid_m[2].total_cmp(&b.centroid_m[2]))
+        .unwrap();
+    assert!(
+        (top.centroid_m[2] - 0.008).abs() < 1e-9,
+        "top centroid {:?}",
+        top.centroid_m
+    );
+    assert!(
+        top.normal[2] > 0.999 && top.normal[0].abs() < 1e-6 && top.normal[1].abs() < 1e-6,
+        "top face normal {:?} is not +z",
+        top.normal
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1368,6 +1368,22 @@ pub const NAME_CENTROID_ABS_TOL_M: f64 = 1e-3;
 pub const NAME_NORMAL_ABS_TOL: f64 = 0.02;
 const AMBIGUITY_MARGIN: f64 = 0.15;
 
+/// One-time migration for anchors stored before the 2026-12-26 OCCT
+/// reversed-face normal fix (plan 12H slice C3): the embedded driver used
+/// to flip `BRepGProp_Face.Normal` a second time for `TopAbs_REVERSED`
+/// faces, so pre-fix anchors for reversed faces carry an inward normal.
+/// `face_distance` therefore also accepts an exactly-opposite normal, but
+/// only when area and centroid are near-exact (far tighter than the
+/// general tolerances above, which are unchanged) and adjacency/feature
+/// match as before. The score penalty exceeds `AMBIGUITY_MARGIN`, so a
+/// true-normal candidate always beats a legacy candidate instead of
+/// making the name ambiguous. Once a legacy anchor resolves, the
+/// topological-rebind refresh rewrites its stored normal to the corrected
+/// outward one, so the migration self-heals after one rebuild.
+const LEGACY_OPPOSITE_NORMAL_AREA_REL_TOL: f64 = 1e-6;
+const LEGACY_OPPOSITE_NORMAL_CENTROID_ABS_TOL_M: f64 = 1e-6;
+const LEGACY_OPPOSITE_NORMAL_SCORE_PENALTY: f64 = 0.5;
+
 /// Geometric thresholds for matching a rebuilt edge to an edge anchor.
 pub const NAME_EDGE_LENGTH_REL_TOL: f64 = 0.05;
 pub const NAME_EDGE_MIDPOINT_ABS_TOL_M: f64 = 1e-3;
@@ -1413,15 +1429,36 @@ fn face_distance(anchor: &FaceAnchor, face: &TopologyFace) -> Option<f64> {
     if centroid > NAME_CENTROID_ABS_TOL_M {
         return None;
     }
-    let normal = max_abs_diff(face.normal, anchor.normal);
-    if normal > NAME_NORMAL_ABS_TOL {
-        return None;
-    }
     if face.adjacent_faces != anchor.adjacent_faces {
         return None;
     }
+    let normal = max_abs_diff(face.normal, anchor.normal);
+    let (normal_diff, legacy_penalty) = if normal <= NAME_NORMAL_ABS_TOL {
+        (normal, 0.0)
+    } else {
+        // Legacy opposite-normal migration (see
+        // LEGACY_OPPOSITE_NORMAL_* above): only for a near-exact
+        // area/centroid match, never as a general tolerance relaxation.
+        let opposite = max_abs_diff(
+            face.normal,
+            [-anchor.normal[0], -anchor.normal[1], -anchor.normal[2]],
+        );
+        if opposite > NAME_NORMAL_ABS_TOL
+            || area_rel > LEGACY_OPPOSITE_NORMAL_AREA_REL_TOL
+            || centroid > LEGACY_OPPOSITE_NORMAL_CENTROID_ABS_TOL_M
+        {
+            return None;
+        }
+        (opposite, LEGACY_OPPOSITE_NORMAL_SCORE_PENALTY)
+    };
     let feature = feature_origin_score(&face.feature_id, &anchor.feature_id);
-    Some(area_rel * 4.0 + centroid / NAME_CENTROID_ABS_TOL_M * 0.1 + normal * 2.0 + feature)
+    Some(
+        area_rel * 4.0
+            + centroid / NAME_CENTROID_ABS_TOL_M * 0.1
+            + normal_diff * 2.0
+            + feature
+            + legacy_penalty,
+    )
 }
 
 fn edge_distance(anchor: &EdgeAnchor, edge: &TopologyEdge) -> Option<f64> {

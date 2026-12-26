@@ -274,8 +274,12 @@ def face_normal(face, fallback):
         vec = [n.X(), n.Y(), n.Z()]
         length = math.sqrt(sum(c * c for c in vec))
         if length > 1e-12:
-            if face.Orientation() == TopAbs_REVERSED:
-                vec = [-c for c in vec]
+            # BRepGProp_Face.Normal already accounts for TopAbs_REVERSED
+            # and returns the outward normal (verified empirically
+            # 2026-12-26 with cadquery-ocp on a 1x2x3 box: every face's
+            # Normal pointed away from the solid centre). Flipping again
+            # for REVERSED faces made half a box's topology normals point
+            # inward, so do NOT flip here.
             return [c / length for c in vec]
     except Exception:
         pass
@@ -283,6 +287,10 @@ def face_normal(face, fallback):
         surf = BRepAdaptor_Surface(face)
         d = surf.Plane().Axis().Direction()
         vec = [d.X(), d.Y(), d.Z()]
+        # Unlike BRepGProp_Face.Normal, the BRepAdaptor_Surface plane axis
+        # does NOT account for face orientation (verified 2026-12-26: axis
+        # +x for both x faces of the box), so the REVERSED flip is correct
+        # and required on this fallback path.
         if face.Orientation() == TopAbs_REVERSED:
             vec = [-c for c in vec]
         return vec
