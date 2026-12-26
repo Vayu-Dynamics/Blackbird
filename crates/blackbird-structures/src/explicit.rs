@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! Phase 6: Explicit dynamics — Central-difference integration with Courant
 //! stable time step, explicit mass scaling, elastic-sphere Hertzian drop test,
 //! and Taylor rod impact with plasticity & element erosion.
