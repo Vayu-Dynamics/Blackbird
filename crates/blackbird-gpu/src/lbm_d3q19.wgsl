@@ -1,18 +1,34 @@
-// Clean-room D3Q19 SRT/TRT LBM compute shader (FP32 fallback when SHADER_F16 is absent).
-// Single-buffer in-place Esoteric-Pull streaming (Lehmann 2022, Computation 10(6):92).
-// Collision: mode 0 = SRT/BGK; mode 1 = TRT (Ginzburg et al., public LBM
-// literature): symmetric part of each opposite pair relaxes at omega,
-// antisymmetric part at omega_minus, magic parameter 3/16 on host side.
-// Job 3 boundaries (original clean-room implementation): x/z periodic by
-// wrap; solid cells (flag 1) and moving-lid cells (flag 2) bounce back
-// half-way; flag 5 = velocity inlet (equilibrium at u_inlet, rho from
-// moments); flag 6 = pressure outlet (density rho_outlet, velocity from
-// moments). body_fx is a Guo-style volume force (Guo et al. 2002, public
-// LBM literature), updatable by the host between step blocks.
-// Smagorinsky-Lilly LES (Smagorinsky 1963; Lilly 1967, public literature):
-// same non-equilibrium norm form as the external path (lbm_external.wgsl),
-// tau_eff = tau_0 + tau_sgs; TRT omega_minus is re-derived from tau_eff by
-// the magic parameter so the wall location stays at Lambda = 3/16.
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
+/*
+    D3Q19 Lattice-Boltzmann Compute Kernel (FP32 Storage & Arithmetic).
+
+    Clean-room implementation of single-buffer, in-place Esoteric-Pull streaming
+    [Lehmann 2022, Computation 10(6):92] used as the portable FP32 execution path
+    when SHADER_F16 is unavailable on the active GPU adapter.
+
+    Memory layout & collision model:
+    - Populations are split across f_lo (directions q = 0..9) and f_hi (q = 10..18)
+      so individual storage bindings remain below max_storage_buffer_binding_size.
+    - collision_mode == 0: Single-Relaxation-Time (SRT / BGK) collision.
+    - collision_mode == 1: Two-Relaxation-Time (TRT) collision [Ginzburg et al.];
+      symmetric pairs relax at omega, antisymmetric pairs at omega_minus using
+      magic parameter Lambda = 3/16 computed on the host.
+    - Smagorinsky-Lilly LES [Smagorinsky 1963; Lilly 1967]: computes tau_eff = tau_0 + tau_sgs
+      from the non-equilibrium stress norm and re-derives omega_minus from tau_eff
+      to preserve the wall location at Lambda = 3/16.
+
+    Coordinate & boundary conventions:
+    - Periodic wrap along X and Z; cell flags encode:
+      0 = fluid, 1 = solid wall (half-way bounce-back), 2 = moving lid,
+      5 = velocity inlet (equilibrium at u_inlet, density from moments),
+      6 = pressure outlet (density rho_outlet, velocity from moments).
+    - body_fx applies a Guo-style volume force [Guo et al. 2002], updatable
+      by the host between step blocks.
+*/
 
 struct LbmParams {
     nx: u32,
