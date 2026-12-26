@@ -1,10 +1,23 @@
-// Clean-room D3Q19 External-Flow LBM compute shader with Smagorinsky LES
-// and Bouzidi interpolated bounce-back.
-//
-// `forces` accumulates `-(f_incident + f_reflected) * c_q` over wall links so
-// the host can report a time-averaged momentum-exchange force over a window
-// instead of a single phase-dependent snapshot. The host zeroes the buffer at
-// the start of the averaging window and divides by the window length.
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
+/*
+    D3Q19 External-Flow LBM Kernel (Smagorinsky LES + Bouzidi Walls).
+
+    Clean-room double-buffered (`f_in` -> `f_out`) solver for external aerodynamics
+    over voxelized solid bodies with interpolated curved-wall boundary conditions.
+
+    Boundary & force-integration contract:
+    - Cell flags: 0 = fluid, 1 = solid, 2 = velocity inlet, 3 = outlet, 4 = slip wall.
+    - `wall_q` holds the normalized sub-voxel Bouzidi wall distance in [0.05, 0.95]
+      produced by the matching CPU/GPU voxelizer (`job7_voxel.wgsl`).
+    - `forces` accumulates `-(f_incident + f_reflected) * c_q` across wall links so
+      the host computes a time-averaged momentum-exchange force over an explicit
+      window (zeroed at window start, divided by sample count at window end).
+    - `rho_floor` is passed from host `MIN_LATTICE_RHO` for consistent divergence checks.
+*/
 
 struct ExtLbmParams {
     nx: u32,
