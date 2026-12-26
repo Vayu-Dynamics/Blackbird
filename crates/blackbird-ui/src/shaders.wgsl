@@ -1,3 +1,28 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
+/*
+    Primary 3D Engineering Viewport Shader (PBR, Data-Field, Sky, Shadow & Ribbon Paths).
+
+    Coordinate & surface conventions:
+    - Display frame: +X streamwise aft from root leading edge, +Y up, +Z spanwise.
+    - Vertex `surface.x` selects material/texel-density class (`0` = modeled body,
+      `1` = ground receiver or terrain); `surface.y` carries ground rim dissolve
+      coverage (always `1.0` for terrain meshes, cubic ease-out for the flat catcher).
+    - `tex` frequencies are derived per model and ground span on the host in cycles/m
+      to prevent material scale drift across geometries of different sizes.
+
+    Shading & atmospheric pipeline:
+    - `vs_sky` / `fs_sky` unproject the far plane using `inv_view_proj` (exact inverse
+      of `view_proj`) and draw without depth writes prior to opaque geometry.
+    - Cloud attenuation (`cloud_shadow_at`) evaluates per fragment on both BRDF and
+      data-field paths so shadows remain spatially anchored across the surface.
+    - Color grading (`grade`) supports ACES (0), Reinhard (1), and Linear (2) tonemapping
+      with configurable exposure (EV), contrast, saturation, and optional sRGB OETF.
+*/
+
 struct Uniforms {
     view_proj: mat4x4<f32>,
     eye_pos: vec4<f32>,
