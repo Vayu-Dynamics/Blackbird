@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! Phase 3: Fatigue analysis — S-N curve lookup, ASTM E1049-85 rainflow cycle
 //! counting, Goodman / Soderberg / Gerber mean-stress corrections, Miner damage.
 //! Multiaxial fatigue uses signed von Mises equivalent stress (documented approximation).
