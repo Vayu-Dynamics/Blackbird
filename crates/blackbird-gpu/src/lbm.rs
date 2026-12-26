@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! GPU D3Q19 LBM driver (`blackbird-gpu::lbm`) with VRAM governor & MLUPS benchmark.
 
 //! Uses single-buffer in-place Esoteric-Pull (Lehmann 2022, Computation 10(6):92)
