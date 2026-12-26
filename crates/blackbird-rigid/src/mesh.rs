@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! Static triangle-mesh collision (step R8): closest-point queries
 //! against a triangle soup, accelerated by an exact branch-and-bound
 //! AABB tree, with brute force kept as the gated reference (the R4
