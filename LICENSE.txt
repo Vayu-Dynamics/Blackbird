@@ -1,0 +1,99 @@
+PROJECT BLACKBIRD LICENSE AGREEMENT
+===================================
+
+Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics).
+All Rights Reserved.
+
+Repository: https://github.com/Vayu-Dynamics/Blackbird
+
+NOTE: This document is a clear, plain-language source-available license
+agreement template. For formal commercial contracts or legal enforcement,
+have qualified legal counsel review it under your applicable jurisdiction.
+
+1. OWNERSHIP
+------------
+Project Blackbird, including its source code, shaders, algorithms, scripts,
+architecture, documentation, and accompanying assets (collectively, the
+"Software"), is the original work and exclusive intellectual property of
+Kalpajit Bepary and Vayu Dynamics ("Licensor"). All rights not expressly
+granted herein are reserved by Licensor.
+
+2. PERMITTED USE (NON-COMMERCIAL & EVALUATION)
+----------------------------------------------
+Subject to strict compliance with this Agreement, Licensor grants you a
+limited, non-exclusive, non-transferable, revocable license to:
+
+  (a) Download, inspect, compile, and execute the Software for personal
+      learning, academic research, benchmarking, and internal evaluation.
+  (b) Make private, local modifications solely for your own permitted
+      non-commercial evaluation or research use.
+  (c) Publish benchmark outputs, plots, or engineering results produced by
+      the Software, provided you clearly credit "Project Blackbird by
+      Kalpajit Bepary (Vayu Dynamics)" and cite the repository URL.
+
+3. MANDATORY ATTRIBUTION & ANTI-MISREPRESENTATION
+-------------------------------------------------
+In any permitted reference, derivative evaluation, documentation, or
+approved redistribution, you MUST:
+
+  (a) Retain all copyright notices, file headers, this LICENSE.txt, and
+      the NOTICE file intact and unmodified.
+  (b) Clearly attribute the Software to Kalpajit Bepary, Project Blackbird,
+      and Vayu Dynamics.
+  (c) Never remove, obscure, or alter authorship notices, and never rename,
+      rebrand, or present the Software or any substantial portion of it as
+      your own original invention, product, or project.
+
+4. RESTRICTIONS
+---------------
+Without a separate written license agreement signed by Kalpajit Bepary or
+Vayu Dynamics, you may NOT:
+
+  (a) Use the Software, in whole or in part, for commercial purposes,
+      revenue-generating services, consulting deliverables, or paid SaaS /
+      cloud hosting.
+  (b) Redistribute, sell, lease, sublicense, mirror, or publish modified or
+      unmodified copies of the Software (source or binary) as a standalone
+      product, competing tool, or embedded component.
+  (c) Extract, copy, or incorporate algorithms, shaders, or source modules
+      from the Software into another public or proprietary codebase.
+  (d) Use the names "Project Blackbird", "Vayu Dynamics", or "Kalpajit
+      Bepary" to endorse or promote third-party products without written
+      permission.
+
+5. COMMERCIAL & CUSTOM LICENSING
+--------------------------------
+To obtain commercial usage, redistribution, OEM embedding, or custom
+enterprise rights, contact Kalpajit Bepary / Vayu Dynamics via the
+official repository: https://github.com/Vayu-Dynamics/Blackbird.
+
+6. THIRD-PARTY DEPENDENCIES & EXTERNAL TOOLS
+--------------------------------------------
+Third-party Rust crates listed in Cargo.toml / Cargo.lock remain governed
+by their respective open-source licenses. External engineering tools that
+Project Blackbird invokes solely as separate child processes (such as Gmsh,
+FreeCAD, CalculiX, SU2, OpenFOAM, XFOIL, and AVL) are not part of the
+Software and remain governed by their own licenses.
+
+7. PRIOR RELEASES
+-----------------
+This License Agreement governs the current version and all subsequent
+releases of Project Blackbird. Copies of earlier versions that were
+previously distributed under the MIT or Apache-2.0 licenses remain subject
+to the license terms accompanying those prior releases.
+
+8. DISCLAIMER OF WARRANTY & LIMITATION OF LIABILITY
+---------------------------------------------------
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, ENGINEERING ACCURACY, AND
+NON-INFRINGEMENT. IN NO EVENT SHALL KALPAJIT BEPARY, VAYU DYNAMICS, OR
+CONTRIBUTORS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER
+IN CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+9. TERMINATION
+--------------
+This license terminates automatically if you violate any of its terms. Upon
+termination, you must cease all use and destroy all copies of the Software
+in your possession or control.
