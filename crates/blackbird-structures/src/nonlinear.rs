@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! Phase 4: Nonlinear static FEA — Co-rotational large-deflection beams (Newton-Raphson),
 //! bilinear von Mises plasticity, Neo-Hookean hyperelasticity, and node-to-surface
 //! penalty contact (frictionless + Coulomb).
