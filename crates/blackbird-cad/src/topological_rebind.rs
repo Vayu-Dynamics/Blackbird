@@ -1,3 +1,19 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
+/*
+    Technical Specification — Persistent Topological Naming & Rebuild Rebinding.
+
+    Matching contract:
+    - Resolves stored face, edge, and vertex anchors against rebuilt B-rep topology
+      using geometric signatures (area, centroid, normal, adjacency, curve length,
+      midpoint, tangent, and originating feature ID).
+    - Never binds by kernel list index. Lost or ambiguous entities preserve their
+      previous anchor and emit explicit diagnostics to block downstream analysis.
+*/
+
 //! Persistent topological naming across exact-kernel rebuilds (M2).
 //!
 //! Stored names are resolved against the fresh faces, edges and vertices by
