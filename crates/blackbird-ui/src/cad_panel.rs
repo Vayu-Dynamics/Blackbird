@@ -63,6 +63,97 @@ impl CadPanelTab {
     }
 }
 
+
+/// Role of an engineering reference to a persistent named selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreflightReferenceRole {
+    Support,
+    Load,
+    FaceLoad,
+}
+
+impl PreflightReferenceRole {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Support => "support",
+            Self::Load => "load",
+            Self::FaceLoad => "face load",
+        }
+    }
+}
+
+/// One fail-closed preflight failure for a single engineering reference
+/// (plan §5). Every variant names the offending reference; there is no
+/// generic "invalid setup" outcome and no silent substitution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreflightReferenceError {
+    EmptySelectionName { role: PreflightReferenceRole },
+    MissingSelection { role: PreflightReferenceRole, name: String },
+    DuplicateSelectionName { role: PreflightReferenceRole, name: String, count: usize },
+    /// `Resolved` on paper but carrying no kernel entity: the selection has
+    /// not actually resolved to anything (the model has no `Unresolved`
+    /// status variant, so this is its unresolved state).
+    UnresolvedSelection { role: PreflightReferenceRole, name: String },
+    AmbiguousSelection { role: PreflightReferenceRole, name: String },
+    LostSelection { role: PreflightReferenceRole, name: String },
+    WrongEntityKind { role: PreflightReferenceRole, name: String, kind: TopologyEntityKind },
+    WrongPart { role: PreflightReferenceRole, name: String, feature_id: String },
+    MissingKernelEntity { role: PreflightReferenceRole, name: String, reason: String },
+}
+
+impl std::fmt::Display for PreflightReferenceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use PreflightReferenceError as E;
+        match self {
+            E::EmptySelectionName { role } => write!(
+                f,
+                "Analysis blocked: {} reference has an empty selection name; assign a named face selection.",
+                role.label()
+            ),
+            E::MissingSelection { role, name } => write!(
+                f,
+                "Analysis blocked: {} `{name}` references a named selection that does not exist; assign it to a real face first.",
+                role.label()
+            ),
+            E::DuplicateSelectionName { role, name, count } => write!(
+                f,
+                "Analysis blocked: {} `{name}` is ambiguous: {count} named selections share that name.",
+                role.label()
+            ),
+            E::UnresolvedSelection { role, name } => write!(
+                f,
+                "Analysis blocked: {} `{name}` is unresolved: it carries no kernel entity.",
+                role.label()
+            ),
+            E::AmbiguousSelection { role, name } => write!(
+                f,
+                "Analysis blocked: {} `{name}` is Ambiguous after recompute; reassign it to one face.",
+                role.label()
+            ),
+            E::LostSelection { role, name } => write!(
+                f,
+                "Analysis blocked: {} `{name}` is Lost: its face no longer resolves after recompute.",
+                role.label()
+            ),
+            E::WrongEntityKind { role, name, kind } => write!(
+                f,
+                "Analysis blocked: {} `{name}` references a {kind:?} selection; a Face selection is required.",
+                role.label()
+            ),
+            E::WrongPart { role, name, feature_id } => write!(
+                f,
+                "Analysis blocked: {} `{name}` is anchored to feature `{feature_id}`, which does not belong to the active part.",
+                role.label()
+            ),
+            E::MissingKernelEntity { role, name, reason } => write!(
+                f,
+                "Analysis blocked: {} `{name}` has no valid kernel entity: {reason}.",
+                role.label()
+            ),
+        }
+    }
+}
+
 /// Complete, headless-testable state for the interactive CAD/CAE Bracket Workbench.
 pub struct CadPanelState {
     pub tab: CadPanelTab,
@@ -247,8 +338,15 @@ impl CadPanelState {
         if self.active_job.is_some() {
             return Err("a background job is already running; cancel or wait for it first".into());
         }
-        if let Err(e) = self.mesh_study_cfg.validate() {
-            let msg = e.to_string();
+        // Same fail-closed preflight as analysis (plan §5): a mesh study
+        // must never start on missing/stale/ambiguous references.
+        let issues = self.run_preflight();
+        if !issues.is_empty() {
+            let msg = format!(
+                "Preflight blocked mesh study ({} issue(s)): {}",
+                issues.len(),
+                issues[0]
+            );
             self.last_error = Some(msg.clone());
             return Err(msg);
         }
@@ -428,11 +526,167 @@ impl CadPanelState {
         Ok(())
     }
 
+    /// Validate one support/load/face-load reference fail-closed (plan §5).
+    ///
+    /// A reference is valid only when it resolves through at least one real
+    /// record and no record contradicts it:
+    /// - a unique UI named selection (`selection.named_selections`) that is
+    ///   `Resolved`, a `Face`, and carries a non-empty kernel id, or
+    /// - a persisted face anchor in `doc.topological_names` — the record the
+    ///   structural workflow actually resolves against the exact kernel.
+    ///
+    /// Model limits, honestly: neither record carries a part id or a
+    /// geometry-revision stamp (`FaceAnchor::generation` is a rebind count
+    /// with no document revision to compare against), and the panel holds no
+    /// live kernel topology, so part/revision/kernel-existence can only be
+    /// checked as far as the records expose them: an anchor whose
+    /// `feature_id` belongs to another part is `WrongPart`, a dangling
+    /// `feature_id` or degenerate anchor signature is `MissingKernelEntity`,
+    /// and a `Resolved` selection with no kernel id is unresolved. A stale
+    /// revision therefore cannot be constructed or detected until the model
+    /// grows a revision stamp; ambiguous/lost rebind outcomes surface here
+    /// through the selection status instead.
+    fn validate_reference(
+        &self,
+        role: PreflightReferenceRole,
+        raw_name: &str,
+    ) -> Result<(), PreflightReferenceError> {
+        use PreflightReferenceError as E;
+        let name = raw_name.trim();
+        if name.is_empty() {
+            return Err(E::EmptySelectionName { role });
+        }
+        let name = name.to_string();
+
+        // UI named-selection records: duplicates are ambiguous, and any
+        // present-but-invalid record blocks even if a document anchor also
+        // exists (contradictory state must not silently pass).
+        let matches: Vec<_> = self
+            .selection
+            .named_selections
+            .iter()
+            .filter(|sel| sel.name.trim() == name)
+            .collect();
+        if matches.len() > 1 {
+            return Err(E::DuplicateSelectionName {
+                role,
+                name,
+                count: matches.len(),
+            });
+        }
+        let mut resolved = false;
+        if let Some(sel) = matches.first() {
+            match sel.status {
+                SelectionResolveStatus::Ambiguous => {
+                    return Err(E::AmbiguousSelection { role, name });
+                }
+                SelectionResolveStatus::Lost => {
+                    return Err(E::LostSelection { role, name });
+                }
+                SelectionResolveStatus::Resolved => {}
+            }
+            if sel.kind != TopologyEntityKind::Face {
+                return Err(E::WrongEntityKind {
+                    role,
+                    name,
+                    kind: sel.kind,
+                });
+            }
+            match sel.kernel_id.as_deref().map(str::trim) {
+                Some(id) if !id.is_empty() => resolved = true,
+                _ => return Err(E::UnresolvedSelection { role, name }),
+            }
+        }
+
+        // Persisted document anchors (solver-authoritative).
+        let store = &self.doc.topological_names;
+        if let Some(anchor) = store.anchors.get(&name) {
+            if !anchor.area_m2.is_finite()
+                || anchor.area_m2 <= 0.0
+                || anchor.centroid_m.iter().any(|v| !v.is_finite())
+                || anchor.normal.iter().any(|v| !v.is_finite())
+            {
+                return Err(E::MissingKernelEntity {
+                    role,
+                    name,
+                    reason: "its persisted face anchor has a degenerate geometry signature"
+                        .into(),
+                });
+            }
+            if let Some(feature_id) = &anchor.feature_id {
+                let in_active = self
+                    .doc
+                    .parts
+                    .iter()
+                    .filter(|part| part.id == self.part_id)
+                    .flat_map(|part| &part.features)
+                    .any(|f| &f.id == feature_id);
+                if !in_active {
+                    let exists_elsewhere = self
+                        .doc
+                        .parts
+                        .iter()
+                        .flat_map(|part| &part.features)
+                        .any(|f| &f.id == feature_id);
+                    return Err(if exists_elsewhere {
+                        E::WrongPart {
+                            role,
+                            name,
+                            feature_id: feature_id.clone(),
+                        }
+                    } else {
+                        E::MissingKernelEntity {
+                            role,
+                            name,
+                            reason: format!(
+                                "its anchor feature `{feature_id}` no longer exists in the document"
+                            ),
+                        }
+                    });
+                }
+            }
+            resolved = true;
+        } else if store.edge_anchors.contains_key(&name) {
+            return Err(E::WrongEntityKind {
+                role,
+                name,
+                kind: TopologyEntityKind::Edge,
+            });
+        } else if store.vertex_anchors.contains_key(&name) {
+            return Err(E::WrongEntityKind {
+                role,
+                name,
+                kind: TopologyEntityKind::Vertex,
+            });
+        }
+
+        if resolved {
+            Ok(())
+        } else {
+            Err(E::MissingSelection { role, name })
+        }
+    }
+
     /// Honest preflight validation — never substitutes defaults or hides errors.
+    ///
+    /// Fail-closed (plan §5): every support, load and face-load reference is
+    /// validated; a reference naming a selection that does not exist blocks
+    /// exactly like a lost or ambiguous one. L-bracket parameters are only
+    /// validated when the active document is the L-bracket example
+    /// (`build_l_bracket_document_preview` names it `l-bracket-parametric`),
+    /// never for general/imported documents.
     pub fn run_preflight(&mut self) -> Vec<String> {
         let mut issues = Vec::new();
-        if let Err(e) = self.l_bracket.validate() {
-            issues.push(format!("Geometry: {e}"));
+        if self.doc.name == "l-bracket-parametric" {
+            if let Err(e) = self.l_bracket.validate() {
+                issues.push(format!("Geometry: {e}"));
+            }
+        }
+        if !self.doc.parts.iter().any(|part| part.id == self.part_id) {
+            issues.push(format!(
+                "Analysis blocked: active part `{}` does not exist in the document.",
+                self.part_id
+            ));
         }
         match &self.doc.engineering {
             None => issues.push("Engineering model is missing.".to_string()),
@@ -450,34 +704,45 @@ impl CadPanelState {
                     None => issues.push("No structural boundary conditions defined.".to_string()),
                     Some(st) => {
                         if st.fixed_face_names.is_empty() {
-                            issues.push("No fixed support face assigned.".to_string());
+                            issues.push(
+                                "Analysis blocked: no fixed support face assigned.".to_string(),
+                            );
                         }
                         if st.force_face_name.is_none() && st.face_loads.is_empty() {
-                            issues.push("No force or surface load face assigned.".to_string());
+                            issues.push(
+                                "Analysis blocked: no force or surface load face assigned."
+                                    .to_string(),
+                            );
                         }
-                        // Check if any referenced selection is marked Ambiguous or Lost.
+                        let mut seen_supports: Vec<&str> = Vec::new();
                         for name in &st.fixed_face_names {
-                            if let Some(sel) =
-                                self.selection.named_selections.iter().find(|s| &s.name == name)
+                            if seen_supports.contains(&name.trim()) {
+                                issues.push(format!(
+                                    "Analysis blocked: support `{}` is listed more than once; duplicate references are ambiguous.",
+                                    name.trim()
+                                ));
+                                continue;
+                            }
+                            seen_supports.push(name.trim());
+                            if let Err(e) =
+                                self.validate_reference(PreflightReferenceRole::Support, name)
                             {
-                                if sel.status != SelectionResolveStatus::Resolved {
-                                    issues.push(format!(
-                                        "Fixed support selection '{name}' is {:?}.",
-                                        sel.status
-                                    ));
-                                }
+                                issues.push(e.to_string());
                             }
                         }
                         if let Some(fname) = &st.force_face_name {
-                            if let Some(sel) =
-                                self.selection.named_selections.iter().find(|s| &s.name == fname)
+                            if let Err(e) =
+                                self.validate_reference(PreflightReferenceRole::Load, fname)
                             {
-                                if sel.status != SelectionResolveStatus::Resolved {
-                                    issues.push(format!(
-                                        "Load selection '{fname}' is {:?}.",
-                                        sel.status
-                                    ));
-                                }
+                                issues.push(e.to_string());
+                            }
+                        }
+                        for load in &st.face_loads {
+                            if let Err(e) = self.validate_reference(
+                                PreflightReferenceRole::FaceLoad,
+                                &load.face_name,
+                            ) {
+                                issues.push(e.to_string());
                             }
                         }
                     }
@@ -487,10 +752,22 @@ impl CadPanelState {
         if let Err(e) = self.mesh_study_cfg.validate() {
             issues.push(format!("Mesh study: {e}"));
         }
+        // Unreferenced selections keep their existing fail-closed behaviour:
+        // a lost/ambiguous persistent selection blocks until reassigned, and
+        // duplicate names are ambiguous wherever they sit.
+        let mut seen_names: Vec<&str> = Vec::new();
         for sel in &self.selection.named_selections {
+            if seen_names.contains(&sel.name.trim()) {
+                issues.push(format!(
+                    "Analysis blocked: named selection `{}` is duplicated; duplicate names are ambiguous.",
+                    sel.name.trim()
+                ));
+            } else {
+                seen_names.push(sel.name.trim());
+            }
             if sel.status != SelectionResolveStatus::Resolved {
                 issues.push(format!(
-                    "Persistent selection '{}' is {:?}.",
+                    "Analysis blocked: persistent selection `{}` is {:?}.",
                     sel.name, sel.status
                 ));
             }
@@ -1097,10 +1374,50 @@ impl CadPanelState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blackbird_cad::document::FaceAnchor;
+    use blackbird_cad::document_kernel::FaceLoadSpec;
+    use crate::cad_workspace::PersistentSelection;
+
+    /// Panel whose support + load references both resolve to real named
+    /// face selections (the genuinely-valid setup preflight must pass).
+    fn valid_panel() -> CadPanelState {
+        let mut panel = CadPanelState::new();
+        assign_face(&mut panel, "FixedSupport_01", "kernel_face_fixed");
+        assign_face(&mut panel, "LoadFace_01", "kernel_face_load");
+        panel
+    }
+
+    fn assign_face(panel: &mut CadPanelState, name: &str, kernel_id: &str) {
+        panel.selection.select(TopologyEntityKind::Face, kernel_id, false);
+        panel.selection.assign_name(name).unwrap();
+    }
+
+    fn structural_mut(panel: &mut CadPanelState) -> &mut blackbird_cad::document_kernel::StructuralSetup {
+        panel
+            .doc
+            .engineering
+            .as_mut()
+            .unwrap()
+            .structural
+            .as_mut()
+            .unwrap()
+    }
+
+    fn face_anchor(feature_id: Option<String>) -> FaceAnchor {
+        FaceAnchor {
+            name: String::new(),
+            area_m2: 1.0e-4,
+            centroid_m: [0.0, 0.0, 0.0],
+            normal: [1.0, 0.0, 0.0],
+            adjacent_faces: 4,
+            feature_id,
+            generation: 0,
+        }
+    }
 
     #[test]
     fn cad_panel_rebuilds_bracket_suppresses_feature_and_invalidates_analysis() {
-        let mut panel = CadPanelState::new();
+        let mut panel = valid_panel();
         assert_eq!(panel.doc.parts[0].features.len(), 3);
         panel.analysis_status = AnalysisStatus::Current {
             geometry_hash: panel.geometry_hash(),
@@ -1156,8 +1473,14 @@ mod tests {
         let mut panel = CadPanelState::new();
         assert!(panel.selection.named_selections.is_empty());
 
-        panel.selection.select(TopologyEntityKind::Face, "real_face_id", false);
-        panel.selection.assign_name("FixedSupport_01").unwrap();
+        assign_face(&mut panel, "FixedSupport_01", "real_face_id");
+        // Load reference still missing: fail-closed, not silently skipped.
+        let issues = panel.run_preflight();
+        assert!(
+            issues.iter().any(|i| i.contains("LoadFace_01") && i.contains("does not exist")),
+            "missing load selection must block preflight, got {issues:?}"
+        );
+        assign_face(&mut panel, "LoadFace_01", "real_load_face_id");
         assert!(panel.run_preflight().is_empty());
 
         panel.selection.mark_resolution("FixedSupport_01", SelectionResolveStatus::Lost);
@@ -1166,6 +1489,253 @@ mod tests {
             issues.iter().any(|i| i.contains("FixedSupport_01") && i.contains("Lost")),
             "expected Lost selection to block preflight, got {issues:?}"
         );
+    }
+
+    #[test]
+    fn preflight_valid_setup_passes_and_missing_references_block() {
+        let mut panel = valid_panel();
+        assert!(panel.run_preflight().is_empty());
+
+        // Missing support selection (renamed reference, no such selection).
+        structural_mut(&mut panel).fixed_face_names = vec!["NoSuchSupport".into()];
+        let issues = panel.run_preflight();
+        assert!(
+            issues.iter().any(|i| i.contains("support `NoSuchSupport`") && i.contains("does not exist")),
+            "{issues:?}"
+        );
+
+        // Missing load selection.
+        let mut panel = valid_panel();
+        structural_mut(&mut panel).force_face_name = Some("NoSuchLoad".into());
+        let issues = panel.run_preflight();
+        assert!(
+            issues.iter().any(|i| i.contains("load `NoSuchLoad`") && i.contains("does not exist")),
+            "{issues:?}"
+        );
+
+        // Missing face_load selection (previously never checked at all).
+        let mut panel = valid_panel();
+        structural_mut(&mut panel).face_loads =
+            vec![FaceLoadSpec::total_force("NoSuchFaceLoad", [0.0, -10.0, 0.0])];
+        let issues = panel.run_preflight();
+        assert!(
+            issues.iter().any(|i| i.contains("face load `NoSuchFaceLoad`") && i.contains("does not exist")),
+            "{issues:?}"
+        );
+        // A face load on a resolved face passes.
+        structural_mut(&mut panel).face_loads =
+            vec![FaceLoadSpec::total_force("LoadFace_01", [0.0, -10.0, 0.0])];
+        assert!(panel.run_preflight().is_empty());
+    }
+
+    #[test]
+    fn preflight_empty_and_duplicate_names_block() {
+        let mut panel = valid_panel();
+        structural_mut(&mut panel).fixed_face_names = vec!["  ".into()];
+        let issues = panel.run_preflight();
+        assert!(issues.iter().any(|i| i.contains("empty selection name")), "{issues:?}");
+
+        let mut panel = valid_panel();
+        structural_mut(&mut panel).force_face_name = Some(String::new());
+        let issues = panel.run_preflight();
+        assert!(issues.iter().any(|i| i.contains("empty selection name")), "{issues:?}");
+
+        // Duplicate selection names: ambiguous, never first-match wins.
+        let mut panel = valid_panel();
+        panel.selection.named_selections.push(PersistentSelection {
+            name: "FixedSupport_01".into(),
+            kind: TopologyEntityKind::Face,
+            kernel_id: Some("other_face".into()),
+            status: SelectionResolveStatus::Resolved,
+        });
+        let issues = panel.run_preflight();
+        assert!(
+            issues.iter().any(|i| i.contains("FixedSupport_01") && i.contains("ambiguous")),
+            "{issues:?}"
+        );
+
+        // Duplicate support reference entries are ambiguous too.
+        let mut panel = valid_panel();
+        structural_mut(&mut panel).fixed_face_names =
+            vec!["FixedSupport_01".into(), "FixedSupport_01".into()];
+        let issues = panel.run_preflight();
+        assert!(issues.iter().any(|i| i.contains("more than once")), "{issues:?}");
+    }
+
+    #[test]
+    fn preflight_unresolved_ambiguous_lost_and_wrong_kind_block() {
+        // Unresolved: Resolved status but no kernel entity behind it.
+        let mut panel = valid_panel();
+        panel.selection.named_selections[0].kernel_id = None;
+        let issues = panel.run_preflight();
+        assert!(
+            issues.iter().any(|i| i.contains("FixedSupport_01") && i.contains("unresolved")),
+            "{issues:?}"
+        );
+
+        // Ambiguous after recompute.
+        let mut panel = valid_panel();
+        panel.selection.mark_resolution("LoadFace_01", SelectionResolveStatus::Ambiguous);
+        let issues = panel.run_preflight();
+        assert!(
+            issues.iter().any(|i| i.contains("LoadFace_01") && i.contains("Ambiguous")),
+            "{issues:?}"
+        );
+
+        // Lost after recompute.
+        let mut panel = valid_panel();
+        panel.selection.mark_resolution("LoadFace_01", SelectionResolveStatus::Lost);
+        let issues = panel.run_preflight();
+        assert!(
+            issues.iter().any(|i| i.contains("LoadFace_01") && i.contains("Lost")),
+            "{issues:?}"
+        );
+
+        // Wrong kind: an Edge selection cannot carry a face support.
+        let mut panel = valid_panel();
+        panel.selection.named_selections[0].kind = TopologyEntityKind::Edge;
+        let issues = panel.run_preflight();
+        assert!(
+            issues.iter().any(|i| i.contains("FixedSupport_01") && i.contains("Edge")),
+            "{issues:?}"
+        );
+
+        // Wrong kind via persisted anchors: name anchored only as an edge.
+        let mut panel = CadPanelState::new();
+        panel.doc.topological_names.edge_anchors.insert(
+            "FixedSupport_01".into(),
+            blackbird_cad::document::EdgeAnchor {
+                name: "FixedSupport_01".into(),
+                curve_type: "line".into(),
+                length_m: 0.01,
+                midpoint_m: [0.0, 0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0],
+                adjacent_faces: 2,
+                feature_id: None,
+                generation: 0,
+            },
+        );
+        assign_face(&mut panel, "LoadFace_01", "kernel_face_load");
+        let issues = panel.run_preflight();
+        assert!(
+            issues.iter().any(|i| i.contains("FixedSupport_01") && i.contains("Edge")),
+            "{issues:?}"
+        );
+    }
+
+    #[test]
+    fn preflight_document_anchors_resolve_and_stale_anchor_blocks() {
+        // Persisted face anchors (what the solver resolves) pass with no UI
+        // selections at all — the loaded exact-document path.
+        let mut panel = CadPanelState::new();
+        let feature_id = panel.doc.parts[0].features[0].id.clone();
+        panel.doc.topological_names.anchors.insert(
+            "FixedSupport_01".into(),
+            face_anchor(Some(feature_id.clone())),
+        );
+        panel.doc.topological_names.anchors.insert(
+            "LoadFace_01".into(),
+            face_anchor(Some(feature_id)),
+        );
+        assert!(panel.run_preflight().is_empty(), "{:?}", panel.preflight_issues);
+
+        // Dangling anchor feature: the kernel entity it was anchored to is
+        // gone (the model's constructible stale/missing-entity state; there
+        // is no geometry-revision stamp to compare — see validate_reference).
+        panel.doc.topological_names.anchors.insert(
+            "LoadFace_01".into(),
+            face_anchor(Some("feature-that-no-longer-exists".into())),
+        );
+        let issues = panel.run_preflight();
+        assert!(
+            issues.iter().any(|i| i.contains("LoadFace_01") && i.contains("no longer exists")),
+            "{issues:?}"
+        );
+
+        // Degenerate anchor signature: no valid kernel entity behind it.
+        let mut bad = face_anchor(None);
+        bad.area_m2 = 0.0;
+        panel.doc.topological_names.anchors.insert("LoadFace_01".into(), bad);
+        let issues = panel.run_preflight();
+        assert!(
+            issues.iter().any(|i| i.contains("LoadFace_01") && i.contains("kernel entity")),
+            "{issues:?}"
+        );
+    }
+
+    #[test]
+    fn preflight_wrong_part_anchor_blocks() {
+        let mut panel = CadPanelState::new();
+        let feature_id = panel.doc.parts[0].features[0].id.clone();
+        panel.doc.topological_names.anchors.insert(
+            "FixedSupport_01".into(),
+            face_anchor(Some(feature_id.clone())),
+        );
+        panel.doc.topological_names.anchors.insert(
+            "LoadFace_01".into(),
+            face_anchor(Some(feature_id)),
+        );
+        // Active part switches away: anchors now belong to another part.
+        let other = panel.doc.add_part("OtherPart");
+        panel.part_id = other;
+        let issues = panel.run_preflight();
+        assert!(
+            issues.iter().any(|i| i.contains("does not belong to the active part")),
+            "{issues:?}"
+        );
+
+        // Nonexistent active part blocks outright.
+        panel.part_id = "part-that-does-not-exist".into();
+        let issues = panel.run_preflight();
+        assert!(
+            issues.iter().any(|i| i.contains("active part") && i.contains("does not exist")),
+            "{issues:?}"
+        );
+    }
+
+    #[test]
+    fn preflight_no_supports_or_no_loads_block() {
+        let mut panel = valid_panel();
+        structural_mut(&mut panel).fixed_face_names.clear();
+        let issues = panel.run_preflight();
+        assert!(issues.iter().any(|i| i.contains("no fixed support")), "{issues:?}");
+
+        let mut panel = valid_panel();
+        structural_mut(&mut panel).force_face_name = None;
+        structural_mut(&mut panel).face_loads.clear();
+        let issues = panel.run_preflight();
+        assert!(issues.iter().any(|i| i.contains("no force or surface load")), "{issues:?}");
+    }
+
+    #[test]
+    fn preflight_non_l_bracket_document_skips_bracket_defaults() {
+        let mut panel = valid_panel();
+        // Invalid L-bracket parameters must not leak into a general document.
+        panel.l_bracket.wall_thickness_m = panel.l_bracket.base_length_m;
+        assert!(panel.l_bracket.validate().is_err());
+        panel.doc.name = "imported-general-part".into();
+        assert!(panel.run_preflight().is_empty(), "{:?}", panel.preflight_issues);
+
+        // The L-bracket example itself is still checked.
+        panel.doc.name = "l-bracket-parametric".into();
+        let issues = panel.run_preflight();
+        assert!(issues.iter().any(|i| i.starts_with("Geometry:")), "{issues:?}");
+    }
+
+    #[test]
+    fn preflight_failure_prevents_both_job_creations() {
+        // Default preview panel: references exist in the setup but no named
+        // selection or anchor resolves them — both jobs must refuse before
+        // any background job is created.
+        let mut panel = CadPanelState::new();
+        let err = panel.start_analysis_job().unwrap_err();
+        assert!(err.contains("Preflight blocked analysis"), "{err}");
+        assert!(panel.active_job.is_none());
+
+        let err = panel.start_mesh_study_job().unwrap_err();
+        assert!(err.contains("Preflight blocked mesh study"), "{err}");
+        assert!(panel.active_job.is_none());
+        assert!(panel.last_error.is_some());
     }
 
     #[test]
