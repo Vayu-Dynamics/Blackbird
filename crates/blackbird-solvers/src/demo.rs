@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! Shared CPU demo suite (`run_demo_suite`) for `blackbird demo` and `blackbird-ui`.
 //!
 //! Runs the 6 demo-eligible CPU solvers (`panel_2d`, `vlm`, `propwash`, `unsteady`,
