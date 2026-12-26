@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! Phase-1 acceptance tests (the seven criteria from the plan, items 1–5 and
 //! the store invariants that do not need the CLI/MCP adapters; items 6–7
 //! live in the CLI integration suite and the MCP suite).
