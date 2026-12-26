@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! Job 5 blocked two-way coupling runner (original clean-room code).
 //! The GPU runs a block of steps with a per-cell Guo force at the
 //! particle cell. Between blocks the host reads the local fluid
