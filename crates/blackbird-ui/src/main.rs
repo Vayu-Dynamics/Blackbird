@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! Blackbird 3D Viewport binary (`blackbird-ui`).
 //!
 //! The UI shows a saved run. It opens a run file made by
@@ -3262,14 +3267,14 @@ impl BlackbirdApp {
                 ui.set_min_width(360.0);
                 ui.heading("Project Blackbird");
                 ui.label(
-                    egui::RichText::new("Open-source aerodynamics, CFD & structural simulator")
+                    egui::RichText::new("Aerodynamics, CFD & structural simulation platform")
                         .color(t.text_secondary),
                 );
                 ui.add_space(6.0);
                 ui_kit::card(ui, &t, self.design.density, |ui| {
                     ui.monospace("Organization : Vayu Dynamics");
                     ui.monospace("Version      : 0.1.0");
-                    ui.monospace("License      : MIT OR Apache-2.0");
+                    ui.monospace("License      : All Rights Reserved (LICENSE.txt)");
                     ui.monospace(format!(
                         "Theme / Scale: {} / {} ({})",
                         self.design.kind.label(),
