@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! Job 4 moving-body support (original clean-room implementation).
 //! The voxelizer is the existing CPU ray-parity path in `external_lbm`;
 //! this module drives it in blocks: re-voxelise the (possibly rotated)
