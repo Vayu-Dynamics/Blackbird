@@ -1,3 +1,18 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
+/*
+    Technical Specification — Provenance-Backed Viewport-to-B-Rep Face Picking.
+
+    Identity invariant:
+    - Every display triangle must map 1-to-1 to the exact kernel face ID that emitted
+      it via `TessellationProvenance`. Hits without provenance fail explicitly with
+      `PickError::ProvenanceUnavailable`; list index or proximity heuristics are forbidden.
+    - Boundary hits shared by multiple distinct faces are classified ambiguous and refused.
+*/
+
 //! Viewport-to-B-rep face picking core (plan 12H §7, slice C1).
 //!
 //! A displayed tessellation triangle is only pickable when the kernel that
