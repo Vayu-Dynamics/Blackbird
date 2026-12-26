@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! Phase L1: Live D3Q19 GPU/CPU cylinder vortex-shedding stepper (`Re = 100`)
 //! with online Strouhal number, Q-criterion, Cabral-Leedom LIC, tracer pathlines,
 //! and upstream streakline injection.
