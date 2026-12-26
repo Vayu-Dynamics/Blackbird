@@ -1,10 +1,23 @@
-// Job 7 clean-room GPU voxelizer (original WGSL).
-// Matches the CPU voxelizer contract in external_lbm.rs:
-//   flags 0 = fluid, 1 = solid, 2 = inlet plane (ix=0), 3 = outlet plane (ix=nx-1)
-//   wall_q in [0.05, 0.95] from nearest +X ray hit within one dx, else 0.5.
-// One invocation per (iy, iz) column: collect every +X ray/triangle hit
-// x position, sort ascending (insertion sort; triangle counts here are
-// small), then a cell is solid when an odd number of hits lie ahead.
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
+/*
+    GPU Surface-to-Voxel Classifier for External-Flow LBM.
+
+    Matches the CPU reference voxelizer contract in `external_lbm.rs`:
+    - `flags`: 0 = fluid, 1 = solid, 2 = inlet plane (`ix = 0`), 3 = outlet plane (`ix = nx - 1`).
+    - `wall_q`: sub-voxel Bouzidi distance in [0.05, 0.95] from the nearest +X ray hit
+      within one cell width `dx`; defaults to 0.5 when no hit falls within the link.
+
+    Algorithm:
+    - One invocation processes one `(iy, iz)` column by intersecting a jittered +X ray
+      against all input triangles (up to `MAX_HITS = 64` intersections), sorting hits
+      ascending, and classifying cells solid via odd-parity crossing count.
+    - Triangle vertices are packed sequentially in `tris` as `(a.xyz, b.xyz, c.xyz)`
+      with unused `w` lanes.
+*/
 
 struct VoxParams {
     nx: u32,
