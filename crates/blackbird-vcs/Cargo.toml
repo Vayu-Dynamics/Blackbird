@@ -2,7 +2,7 @@
 name = "blackbird-vcs"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 blackbird-core = { path = "../blackbird-core" }
