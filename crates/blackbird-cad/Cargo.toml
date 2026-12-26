@@ -2,7 +2,7 @@
 name = "blackbird-cad"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 # Core airfoil geometry (NACA 4-digit, UIUC .dat, CST) is reused instead of
