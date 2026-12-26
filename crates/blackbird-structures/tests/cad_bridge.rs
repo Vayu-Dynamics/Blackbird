@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics). All Rights Reserved.
+// Use of this file is governed by the Project Blackbird License Agreement in LICENSE.txt
+// (https://github.com/Vayu-Dynamics/Blackbird), unless a separate written license from
+// Kalpajit Bepary or Vayu Dynamics governs your use.
+
 //! CAD bridge tests: `StructMesh::from_cad_file` over a real watertight
 //! STL fixture, and the native voxel→Tet4 volume mesher checked against
 //! enclosed volumes. No external mesher is invoked anywhere here.
