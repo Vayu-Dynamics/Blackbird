@@ -11,7 +11,7 @@
 
 ## Engineering & Licensing Checklist
 
-- [ ] **License & Oracle Boundary**: Code is `MIT OR Apache-2.0` compatible; no GPL/LGPL/AGPL code, FluidX3D code, or banned crates (`AGENTS.md` §4) were linked, vendored, or copied.
+- [ ] **License & Oracle Boundary**: Code carries the canonical header (`python3 scripts/apply_license_headers.py --check`) and complies with `LICENSE.txt`; no GPL/LGPL/AGPL code, FluidX3D code, or banned crates (`AGENTS.md` §4) were linked, vendored, or copied.
 - [ ] **No Silent Floors**: Invalid inputs or unphysical states return structured `Result` errors naming the field.
 - [ ] **Formatting**: Follows `.editorconfig` (LF endings for `.rs`/`.md`/`.toml`, CRLF for `.ps1`).
 
