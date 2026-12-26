@@ -11,12 +11,11 @@
 //! This module is the headless core only. It takes a model-space ray (the UI
 //! unprojects pointer coordinates with its camera, e.g.
 //! `blackbird_ui::camera::OrbitCamera::ray_from_uv`) and returns the closest
-//! valid hit. Wiring a real viewport click to this core is *not* done yet:
-//! the CAD panel currently displays the preview evaluator's document, not an
-//! exact-kernel tessellation, and the main viewport renders the aero
-//! `DisplaySnapshot`, so there is no CAD click path to attach to in this
-//! slice. The named-selection end of the chain *is* wired headlessly
-//! (`CadTopologySelectionState::apply_face_pick` in blackbird-ui).
+//! valid hit. The CAD panel's exact-tessellation pick viewport wires real
+//! clicks to this core (`CadPanelState::pick_at_uv` in blackbird-ui, slice
+//! C2); the main wgpu viewport still renders the aero `DisplaySnapshot` and
+//! is not a CAD picking surface. The named-selection end of the chain is
+//! `CadTopologySelectionState::apply_face_pick` in blackbird-ui.
 //!
 //! Honest limits of this slice:
 //! - Face kind only. Edge/vertex/body filters refuse by name; their display

@@ -231,9 +231,8 @@ impl CadTopologySelectionState {
     /// selection. The pick already carries provenance-checked kernel face
     /// identity; this only records it in the same shape manual kernel-ID
     /// entry produces, so `assign_name` and B1 preflight see no difference.
-    /// The viewport click that produces a pick is not wired yet (the CAD
-    /// panel does not display an exact tessellation); this is the headless
-    /// end of that chain.
+    /// The viewport click that produces a pick is the CAD panel's exact-
+    /// tessellation pick viewport (`CadPanelState::pick_at_uv`).
     pub fn apply_face_pick(&mut self, pick: &blackbird_cad::picking::FacePick, multi: bool) {
         self.select(TopologyEntityKind::Face, pick.kernel_id.clone(), multi);
     }

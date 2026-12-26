@@ -18,7 +18,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use blackbird_cad::document::CadDocument;
+use blackbird_cad::document_kernel::ExactRecomputeReport;
+use blackbird_cad::kernel::discover_external_kernel;
+use blackbird_cad::picking::{pick_face, FacePick, PickRay};
+use blackbird_cad::selection::SelectionKind;
 use blackbird_cad::sketch_feature::add_sketch_extrude_feature;
+use blackbird_core::cancel::CancelToken;
 use blackbird_structures::mesh_study::{MeshStudyConfig, MeshStudyReport};
 use blackbird_structures::workflow::{
     build_l_bracket_document_preview, LBracketParams, WorkflowResults,
@@ -29,6 +34,7 @@ use crate::cad_jobs::{CadJobHandle, CadJobOutput, CadJobStage};
 use crate::cad_workspace::{
     AnalysisStatus, CadTopologySelectionState, SelectionResolveStatus, TopologyEntityKind,
 };
+use crate::camera::OrbitCamera;
 use crate::design::{Density, Tokens};
 use crate::sketch_view::SketchViewState;
 use crate::styled_plot::{styled_line_plot, StyledPlotConfig};
@@ -168,6 +174,19 @@ pub struct CadPanelState {
     pub selected_feature_id: Option<String>,
     pub selection: CadTopologySelectionState,
     pub selection_filter: TopologyEntityKind,
+    /// Exact-kernel recompute of the active part (plan 12H §7.2), the only
+    /// geometry the pick viewport displays or picks against. `None` until
+    /// `run_exact_recompute` succeeds; cleared by document mutation paths
+    /// so stale triangles are never presented as current.
+    pub exact_report: Option<ExactRecomputeReport>,
+    /// `geometry_hash()` of the document at the moment `exact_report` was
+    /// installed. A pick whose current document hash differs is refused
+    /// as stale by name, covering mutations that bypass the panel paths.
+    pub exact_report_geometry_hash: Option<String>,
+    /// Camera for the exact-tessellation pick viewport (topology tab).
+    pub pick_camera: OrbitCamera,
+    /// Last successful viewport face pick, for the details readout.
+    pub last_pick: Option<FacePick>,
     pub manual_entity_id: String,
     pub new_selection_name: String,
     pub mesh_study_cfg: MeshStudyConfig,
@@ -552,6 +571,10 @@ impl CadPanelState {
             selected_feature_id: None,
             selection,
             selection_filter: TopologyEntityKind::Face,
+            exact_report: None,
+            exact_report_geometry_hash: None,
+            pick_camera: OrbitCamera::default(),
+            last_pick: None,
             manual_entity_id: String::new(),
             new_selection_name: "FixedSupport_01".to_string(),
             mesh_study_cfg: MeshStudyConfig::default(),
@@ -583,6 +606,242 @@ impl CadPanelState {
         let g = self.geometry_hash();
         let s = self.setup_hash();
         self.analysis_status.invalidate_if_changed(&g, &s);
+    }
+
+    /// Installs an exact recompute report as the pickable geometry,
+    /// stamping it with the current document geometry hash and framing
+    /// the pick camera on its tessellation bounds.
+    pub fn install_exact_report(&mut self, report: ExactRecomputeReport) {
+        if let Some(shape) = &report.shape {
+            let mut min = [f64::INFINITY; 3];
+            let mut max = [f64::NEG_INFINITY; 3];
+            let mut finite = !shape.positions_m.is_empty();
+            for position in &shape.positions_m {
+                for axis in 0..3 {
+                    finite &= position[axis].is_finite();
+                    min[axis] = min[axis].min(position[axis]);
+                    max[axis] = max[axis].max(position[axis]);
+                }
+            }
+            // Non-finite positions are left for picking to refuse by name
+            // (`picking_invalid_tessellation`); framing just skips them.
+            if finite {
+                self.pick_camera.frame_bounds(
+                    glam::Vec3::new(min[0] as f32, min[1] as f32, min[2] as f32),
+                    glam::Vec3::new(max[0] as f32, max[1] as f32, max[2] as f32),
+                );
+            }
+        }
+        self.exact_report_geometry_hash = Some(self.geometry_hash());
+        self.exact_report = Some(report);
+        self.last_pick = None;
+    }
+
+    /// Drops the exact report after a document mutation: its triangles
+    /// describe geometry that may no longer exist. Named selections are
+    /// kept; their resolution is the rebinding/preflight machinery's job,
+    /// not silently rewritten here.
+    pub fn invalidate_exact_report(&mut self) {
+        self.exact_report = None;
+        self.exact_report_geometry_hash = None;
+        self.last_pick = None;
+    }
+
+    /// Runs the exact kernel over the active part (same discovery as
+    /// `bracket_results`: `discover_external_kernel`, named unavailable
+    /// state, never a silent mock) and installs the report for picking.
+    /// Synchronous: it blocks the UI thread for the recompute duration.
+    pub fn run_exact_recompute(&mut self) -> Result<(), String> {
+        let Some(kernel) = discover_external_kernel() else {
+            let msg = "exact_kernel_unavailable: no exact geometry kernel found \
+                       (FreeCAD or Python with cadquery-ocp); exact tessellation and \
+                       face picking are unavailable, no mock substituted"
+                .to_string();
+            self.last_error = Some(msg.clone());
+            return Err(msg);
+        };
+        let out_text = self.results_out_dir_text.trim();
+        let out_dir = if out_text.is_empty() {
+            std::env::temp_dir().join("blackbird-cad-exact")
+        } else {
+            PathBuf::from(out_text).join("exact")
+        };
+        let report =
+            match self
+                .doc
+                .recompute_exact(&self.part_id, &kernel, &out_dir, &CancelToken::never())
+            {
+                Ok(report) => report,
+                Err(e) => {
+                    let msg = format!("exact_recompute_failed: {e}");
+                    self.last_error = Some(msg.clone());
+                    return Err(msg);
+                }
+            };
+        let backend = report.backend.clone();
+        let face_count = report.topology.as_ref().map_or(0, |t| t.faces.len());
+        let provenance = if report.tessellation_provenance.is_some() {
+            "triangle-to-face provenance available; click a face to pick it"
+        } else {
+            "picking_provenance_unavailable: kernel reported no triangle-to-face \
+             provenance; triangles are shown but face identity will not be guessed"
+        };
+        self.install_exact_report(report);
+        self.last_error = None;
+        self.last_message = format!(
+            "Exact recompute complete via {backend}: {face_count} kernel faces; {provenance}."
+        );
+        Ok(())
+    }
+
+    /// Headless core of a pick-viewport click (plan 12H §7.2): normalized
+    /// viewport coordinates `u, v` in `[0, 1]`, viewport `aspect`
+    /// (width/height), `multi` for Ctrl/Cmd-click additive selection.
+    /// Returns the resolved pick, `Ok(None)` for a clean miss (which
+    /// clears the active selection unless `multi`), or a named refusal
+    /// that leaves the selection unchanged. Outcomes are mirrored into
+    /// `last_message`/`last_error` for the panel readout.
+    pub fn pick_at_uv(
+        &mut self,
+        u: f32,
+        v: f32,
+        aspect: f32,
+        multi: bool,
+    ) -> Result<Option<FacePick>, String> {
+        let refuse = |panel: &mut Self, msg: String| {
+            panel.last_error = Some(msg.clone());
+            Err(msg)
+        };
+        if !u.is_finite()
+            || !v.is_finite()
+            || !(0.0..=1.0).contains(&u)
+            || !(0.0..=1.0).contains(&v)
+        {
+            return refuse(
+                self,
+                format!("picking_invalid_uv: click ({u}, {v}) is outside the viewport"),
+            );
+        }
+        if !aspect.is_finite() || aspect <= 0.0 {
+            return refuse(
+                self,
+                format!("picking_invalid_aspect: viewport aspect {aspect} is not positive"),
+            );
+        }
+        let Some(report) = &self.exact_report else {
+            return refuse(
+                self,
+                "picking_exact_report_unavailable: no exact recompute installed; \
+                 run exact recompute before picking faces (preview geometry is not pickable)"
+                    .to_string(),
+            );
+        };
+        // Staleness is checked against the document the report was made
+        // from, so a mutation that bypassed the panel paths (which clear
+        // the report) still cannot pick a face of newer geometry. A
+        // missing stamp is unverifiable and refuses the same way.
+        let current_hash = self.geometry_hash();
+        if self.exact_report_geometry_hash.as_deref() != Some(current_hash.as_str()) {
+            return refuse(
+                self,
+                format!(
+                    "picking_stale_revision: document geometry changed since exact \
+                     recompute (report geometry hash {}, current {}); run exact \
+                     recompute again before picking",
+                    self.exact_report_geometry_hash.as_deref().unwrap_or("none"),
+                    current_hash
+                ),
+            );
+        }
+        let Some(tessellation) = report.pickable_tessellation() else {
+            return refuse(
+                self,
+                "picking_tessellation_unavailable: exact report carries no shape or \
+                 body_hash revision stamp; face picking is unavailable"
+                    .to_string(),
+            );
+        };
+        let revision = tessellation.geometry_revision.clone();
+        let (origin, direction) = self.pick_camera.ray_from_uv(u, v, aspect);
+        let ray = match PickRay::new(
+            [origin.x as f64, origin.y as f64, origin.z as f64],
+            [direction.x as f64, direction.y as f64, direction.z as f64],
+        ) {
+            Ok(ray) => ray,
+            Err(e) => return refuse(self, e.to_string()),
+        };
+        let kind = match self.selection_filter {
+            TopologyEntityKind::Face => SelectionKind::Face,
+            TopologyEntityKind::Edge => SelectionKind::Edge,
+            TopologyEntityKind::Vertex => SelectionKind::Vertex,
+            TopologyEntityKind::Body => SelectionKind::Body,
+        };
+        match pick_face(&tessellation, &self.part_id.clone(), &revision, &ray, kind) {
+            Ok(Some(pick)) => {
+                self.selection.apply_face_pick(&pick, multi);
+                self.last_error = None;
+                self.last_message = format!(
+                    "Picked face {} (kernel face {}) at {:.4} m; Ctrl/Cmd-click adds, \
+                     plain click replaces, miss clears.",
+                    pick.kernel_id, pick.kernel_face_id, pick.distance_m
+                );
+                self.last_pick = Some(pick.clone());
+                Ok(Some(pick))
+            }
+            Ok(None) => {
+                if !multi {
+                    self.selection.clear();
+                    self.last_pick = None;
+                }
+                self.last_error = None;
+                self.last_message = if multi {
+                    "Pick missed; additive selection kept.".to_string()
+                } else {
+                    "Pick missed; active selection cleared.".to_string()
+                };
+                Ok(None)
+            }
+            Err(e) => refuse(self, e.to_string()),
+        }
+    }
+
+    /// Details readout for the last picked face from the exact report's
+    /// kernel topology. `None` before any pick; a pick whose face is
+    /// absent from the topology says so explicitly instead of inventing
+    /// numbers.
+    pub fn picked_face_summary(&self) -> Option<String> {
+        let pick = self.last_pick.as_ref()?;
+        let face = self
+            .exact_report
+            .as_ref()
+            .and_then(|report| report.topology.as_ref())
+            .and_then(|topology| {
+                topology
+                    .faces
+                    .iter()
+                    .find(|face| face.kernel_id == pick.kernel_face_id)
+            });
+        Some(match face {
+            Some(face) => format!(
+                "Face {} (kernel face {}, {}): area {:.6} m², centroid \
+                 ({:.4}, {:.4}, {:.4}) m, normal ({:.3}, {:.3}, {:.3})",
+                pick.kernel_id,
+                face.kernel_id,
+                face.surface_type,
+                face.area_m2,
+                face.centroid_m[0],
+                face.centroid_m[1],
+                face.centroid_m[2],
+                face.normal[0],
+                face.normal[1],
+                face.normal[2]
+            ),
+            None => format!(
+                "Face {} (kernel face {}): topology details unavailable \
+                 (exact report carries no matching kernel face)",
+                pick.kernel_id, pick.kernel_face_id
+            ),
+        })
     }
 
     /// Poll any running background analysis or mesh-study job and ingest its output.
@@ -722,6 +981,7 @@ impl CadPanelState {
             .map_err(|e| e.to_string())?;
         self.doc = model.document;
         self.part_id = model.part_id;
+        self.invalidate_exact_report();
         self.selected_feature_id = self
             .doc
             .parts
@@ -763,6 +1023,7 @@ impl CadPanelState {
         )
         .map_err(|e| e.to_string())?;
         self.selected_feature_id = Some(feat_id.clone());
+        self.invalidate_exact_report();
         self.is_dirty = true;
         self.refresh_staleness();
         self.last_error = None;
@@ -783,6 +1044,7 @@ impl CadPanelState {
         self.doc
             .set_suppressed(&self.part_id, feature_id, suppressed)
             .map_err(|e| e.to_string())?;
+        self.invalidate_exact_report();
         self.is_dirty = true;
         self.refresh_staleness();
         self.last_error = None;
@@ -795,6 +1057,7 @@ impl CadPanelState {
 
     pub fn undo(&mut self) -> Result<(), String> {
         self.doc.undo().map_err(|e| e.to_string())?;
+        self.invalidate_exact_report();
         self.is_dirty = true;
         self.refresh_staleness();
         self.last_error = None;
@@ -804,6 +1067,7 @@ impl CadPanelState {
 
     pub fn redo(&mut self) -> Result<(), String> {
         self.doc.redo().map_err(|e| e.to_string())?;
+        self.invalidate_exact_report();
         self.is_dirty = true;
         self.refresh_staleness();
         self.last_error = None;
@@ -887,6 +1151,7 @@ impl CadPanelState {
         self.sketch.editor.selection.clear();
         self.sketch.selected_constraint = None;
         self.part_id = part_id;
+        self.invalidate_exact_report();
         self.is_dirty = false;
         self.refresh_staleness();
         self.run_preflight();
@@ -1379,6 +1644,205 @@ impl CadPanelState {
         });
     }
 
+    /// Exact-tessellation pick viewport (plan 12H §7.2): depth-sorted
+    /// filled triangles projected with `pick_camera`, selected faces
+    /// highlighted via triangle-to-face provenance, drag orbits, scroll
+    /// zooms, click (not drag) picks through `pick_at_uv`. This is a
+    /// panel-local egui painter, not the main wgpu viewport.
+    fn draw_pick_viewport(&mut self, ui: &mut egui::Ui, t: &Tokens, density: Density) {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("EXACT TESSELLATION — CLICK A FACE TO PICK IT")
+                    .small()
+                    .color(t.text_muted),
+            );
+            if ui_kit::secondary_button(ui, "Run exact recompute", t, density).clicked() {
+                // Synchronous by design in this slice; failure is already
+                // named in `last_error`.
+                let _ = self.run_exact_recompute();
+            }
+        });
+        let Some(report) = &self.exact_report else {
+            ui.small(
+                "Exact tessellation unavailable: run exact recompute to display and \
+                 pick real B-rep faces. Preview geometry is not pickable and face \
+                 identity will not be guessed.",
+            );
+            return;
+        };
+        if self.exact_report_geometry_hash.as_deref() != Some(self.geometry_hash().as_str()) {
+            ui.label(
+                egui::RichText::new(
+                    "Stale: document changed since exact recompute; picking is \
+                     refused until exact recompute runs again.",
+                )
+                .small()
+                .color(t.warning),
+            );
+        }
+        if report.tessellation_provenance.is_none() {
+            ui.label(
+                egui::RichText::new(
+                    "picking_provenance_unavailable: kernel reported no \
+                     triangle-to-face provenance; triangles are shown but clicks \
+                     refuse by name and no face is highlighted or guessed.",
+                )
+                .small()
+                .color(t.warning),
+            );
+        }
+        let Some(shape) = &report.shape else {
+            ui.small(
+                "picking_tessellation_unavailable: exact report carries no shape; \
+                 nothing to display or pick.",
+            );
+            return;
+        };
+        let triangle_count = shape.triangles.len();
+        let provenance_ids = report
+            .tessellation_provenance
+            .as_ref()
+            .map(|provenance| provenance.triangle_face_ids.clone());
+
+        let size = egui::Vec2::new(ui.available_width().max(240.0), 320.0);
+        let (response, painter) = ui.allocate_painter(size, egui::Sense::click_and_drag());
+        let rect = response.rect;
+        painter.rect_filled(rect, egui::CornerRadius::same(4), t.bg_canvas);
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(4),
+            egui::Stroke::new(1.0, t.border),
+            egui::StrokeKind::Inside,
+        );
+
+        // Interaction first, so drawing below uses the updated camera and
+        // selection. `clicked` excludes drags past egui's click threshold.
+        if response.dragged_by(egui::PointerButton::Primary) {
+            let delta = response.drag_delta();
+            self.pick_camera.orbit(delta.x, delta.y);
+        }
+        if response.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.01 {
+                self.pick_camera.dolly(scroll);
+            }
+        }
+        if response.clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let u = ((pos.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                let v = ((pos.y - rect.min.y) / rect.height().max(1.0)).clamp(0.0, 1.0);
+                let aspect = rect.width() / rect.height().max(1.0);
+                let multi = ui.input(|i| i.modifiers.command);
+                // Outcome (pick, miss, or named refusal) is already in
+                // `last_message`/`last_error`.
+                let _ = self.pick_at_uv(u, v, aspect, multi);
+            }
+        }
+
+        // Selected kernel face ids, parsed from the `F<id>` active items.
+        let selected: std::collections::HashSet<usize> = self
+            .selection
+            .active_items
+            .iter()
+            .filter(|(kind, _)| *kind == TopologyEntityKind::Face)
+            .filter_map(|(_, id)| id.strip_prefix('F').and_then(|n| n.parse().ok()))
+            .collect();
+
+        let aspect = rect.width() / rect.height().max(1.0);
+        let view_proj = self.pick_camera.view_proj(aspect);
+        let light = glam::Vec3::new(0.4, 0.8, 0.6).normalize();
+        // Re-borrow after the interaction mutations above.
+        let Some(shape) = self.exact_report.as_ref().and_then(|r| r.shape.as_ref()) else {
+            return;
+        };
+        let mut skipped = 0usize;
+        let mut drawn: Vec<(f32, [egui::Pos2; 3], egui::Color32)> =
+            Vec::with_capacity(triangle_count);
+        for (index, triangle) in shape.triangles.iter().enumerate() {
+            let mut world = [glam::Vec3::ZERO; 3];
+            let mut screen = [egui::Pos2::ZERO; 3];
+            let mut depth = 0.0f32;
+            let mut usable = true;
+            for slot in 0..3 {
+                let Some(position) = shape.positions_m.get(triangle[slot]) else {
+                    usable = false;
+                    break;
+                };
+                if position.iter().any(|value| !value.is_finite()) {
+                    usable = false;
+                    break;
+                }
+                world[slot] =
+                    glam::Vec3::new(position[0] as f32, position[1] as f32, position[2] as f32);
+                let clip = view_proj * world[slot].extend(1.0);
+                if clip.w <= 0.0 {
+                    usable = false;
+                    break;
+                }
+                let ndc = clip.truncate() / clip.w;
+                screen[slot] = egui::Pos2::new(
+                    rect.min.x + (ndc.x * 0.5 + 0.5) * rect.width(),
+                    rect.min.y + (0.5 - ndc.y * 0.5) * rect.height(),
+                );
+                depth += ndc.z / 3.0;
+            }
+            if !usable {
+                skipped += 1;
+                continue;
+            }
+            let highlighted = provenance_ids
+                .as_ref()
+                .and_then(|ids| ids.get(index))
+                .is_some_and(|face_id| selected.contains(face_id));
+            let fill = if highlighted {
+                t.accent
+            } else {
+                let normal = (world[1] - world[0]).cross(world[2] - world[0]);
+                let diffuse = if normal.length_squared() > 0.0 {
+                    normal.normalize().dot(light).abs()
+                } else {
+                    0.0
+                };
+                let shade = 0.35 + 0.65 * diffuse;
+                egui::Color32::from_rgb(
+                    (90.0 * shade) as u8,
+                    (125.0 * shade) as u8,
+                    (165.0 * shade) as u8,
+                )
+            };
+            drawn.push((depth, screen, fill));
+        }
+        // Painter's algorithm: far (larger NDC z) first.
+        drawn.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let edge = egui::Stroke::new(0.35, egui::Color32::from_rgba_unmultiplied(6, 8, 12, 120));
+        for (_, points, fill) in &drawn {
+            painter.add(egui::Shape::convex_polygon(points.to_vec(), *fill, edge));
+        }
+        if skipped > 0 {
+            ui.small(format!(
+                "{skipped} triangles not drawn (out-of-range index, non-finite \
+                 position, or behind camera); picking refuses invalid \
+                 tessellation by name."
+            ));
+        }
+        ui.small(
+            "Drag orbits, scroll zooms, click picks a face, Ctrl/Cmd-click adds, \
+             miss clears. Face filter only; edge/vertex/body picking refuses by name.",
+        );
+        if let Some(summary) = self.picked_face_summary() {
+            ui.label(egui::RichText::new(summary).small().color(t.text_secondary));
+        }
+        if !self.selection.active_items.is_empty() {
+            let active: Vec<String> = self
+                .selection
+                .active_items
+                .iter()
+                .map(|(kind, id)| format!("{kind:?} {id}"))
+                .collect();
+            ui.small(format!("Active selection: {}", active.join(", ")));
+        }
+    }
+
     fn draw_topology_tab(&mut self, ui: &mut egui::Ui, t: &Tokens, density: Density) {
         ui_kit::card(ui, t, density, |ui| {
             ui.label(
@@ -1398,6 +1862,8 @@ impl CadPanelState {
                 }
             });
             ui.add_space(4.0);
+            self.draw_pick_viewport(ui, t, density);
+            ui.separator();
             ui.horizontal(|ui| {
                 ui.label("Kernel ID:");
                 ui.add(
@@ -1831,6 +2297,155 @@ mod tests {
             "{:?}",
             panel.preflight_issues
         );
+    }
+
+    /// Synthetic exact report: two coplanar quads in z=0, face 7 spanning
+    /// x 0..0.6 and face 9 spanning x 0.6..1 (y 0..1), with provenance.
+    fn synthetic_exact_report(panel: &CadPanelState, provenance: bool) -> ExactRecomputeReport {
+        use blackbird_cad::document::EvaluatedShape;
+        use blackbird_cad::kernel::{KernelFace, KernelTopology, TessellationProvenance};
+
+        let face = |kernel_id: usize, area_m2: f64, centroid_x: f64| KernelFace {
+            kernel_id,
+            surface_type: "plane".into(),
+            area_m2,
+            centroid_m: [centroid_x, 0.5, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            edge_ids: vec![],
+            adjacent_face_ids: vec![],
+        };
+        ExactRecomputeReport {
+            part_id: panel.part_id.clone(),
+            statuses: vec![],
+            active_feature_count: 0,
+            shape: Some(EvaluatedShape {
+                positions_m: vec![
+                    [0.0, 0.0, 0.0],
+                    [0.6, 0.0, 0.0],
+                    [0.6, 1.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [0.6, 0.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    [1.0, 1.0, 0.0],
+                    [0.6, 1.0, 0.0],
+                ],
+                triangles: vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]],
+                closed: false,
+                evaluator: "synthetic-test".into(),
+            }),
+            topology: Some(KernelTopology {
+                valid: true,
+                solid_count: 1,
+                volume_m3: 0.0,
+                area_m2: 1.0,
+                bbox_min_m: [0.0, 0.0, 0.0],
+                bbox_max_m: [1.0, 1.0, 0.0],
+                faces: vec![face(7, 0.6, 0.3), face(9, 0.4, 0.8)],
+                edges: vec![],
+            }),
+            step_path: None,
+            body_hash: Some("rev-test-1".into()),
+            tessellation_provenance: provenance.then(|| TessellationProvenance {
+                triangle_face_ids: vec![7, 7, 9, 9],
+            }),
+            names: vec![],
+            backend: "synthetic-test".into(),
+        }
+    }
+
+    /// Panel with the synthetic report installed and the pick camera on
+    /// +Z looking at the quads, so screen right is +X and up is +Y.
+    fn pick_panel(provenance: bool) -> CadPanelState {
+        let mut panel = CadPanelState::new();
+        let report = synthetic_exact_report(&panel, provenance);
+        panel.install_exact_report(report);
+        panel.pick_camera.azimuth_rad = std::f32::consts::FRAC_PI_2;
+        panel.pick_camera.elevation_rad = 0.0;
+        panel
+    }
+
+    fn uv_for(panel: &CadPanelState, point: [f32; 3]) -> (f32, f32) {
+        let clip = panel.pick_camera.view_proj(1.0) * glam::Vec3::from(point).extend(1.0);
+        let ndc = clip.truncate() / clip.w;
+        ((ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5)
+    }
+
+    #[test]
+    fn viewport_click_picks_face_adds_replaces_and_miss_clears() {
+        // Plan 12H §7.2 slice C2 headless click path: centre click picks
+        // the face under it, Ctrl/Cmd-click adds, plain click replaces,
+        // miss clears unless additive.
+        let mut panel = pick_panel(true);
+
+        let pick = panel.pick_at_uv(0.5, 0.5, 1.0, false).unwrap().unwrap();
+        assert_eq!(pick.kernel_id, "F7");
+        assert_eq!(
+            panel.selection.active_items,
+            vec![(TopologyEntityKind::Face, "F7".to_string())]
+        );
+        let summary = panel.picked_face_summary().unwrap();
+        assert!(
+            summary.contains("F7") && summary.contains("0.600000"),
+            "{summary}"
+        );
+
+        let (u, v) = uv_for(&panel, [0.8, 0.5, 0.0]);
+        let pick = panel.pick_at_uv(u, v, 1.0, true).unwrap().unwrap();
+        assert_eq!(pick.kernel_id, "F9");
+        assert_eq!(panel.selection.active_items.len(), 2);
+
+        // Plain click replaces the additive selection.
+        panel.pick_at_uv(u, v, 1.0, false).unwrap().unwrap();
+        assert_eq!(
+            panel.selection.active_items,
+            vec![(TopologyEntityKind::Face, "F9".to_string())]
+        );
+
+        // Additive miss keeps the selection; plain miss clears it.
+        assert!(panel.pick_at_uv(0.02, 0.02, 1.0, true).unwrap().is_none());
+        assert_eq!(panel.selection.active_items.len(), 1);
+        assert!(panel.pick_at_uv(0.02, 0.02, 1.0, false).unwrap().is_none());
+        assert!(panel.selection.active_items.is_empty());
+        assert!(panel.last_pick.is_none());
+    }
+
+    #[test]
+    fn viewport_click_refuses_stale_provenance_less_and_missing_report_by_name() {
+        // No exact report installed.
+        let mut panel = CadPanelState::new();
+        let err = panel.pick_at_uv(0.5, 0.5, 1.0, false).unwrap_err();
+        assert!(err.contains("picking_exact_report_unavailable"), "{err}");
+        assert_eq!(panel.last_error.as_deref(), Some(err.as_str()));
+
+        // Provenance unavailable: refused by name, nothing selected.
+        let mut panel = pick_panel(false);
+        let err = panel.pick_at_uv(0.5, 0.5, 1.0, false).unwrap_err();
+        assert!(err.contains("picking_provenance_unavailable"), "{err}");
+        assert!(panel.selection.active_items.is_empty());
+
+        // Document mutated behind the panel's back after install: the
+        // geometry-hash stamp makes the report stale and the click is
+        // refused without touching the existing selection.
+        let mut panel = pick_panel(true);
+        panel.pick_at_uv(0.5, 0.5, 1.0, false).unwrap().unwrap();
+        panel.doc.parts[0].name.push_str(" edited");
+        let err = panel.pick_at_uv(0.5, 0.5, 1.0, false).unwrap_err();
+        assert!(err.contains("picking_stale_revision"), "{err}");
+        assert_eq!(
+            panel.selection.active_items,
+            vec![(TopologyEntityKind::Face, "F7".to_string())]
+        );
+    }
+
+    #[test]
+    fn document_mutation_paths_clear_the_exact_report() {
+        let mut panel = pick_panel(true);
+        assert!(panel.exact_report.is_some());
+        panel.rebuild_l_bracket().unwrap();
+        assert!(panel.exact_report.is_none());
+        assert!(panel.exact_report_geometry_hash.is_none());
+        let err = panel.pick_at_uv(0.5, 0.5, 1.0, false).unwrap_err();
+        assert!(err.contains("picking_exact_report_unavailable"), "{err}");
     }
 
     #[test]
