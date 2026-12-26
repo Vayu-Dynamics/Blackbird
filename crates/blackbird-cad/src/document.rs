@@ -90,6 +90,13 @@ pub enum DocumentError {
     NoGeometry(String),
     #[error("topological name '{name}' could not be resolved: {reason}")]
     TopologyNameLost { name: String, reason: String },
+    #[error("feature '{feature}' cannot be deleted; downstream feature(s) depend on it: {}", dependents.join(", "))]
+    FeatureHasDependents {
+        feature: String,
+        dependents: Vec<String>,
+    },
+    #[error("feature '{feature}' is derived from sketch '{sketch}', which is not in the document; the last valid operation is preserved")]
+    SourceSketchMissing { feature: String, sketch: String },
 }
 
 /// How completely an operation is implemented today.
@@ -853,6 +860,16 @@ impl CadOperation {
 }
 
 /// One persistent feature. `id` is stable across edits; never a raw index.
+///
+/// Freshness (plan 12H §8.2): `stale` means the feature or an upstream
+/// feature/sketch changed since the last recorded recompute that evaluated
+/// it; `last_error` is the first failure that stopped that recompute.
+/// Both persist, so a saved-and-reopened document still shows which
+/// features need a rebuild instead of presenting old geometry as current.
+/// Documents written before §8 have neither field and load as current —
+/// their freshness was never recorded, and inventing staleness for them
+/// would move their hashes. All §8 fields are additive with defaults and
+/// omitted at their default value.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CadFeature {
@@ -863,6 +880,52 @@ pub struct CadFeature {
     pub op: CadOperation,
     #[serde(default)]
     pub dependencies: Vec<String>,
+    /// Edit revision: bumped on every parameter/suppression/sketch-derived
+    /// change to this feature (not on rename, which is not geometry).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub revision: u64,
+    /// True until a recorded recompute evaluates this feature successfully.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stale: bool,
+    /// Named failure from the last recorded recompute, if it stopped here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// Stable id of the persistent sketch this feature's operation is
+    /// derived from (`CadDocument::sketches`), when sketch-linked. Editing
+    /// that sketch marks this feature and everything downstream stale, and
+    /// the next recorded recompute re-derives the operation from the
+    /// sketch before evaluating (plan 12H §8.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sketch_id: Option<String>,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Display/recompute state of one feature (plan 12H §8.5). Derived from
+/// suppression, rollback position and the persisted freshness fields;
+/// never stored separately, so it cannot disagree with them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeatureState {
+    Current,
+    Stale,
+    Failed,
+    Suppressed,
+    RolledBack,
+}
+
+impl FeatureState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Stale => "stale",
+            Self::Failed => "failed",
+            Self::Suppressed => "suppressed",
+            Self::RolledBack => "rolled_back",
+        }
+    }
 }
 
 /// Imported source geometry. Kept untouched alongside the parametric feature
@@ -897,6 +960,53 @@ pub struct PartDocument {
 impl PartDocument {
     pub fn feature_ids(&self) -> BTreeSet<&str> {
         self.features.iter().map(|f| f.id.as_str()).collect()
+    }
+
+    /// State of one feature for display and staleness checks (§8.5).
+    /// `None` when the feature does not exist in this part.
+    pub fn feature_state(&self, feature_id: &str) -> Option<FeatureState> {
+        let index = self.features.iter().position(|f| f.id == feature_id)?;
+        let feature = &self.features[index];
+        if self.rollback_index.is_some_and(|limit| index >= limit) {
+            return Some(FeatureState::RolledBack);
+        }
+        if feature.suppressed {
+            return Some(FeatureState::Suppressed);
+        }
+        if feature.last_error.is_some() {
+            return Some(FeatureState::Failed);
+        }
+        if feature.stale {
+            return Some(FeatureState::Stale);
+        }
+        Some(FeatureState::Current)
+    }
+
+    /// Features invalidated when `feature_id` changes, in recompute order.
+    ///
+    /// The evaluator is a sequential solid chain: each feature operates on
+    /// (or replaces) the body the previous features produced, whether or
+    /// not it declares the dependency. Declared dependants and Boolean
+    /// tool users are therefore always among the successors, and every
+    /// successor is downstream. Marking only declared dependants would
+    /// leave e.g. a fillet "current" after its base box changed size.
+    pub fn downstream_feature_ids(&self, feature_id: &str) -> Option<Vec<String>> {
+        let index = self.features.iter().position(|f| f.id == feature_id)?;
+        Some(
+            self.features[index + 1..]
+                .iter()
+                .map(|f| f.id.clone())
+                .collect(),
+        )
+    }
+
+    /// Marks features from `from_index` onward stale and clears their
+    /// recorded errors: the edit supersedes the failure they reported.
+    fn mark_stale_from(&mut self, from_index: usize) {
+        for feature in &mut self.features[from_index..] {
+            feature.stale = true;
+            feature.last_error = None;
+        }
     }
 
     /// Validates identifiers, operation parameters, dependency references,
@@ -1087,6 +1197,34 @@ pub struct RecomputeReport {
     pub shape: Option<EvaluatedShape>,
     pub active_feature_count: usize,
     pub body_hash: Option<String>,
+}
+
+/// The first feature that stopped a recorded recompute (§8.2 step 5).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FeatureFailure {
+    pub feature_id: String,
+    pub message: String,
+}
+
+/// Outcome of [`CadDocument::recompute_recorded`]: unlike the pure
+/// [`CadDocument::recompute`], a feature failure is reported here instead
+/// of discarding the partial progress, and the document's feature states
+/// are updated to match (evaluated = current, failed = failed with the
+/// named error, not-attempted downstream = stale).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RecordedRecompute {
+    /// Statuses for every feature; `shape` is the body before the failed
+    /// feature, or the full body on success.
+    pub report: RecomputeReport,
+    /// First failure, if recompute stopped early.
+    pub failure: Option<FeatureFailure>,
+    /// Sketch-linked features whose operation was re-derived from their
+    /// edited source sketch before evaluation (§8.6).
+    pub synced_sketch_features: Vec<String>,
+    /// Body hash of the last fully successful recorded recompute of this
+    /// part, preserved across a failed one (§8.2 step 6). `None` when no
+    /// recorded recompute has succeeded yet in this session.
+    pub last_valid_body_hash: Option<String>,
 }
 
 /// A face as reported by a rebuild, used for geometry-anchored topological
@@ -1661,6 +1799,13 @@ pub struct CadDocument {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sketches: Vec<crate::sketch_advanced::SketchProfile>,
     pub next_serial: u64,
+    /// Last fully successful recorded recompute per part (plan 12H §8.2
+    /// step 6: preserve the last valid model). Runtime only — a reopened
+    /// document has no evaluated body until it recomputes, and persisting
+    /// a mesh as if it were source geometry is exactly what this document
+    /// model refuses to do.
+    #[serde(skip)]
+    last_valid_reports: BTreeMap<String, RecomputeReport>,
     #[serde(skip)]
     undo_stack: Vec<CadDocumentState>,
     #[serde(skip)]
@@ -1687,6 +1832,7 @@ impl CadDocument {
             engineering: None,
             sketches: Vec::new(),
             next_serial: 1,
+            last_valid_reports: BTreeMap::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -1931,6 +2077,12 @@ impl CadDocument {
             suppressed: false,
             op,
             dependencies,
+            revision: 0,
+            // Never evaluated: stale until a recorded recompute runs it.
+            // Earlier features are unaffected by an append.
+            stale: true,
+            last_error: None,
+            source_sketch_id: None,
         };
         // Validate on a temporary copy before mutating so a refused feature
         // leaves the document (and undo stack) untouched.
@@ -1961,26 +2113,37 @@ impl CadDocument {
                 .ok_or_else(|| DocumentError::UnknownFeature(feature_id.to_string()))?
         };
         let part = self.part(part_id)?;
-        let dependents: Vec<&str> = part
+        // Dependants are declared dependencies *and* Boolean tool users:
+        // deleting a tool feature the Boolean still names would leave an
+        // invalid document that only fails at the next recompute.
+        let dependents: Vec<String> = part
             .features
             .iter()
-            .filter(|f| f.dependencies.iter().any(|d| d == feature_id))
-            .map(|f| f.id.as_str())
+            .filter(|f| {
+                f.dependencies.iter().any(|d| d == feature_id)
+                    || matches!(&f.op, CadOperation::Boolean { tool_feature, .. } if tool_feature == feature_id)
+            })
+            .map(|f| f.id.clone())
             .collect();
         if !dependents.is_empty() {
-            return Err(DocumentError::UnknownDependency {
-                feature: dependents.join(", "),
-                dependency: feature_id.to_string(),
+            return Err(DocumentError::FeatureHasDependents {
+                feature: feature_id.to_string(),
+                dependents,
             });
         }
         self.push_undo();
         let part = self.part_mut(part_id)?;
+        // Rollback is a count of active features: removing one before the
+        // rollback point shifts the point down by one, wherever it sits.
         if let Some(rollback) = &mut part.rollback_index {
-            if *rollback > part.features.len() - 1 && *rollback > 0 {
+            if *rollback > index {
                 *rollback -= 1;
             }
         }
-        Ok(part.features.remove(index))
+        let removed = part.features.remove(index);
+        // Successors operated on the body this feature produced.
+        part.mark_stale_from(index);
+        Ok(removed)
     }
 
     pub fn set_suppressed(
@@ -1989,14 +2152,23 @@ impl CadDocument {
         feature_id: &str,
         suppressed: bool,
     ) -> Result<(), DocumentError> {
+        // Validate before pushing undo: a refused edit must not pollute
+        // the undo stack with a snapshot of the unchanged document.
+        let part = self.part(part_id)?;
+        let index = part
+            .features
+            .iter()
+            .position(|f| f.id == feature_id)
+            .ok_or_else(|| DocumentError::UnknownFeature(feature_id.to_string()))?;
+        if part.features[index].suppressed == suppressed {
+            return Ok(());
+        }
         self.push_undo();
         let part = self.part_mut(part_id)?;
-        let feature = part
-            .features
-            .iter_mut()
-            .find(|f| f.id == feature_id)
-            .ok_or_else(|| DocumentError::UnknownFeature(feature_id.to_string()))?;
-        feature.suppressed = suppressed;
+        part.features[index].suppressed = suppressed;
+        part.features[index].revision += 1;
+        // The body downstream features operate on changes either way.
+        part.mark_stale_from(index);
         Ok(())
     }
 
@@ -2005,7 +2177,8 @@ impl CadDocument {
         part_id: &str,
         index: Option<usize>,
     ) -> Result<(), DocumentError> {
-        let len = self.part(part_id)?.features.len();
+        let part = self.part(part_id)?;
+        let len = part.features.len();
         if let Some(i) = index {
             if i > len {
                 return Err(DocumentError::BadRollback {
@@ -2015,8 +2188,18 @@ impl CadDocument {
                 });
             }
         }
+        let old = part.rollback_index;
+        if old == index {
+            return Ok(());
+        }
         self.push_undo();
-        self.part_mut(part_id)?.rollback_index = index;
+        let part = self.part_mut(part_id)?;
+        part.rollback_index = index;
+        // Features crossing the rollback boundary in either direction
+        // change the evaluated body; everything from the earlier of the
+        // two boundaries onward is stale.
+        let from = old.unwrap_or(len).min(index.unwrap_or(len));
+        part.mark_stale_from(from);
         Ok(())
     }
 
@@ -2026,14 +2209,247 @@ impl CadDocument {
         feature_id: &str,
         name: &str,
     ) -> Result<(), DocumentError> {
-        self.push_undo();
-        let part = self.part_mut(part_id)?;
-        let feature = part
+        if name.trim().is_empty() {
+            return Err(DocumentError::InvalidFeatureParameter {
+                feature: feature_id.to_string(),
+                field: "name".into(),
+                message: "must not be empty".into(),
+            });
+        }
+        // Validate before pushing undo (see set_suppressed). A rename is
+        // not geometry: it neither bumps the revision nor marks stale.
+        let part = self.part(part_id)?;
+        let index = part
             .features
-            .iter_mut()
-            .find(|f| f.id == feature_id)
+            .iter()
+            .position(|f| f.id == feature_id)
             .ok_or_else(|| DocumentError::UnknownFeature(feature_id.to_string()))?;
-        feature.name = name.to_string();
+        if part.features[index].name == name {
+            return Ok(());
+        }
+        self.push_undo();
+        self.part_mut(part_id)?.features[index].name = name.to_string();
+        Ok(())
+    }
+
+    /// Edit-parameters path (§8.5): replaces a feature's operation after
+    /// validating the whole candidate part, so a refused edit leaves the
+    /// document and undo stack untouched. Bumps the feature revision and
+    /// marks it and everything downstream stale. A manual operation
+    /// replacement severs any source-sketch link: the operation is no
+    /// longer derived from that sketch, and silently re-deriving it on
+    /// the next recompute would undo the user's edit.
+    pub fn replace_feature_op(
+        &mut self,
+        part_id: &str,
+        feature_id: &str,
+        op: CadOperation,
+    ) -> Result<(), DocumentError> {
+        let part_index = self
+            .parts
+            .iter()
+            .position(|p| p.id == part_id)
+            .ok_or_else(|| DocumentError::UnknownPart(part_id.to_string()))?;
+        let mut candidate = self.parts[part_index].clone();
+        let index = candidate
+            .features
+            .iter()
+            .position(|f| f.id == feature_id)
+            .ok_or_else(|| DocumentError::UnknownFeature(feature_id.to_string()))?;
+        candidate.features[index].op = op;
+        candidate.validate()?;
+        self.push_undo();
+        let part = &mut self.parts[part_index];
+        part.features[index].op = candidate.features[index].op.clone();
+        part.features[index].source_sketch_id = None;
+        part.features[index].revision += 1;
+        part.mark_stale_from(index);
+        Ok(())
+    }
+
+    /// Inserts or replaces a persistent sketch, returning its stable id
+    /// (§8.1). An empty id is assigned (`sketch-XXXX`); an unlinked sketch
+    /// whose content already exists in the document adopts that entry's
+    /// identity instead of duplicating it. When the stored content
+    /// actually changes, every feature derived from this sketch — and
+    /// everything downstream of it — is marked stale (§8.2 step 1–3).
+    /// Sketches stay outside the undo snapshot, as in §6.2.
+    pub fn upsert_sketch(&mut self, mut profile: crate::sketch_advanced::SketchProfile) -> String {
+        if profile.id.is_empty() {
+            // Same content already persisted (e.g. the panel synced the
+            // editor sketch into slot 0 before extruding it): adopt that
+            // entry so the link points at the one persistent copy.
+            let existing_index = self.sketches.iter().position(|s| {
+                let mut probe = profile.clone();
+                probe.id = s.id.clone();
+                *s == probe
+            });
+            if let Some(index) = existing_index {
+                if self.sketches[index].id.is_empty() {
+                    let id = self.allocate_id("sketch");
+                    self.sketches[index].id = id;
+                }
+                return self.sketches[index].id.clone();
+            }
+            profile.id = self.allocate_id("sketch");
+            let id = profile.id.clone();
+            self.sketches.push(profile);
+            return id;
+        }
+        let id = profile.id.clone();
+        match self.sketches.iter_mut().find(|s| s.id == id) {
+            Some(existing) => {
+                if *existing != profile {
+                    *existing = profile;
+                    self.mark_sketch_dependents_stale(&id);
+                }
+            }
+            None => {
+                self.sketches.push(profile);
+                // A feature may already link to this id (its source
+                // sketch was missing): the restored sketch is new input.
+                self.mark_sketch_dependents_stale(&id);
+            }
+        }
+        id
+    }
+
+    fn mark_sketch_dependents_stale(&mut self, sketch_id: &str) {
+        for part in &mut self.parts {
+            if let Some(index) = part
+                .features
+                .iter()
+                .position(|f| f.source_sketch_id.as_deref() == Some(sketch_id))
+            {
+                part.mark_stale_from(index);
+            }
+        }
+    }
+
+    /// Re-derives the operation of every active sketch-linked feature in
+    /// the part from its source sketch, preserving the feature's own
+    /// depth/symmetry (§8.6: edit sketch → downstream recompute).
+    /// Returns the ids whose operation actually changed.
+    ///
+    /// Stops at the first failure (§8.2 step 5): that feature keeps its
+    /// last valid operation, is marked failed with the named reason, and
+    /// it plus everything downstream is stale. Suppressed and rolled-back
+    /// features are not synced — a broken sketch behind a suppressed
+    /// feature must not block the active model; they sync when they
+    /// become active again.
+    pub fn sync_linked_sketch_features(
+        &mut self,
+        part_id: &str,
+    ) -> Result<Vec<String>, DocumentError> {
+        let part_index = self
+            .parts
+            .iter()
+            .position(|p| p.id == part_id)
+            .ok_or_else(|| DocumentError::UnknownPart(part_id.to_string()))?;
+        let limit = self.parts[part_index].active_limit()?;
+        let mut changed = Vec::new();
+        for index in 0..limit {
+            let (feature_id, sketch_id, depth_m, symmetric) = {
+                let feature = &self.parts[part_index].features[index];
+                if feature.suppressed {
+                    continue;
+                }
+                let Some(sketch_id) = feature.source_sketch_id.clone() else {
+                    continue;
+                };
+                match &feature.op {
+                    CadOperation::ExtrudeWire {
+                        depth_m, symmetric, ..
+                    } => (feature.id.clone(), sketch_id, *depth_m, *symmetric),
+                    other => {
+                        let err = DocumentError::Evaluation {
+                            feature: feature.id.clone(),
+                            message: format!(
+                                "feature is linked to sketch '{sketch_id}' but its operation '{}' is not sketch-derived; refusing to guess a re-derivation",
+                                other.kind_name()
+                            ),
+                        };
+                        self.record_feature_failure(part_index, index, &err.to_string());
+                        return Err(err);
+                    }
+                }
+            };
+            let derived = match self.sketches.iter().find(|s| s.id == sketch_id) {
+                Some(sketch) => sketch.extrude_wire_operation(depth_m, symmetric),
+                None => {
+                    let err = DocumentError::SourceSketchMissing {
+                        feature: feature_id,
+                        sketch: sketch_id,
+                    };
+                    self.record_feature_failure(part_index, index, &err.to_string());
+                    return Err(err);
+                }
+            };
+            match derived {
+                Ok(op) => {
+                    let part = &mut self.parts[part_index];
+                    if part.features[index].op != op {
+                        part.features[index].op = op;
+                        part.features[index].revision += 1;
+                        part.mark_stale_from(index);
+                        changed.push(feature_id);
+                    }
+                    part.features[index].last_error = None;
+                }
+                Err(e) => {
+                    let err = DocumentError::Evaluation {
+                        feature: feature_id,
+                        message: format!(
+                            "source sketch '{sketch_id}' no longer derives a valid feature: {e}; last valid operation preserved"
+                        ),
+                    };
+                    self.record_feature_failure(part_index, index, &err.to_string());
+                    return Err(err);
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    fn record_feature_failure(&mut self, part_index: usize, index: usize, message: &str) {
+        let part = &mut self.parts[part_index];
+        part.mark_stale_from(index);
+        part.features[index].last_error = Some(message.to_string());
+    }
+
+    /// State of one feature (§8.5), or a named error for an unknown
+    /// part/feature.
+    pub fn feature_state(
+        &self,
+        part_id: &str,
+        feature_id: &str,
+    ) -> Result<FeatureState, DocumentError> {
+        self.part(part_id)?
+            .feature_state(feature_id)
+            .ok_or_else(|| DocumentError::UnknownFeature(feature_id.to_string()))
+    }
+
+    /// Last fully successful recorded recompute of a part, preserved
+    /// across later failed recomputes (§8.2 step 6).
+    pub fn last_valid_report(&self, part_id: &str) -> Option<&RecomputeReport> {
+        self.last_valid_reports.get(part_id)
+    }
+
+    /// Records a successful recompute performed outside
+    /// [`Self::recompute_recorded`] (the exact-kernel path, which is
+    /// read-only over the document): active features become current.
+    /// Callers must only call this after that recompute actually
+    /// succeeded over the current document state.
+    pub fn record_external_recompute_success(
+        &mut self,
+        part_id: &str,
+    ) -> Result<(), DocumentError> {
+        let part = self.part_mut(part_id)?;
+        let limit = part.active_limit()?;
+        for feature in &mut part.features[..limit] {
+            feature.stale = false;
+            feature.last_error = None;
+        }
         Ok(())
     }
 
@@ -2043,6 +2459,8 @@ impl CadDocument {
         };
         self.redo_stack.push(self.snapshot());
         self.restore(state);
+        // The preserved last-valid body described the pre-undo document.
+        self.last_valid_reports.clear();
         Ok(())
     }
 
@@ -2052,6 +2470,7 @@ impl CadDocument {
         };
         self.undo_stack.push(self.snapshot());
         self.restore(state);
+        self.last_valid_reports.clear();
         Ok(())
     }
 
@@ -2065,8 +2484,128 @@ impl CadDocument {
 
     /// Recomputes one part into a reduced triangle shape (display/evaluation
     /// geometry). Unsupported (design-only) features are named refusals, not
-    /// approximations.
+    /// approximations. Pure: feature freshness states are not updated;
+    /// use [`Self::recompute_recorded`] for the §8.2 dirty/recompute cycle.
     pub fn recompute(&self, part_id: &str) -> Result<RecomputeReport, DocumentError> {
+        let (report, failure) = self.recompute_partial(part_id)?;
+        match failure {
+            Some((_, err)) => Err(err),
+            None => Ok(report),
+        }
+    }
+
+    /// The §8.2 recompute cycle: re-derive sketch-linked features from
+    /// their edited sketches, evaluate in dependency (feature) order,
+    /// stop at the first failure, and record the outcome on the features
+    /// themselves — evaluated features become current, the failed feature
+    /// carries the named error, and not-attempted downstream features
+    /// stay stale. A failed recompute never replaces the preserved
+    /// last-valid report. Document-level invalidity (unknown part,
+    /// broken dependency graph) is still a plain `Err`: there is no
+    /// meaningful partial evaluation of an invalid document.
+    pub fn recompute_recorded(
+        &mut self,
+        part_id: &str,
+    ) -> Result<RecordedRecompute, DocumentError> {
+        // Validate before syncing so an invalid document is refused
+        // without mutating any feature operation.
+        self.part(part_id)?.validate()?;
+        let synced = match self.sync_linked_sketch_features(part_id) {
+            Ok(changed) => changed,
+            Err(err) => {
+                // Sync already recorded the failed feature + stale
+                // downstream; report current states, preserve last valid.
+                let part = self.part(part_id)?;
+                let statuses = part
+                    .features
+                    .iter()
+                    .map(|f| {
+                        let state = part.feature_state(&f.id).unwrap_or(FeatureState::Stale);
+                        status(f, f.op.kind_name(), state.as_str(), f.last_error.clone())
+                    })
+                    .collect();
+                let (feature_id, message) = match &err {
+                    DocumentError::Evaluation { feature, message } => {
+                        (feature.clone(), message.clone())
+                    }
+                    DocumentError::SourceSketchMissing { feature, .. } => {
+                        (feature.clone(), err.to_string())
+                    }
+                    _ => (String::new(), err.to_string()),
+                };
+                return Ok(RecordedRecompute {
+                    report: RecomputeReport {
+                        part_id: part_id.to_string(),
+                        statuses,
+                        shape: None,
+                        active_feature_count: 0,
+                        body_hash: None,
+                    },
+                    failure: Some(FeatureFailure {
+                        feature_id,
+                        message,
+                    }),
+                    synced_sketch_features: Vec::new(),
+                    last_valid_body_hash: self
+                        .last_valid_reports
+                        .get(part_id)
+                        .and_then(|r| r.body_hash.clone()),
+                });
+            }
+        };
+        let (report, failure) = self.recompute_partial(part_id)?;
+        let part_index = self
+            .parts
+            .iter()
+            .position(|p| p.id == part_id)
+            .ok_or_else(|| DocumentError::UnknownPart(part_id.to_string()))?;
+        let limit = self.parts[part_index].active_limit()?;
+        let failure_out = match &failure {
+            None => {
+                for feature in &mut self.parts[part_index].features[..limit] {
+                    feature.stale = false;
+                    feature.last_error = None;
+                }
+                self.last_valid_reports
+                    .insert(part_id.to_string(), report.clone());
+                None
+            }
+            Some((failed_id, err)) => {
+                let part = &mut self.parts[part_index];
+                if let Some(index) = part.features.iter().position(|f| &f.id == failed_id) {
+                    for feature in &mut part.features[..index] {
+                        feature.stale = false;
+                        feature.last_error = None;
+                    }
+                    part.mark_stale_from(index);
+                    part.features[index].last_error = Some(err.to_string());
+                }
+                Some(FeatureFailure {
+                    feature_id: failed_id.clone(),
+                    message: err.to_string(),
+                })
+            }
+        };
+        Ok(RecordedRecompute {
+            report,
+            failure: failure_out,
+            synced_sketch_features: synced,
+            last_valid_body_hash: self
+                .last_valid_reports
+                .get(part_id)
+                .and_then(|r| r.body_hash.clone()),
+        })
+    }
+
+    /// Evaluation core shared by `recompute` and `recompute_recorded`.
+    /// A feature failure stops evaluation (§8.2 step 5) but keeps the
+    /// partial report: statuses up to the failure, the body before the
+    /// failed feature, and `stale` statuses for everything downstream
+    /// that was not attempted.
+    fn recompute_partial(
+        &self,
+        part_id: &str,
+    ) -> Result<(RecomputeReport, Option<(String, DocumentError)>), DocumentError> {
         let part = self.part(part_id)?;
         part.validate()?;
         let limit = part.active_limit()?;
@@ -2075,6 +2614,7 @@ impl CadDocument {
         let mut active = 0usize;
         let mut last_shape: Option<EvaluatedShape> = None;
         let mut neighbor_map: BTreeMap<String, String> = BTreeMap::new();
+        let mut failure: Option<(String, DocumentError)> = None;
 
         for (index, feature) in part.features.iter().enumerate() {
             let op_name = feature.op.kind_name();
@@ -2086,13 +2626,27 @@ impl CadDocument {
                 statuses.push(status(feature, op_name, "suppressed", None));
                 continue;
             }
+            if let Some((failed_id, _)) = &failure {
+                statuses.push(status(
+                    feature,
+                    op_name,
+                    "stale",
+                    Some(format!(
+                        "not recomputed: upstream feature '{failed_id}' failed"
+                    )),
+                ));
+                continue;
+            }
             if feature.op.support_level() == SupportLevel::DesignOnly {
-                return Err(DocumentError::UnsupportedFeature {
+                let err = DocumentError::UnsupportedFeature {
                     feature: feature.id.clone(),
                     op: op_name.to_string(),
                     status: "design-only".into(),
                     detail: feature.op.design_only_detail().to_string(),
-                });
+                };
+                statuses.push(status(feature, op_name, "failed", Some(err.to_string())));
+                failure = Some((feature.id.clone(), err));
+                continue;
             }
             match &feature.op {
                 CadOperation::DatumPlane { .. }
@@ -2113,11 +2667,18 @@ impl CadDocument {
                             active += 1;
                         }
                         None => {
-                            return Err(DocumentError::Evaluation {
+                            let err = DocumentError::Evaluation {
                                 feature: feature.id.clone(),
                                 message: "transform requires an earlier active solid feature"
                                     .into(),
-                            })
+                            };
+                            statuses.push(status(
+                                feature,
+                                op_name,
+                                "failed",
+                                Some(err.to_string()),
+                            ));
+                            failure = Some((feature.id.clone(), err));
                         }
                     }
                     continue;
@@ -2125,22 +2686,48 @@ impl CadDocument {
                 _ => {}
             }
 
-            if let Some(shape) = Self::primitive_mesh(&feature.op)? {
-                last_shape = Some(shape);
-                statuses.push(status(feature, op_name, "evaluated", None));
-                active += 1;
-                continue;
+            match Self::primitive_mesh(&feature.op) {
+                Ok(Some(shape)) => {
+                    last_shape = Some(shape);
+                    statuses.push(status(feature, op_name, "evaluated", None));
+                    active += 1;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    statuses.push(status(feature, op_name, "failed", Some(err.to_string())));
+                    failure = Some((feature.id.clone(), err));
+                    continue;
+                }
             }
             // Sequential pure-Rust features evaluated through the existing
             // FeatureTree evaluator. Evaluated nodes stay in the tree so a
             // later pattern/dress-up feature sees the solid it operates on.
-            let node = map_to_feature_node(feature)?;
+            let node = match map_to_feature_node(feature) {
+                Ok(node) => node,
+                Err(err) => {
+                    statuses.push(status(feature, op_name, "failed", Some(err.to_string())));
+                    failure = Some((feature.id.clone(), err));
+                    continue;
+                }
+            };
             tree.features.push(node);
             tree.rollback_index = None;
-            let evaluated = tree.evaluate().map_err(|e| DocumentError::Evaluation {
-                feature: feature.id.clone(),
-                message: e.to_string(),
-            })?;
+            let evaluated = match tree.evaluate() {
+                Ok(evaluated) => evaluated,
+                Err(e) => {
+                    // The failed node stays out of any later evaluation:
+                    // evaluation stops here, downstream is stale.
+                    tree.features.pop();
+                    let err = DocumentError::Evaluation {
+                        feature: feature.id.clone(),
+                        message: e.to_string(),
+                    };
+                    statuses.push(status(feature, op_name, "failed", Some(err.to_string())));
+                    failure = Some((feature.id.clone(), err));
+                    continue;
+                }
+            };
             last_shape = Some(EvaluatedShape {
                 positions_m: evaluated.positions,
                 triangles: evaluated.triangles,
@@ -2169,13 +2756,16 @@ impl CadDocument {
             hex_lower(hasher.finalize().as_slice())
         });
 
-        Ok(RecomputeReport {
-            part_id: part.id.clone(),
-            statuses,
-            shape: last_shape,
-            active_feature_count: active,
-            body_hash,
-        })
+        Ok((
+            RecomputeReport {
+                part_id: part.id.clone(),
+                statuses,
+                shape: last_shape,
+                active_feature_count: active,
+                body_hash,
+            },
+            failure,
+        ))
     }
 
     /// Recomputes every part and returns a map part id -> report.
@@ -2708,9 +3298,13 @@ mod tests {
                 vec![first.clone()],
             )
             .unwrap();
-        // Removing a dependency that has dependents is refused by name.
+        // Removing a dependency that has dependents is refused by name,
+        // naming the dependants that block the delete (§8.5).
         let err = doc.remove_feature(&part, &first).unwrap_err();
-        assert!(matches!(err, DocumentError::UnknownDependency { .. }));
+        assert!(
+            matches!(&err, DocumentError::FeatureHasDependents { dependents, .. } if dependents == &vec![second.clone()]),
+            "{err}"
+        );
         // A dependency naming itself is a cycle. The id this edit would get is
         // the next serial, so naming it in `dependencies` is a self-cycle.
         let self_id = format!("feat-{:04}", doc.next_serial);
@@ -3120,5 +3714,283 @@ mod tests {
             vec![],
         );
         assert!(ok.is_ok(), "{ok:?}");
+    }
+
+    #[test]
+    fn recorded_recompute_clears_stale_and_edits_invalidate_downstream() {
+        let (mut doc, part, base) = doc_with_box();
+        let pat = doc
+            .add_feature(
+                &part,
+                "Pattern",
+                CadOperation::LinearPattern {
+                    count: 2,
+                    spacing_x_m: 4.0,
+                },
+                vec![base.clone()],
+            )
+            .unwrap();
+        // Never evaluated: both stale, downstream of base is the pattern.
+        assert_eq!(
+            doc.feature_state(&part, &base).unwrap(),
+            FeatureState::Stale
+        );
+        assert_eq!(
+            doc.part(&part).unwrap().downstream_feature_ids(&base),
+            Some(vec![pat.clone()])
+        );
+        let outcome = doc.recompute_recorded(&part).unwrap();
+        assert!(outcome.failure.is_none());
+        let first_hash = outcome.last_valid_body_hash.clone().unwrap();
+        assert_eq!(
+            doc.feature_state(&part, &base).unwrap(),
+            FeatureState::Current
+        );
+        assert_eq!(
+            doc.feature_state(&part, &pat).unwrap(),
+            FeatureState::Current
+        );
+
+        // Editing the base invalidates it and everything downstream.
+        doc.replace_feature_op(
+            &part,
+            &base,
+            CadOperation::Box {
+                width_m: 2.0,
+                height_m: 2.0,
+                depth_m: 3.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            doc.feature_state(&part, &base).unwrap(),
+            FeatureState::Stale
+        );
+        assert_eq!(doc.feature_state(&part, &pat).unwrap(), FeatureState::Stale);
+        assert_eq!(doc.part(&part).unwrap().features[0].revision, 1);
+
+        let outcome = doc.recompute_recorded(&part).unwrap();
+        assert!(outcome.failure.is_none());
+        assert_ne!(outcome.last_valid_body_hash.unwrap(), first_hash);
+        assert_eq!(
+            doc.feature_state(&part, &pat).unwrap(),
+            FeatureState::Current
+        );
+
+        // Rename is not geometry: no staleness, no revision bump.
+        doc.rename_feature(&part, &base, "BasePlate").unwrap();
+        assert_eq!(
+            doc.feature_state(&part, &base).unwrap(),
+            FeatureState::Current
+        );
+        assert_eq!(doc.part(&part).unwrap().features[0].revision, 1);
+        // An invalid replacement is refused without mutating or dirtying.
+        assert!(doc
+            .replace_feature_op(
+                &part,
+                &base,
+                CadOperation::Box {
+                    width_m: -1.0,
+                    height_m: 2.0,
+                    depth_m: 3.0,
+                },
+            )
+            .is_err());
+        assert_eq!(
+            doc.feature_state(&part, &base).unwrap(),
+            FeatureState::Current
+        );
+    }
+
+    #[test]
+    fn recorded_recompute_stops_at_first_failure_and_preserves_last_valid() {
+        let (mut doc, part, base) = doc_with_box();
+        let pat = doc
+            .add_feature(
+                &part,
+                "Pattern",
+                CadOperation::LinearPattern {
+                    count: 2,
+                    spacing_x_m: 4.0,
+                },
+                vec![base.clone()],
+            )
+            .unwrap();
+        let ok = doc.recompute_recorded(&part).unwrap();
+        let valid_hash = ok.last_valid_body_hash.clone().unwrap();
+
+        // A design-only Boolean after the pattern, with a feature behind it.
+        let cut = doc
+            .add_feature(
+                &part,
+                "Cut",
+                CadOperation::Boolean {
+                    mode: "cut".into(),
+                    tool_feature: base.clone(),
+                },
+                vec![pat.clone()],
+            )
+            .unwrap();
+        let after = doc
+            .add_feature(
+                &part,
+                "After",
+                CadOperation::LinearPattern {
+                    count: 2,
+                    spacing_x_m: 9.0,
+                },
+                vec![cut.clone()],
+            )
+            .unwrap();
+
+        let outcome = doc.recompute_recorded(&part).unwrap();
+        let failure = outcome.failure.expect("boolean must stop recompute");
+        assert_eq!(failure.feature_id, cut);
+        assert!(
+            failure.message.contains("design-only"),
+            "{}",
+            failure.message
+        );
+        // Partial body is the body before the failed feature; the
+        // preserved last-valid hash is untouched.
+        assert_eq!(
+            outcome.report.body_hash.as_deref(),
+            Some(valid_hash.as_str())
+        );
+        assert_eq!(
+            outcome.last_valid_body_hash.as_deref(),
+            Some(valid_hash.as_str())
+        );
+        assert_eq!(
+            doc.last_valid_report(&part).unwrap().body_hash.as_deref(),
+            Some(valid_hash.as_str())
+        );
+        let status_of = |id: &str| {
+            outcome
+                .report
+                .statuses
+                .iter()
+                .find(|s| s.feature_id == id)
+                .unwrap()
+                .status
+                .clone()
+        };
+        assert_eq!(status_of(&base), "evaluated");
+        assert_eq!(status_of(&cut), "failed");
+        assert_eq!(status_of(&after), "stale");
+        assert_eq!(
+            doc.feature_state(&part, &base).unwrap(),
+            FeatureState::Current
+        );
+        assert_eq!(
+            doc.feature_state(&part, &cut).unwrap(),
+            FeatureState::Failed
+        );
+        assert_eq!(
+            doc.feature_state(&part, &after).unwrap(),
+            FeatureState::Stale
+        );
+        assert!(doc.part(&part).unwrap().features[2]
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("exact geometry kernel"));
+        // The pure recompute keeps its error contract.
+        assert!(matches!(
+            doc.recompute(&part),
+            Err(DocumentError::UnsupportedFeature { .. })
+        ));
+        // Freshness persists across save/reopen.
+        let reloaded = CadDocument::load_json(&doc.save_json().unwrap()).unwrap();
+        assert_eq!(
+            reloaded.feature_state(&part, &cut).unwrap(),
+            FeatureState::Failed
+        );
+        assert_eq!(
+            reloaded.feature_state(&part, &after).unwrap(),
+            FeatureState::Stale
+        );
+    }
+
+    #[test]
+    fn delete_refuses_boolean_tool_users_and_rollback_shifts_with_removal() {
+        let (mut doc, part, base) = doc_with_box();
+        let tool = doc
+            .add_feature(
+                &part,
+                "Tool",
+                CadOperation::Cylinder {
+                    radius_m: 0.2,
+                    height_m: 1.0,
+                },
+                vec![],
+            )
+            .unwrap();
+        // No declared dependency on the tool: only the Boolean names it.
+        let cut = doc
+            .add_feature(
+                &part,
+                "Cut",
+                CadOperation::Boolean {
+                    mode: "cut".into(),
+                    tool_feature: tool.clone(),
+                },
+                vec![base.clone()],
+            )
+            .unwrap();
+        let err = doc.remove_feature(&part, &tool).unwrap_err();
+        assert!(
+            matches!(&err, DocumentError::FeatureHasDependents { dependents, .. } if dependents == &vec![cut.clone()]),
+            "{err}"
+        );
+        assert_eq!(doc.part(&part).unwrap().features.len(), 3);
+
+        // Rollback is an active-feature count: removing a feature before
+        // the rollback point shifts it down wherever it sits.
+        let (mut doc, part, base) = doc_with_box();
+        for name in ["Second", "Third"] {
+            doc.add_feature(
+                &part,
+                name,
+                CadOperation::LinearPattern {
+                    count: 2,
+                    spacing_x_m: 4.0,
+                },
+                vec![],
+            )
+            .unwrap();
+        }
+        doc.set_rollback(&part, Some(2)).unwrap();
+        doc.remove_feature(&part, &base).unwrap();
+        assert_eq!(doc.part(&part).unwrap().rollback_index, Some(1));
+        // Successors of the removed feature are stale.
+        assert!(doc.part(&part).unwrap().features.iter().all(|f| f.stale));
+    }
+
+    #[test]
+    fn refused_edits_do_not_pollute_undo_and_pre_section8_json_loads_current() {
+        let (mut doc, part, base) = doc_with_box();
+        doc.rename_feature(&part, &base, "Renamed").unwrap();
+        assert!(doc.rename_feature(&part, "feat-9999", "Nope").is_err());
+        assert!(doc.rename_feature(&part, &base, "  ").is_err());
+        assert!(doc.set_suppressed(&part, "feat-9999", true).is_err());
+        // One undo reaches the rename, not a snapshot of a refused edit.
+        doc.undo().unwrap();
+        assert_eq!(doc.part(&part).unwrap().features[0].name, "Base");
+
+        // A pre-§8 document (no freshness/link fields) loads as current
+        // with revision 0, and re-saving it does not invent the fields
+        // for untouched features beyond the recorded stale flag.
+        let mut value: serde_json::Value = serde_json::from_str(&doc.save_json().unwrap()).unwrap();
+        let feature = &mut value["parts"][0]["features"][0];
+        for key in ["revision", "stale", "last_error", "source_sketch_id"] {
+            feature.as_object_mut().unwrap().remove(key);
+        }
+        let loaded = CadDocument::load_json(&value.to_string()).unwrap();
+        assert_eq!(
+            loaded.feature_state(&part, &base).unwrap(),
+            FeatureState::Current
+        );
+        assert_eq!(loaded.part(&part).unwrap().features[0].revision, 0);
     }
 }

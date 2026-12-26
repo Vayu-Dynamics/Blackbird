@@ -17,7 +17,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use blackbird_cad::document::CadDocument;
+use blackbird_cad::document::{CadDocument, FeatureState};
 use blackbird_cad::document_kernel::ExactRecomputeReport;
 use blackbird_cad::kernel::discover_external_kernel;
 use blackbird_cad::picking::{pick_face, FacePick, PickRay};
@@ -594,7 +594,14 @@ impl CadPanelState {
     }
 
     pub fn geometry_hash(&self) -> String {
-        hash_bytes_hex(&serde_json::to_vec(&self.doc.parts).unwrap_or_default())
+        // Parts alone missed sketch edits: the editor profile is the
+        // source a sketch-linked feature re-derives from (§8.6), so an
+        // edited-but-unsynced sketch must stale the exact report and any
+        // analysis exactly like a feature edit does.
+        hash_bytes_hex(
+            &serde_json::to_vec(&(&self.doc.parts, &self.sketch.editor.profile))
+                .unwrap_or_default(),
+        )
     }
 
     pub fn setup_hash(&self) -> String {
@@ -666,6 +673,20 @@ impl CadPanelState {
         } else {
             PathBuf::from(out_text).join("exact")
         };
+        // §8.6: an edited sketch must reach its linked feature before
+        // the kernel sees the document. Sync the editor sketch into the
+        // document (marks linked features stale on change), re-derive
+        // linked operations, and refuse by name if the sketch no longer
+        // derives a valid feature — the last valid operation and the
+        // previous exact report are preserved, never silently extruded.
+        self.sync_active_sketch_into_document();
+        if let Err(e) = self.doc.sync_linked_sketch_features(&self.part_id) {
+            self.refresh_staleness();
+            let msg = format!("sketch_sync_failed: {e}");
+            self.last_error = Some(msg.clone());
+            return Err(msg);
+        }
+        self.refresh_staleness();
         let report =
             match self
                 .doc
@@ -678,6 +699,9 @@ impl CadPanelState {
                     return Err(msg);
                 }
             };
+        // The exact kernel evaluated the current document: active
+        // features are current again (§8.2 step 7).
+        let _ = self.doc.record_external_recompute_success(&self.part_id);
         let backend = report.backend.clone();
         let face_count = report.topology.as_ref().map_or(0, |t| t.faces.len());
         let provenance = if report.tessellation_provenance.is_some() {
@@ -1012,16 +1036,39 @@ impl CadPanelState {
             .trim()
             .parse()
             .map_err(|_| format!("invalid extrude depth '{}'", self.sketch.extrude_depth_buffer))?;
+        // Validate before mutating anything: a refused profile (e.g.
+        // non-XY plane) must leave the document untouched.
+        self.sketch
+            .editor
+            .profile
+            .extrude_wire_operation(depth, self.sketch.symmetric_extrude)
+            .map_err(|e| e.to_string())?;
+        // Persist the editor sketch first so the feature links to the
+        // document's slot-0 sketch (stable id assigned by the bridge),
+        // then adopt that id in the editor so later edits keep syncing
+        // into the same persistent sketch.
+        self.sync_active_sketch_into_document();
+        let profile = self.sketch.editor.profile.clone();
         let feat_id = add_sketch_extrude_feature(
             &mut self.doc,
             &self.part_id,
             feature_name,
-            &self.sketch.editor.profile,
+            &profile,
             depth,
             self.sketch.symmetric_extrude,
             vec![],
         )
         .map_err(|e| e.to_string())?;
+        if let Some(sketch_id) = self
+            .doc
+            .parts
+            .iter()
+            .flat_map(|p| &p.features)
+            .find(|f| f.id == feat_id)
+            .and_then(|f| f.source_sketch_id.clone())
+        {
+            self.sketch.editor.profile.id = sketch_id;
+        }
         self.selected_feature_id = Some(feat_id.clone());
         self.invalidate_exact_report();
         self.is_dirty = true;
@@ -1091,14 +1138,38 @@ impl CadPanelState {
             || !profile.construction_lines.is_empty()
             || !profile.constraints.is_empty();
         if has_content {
-            let profile = profile.clone();
-            if self.doc.sketches.is_empty() {
-                self.doc.sketches.push(profile);
+            let mut profile = profile.clone();
+            // Preserve slot 0's stable identity (§8.1): an editor profile
+            // that has not adopted the id yet still edits the same
+            // persistent sketch, and a changed profile marks its linked
+            // features stale through upsert (§8.2).
+            if profile.id.is_empty() {
+                if let Some(existing) = self.doc.sketches.first() {
+                    profile.id = existing.id.clone();
+                }
+            }
+            if profile.id.is_empty() {
+                // Unlinked sketch: keep the pre-§8 slot-0 behaviour and
+                // byte shape (no id assigned until it is linked).
+                if self.doc.sketches.is_empty() {
+                    self.doc.sketches.push(profile);
+                } else {
+                    self.doc.sketches[0] = profile;
+                }
             } else {
-                self.doc.sketches[0] = profile;
+                self.doc.upsert_sketch(profile);
             }
         } else if !self.doc.sketches.is_empty() {
-            self.doc.sketches.remove(0);
+            // Never orphan a sketch-linked feature by deleting its source
+            // sketch from under it; an unlinked slot 0 still clears.
+            let slot0_id = self.doc.sketches[0].id.clone();
+            let linked = !slot0_id.is_empty()
+                && self.doc.parts.iter().flat_map(|p| &p.features).any(|f| {
+                    f.source_sketch_id.as_deref() == Some(slot0_id.as_str())
+                });
+            if !linked {
+                self.doc.sketches.remove(0);
+            }
         }
     }
 
@@ -1608,21 +1679,31 @@ impl CadPanelState {
         ui.add_space(6.0);
         ui_kit::card(ui, t, density, |ui| {
             ui.label(egui::RichText::new("FEATURE TREE").small().color(t.text_muted));
-            let feats: Vec<(String, String, bool, Vec<String>)> = self
+            let feats: Vec<(String, String, bool, Vec<String>, FeatureState)> = self
                 .doc
                 .parts
                 .iter()
-                .flat_map(|p| &p.features)
-                .map(|f| (f.id.clone(), f.name.clone(), f.suppressed, f.dependencies.clone()))
+                .flat_map(|p| {
+                    p.features.iter().map(move |f| {
+                        (
+                            f.id.clone(),
+                            f.name.clone(),
+                            f.suppressed,
+                            f.dependencies.clone(),
+                            p.feature_state(&f.id).unwrap_or(FeatureState::Stale),
+                        )
+                    })
+                })
                 .collect();
             let mut toggle_id: Option<String> = None;
-            for (id, name, suppressed, deps) in feats {
+            for (id, name, suppressed, deps, state) in feats {
                 let is_sel = self.selected_feature_id.as_deref() == Some(id.as_str());
                 ui.horizontal(|ui| {
-                    let lbl = if suppressed {
-                        format!("{name} ({id}) [suppressed]")
-                    } else {
-                        format!("{name} ({id})")
+                    // §8.5: failed/stale/suppressed/current are shown from
+                    // the document's recorded freshness, not guessed.
+                    let lbl = match state {
+                        FeatureState::Current => format!("{name} ({id})"),
+                        other => format!("{name} ({id}) [{}]", other.as_str()),
                     };
                     if ui.selectable_label(is_sel, lbl).clicked() {
                         self.selected_feature_id = Some(id.clone());
@@ -2577,6 +2658,65 @@ mod tests {
         reopened2.open_document(&path).unwrap();
         assert!(reopened2.sketch.editor.profile.points.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn sketch_edit_stales_analysis_and_linked_feature() {
+        // §8.2/§8.6: the editor sketch is geometry input. Editing it must
+        // stale analysis (geometry hash covers the profile) and, once
+        // synced, the feature derived from it.
+        let mut panel = valid_panel();
+        panel.analysis_status = AnalysisStatus::Current {
+            geometry_hash: panel.geometry_hash(),
+            setup_hash: panel.setup_hash(),
+        };
+        panel
+            .sketch
+            .editor
+            .add_rectangle([0.0, 0.0], [0.05, 0.03])
+            .unwrap();
+        panel.refresh_staleness();
+        assert!(panel.analysis_status.is_stale());
+
+        let feat_id = panel.extrude_sketch_into_doc("SketchExtrude").unwrap();
+        assert!(!panel.sketch.editor.profile.id.is_empty());
+        assert_eq!(panel.doc.sketches.len(), 1);
+        assert_eq!(panel.doc.sketches[0].id, panel.sketch.editor.profile.id);
+        let feature = panel
+            .doc
+            .parts
+            .iter()
+            .flat_map(|p| &p.features)
+            .find(|f| f.id == feat_id)
+            .unwrap();
+        assert_eq!(
+            feature.source_sketch_id.as_deref(),
+            Some(panel.sketch.editor.profile.id.as_str())
+        );
+
+        // Simulate a successful exact recompute, then edit the sketch:
+        // syncing marks the linked feature stale again.
+        panel
+            .doc
+            .record_external_recompute_success(&panel.part_id.clone())
+            .unwrap();
+        assert_eq!(
+            panel.doc.feature_state(&panel.part_id, &feat_id).unwrap(),
+            FeatureState::Current
+        );
+        panel.sketch.editor.profile.points[1].x += 0.01;
+        panel.sync_active_sketch_into_document();
+        assert_eq!(
+            panel.doc.feature_state(&panel.part_id, &feat_id).unwrap(),
+            FeatureState::Stale
+        );
+
+        // Clearing the editor must not orphan the linked feature's
+        // source sketch.
+        panel.sketch.editor.profile = Default::default();
+        panel.sync_active_sketch_into_document();
+        assert_eq!(panel.doc.sketches.len(), 1);
     }
 
     #[test]

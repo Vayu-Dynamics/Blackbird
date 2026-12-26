@@ -633,6 +633,12 @@ pub struct ConstraintDiagnostic {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SketchProfile {
+    /// Stable document identity (plan 12H §8.1), assigned by
+    /// `CadDocument::upsert_sketch` when the sketch is linked to a feature.
+    /// Empty for an unlinked editor sketch; omitted from JSON then, so
+    /// pre-§8 documents keep their bytes and load with an empty id.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     pub points: Vec<AdvPoint>,
     pub lines: Vec<LineRef>,
     pub circles: Vec<SketchCircle>,
