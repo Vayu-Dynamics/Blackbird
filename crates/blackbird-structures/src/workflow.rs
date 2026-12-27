@@ -828,8 +828,8 @@ impl WorkflowResults {
         // unique kernel_face_id, unique claimed surface_group, and
         // node_count exactly the embedded mesh node set for that
         // group (non-empty nodes; the producer refuses a group with
-        // no nodes). Confidence/tolerance/errors are deliberately
-        // not bound here. Accept-or-fix (decision pending): the
+        // no nodes). The recorded errors/confidence are also bound
+        // internally below. Accept-or-fix (decision pending): the
         // ascending-order pin — drop it if set semantics are
         // preferred over producer order.
         if self.face_bindings.is_empty() {
@@ -880,6 +880,100 @@ impl WorkflowResults {
                     binding.kernel_face_id,
                     nodes.len()
                 )));
+            }
+            // Bind the recorded association quality internally: no
+            // hash covers face_bindings, so fabricated confidence /
+            // negative errors used to load clean. Unconditionally,
+            // errors are finite and non-negative, confidence is in
+            // [0, 1], and a recorded score margin is finite and
+            // non-negative. When tolerance provenance is present
+            // (every producer binding records it), the tolerance
+            // itself must validate, the errors must lie within it,
+            // confidence must equal the producer's exact formula
+            // over the recorded errors/tolerances (f64 equality:
+            // serde_json round-trips f64 exactly, so no invented
+            // tolerance), and candidates/margin must satisfy the
+            // producer's identities. Tolerance absent is a legacy
+            // binding and still loads on the unconditional checks.
+            if !binding.area_rel_error.is_finite()
+                || binding.area_rel_error < 0.0
+                || !binding.centroid_error_m.is_finite()
+                || binding.centroid_error_m < 0.0
+                || !(0.0..=1.0).contains(&binding.confidence)
+                || binding
+                    .score_margin
+                    .is_some_and(|margin| !margin.is_finite() || margin < 0.0)
+            {
+                return Err(invalid(format!(
+                    "face_bindings surface_group '{}' (kernel face {}) has \
+                     invalid association quality: area_rel_error {}, \
+                     centroid_error_m {}, confidence {}, score_margin {:?}; \
+                     errors and margin must be finite and non-negative \
+                     and confidence in [0, 1]",
+                    binding.surface_group,
+                    binding.kernel_face_id,
+                    binding.area_rel_error,
+                    binding.centroid_error_m,
+                    binding.confidence,
+                    binding.score_margin
+                )));
+            }
+            if let Some(tolerance) = binding.tolerance {
+                tolerance.validate().map_err(|e| {
+                    invalid(format!(
+                        "face_bindings surface_group '{}' (kernel face {}) \
+                         records an invalid tolerance policy: {e}",
+                        binding.surface_group, binding.kernel_face_id
+                    ))
+                })?;
+                if binding.area_rel_error > tolerance.area_rel_tol
+                    || binding.centroid_error_m > tolerance.centroid_tol_m
+                {
+                    return Err(invalid(format!(
+                        "face_bindings surface_group '{}' (kernel face {}) \
+                         records errors outside its tolerance policy: \
+                         area_rel_error {} (tol {}), centroid_error_m {} \
+                         (tol {}); the producer only binds within tolerance",
+                        binding.surface_group,
+                        binding.kernel_face_id,
+                        binding.area_rel_error,
+                        tolerance.area_rel_tol,
+                        binding.centroid_error_m,
+                        tolerance.centroid_tol_m
+                    )));
+                }
+                let normalized = 0.5 * (binding.area_rel_error / tolerance.area_rel_tol)
+                    + 0.5 * (binding.centroid_error_m / tolerance.centroid_tol_m);
+                let confidence = (1.0 - normalized).clamp(0.0, 1.0);
+                if binding.confidence != confidence {
+                    return Err(invalid(format!(
+                        "face_bindings surface_group '{}' (kernel face {}) \
+                         records confidence {} but its recorded errors and \
+                         tolerance policy give {confidence}; confidence is \
+                         derived, not free-standing",
+                        binding.surface_group, binding.kernel_face_id, binding.confidence
+                    )));
+                }
+                if binding.candidates_considered == 0
+                    || (binding.candidates_considered == 1) != binding.score_margin.is_none()
+                    || binding
+                        .score_margin
+                        .is_some_and(|margin| margin < tolerance.ambiguity_score_gap)
+                {
+                    return Err(invalid(format!(
+                        "face_bindings surface_group '{}' (kernel face {}) \
+                         records candidates_considered {} with score_margin \
+                         {:?} (ambiguity_score_gap {}); the producer records \
+                         at least one candidate, a margin exactly when more \
+                         than one candidate matched, and never binds below \
+                         the ambiguity gap",
+                        binding.surface_group,
+                        binding.kernel_face_id,
+                        binding.candidates_considered,
+                        binding.score_margin,
+                        tolerance.ambiguity_score_gap
+                    )));
+                }
             }
         }
         // Bind the failure block to its inputs: it is covered by no
@@ -5167,6 +5261,108 @@ mod tests {
                     v["face_bindings"].as_array_mut().unwrap().reverse();
                 }) as &dyn Fn(&mut serde_json::Value),
             ),
+            // Confidence/tolerance internal binding: with tolerance
+            // provenance present, the recorded errors/confidence/
+            // candidates/margin must satisfy the producer's exact
+            // arithmetic; fabricated values used to load clean.
+            (
+                "face-bindings-confidence-fabricated",
+                &(|v: &mut serde_json::Value| {
+                    let confidence = v["face_bindings"][0]["confidence"].as_f64().unwrap();
+                    v["face_bindings"][0]["confidence"] = serde_json::json!(if confidence > 0.5 {
+                        confidence - 0.25
+                    } else {
+                        confidence + 0.25
+                    });
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "face-bindings-confidence-out-of-range",
+                &(|v: &mut serde_json::Value| {
+                    v["face_bindings"][0]["confidence"] = serde_json::json!(-0.1);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "face-bindings-area-error-negative",
+                &(|v: &mut serde_json::Value| {
+                    v["face_bindings"][0]["area_rel_error"] = serde_json::json!(-0.01);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "face-bindings-centroid-error-negative",
+                &(|v: &mut serde_json::Value| {
+                    v["face_bindings"][0]["centroid_error_m"] = serde_json::json!(-1.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "face-bindings-area-error-over-tolerance",
+                &(|v: &mut serde_json::Value| {
+                    // Error past its tolerance, confidence adjusted
+                    // to the producer formula so only the
+                    // errors-within-tolerance check can refuse it.
+                    let binding = &mut v["face_bindings"][0];
+                    let area_tol = binding["tolerance"]["area_rel_tol"].as_f64().unwrap();
+                    let centroid_tol = binding["tolerance"]["centroid_tol_m"].as_f64().unwrap();
+                    let centroid_error = binding["centroid_error_m"].as_f64().unwrap();
+                    binding["area_rel_error"] = serde_json::json!(area_tol * 2.0);
+                    let normalized = 0.5 * 2.0 + 0.5 * (centroid_error / centroid_tol);
+                    binding["confidence"] = serde_json::json!((1.0 - normalized).clamp(0.0, 1.0));
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "face-bindings-centroid-error-over-tolerance",
+                &(|v: &mut serde_json::Value| {
+                    let binding = &mut v["face_bindings"][0];
+                    let area_tol = binding["tolerance"]["area_rel_tol"].as_f64().unwrap();
+                    let centroid_tol = binding["tolerance"]["centroid_tol_m"].as_f64().unwrap();
+                    let area_error = binding["area_rel_error"].as_f64().unwrap();
+                    binding["centroid_error_m"] = serde_json::json!(centroid_tol * 2.0);
+                    let normalized = 0.5 * (area_error / area_tol) + 0.5 * 2.0;
+                    binding["confidence"] = serde_json::json!((1.0 - normalized).clamp(0.0, 1.0));
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "face-bindings-tolerance-negative",
+                &(|v: &mut serde_json::Value| {
+                    v["face_bindings"][0]["tolerance"]["centroid_tol_m"] = serde_json::json!(-1.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "face-bindings-tolerance-area-over-one",
+                &(|v: &mut serde_json::Value| {
+                    v["face_bindings"][0]["tolerance"]["area_rel_tol"] = serde_json::json!(2.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "face-bindings-candidates-zero",
+                &(|v: &mut serde_json::Value| {
+                    v["face_bindings"][0]["candidates_considered"] = serde_json::json!(0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "face-bindings-candidates-margin-mismatch",
+                &(|v: &mut serde_json::Value| {
+                    v["face_bindings"][0]["candidates_considered"] = serde_json::json!(1);
+                    v["face_bindings"][0]["score_margin"] = serde_json::json!(1.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "face-bindings-margin-below-ambiguity-gap",
+                &(|v: &mut serde_json::Value| {
+                    let gap = v["face_bindings"][0]["tolerance"]["ambiguity_score_gap"]
+                        .as_f64()
+                        .unwrap();
+                    v["face_bindings"][0]["candidates_considered"] = serde_json::json!(2);
+                    v["face_bindings"][0]["score_margin"] = serde_json::json!(gap / 2.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "face-bindings-margin-negative",
+                &(|v: &mut serde_json::Value| {
+                    v["face_bindings"][0]["candidates_considered"] = serde_json::json!(2);
+                    v["face_bindings"][0]["score_margin"] = serde_json::json!(-1.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
         ] {
             let err =
                 tampered(name, mutate).expect_err(&format!("tampered {name} must be refused"));
@@ -5196,6 +5392,32 @@ mod tests {
         let legacy_path = out_dir.join("legacy-results.json");
         std::fs::write(&legacy_path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
         WorkflowResults::load(&legacy_path).expect("genuine legacy results must load");
+        // Legacy face_bindings without tolerance provenance (and
+        // without the additive error/confidence/candidate fields,
+        // which default) still load: the internal confidence binding
+        // only applies when a tolerance policy is recorded.
+        let mut legacy_bindings = base.clone();
+        for binding in legacy_bindings["face_bindings"].as_array_mut().unwrap() {
+            let object = binding.as_object_mut().unwrap();
+            for field in [
+                "tolerance",
+                "confidence",
+                "area_rel_error",
+                "centroid_error_m",
+                "candidates_considered",
+                "score_margin",
+            ] {
+                object.remove(field);
+            }
+        }
+        let legacy_bindings_path = out_dir.join("legacy-bindings-results.json");
+        std::fs::write(
+            &legacy_bindings_path,
+            serde_json::to_string_pretty(&legacy_bindings).unwrap(),
+        )
+        .unwrap();
+        WorkflowResults::load(&legacy_bindings_path)
+            .expect("legacy face_bindings without tolerance must load");
         legacy["run"]["results"]["nodal_displacements_m"]
             .as_array_mut()
             .unwrap()
