@@ -5159,3 +5159,38 @@ fn gpu_info_refuses_check_dims_only_flags_without_check_dims_by_name() {
         "{explicit_default}"
     );
 }
+
+#[test]
+fn cfd_lbm_external_refuses_units_without_stl_by_name() {
+    let dir = temp_dir("lbm-external-units-without-stl");
+    // --units only describes the --stl mesh: without --stl it used to
+    // be silently dropped (never even parsed) while the built-in
+    // demo cube was solved, exiting 0.
+    for units in ["mm", "furlongs"] {
+        let out = run(
+            &dir,
+            &[
+                "cfd",
+                "lbm-external",
+                "--units",
+                units,
+                "--res",
+                "8",
+                "--steps",
+                "1",
+            ],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "cfd lbm-external --units {units} without --stl should exit 2\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for name in ["--units", "--stl"] {
+            assert!(err.contains(name), "stderr names {name}: {err}");
+        }
+        assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+    }
+}

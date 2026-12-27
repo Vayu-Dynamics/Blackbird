@@ -1030,7 +1030,7 @@ enum CfdCommands {
         #[arg(long)]
         stl: Option<PathBuf>,
         /// Mesh units (required with --stl; never guessed)
-        #[arg(long)]
+        #[arg(long, requires = "stl")]
         units: Option<String>,
         /// Cells across the body's longest extent; the lattice spacing and the
         /// domain size follow from it, so cells stay cubic.
