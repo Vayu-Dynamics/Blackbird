@@ -1063,13 +1063,23 @@ impl WorkflowResults {
         // yield. Exact equality throughout, as above; a future
         // policy/criterion needs a schema bump or a generalised
         // binding, not a silent pass here. Accept-or-fix (decision
-        // pending): criterion pin, display_band Some refuses, and
-        // provenance yield None/mismatch refuses (below).
+        // pending): criterion pin, required_safety_factor Some
+        // refuses, display_band Some refuses, and provenance yield
+        // None/mismatch refuses (below). A future required-factor
+        // policy needs a schema bump, not a silent pass here.
         if self.failure.criterion != FailureCriterion::VonMisesYield {
             return Err(invalid(format!(
                 "failure criterion '{}' is not 'von_mises_yield'; this workflow \
                  only produces von Mises yield assessments",
                 self.failure.criterion.as_str()
+            )));
+        }
+        if let Some(required) = self.failure.required_safety_factor {
+            return Err(invalid(format!(
+                "failure required_safety_factor is {required}; this workflow \
+                 assesses under FailurePolicy::default(), which records no \
+                 required_safety_factor, so an accepted/all_accepted verdict \
+                 derived from one is not producer output"
             )));
         }
         let mut allowable_value_pa: Option<f64> = None;
@@ -5371,6 +5381,23 @@ mod tests {
                     }
                 }) as &dyn Fn(&mut serde_json::Value),
             ),
+            // Required-factor pin: the producer assesses under
+            // FailurePolicy::default() (no required factor), so an
+            // invented required_safety_factor with fully consistent
+            // accepted/all_accepted verdicts still refuses by name
+            // (asserted below); genuine None loads (controls above).
+            (
+                "failure-required-safety-factor-invented",
+                &(|v: &mut serde_json::Value| {
+                    v["failure"]["required_safety_factor"] = serde_json::json!(0.001);
+                    let min_sf = v["failure"]["min_safety_factor"].as_f64().unwrap();
+                    v["failure"]["all_accepted"] = serde_json::json!(min_sf >= 0.001);
+                    for element in v["failure"]["elements"].as_array_mut().unwrap() {
+                        let sf = element["safety_factor"].as_f64().unwrap();
+                        element["accepted"] = serde_json::json!(sf >= 0.001);
+                    }
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
             (
                 "failure-display-band-invented",
                 &(|v: &mut serde_json::Value| {
@@ -5930,6 +5957,23 @@ mod tests {
                 "{name}: {err:?}"
             );
         }
+        // The invented required factor refuses naming the field,
+        // even with consistent accepted/all_accepted verdicts.
+        let err = tampered("failure-required-safety-factor-named", &|v: &mut serde_json::Value| {
+            v["failure"]["required_safety_factor"] = serde_json::json!(0.001);
+            let min_sf = v["failure"]["min_safety_factor"].as_f64().unwrap();
+            v["failure"]["all_accepted"] = serde_json::json!(min_sf >= 0.001);
+            for element in v["failure"]["elements"].as_array_mut().unwrap() {
+                let sf = element["safety_factor"].as_f64().unwrap();
+                element["accepted"] = serde_json::json!(sf >= 0.001);
+            }
+        })
+        .expect_err("invented required_safety_factor must be refused");
+        assert!(
+            matches!(err, WorkflowError::InvalidResults { .. })
+                && format!("{err:?}").contains("required_safety_factor"),
+            "{err:?}"
+        );
         // Duplicate fixed/load face names are producer-legal (no
         // uniqueness pin), so they still load.
         tampered("provenance-face-names-duplicated", &|v: &mut serde_json::Value| {
