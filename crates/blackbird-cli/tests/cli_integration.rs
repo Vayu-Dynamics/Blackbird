@@ -615,6 +615,25 @@ fn run_refuses_ignored_scene_and_token_env_flags_by_name() {
     let err = assert_fails(&out, "run locally with --token-env");
     assert!(err.contains("--token-env"), "stderr: {err}");
     assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+
+    // --timeout-s only bounds waiting for a remote job. A non-default
+    // value without --remote used to be silently ignored; it must be
+    // refused by name before the scene file is even read (the scene
+    // path here does not exist).
+    let missing = dir.join("missing.json");
+    let out = run(
+        &dir,
+        &["run", missing.to_str().unwrap(), "--timeout-s", "10"],
+    );
+    let err = assert_fails(&out, "run locally with --timeout-s 10");
+    assert!(err.contains("--timeout-s"), "stderr: {err}");
+    assert!(err.contains("--remote"), "stderr: {err}");
+    assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+
+    // An explicit --timeout-s 3600 equals the default and is
+    // indistinguishable from omitting it, so a local run accepts it.
+    let out = run(&dir, &["run", scene_arg, "--timeout-s", "3600"]);
+    assert_ok(&out, "run locally with --timeout-s 3600");
 }
 
 #[test]

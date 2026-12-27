@@ -4747,8 +4747,10 @@ fn cmd_run(
     // supplies the initial scene for a .rn driver (with a scene JSON
     // target the target used to solve and exit 0), and --token-env only
     // names the remote worker token variable (without --remote a local
-    // run used to drop it). --timeout-s is excluded: its default makes
-    // an explicit value indistinguishable here.
+    // run used to drop it), and --timeout-s only bounds waiting for a
+    // remote job (a non-default value without --remote used to be
+    // dropped; an explicit 3600 equals the default and is
+    // indistinguishable from omitting it, so it is accepted).
     if scene_override.is_some() && !is_rn {
         anyhow::bail!(
             "--scene supplies the initial scene for a .rn script; it is \
@@ -4759,6 +4761,13 @@ fn cmd_run(
         anyhow::bail!(
             "--token-env names the remote worker token variable; pass \
              --remote HOST:PORT or drop --token-env"
+        );
+    }
+    if remote.host_port.is_none() && remote.timeout_s != 3600 {
+        anyhow::bail!(
+            "--timeout-s {} only bounds waiting for a remote job; pass \
+             --remote HOST:PORT or drop --timeout-s",
+            remote.timeout_s
         );
     }
     if let Some(host_port) = remote.host_port {
