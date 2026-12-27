@@ -1394,6 +1394,36 @@ impl WorkflowResults {
                         .to_string(),
                 ));
             }
+            // Provenance material physical ranges: density/poisson/
+            // ultimate are covered by no hash and were only
+            // finite-checked above, so physically impossible values
+            // loaded clean. The producer gate enforces the same
+            // ranges since provenance was introduced: density > 0,
+            // poisson in (-1, 0.5) exclusive when recorded (both
+            // boundaries are singular for the isotropic law), and
+            // ultimate > 0 when recorded. Absent poisson/ultimate
+            // (None) is legacy and still loads; provenance-absent
+            // files never reach this branch. Ultimate >= yield is
+            // deliberately not bound here.
+            if p.material.density_kg_m3 <= 0.0
+                || p.material
+                    .poisson_ratio
+                    .is_some_and(|nu| nu <= -1.0 || nu >= 0.5)
+                || p.material
+                    .ultimate_strength_pa
+                    .is_some_and(|ultimate| ultimate <= 0.0)
+            {
+                return Err(invalid(format!(
+                    "provenance material density_kg_m3 {} / poisson_ratio {:?} / \
+                     ultimate_strength_pa {:?} Pa are outside the physical ranges \
+                     the producer enforces (density > 0, poisson in (-1, 0.5) \
+                     exclusive when recorded, ultimate > 0 when recorded); \
+                     provenance is derived from the run, not free-standing",
+                    p.material.density_kg_m3,
+                    p.material.poisson_ratio,
+                    p.material.ultimate_strength_pa
+                )));
+            }
             if let Some(allowable) = allowable_value_pa {
                 if p.material.yield_strength_pa != Some(allowable) {
                     return Err(invalid(format!(
@@ -5331,6 +5361,37 @@ mod tests {
                     v["provenance"]["recorded_at_unix_seconds"] = serde_json::json!(1735689600u64);
                 }) as &dyn Fn(&mut serde_json::Value),
             ),
+            // Provenance material physical ranges: density/poisson/
+            // ultimate are covered by no hash and were only
+            // finite-checked, so physically impossible values loaded
+            // clean. The producer gate enforces density > 0, poisson
+            // in (-1, 0.5) exclusive (both boundaries singular), and
+            // ultimate > 0; absent poisson/ultimate (None) is legacy
+            // and loads (positive control below).
+            (
+                "density-zero",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["material"]["density_kg_m3"] = serde_json::json!(0.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "poisson-at-0.5",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["material"]["poisson_ratio"] = serde_json::json!(0.5);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "poisson-at--1",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["material"]["poisson_ratio"] = serde_json::json!(-1.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "ultimate-zero",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["material"]["ultimate_strength_pa"] = serde_json::json!(0.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
             // Face-bindings binding: the top-level face_bindings block
             // is covered by no hash; the sole producer persists the
             // BTreeMap values of the CAD-face mapping (non-empty,
@@ -5541,6 +5602,28 @@ mod tests {
         let loaded = WorkflowResults::load(&legacy_no_e_path)
             .expect("legacy provenance without youngs_modulus_pa must load");
         assert_eq!(loaded.provenance.unwrap().material.youngs_modulus_pa, None);
+        // Legacy provenance without poisson_ratio/ultimate_strength_pa
+        // (keys absent, so None) still loads: the physical-range
+        // binding only applies when they are recorded.
+        let mut legacy_no_poisson_ultimate = base.clone();
+        for field in ["poisson_ratio", "ultimate_strength_pa"] {
+            legacy_no_poisson_ultimate["provenance"]["material"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+        }
+        let legacy_no_poisson_ultimate_path =
+            out_dir.join("legacy-no-poisson-ultimate-results.json");
+        std::fs::write(
+            &legacy_no_poisson_ultimate_path,
+            serde_json::to_string_pretty(&legacy_no_poisson_ultimate).unwrap(),
+        )
+        .unwrap();
+        let loaded = WorkflowResults::load(&legacy_no_poisson_ultimate_path)
+            .expect("legacy provenance without poisson/ultimate must load");
+        let material = loaded.provenance.unwrap().material;
+        assert_eq!(material.poisson_ratio, None);
+        assert_eq!(material.ultimate_strength_pa, None);
         legacy["run"]["results"]["nodal_displacements_m"]
             .as_array_mut()
             .unwrap()
