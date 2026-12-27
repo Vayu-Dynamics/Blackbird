@@ -807,6 +807,56 @@ impl WorkflowResults {
                 self.scene.mesh.nodes.len()
             )));
         }
+        // Bind the embedded scene's fixed-support preset
+        // unconditionally (legacy files included): the sole producer
+        // persists exactly one Fixed preset over the resolved fixed
+        // face, and the solver holds those nodes at exactly zero
+        // displacement. Without this, a hand-edited legacy file could
+        // drop/replace/duplicate the preset (or point it outside the
+        // mesh) and still present results as if that support had
+        // constrained the solve. Node order is not pinned.
+        let fixed_nodes = match self.scene.constraint_presets.as_slice() {
+            [ConstraintPreset::Fixed { nodes }] => nodes,
+            presets => {
+                return Err(invalid(format!(
+                    "scene constraint_presets holds {} preset(s), not exactly one Fixed \
+                     preset; the producer persists exactly one Fixed preset for the \
+                     resolved fixed face",
+                    presets.len()
+                )));
+            }
+        };
+        if fixed_nodes.is_empty() {
+            return Err(invalid(
+                "scene constraint_presets Fixed preset has no nodes; the producer \
+                 persists the resolved fixed face's nodes"
+                    .to_string(),
+            ));
+        }
+        let mut seen_fixed: Vec<usize> = Vec::new();
+        for &node in fixed_nodes {
+            if node >= self.scene.mesh.nodes.len() {
+                return Err(invalid(format!(
+                    "scene constraint_presets Fixed node {node} is outside the embedded \
+                     mesh ({} nodes)",
+                    self.scene.mesh.nodes.len()
+                )));
+            }
+            if seen_fixed.contains(&node) {
+                return Err(invalid(format!(
+                    "scene constraint_presets Fixed node {node} is listed twice"
+                )));
+            }
+            seen_fixed.push(node);
+            if results.nodal_displacements_m[node] != [0.0; 3] {
+                return Err(invalid(format!(
+                    "scene constraint_presets Fixed node {node} has displacement {:?} m, \
+                     not exactly [0.0, 0.0, 0.0]; a fixed support does not move in \
+                     the stored results",
+                    results.nodal_displacements_m[node]
+                )));
+            }
+        }
         let mesh_element_ids: Vec<usize> = self.scene.mesh.elements.iter().map(|e| e.id).collect();
         let stress_element_ids: Vec<usize> = results
             .element_stresses
@@ -5951,6 +6001,81 @@ mod tests {
             assert!(matches!(err, WorkflowError::InvalidResults { .. }));
             assert!(
                 format!("{err:?}").contains("min_safety_factor_yield"),
+                "{tag}: {err:?}"
+            );
+        }
+        // Legacy fixed-preset tamper: dropping the preset, moving a
+        // fixed node onto the max-displacement (free) node, emptying,
+        // duplicating or pointing it outside the mesh must all refuse
+        // by name (the genuine legacy file above loads).
+        let genuine_fixed = legacy["scene"]["constraint_presets"][0]["nodes"]
+            .as_array()
+            .expect("fixture records fixed nodes")
+            .clone();
+        assert!(!genuine_fixed.is_empty());
+        let max_disp_node = legacy["run"]["results"]["nodal_displacements_m"]
+            .as_array()
+            .expect("fixture records displacements")
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| {
+                let mag = |v: &serde_json::Value| {
+                    v.as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|c| c.as_f64().unwrap().powi(2))
+                        .sum::<f64>()
+                };
+                mag(a).total_cmp(&mag(b))
+            })
+            .map(|(index, _)| index)
+            .expect("fixture has displacement rows");
+        assert!(
+            !genuine_fixed.contains(&serde_json::json!(max_disp_node)),
+            "max-displacement node must be free in the genuine fixture"
+        );
+        let mut replaced_fixed = genuine_fixed.clone();
+        replaced_fixed[0] = serde_json::json!(max_disp_node);
+        let mut duplicated_fixed = genuine_fixed.clone();
+        duplicated_fixed.push(genuine_fixed[0].clone());
+        let node_count = legacy["scene"]["mesh"]["nodes"]
+            .as_array()
+            .expect("fixture records mesh nodes")
+            .len();
+        let mut out_of_range_fixed = genuine_fixed.clone();
+        out_of_range_fixed[0] = serde_json::json!(node_count);
+        for (tag, presets) in [
+            ("legacy-fixed-preset-dropped", serde_json::json!([])),
+            (
+                "legacy-fixed-preset-moved",
+                serde_json::json!([{"kind": "fixed", "nodes": replaced_fixed}]),
+            ),
+            (
+                "legacy-fixed-preset-empty",
+                serde_json::json!([{"kind": "fixed", "nodes": []}]),
+            ),
+            (
+                "legacy-fixed-preset-duplicated",
+                serde_json::json!([{"kind": "fixed", "nodes": duplicated_fixed}]),
+            ),
+            (
+                "legacy-fixed-preset-out-of-range",
+                serde_json::json!([{"kind": "fixed", "nodes": out_of_range_fixed}]),
+            ),
+        ] {
+            let mut tampered_legacy = legacy.clone();
+            tampered_legacy["scene"]["constraint_presets"] = presets;
+            let path = out_dir.join(format!("{tag}-results.json"));
+            std::fs::write(
+                &path,
+                serde_json::to_string_pretty(&tampered_legacy).unwrap(),
+            )
+            .unwrap();
+            let err = WorkflowResults::load(&path)
+                .expect_err("tampered legacy fixed preset must be refused");
+            assert!(matches!(err, WorkflowError::InvalidResults { .. }));
+            assert!(
+                format!("{err:?}").contains("constraint_presets"),
                 "{tag}: {err:?}"
             );
         }
