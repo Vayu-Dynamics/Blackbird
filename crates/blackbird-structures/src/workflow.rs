@@ -1424,6 +1424,42 @@ impl WorkflowResults {
                     p.material.ultimate_strength_pa
                 )));
             }
+            // Provenance mesh settings: sizes/family are covered by no
+            // hash, so impossible values loaded clean. The producer
+            // gate enforces the same binding since provenance was
+            // introduced: global finite > 0, min/max finite > 0 when
+            // recorded, min <= max, and element family exactly "tet4".
+            // Absent min/max (None) is legacy and still loads;
+            // provenance-absent files never reach this branch. Global
+            // inside [min, max] is deliberately NOT bound here: that
+            // producer gate postdates provenance, so genuine older
+            // files may record a global size outside the window and
+            // must still load.
+            if !p.mesh_global_size_m.is_finite()
+                || p.mesh_global_size_m <= 0.0
+                || p.mesh_min_size_m
+                    .is_some_and(|min| !min.is_finite() || min <= 0.0)
+                || p.mesh_max_size_m
+                    .is_some_and(|max| !max.is_finite() || max <= 0.0)
+                || matches!(
+                    (p.mesh_min_size_m, p.mesh_max_size_m),
+                    (Some(min), Some(max)) if min > max
+                )
+                || p.mesh_element_family != "tet4"
+            {
+                return Err(invalid(format!(
+                    "provenance mesh_global_size_m {} / mesh_min_size_m {:?} / \
+                     mesh_max_size_m {:?} / mesh_element_family '{}' are outside \
+                     the mesh settings the producer enforces (global finite > 0, \
+                     min/max finite > 0 when recorded, min <= max, family \
+                     'tet4'); provenance is derived from the run, not \
+                     free-standing",
+                    p.mesh_global_size_m,
+                    p.mesh_min_size_m,
+                    p.mesh_max_size_m,
+                    p.mesh_element_family
+                )));
+            }
             if let Some(allowable) = allowable_value_pa {
                 if p.material.yield_strength_pa != Some(allowable) {
                     return Err(invalid(format!(
@@ -5392,6 +5428,50 @@ mod tests {
                     v["provenance"]["material"]["ultimate_strength_pa"] = serde_json::json!(0.0);
                 }) as &dyn Fn(&mut serde_json::Value),
             ),
+            // Provenance mesh-settings binding: mesh sizes/family are
+            // covered by no hash; the producer gate enforces global
+            // finite > 0, min/max finite > 0 when recorded, min <= max,
+            // and family "tet4" since provenance was introduced.
+            // Global outside [min, max] is deliberately not bound
+            // (that gate is newer than provenance; positive control
+            // below), and absent min/max (None) still loads.
+            (
+                "provenance-mesh-global-zero",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["mesh_global_size_m"] = serde_json::json!(0.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-mesh-global-negative",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["mesh_global_size_m"] = serde_json::json!(-0.5);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-mesh-min-negative",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["mesh_min_size_m"] = serde_json::json!(-0.1);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-mesh-max-zero",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["mesh_max_size_m"] = serde_json::json!(0.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-mesh-min-over-max",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["mesh_min_size_m"] = serde_json::json!(0.9);
+                    v["provenance"]["mesh_max_size_m"] = serde_json::json!(0.6);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-mesh-family-hex8",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["mesh_element_family"] = serde_json::json!("hex8");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
             // Face-bindings binding: the top-level face_bindings block
             // is covered by no hash; the sole producer persists the
             // BTreeMap values of the CAD-face mapping (non-empty,
@@ -5624,6 +5704,40 @@ mod tests {
         let material = loaded.provenance.unwrap().material;
         assert_eq!(material.poisson_ratio, None);
         assert_eq!(material.ultimate_strength_pa, None);
+        // Mesh-settings positive controls: global size below the
+        // recorded [min, max] window still loads (that producer gate
+        // postdates provenance, so genuine older files may carry it),
+        // and absent min/max (None) still loads.
+        let mut mesh_window = base.clone();
+        mesh_window["provenance"]["mesh_global_size_m"] = serde_json::json!(0.5);
+        mesh_window["provenance"]["mesh_min_size_m"] = serde_json::json!(0.6);
+        mesh_window["provenance"]["mesh_max_size_m"] = serde_json::json!(0.9);
+        let mesh_window_path = out_dir.join("mesh-global-below-window-results.json");
+        std::fs::write(
+            &mesh_window_path,
+            serde_json::to_string_pretty(&mesh_window).unwrap(),
+        )
+        .unwrap();
+        let loaded = WorkflowResults::load(&mesh_window_path)
+            .expect("global below [min, max] must still load");
+        let provenance = loaded.provenance.unwrap();
+        assert_eq!(provenance.mesh_global_size_m, 0.5);
+        assert_eq!(provenance.mesh_min_size_m, Some(0.6));
+        assert_eq!(provenance.mesh_max_size_m, Some(0.9));
+        let mut mesh_no_window = base.clone();
+        mesh_no_window["provenance"]["mesh_min_size_m"] = serde_json::Value::Null;
+        mesh_no_window["provenance"]["mesh_max_size_m"] = serde_json::Value::Null;
+        let mesh_no_window_path = out_dir.join("mesh-no-min-max-results.json");
+        std::fs::write(
+            &mesh_no_window_path,
+            serde_json::to_string_pretty(&mesh_no_window).unwrap(),
+        )
+        .unwrap();
+        let loaded = WorkflowResults::load(&mesh_no_window_path)
+            .expect("absent mesh min/max must still load");
+        let provenance = loaded.provenance.unwrap();
+        assert_eq!(provenance.mesh_min_size_m, None);
+        assert_eq!(provenance.mesh_max_size_m, None);
         legacy["run"]["results"]["nodal_displacements_m"]
             .as_array_mut()
             .unwrap()
