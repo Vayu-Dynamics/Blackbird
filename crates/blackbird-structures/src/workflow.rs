@@ -62,7 +62,7 @@ use crate::failure::{
     FailurePolicy, FailureReport,
 };
 use crate::material::{load_material, MaterialError, MaterialRecord};
-use crate::mesh::{MeshError, MeshResourceLimits};
+use crate::mesh::{ElementKind, MeshError, MeshResourceLimits};
 use crate::mesh_provenance::{MeshProvenance, MeshProvenanceInputs};
 use crate::recover::{
     run_struct_scene_with_material, validate_struct_results, RecoverError, StructAnalysisKind,
@@ -1394,6 +1394,51 @@ impl WorkflowResults {
                          the failure allowable value_pa {allowable} Pa",
                         p.material.yield_strength_pa
                     )));
+                }
+            }
+            // Bind provenance Young's modulus: no hash covers it and
+            // it was only finite-checked above, so a hand-edited E
+            // loaded clean. Recovery writes axial_strain exactly as
+            // voigt_stress_pa[0] / E for Beam2/Tet4/Hex8 rows (the
+            // same record's e_pa provenance copies), so exact f64
+            // equality re-derives E from those rows; serde_json
+            // round-trips f64 exactly, no invented tolerance.
+            // Bar2/Tri3 axial_strain is a recovered strain, not
+            // voigt[0] / E, and Quad4 is never produced, so those
+            // rows are excluded. E absent (None) is legacy and
+            // still loads; a recorded E must be positive.
+            if let Some(e_pa) = p.material.youngs_modulus_pa {
+                if e_pa <= 0.0 {
+                    return Err(invalid(format!(
+                        "provenance material youngs_modulus_pa {e_pa} Pa is not \
+                         positive; the producer only records a positive \
+                         Young's modulus"
+                    )));
+                }
+                for (element, stress) in self
+                    .scene
+                    .mesh
+                    .elements
+                    .iter()
+                    .zip(results.element_stresses.iter())
+                {
+                    if matches!(
+                        element.kind,
+                        ElementKind::Beam2 | ElementKind::Tet4 | ElementKind::Hex8
+                    ) && stress.axial_strain != stress.voigt_stress_pa[0] / e_pa
+                    {
+                        return Err(invalid(format!(
+                            "provenance material youngs_modulus_pa {e_pa} Pa does \
+                             not match element {} ({:?}): axial_strain {} is not \
+                             voigt_stress_pa[0] / youngs_modulus_pa ({}); \
+                             provenance E is derived from the run, not \
+                             free-standing",
+                            element.id,
+                            element.kind,
+                            stress.axial_strain,
+                            stress.voigt_stress_pa[0] / e_pa
+                        )));
+                    }
                 }
             }
             // Provenance identity fields the producer writes as
@@ -5225,6 +5270,38 @@ mod tests {
                     v["provenance"]["warnings"] = serde_json::json!(["solver diverged"]);
                 }) as &dyn Fn(&mut serde_json::Value),
             ),
+            // Young's-modulus binding: provenance E is covered by no
+            // hash, but recovery writes axial_strain exactly as
+            // voigt_stress_pa[0] / E for Beam2/Tet4/Hex8 rows (this
+            // fixture is Tet4), so a hand-edited E breaks that
+            // identity on every such row and must refuse. E <= 0 is
+            // refused outright; absent/None E is legacy and loads
+            // (positive control below).
+            (
+                "provenance-youngs-modulus-doubled",
+                &(|v: &mut serde_json::Value| {
+                    let e_pa = v["provenance"]["material"]["youngs_modulus_pa"]
+                        .as_f64()
+                        .unwrap();
+                    v["provenance"]["material"]["youngs_modulus_pa"] =
+                        serde_json::json!(e_pa * 2.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-youngs-modulus-zero",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["material"]["youngs_modulus_pa"] = serde_json::json!(0.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-youngs-modulus-negative",
+                &(|v: &mut serde_json::Value| {
+                    let e_pa = v["provenance"]["material"]["youngs_modulus_pa"]
+                        .as_f64()
+                        .unwrap();
+                    v["provenance"]["material"]["youngs_modulus_pa"] = serde_json::json!(-e_pa);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
             // Face-bindings binding: the top-level face_bindings block
             // is covered by no hash; the sole producer persists the
             // BTreeMap values of the CAD-face mapping (non-empty,
@@ -5418,6 +5495,23 @@ mod tests {
         .unwrap();
         WorkflowResults::load(&legacy_bindings_path)
             .expect("legacy face_bindings without tolerance must load");
+        // Legacy provenance without a recorded Young's modulus
+        // (key absent, so None) still loads: the E binding only
+        // applies when E is recorded.
+        let mut legacy_no_e = base.clone();
+        legacy_no_e["provenance"]["material"]
+            .as_object_mut()
+            .unwrap()
+            .remove("youngs_modulus_pa");
+        let legacy_no_e_path = out_dir.join("legacy-no-youngs-modulus-results.json");
+        std::fs::write(
+            &legacy_no_e_path,
+            serde_json::to_string_pretty(&legacy_no_e).unwrap(),
+        )
+        .unwrap();
+        let loaded = WorkflowResults::load(&legacy_no_e_path)
+            .expect("legacy provenance without youngs_modulus_pa must load");
+        assert_eq!(loaded.provenance.unwrap().material.youngs_modulus_pa, None);
         legacy["run"]["results"]["nodal_displacements_m"]
             .as_array_mut()
             .unwrap()
