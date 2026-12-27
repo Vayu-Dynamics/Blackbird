@@ -4757,6 +4757,12 @@ fn cmd_run(
              not used when running a scene JSON file"
         );
     }
+    if progress && is_rn {
+        anyhow::bail!(
+            "--progress emits solver progress events; a .rn script run \
+             emits none — drop --progress"
+        );
+    }
     if remote.token_env.is_some() && remote.host_port.is_none() {
         anyhow::bail!(
             "--token-env names the remote worker token variable; pass \

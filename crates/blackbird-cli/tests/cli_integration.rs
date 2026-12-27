@@ -630,6 +630,20 @@ fn run_refuses_ignored_scene_and_token_env_flags_by_name() {
     assert!(err.contains("--remote"), "stderr: {err}");
     assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
 
+    // --progress emits solver progress events; a .rn script run emits
+    // none, so it used to be silently dropped. Refused by name before
+    // the script file is even read (the script path does not exist).
+    let missing_rn = dir.join("missing.rn");
+    let out = run(&dir, &["run", missing_rn.to_str().unwrap(), "--progress"]);
+    let err = assert_fails(&out, "run .rn script with --progress");
+    assert!(err.contains("--progress"), "stderr: {err}");
+    assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+
+    // A scene JSON run wires --progress to the progress sink and
+    // still succeeds.
+    let out = run(&dir, &["run", scene_arg, "--progress"]);
+    assert_ok(&out, "run scene JSON with --progress");
+
     // An explicit --timeout-s 3600 equals the default and is
     // indistinguishable from omitting it, so a local run accepts it.
     let out = run(&dir, &["run", scene_arg, "--timeout-s", "3600"]);
