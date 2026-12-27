@@ -5372,6 +5372,33 @@ fn circuit_cli_solves_dc_transient_and_ac_and_refuses_bad_ranges() {
 }
 
 #[test]
+fn verify_refuses_ext_dir_without_ext_by_name() {
+    let dir = temp_dir("verify-ext-dir-conflicts");
+    // --ext-dir only adds a discovery root for the extension host verify
+    // boots for --ext gates; without --ext the root (even a nonexistent
+    // one) would be silently dropped, so refuse it by name in either
+    // order and with --list-groups.
+    for args in [
+        vec!["verify", "--ext-dir", "no-such-ext-root"],
+        vec!["--ext-dir", "no-such-ext-root", "verify", "--list-groups"],
+        vec!["verify", "--list-groups", "--ext-dir", "."],
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for name in ["--ext-dir", "--ext"] {
+            assert!(err.contains(name), "{args:?} stderr names {name}: {err}");
+        }
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+}
+
+#[test]
 fn remote_submit_refuses_wait_only_flags_without_wait_by_name() {
     let dir = temp_dir("remote-submit-wait-only");
     // --out-dir/--timeout-s are documented as --wait-only: without

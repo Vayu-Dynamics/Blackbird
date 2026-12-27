@@ -7266,6 +7266,19 @@ fn cmd_verify(
     list_groups: bool,
     ext_flags: &ExtFlags,
 ) -> Result<()> {
+    if ext_flags.ext.is_empty() && !ext_flags.dirs.is_empty() {
+        let dirs = ext_flags
+            .dirs
+            .iter()
+            .map(|d| d.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        anyhow::bail!(
+            "--ext-dir ({dirs}) cannot be used without --ext: verify only boots the extension \
+             host for the gates --ext selects, so the discovery root --ext-dir adds would be \
+             silently dropped (add --ext to select a gate, or drop --ext-dir)"
+        );
+    }
     if list_groups && !ext_flags.ext.is_empty() {
         anyhow::bail!(
             "--ext cannot be combined with --list-groups: --list-groups runs nothing, so the \
