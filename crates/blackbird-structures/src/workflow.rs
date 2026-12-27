@@ -1000,6 +1000,14 @@ impl WorkflowResults {
             )));
         }
         let mut allowable_value_pa: Option<f64> = None;
+        // Every row's allowable is cloned from the single material
+        // record, so its source and reference_temperature_k are
+        // identical on all rows; track the first row's and refuse a
+        // graft on any later row. Uniformity only: no range or
+        // non-empty pin, so a uniform rewrite on all rows remains
+        // undetectable (known residual).
+        let mut allowable_source: Option<&str> = None;
+        let mut allowable_reference_temperature_k: Option<Option<f64>> = None;
         for (element, stress) in self
             .failure
             .elements
@@ -1069,6 +1077,28 @@ impl WorkflowResults {
                 }
             } else {
                 allowable_value_pa = Some(allowable.value_pa);
+            }
+            if let Some(expected) = allowable_source {
+                if allowable.source != expected {
+                    return Err(invalid(format!(
+                        "failure allowable source for element {} is '{}', not \
+                         the '{}' recorded for the other elements",
+                        element.element_id, allowable.source, expected
+                    )));
+                }
+            } else {
+                allowable_source = Some(&allowable.source);
+            }
+            if let Some(expected) = allowable_reference_temperature_k {
+                if allowable.reference_temperature_k != expected {
+                    return Err(invalid(format!(
+                        "failure allowable reference_temperature_k for element {} \
+                         is {:?}, not the {:?} recorded for the other elements",
+                        element.element_id, allowable.reference_temperature_k, expected
+                    )));
+                }
+            } else {
+                allowable_reference_temperature_k = Some(allowable.reference_temperature_k);
             }
             if element.utilisation != element.governing_stress_pa / allowable.value_pa {
                 return Err(invalid(format!(
@@ -5136,6 +5166,26 @@ mod tests {
                     v["failure"]["min_safety_factor"] = serde_json::json!(min_sf * 10.0);
                 }) as &dyn Fn(&mut serde_json::Value),
             ),
+            // Failure allowable uniformity: every row's allowable is
+            // cloned from the single material record, so source and
+            // reference_temperature_k are identical on all rows. A
+            // graft on one row only used to load clean. No range or
+            // non-empty pin: a uniform rewrite on all rows is
+            // undetectable (positive control below).
+            (
+                "failure-allowable-source-grafted-one-row",
+                &(|v: &mut serde_json::Value| {
+                    v["failure"]["elements"][1]["allowables"][0]["source"] =
+                        serde_json::json!("grafted source");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "failure-allowable-reference-temperature-grafted-one-row",
+                &(|v: &mut serde_json::Value| {
+                    v["failure"]["elements"][1]["allowables"][0]["reference_temperature_k"] =
+                        serde_json::json!(293.15);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
             (
                 "failure-criterion-relabelled",
                 &(|v: &mut serde_json::Value| {
@@ -5738,6 +5788,37 @@ mod tests {
         let provenance = loaded.provenance.unwrap();
         assert_eq!(provenance.mesh_min_size_m, None);
         assert_eq!(provenance.mesh_max_size_m, None);
+        // Failure allowable uniformity positive control: the
+        // genuine file (loaded above) and the pre-E2 legacy file
+        // (loaded above) carry uniform source/reference_temperature_k
+        // (None here: the fixture record states no reference
+        // temperature). A uniform reference_temperature_k rewrite on
+        // ALL rows still loads — uniformity is the only pin, with no
+        // range check, so that rewrite is a known residual.
+        let mut uniform_reference = base.clone();
+        for element in uniform_reference["failure"]["elements"]
+            .as_array_mut()
+            .unwrap()
+        {
+            element["allowables"][0]["reference_temperature_k"] = serde_json::json!(293.15);
+        }
+        let uniform_reference_path = out_dir.join("uniform-reference-temperature-results.json");
+        std::fs::write(
+            &uniform_reference_path,
+            serde_json::to_string_pretty(&uniform_reference).unwrap(),
+        )
+        .unwrap();
+        let loaded = WorkflowResults::load(&uniform_reference_path)
+            .expect("uniform reference_temperature_k on all rows must load");
+        assert!(
+            loaded
+                .failure
+                .elements
+                .iter()
+                .all(|e| e.allowables[0].reference_temperature_k == Some(293.15)),
+            "{:?}",
+            loaded.failure.elements
+        );
         legacy["run"]["results"]["nodal_displacements_m"]
             .as_array_mut()
             .unwrap()
