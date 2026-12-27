@@ -4443,6 +4443,48 @@ fn struct_nonlinear_explicit_and_composite_match_the_library() {
     );
     assert!(err.contains("nu"), "stderr: {err}");
 
+    // Cross-problem flags are refused by name instead of silently
+    // dropped; the bare taylor/drop runs above are the positive
+    // controls, and a cross flag at its default stays accepted.
+    let err = assert_fails(
+        &run(
+            &repo,
+            &["struct", "explicit", "--problem", "taylor", "--drop-height-m", "2"],
+        ),
+        "struct explicit taylor cross drop-height",
+    );
+    assert!(err.contains("--drop-height-m"), "stderr: {err}");
+    assert!(err.contains("ignored by --problem taylor"), "stderr: {err}");
+    let err = assert_fails(
+        &run(
+            &repo,
+            &["struct", "explicit", "--problem", "drop", "--v0-mps", "500"],
+        ),
+        "struct explicit drop cross v0",
+    );
+    assert!(err.contains("--v0-mps"), "stderr: {err}");
+    assert!(err.contains("ignored by --problem drop"), "stderr: {err}");
+    // Every offender is named in one refusal.
+    let err = assert_fails(
+        &run(
+            &repo,
+            &[
+                "struct", "explicit", "--problem", "taylor", "--mass-kg", "2", "--dt-s",
+                "1e-7",
+            ],
+        ),
+        "struct explicit taylor cross multiple",
+    );
+    assert!(err.contains("--mass-kg"), "stderr: {err}");
+    assert!(err.contains("--dt-s"), "stderr: {err}");
+    let _ = assert_ok(
+        &run(
+            &repo,
+            &["struct", "explicit", "--problem", "taylor", "--drop-height-m", "0.5"],
+        ),
+        "struct explicit taylor default cross flag",
+    );
+
     // D8 composite laminate: [0/45/-45/90]s CFRP under Nx = 1e5 N/m.
     let comp = assert_ok(
         &run(

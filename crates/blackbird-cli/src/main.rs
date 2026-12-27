@@ -8216,6 +8216,58 @@ fn cmd_struct_explicit(
     dt_s: f64,
 ) -> Result<()> {
     use blackbird_structures::explicit::{run_sphere_drop_test, run_taylor_impact_1d};
+    // Cross-problem flags: each problem consumes only its own inputs
+    // (radius/e/duration are shared). A non-default value for the other
+    // problem's flag would otherwise be silently dropped, so refuse it
+    // by name, collecting every offender into one refusal. A value
+    // equal to the clap default is indistinguishable from unset and
+    // stays accepted.
+    let mut ignored: Vec<String> = Vec::new();
+    match problem {
+        ExplicitProblem::Taylor => {
+            if mass_kg != 1.0 {
+                ignored.push("--mass-kg is a drop input and is ignored by --problem taylor; refusing instead of silently dropping it".to_string());
+            }
+            if nu != 0.3 {
+                ignored.push("--nu is a drop input and is ignored by --problem taylor; refusing instead of silently dropping it".to_string());
+            }
+            if drop_height_m != 0.5 {
+                ignored.push("--drop-height-m is a drop input and is ignored by --problem taylor; refusing instead of silently dropping it".to_string());
+            }
+            if dt_s != 1.0e-8 {
+                ignored.push("--dt-s is a drop input and is ignored by --problem taylor; refusing instead of silently dropping it".to_string());
+            }
+        }
+        ExplicitProblem::Drop => {
+            if length_m != 0.0324 {
+                ignored.push("--length-m is a taylor input and is ignored by --problem drop; refusing instead of silently dropping it".to_string());
+            }
+            if rho_kg_m3 != 8930.0 {
+                ignored.push("--rho-kg-m3 is a taylor input and is ignored by --problem drop; refusing instead of silently dropping it".to_string());
+            }
+            if sigma_y_pa != 400.0e6 {
+                ignored.push("--sigma-y-pa is a taylor input and is ignored by --problem drop; refusing instead of silently dropping it".to_string());
+            }
+            if e_tan_pa != 0.0 {
+                ignored.push("--e-tan-pa is a taylor input and is ignored by --problem drop; refusing instead of silently dropping it".to_string());
+            }
+            if erosion_strain != 2.0 {
+                ignored.push("--erosion-strain is a taylor input and is ignored by --problem drop; refusing instead of silently dropping it".to_string());
+            }
+            if v0_mps != 200.0 {
+                ignored.push("--v0-mps is a taylor input and is ignored by --problem drop; refusing instead of silently dropping it".to_string());
+            }
+            if elements != 40 {
+                ignored.push("--elements is a taylor input and is ignored by --problem drop; refusing instead of silently dropping it".to_string());
+            }
+            if mass_scale != 1.0 {
+                ignored.push("--mass-scale is a taylor input and is ignored by --problem drop; refusing instead of silently dropping it".to_string());
+            }
+        }
+    }
+    if !ignored.is_empty() {
+        anyhow::bail!("{}", ignored.join("; "));
+    }
     let out = match problem {
         ExplicitProblem::Taylor => {
             let radius_m = radius_m.unwrap_or(0.0032);
