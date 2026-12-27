@@ -5644,8 +5644,10 @@ mod tests {
             ),
             // Provenance producer constants: units/warnings/
             // recorded_at_unix_seconds are covered by no hash; the
-            // sole producer records SI units, no warnings, and no
-            // timestamp (no clock source), so invented values refuse.
+            // sole producer records SI units, no timestamp (no
+            // clock source), and warnings only in the genuine
+            // mesh_provenance_unavailable shape (positive control
+            // below), so invented values refuse.
             (
                 "provenance-units-imperial",
                 &(|v: &mut serde_json::Value| {
@@ -5656,6 +5658,30 @@ mod tests {
                 "provenance-warnings-invented",
                 &(|v: &mut serde_json::Value| {
                     v["provenance"]["warnings"] = serde_json::json!(["mesh converged"]);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-warnings-invented-without-mesh-provenance",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["warnings"] = serde_json::json!(["mesh converged"]);
+                    v.as_object_mut().unwrap().remove("mesh_provenance");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-warnings-unavailable-with-mesh-provenance",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["warnings"] =
+                        serde_json::json!(["mesh_provenance_unavailable: duplicate element ids"]);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-warnings-multiple-unavailable",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["warnings"] = serde_json::json!([
+                        "mesh_provenance_unavailable: duplicate element ids",
+                        "mesh_provenance_unavailable: duplicate element ids"
+                    ]);
+                    v.as_object_mut().unwrap().remove("mesh_provenance");
                 }) as &dyn Fn(&mut serde_json::Value),
             ),
             (
@@ -6030,6 +6056,18 @@ mod tests {
             v.as_object_mut().unwrap().remove("mesh_provenance");
         })
         .expect("provenance-removed legacy results must load");
+        // Genuine MeshProvenance-failure shape: exactly one
+        // mesh_provenance_unavailable warning, record absent. The
+        // empty-warnings genuine file above is the other shape.
+        tampered(
+            "provenance-warnings-mesh-provenance-unavailable",
+            &|v: &mut serde_json::Value| {
+                v["provenance"]["warnings"] =
+                    serde_json::json!(["mesh_provenance_unavailable: duplicate element ids"]);
+                v.as_object_mut().unwrap().remove("mesh_provenance");
+            },
+        )
+        .expect("genuine mesh_provenance_unavailable results must load");
         // Provenance without its top-level equilibrium duplicate is
         // divergent by construction and refused.
         let err = tampered("missing-duplicate", &|v: &mut serde_json::Value| {
