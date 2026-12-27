@@ -5551,6 +5551,17 @@ fn cmd_cad_edit(
              so refusing instead of silently dropping the tool file"
         );
     }
+    // Inverse: only fillet/chamfer/shell carry a --value; union/cut
+    // have no value field, so a non-default --value there would be
+    // silently dropped. Refuse by name before the external editor
+    // runs. The default 0.005 stays allowed, and unknown ops keep
+    // the existing unknown-op error below.
+    if value != 0.005 && matches!(op_lower.as_str(), "union" | "cut") {
+        anyhow::bail!(
+            "--value {value} is not used by --op {op_lower}; it is only consumed by \
+             fillet/chamfer/shell, so refusing instead of silently dropping it"
+        );
+    }
     let op = match op_lower.as_str() {
         "fillet" => BrepEditOp::Fillet { radius_m: value },
         "chamfer" => BrepEditOp::Chamfer { distance_m: value },

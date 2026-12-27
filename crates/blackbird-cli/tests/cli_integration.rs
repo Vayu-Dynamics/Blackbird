@@ -1182,6 +1182,79 @@ fn cad_import_step_and_edit_name_their_converters_and_refusals() {
         err.contains("freecadcmd") && err.contains("install FreeCAD"),
         "stderr: {err}"
     );
+
+    // Inverse: --value is only consumed by fillet/chamfer/shell, so a
+    // non-default --value with union/cut must refuse by name instead of
+    // being silently dropped. The default 0.005 stays allowed.
+    for op in ["union", "cut"] {
+        let out_step = dir.join(format!("edited-{op}-value.step"));
+        let out = run(
+            &dir,
+            &[
+                "cad",
+                "edit",
+                &fixture_arg,
+                out_step.to_str().unwrap(),
+                "--op",
+                op,
+                "--tool-step",
+                &fixture_arg,
+                "--value",
+                "0.02",
+            ],
+        );
+        let err = assert_fails(&out, "cad edit boolean op with non-default --value");
+        assert!(err.contains("--value") && err.contains(op), "stderr: {err}");
+        assert!(
+            err.contains("fillet") && err.contains("chamfer") && err.contains("shell"),
+            "stderr: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+        assert!(!out_step.exists(), "{op} refusal must not create output");
+    }
+    // Unknown op with a non-default --value keeps the unknown-op error.
+    let err = assert_fails(
+        &run(
+            &dir,
+            &[
+                "cad",
+                "edit",
+                &fixture_arg,
+                edited.to_str().unwrap(),
+                "--op",
+                "weld",
+                "--value",
+                "0.02",
+            ],
+        ),
+        "cad edit unknown op with non-default --value",
+    );
+    assert!(
+        err.contains("unknown B-rep op") && err.contains("weld"),
+        "stderr: {err}"
+    );
+    // Explicit default --value with union (no --tool-step) still hits
+    // the tool-step-required error, not the --value refusal.
+    let err = assert_fails(
+        &run(
+            &dir,
+            &[
+                "cad",
+                "edit",
+                &fixture_arg,
+                edited.to_str().unwrap(),
+                "--op",
+                "union",
+                "--value",
+                "0.005",
+            ],
+        ),
+        "cad edit union default --value without --tool-step",
+    );
+    assert!(
+        err.contains("--tool-step is required for union"),
+        "stderr: {err}"
+    );
 }
 
 #[test]
