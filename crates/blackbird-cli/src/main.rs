@@ -7266,6 +7266,13 @@ fn cmd_verify(
     list_groups: bool,
     ext_flags: &ExtFlags,
 ) -> Result<()> {
+    if list_groups && !ext_flags.ext.is_empty() {
+        anyhow::bail!(
+            "--ext cannot be combined with --list-groups: --list-groups runs nothing, so the \
+             extension gates --ext selects would be silently dropped (drop --list-groups to run \
+             them, or drop --ext to list the verify groups)"
+        );
+    }
     if list_groups {
         let groups: Vec<serde_json::Value> = VerifyGroup::all()
             .iter()

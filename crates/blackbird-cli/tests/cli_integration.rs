@@ -5253,6 +5253,27 @@ fn verify_list_groups_refuses_ignored_group_and_cases_by_name() {
         }
         assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
     }
+    // --ext is a global flag, so clap cannot conflict it with
+    // --list-groups; the handler must refuse it by name in either
+    // order, or the extension gates it selects (and an unknown id)
+    // are silently dropped while every group is printed.
+    for args in [
+        vec!["verify", "--list-groups", "--ext", "banana"],
+        vec!["--ext", "banana", "verify", "--list-groups"],
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for name in ["--ext", "--list-groups"] {
+            assert!(err.contains(name), "{args:?} stderr names {name}: {err}");
+        }
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
     // Positive control: --list-groups alone still lists and exits 0.
     assert_ok(&run(&dir, &["verify", "--list-groups"]), "verify --list-groups");
 }
