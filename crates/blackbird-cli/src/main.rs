@@ -9566,6 +9566,17 @@ fn scenario_steps(name: &str, requested: Option<usize>, default: usize, min: usi
 }
 
 fn cmd_scenario(name: &str, out_dir: &Path, seed: u64, steps: Option<usize>) -> Result<()> {
+    // quarter-car-bump (_seed) and motor-esc (let _ = seed) ignore the
+    // seed; a non-zero --seed there must refuse by name instead of
+    // silently producing an unseeded run. Explicit --seed 0 (the
+    // default) is accepted, and an unknown name keeps the
+    // unknown-scenario error below.
+    if seed != 0 && matches!(name, "quarter-car-bump" | "motor-esc") {
+        anyhow::bail!(
+            "--seed {seed} is not consumed by scenario {name}; only \
+             drone-gust and airplane-taxi consume --seed"
+        );
+    }
     match name {
         "drone-gust" => scenario_drone_gust(out_dir, seed, steps),
         "airplane-taxi" => scenario_airplane_taxi(out_dir, seed, steps),

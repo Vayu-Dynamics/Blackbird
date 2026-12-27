@@ -2026,6 +2026,93 @@ fn vehicle_and_scenario_build_real_outputs_and_name_bad_inputs() {
 }
 
 #[test]
+fn scenario_seed_refused_for_scenarios_that_ignore_it() {
+    let dir = temp_dir("scenario-seed");
+    let repo = repo_path(&[]);
+
+    // quarter-car-bump (_seed) and motor-esc (let _ = seed) silently
+    // drop --seed; a non-zero seed must refuse by name instead of
+    // producing an unseeded run the caller believes is seeded. The
+    // refusal happens before any output: stdout stays empty and the
+    // output directory is not created.
+    for name in ["quarter-car-bump", "motor-esc"] {
+        let out_dir = dir.join(format!("{name}-seeded"));
+        let out = run(
+            &dir,
+            &["scenario", name, out_dir.to_str().unwrap(), "--seed", "7"],
+        );
+        let err = assert_fails(&out, "scenario non-zero seed ignored");
+        assert!(
+            err.contains("--seed") && err.contains('7') && err.contains(name),
+            "stderr: {err}"
+        );
+        assert!(
+            err.contains("drone-gust") && err.contains("airplane-taxi"),
+            "stderr: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+        assert!(!out_dir.exists(), "{name} refusal must not create output");
+    }
+
+    // Unknown name with --seed keeps the existing unknown-scenario error.
+    let err = assert_fails(
+        &run(
+            &dir,
+            &[
+                "scenario",
+                "banana",
+                dir.join("banana").to_str().unwrap(),
+                "--seed",
+                "7",
+            ],
+        ),
+        "scenario unknown name with --seed",
+    );
+    assert!(
+        err.contains("banana") && err.contains("quarter-car-bump"),
+        "stderr: {err}"
+    );
+
+    // Positive controls: explicit --seed 0 is accepted for
+    // quarter-car-bump, and drone-gust consumes a non-zero seed
+    // (materials/ beside the repo cwd; bounded steps keep it cheap).
+    let quarter_dir = dir.join("quarter-seed0");
+    let quarter = assert_ok(
+        &run(
+            &dir,
+            &[
+                "scenario",
+                "quarter-car-bump",
+                quarter_dir.to_str().unwrap(),
+                "--seed",
+                "0",
+                "--steps",
+                "1200",
+            ],
+        ),
+        "scenario quarter-car-bump --seed 0 (control)",
+    );
+    assert_eq!(quarter["scenario"], "quarter-car-bump", "{quarter}");
+    let drone_dir = dir.join("drone-seed7");
+    let drone = assert_ok(
+        &run(
+            &repo,
+            &[
+                "scenario",
+                "drone-gust",
+                drone_dir.to_str().unwrap(),
+                "--seed",
+                "7",
+                "--steps",
+                "40",
+            ],
+        ),
+        "scenario drone-gust --seed 7 (control)",
+    );
+    assert_eq!(drone["scenario"], "drone-gust", "{drone}");
+}
+
+#[test]
 fn aircraft_test_and_vlm_avl_solve_the_named_geometry() {
     let dir = temp_dir("aircraft-test-avl");
     let trainer = repo_path(&["cases", "aircraft_trainer", "scene.json"]);
