@@ -872,8 +872,9 @@ enum ExtCommands {
         /// Load this extension before the solve (repeatable)
         #[arg(long = "load", value_name = "ID")]
         load: Vec<String>,
-        /// Do not unload after the solve
-        #[arg(long)]
+        /// Do not unload after the solve (requires --load: without it
+        /// nothing was loaded by this command, so there is nothing to keep)
+        #[arg(long, requires = "load")]
         keep: bool,
     },
 }

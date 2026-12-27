@@ -5525,3 +5525,19 @@ fn cfd_lbm_external_refuses_units_without_stl_by_name() {
         assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
     }
 }
+
+#[test]
+fn ext_run_keep_without_load_is_refused_by_name() {
+    let dir = temp_dir("ext-keep");
+    for args in [
+        vec!["ext", "run", "scene.json", "--keep"],
+        vec!["ext", "run", "--keep", "scene.json"],
+    ] {
+        let out = run(&dir, &args);
+        assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
+        assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+        let err = stderr(&out);
+        assert!(err.contains("--keep"), "stderr: {err}");
+        assert!(err.contains("--load"), "stderr: {err}");
+    }
+}
