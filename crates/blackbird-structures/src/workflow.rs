@@ -799,6 +799,76 @@ impl WorkflowResults {
                 self.scene.schema_version
             )));
         }
+        // Pin the embedded scene to the sole producer's shape: the
+        // one StructScene construction in run_structural_stages
+        // hard-codes seed 0, bar_area_m2 1.0e-4, default (all-None)
+        // sections, empty dirichlet_bcs/beam_loads/face_pressures
+        // and None aero_field/gravity_mps2/centrifugal, with loads
+        // only as point_loads. A file stating anything else was
+        // hand-edited to claim loads/supports/sections the solve
+        // never saw (or to hide behind the scene hash). Serde
+        // defaults equal the producer shape (seed 0, bar_area_m2
+        // 1.0e-4 via default_bar_area, sections default all-None,
+        // empty vecs, None options), so legacy files with those
+        // keys absent still load. `analysis` is deliberately not
+        // pinned here.
+        {
+            let scene = &self.scene;
+            let mut deviations: Vec<String> = Vec::new();
+            if scene.seed != 0 {
+                deviations.push(format!("seed is {}, not 0", scene.seed));
+            }
+            if scene.bar_area_m2 != 1.0e-4 {
+                deviations.push(format!("bar_area_m2 is {}, not 1.0e-4", scene.bar_area_m2));
+            }
+            if scene.sections.bar_area_m2.is_some()
+                || scene.sections.beam_section.is_some()
+                || scene.sections.shell_thickness_m.is_some()
+            {
+                deviations.push(format!(
+                    "sections is {:?}, not all None (bar_area_m2/beam_section/\
+                     shell_thickness_m)",
+                    scene.sections
+                ));
+            }
+            if !scene.dirichlet_bcs.is_empty() {
+                deviations.push(format!(
+                    "dirichlet_bcs holds {} entr(ies), not empty",
+                    scene.dirichlet_bcs.len()
+                ));
+            }
+            if !scene.beam_loads.is_empty() {
+                deviations.push(format!(
+                    "beam_loads holds {} entr(ies), not empty",
+                    scene.beam_loads.len()
+                ));
+            }
+            if !scene.face_pressures.is_empty() {
+                deviations.push(format!(
+                    "face_pressures holds {} entr(ies), not empty",
+                    scene.face_pressures.len()
+                ));
+            }
+            if scene.aero_field.is_some() {
+                deviations.push("aero_field is present, not None".to_string());
+            }
+            if let Some(gravity) = scene.gravity_mps2 {
+                deviations.push(format!("gravity_mps2 is {gravity:?}, not None"));
+            }
+            if scene.centrifugal.is_some() {
+                deviations.push("centrifugal is present, not None".to_string());
+            }
+            if !deviations.is_empty() {
+                return Err(invalid(format!(
+                    "embedded scene shape is not the producer shape: {}; the \
+                     producer persists seed 0, bar_area_m2 1.0e-4, all-None \
+                     sections, empty dirichlet_bcs/beam_loads/face_pressures \
+                     and None aero_field/gravity_mps2/centrifugal, with loads \
+                     only as point_loads",
+                    deviations.join("; ")
+                )));
+            }
+        }
         if results.nodal_displacements_m.len() != self.scene.mesh.nodes.len() {
             return Err(invalid(format!(
                 "nodal_displacements_m has {} rows for {} embedded mesh nodes; \
@@ -6056,6 +6126,112 @@ mod tests {
             v.as_object_mut().unwrap().remove("mesh_provenance");
         })
         .expect("provenance-removed legacy results must load");
+        // Scene shape: the sole producer persists exactly one scene
+        // shape (seed 0, bar_area_m2 1.0e-4, no section overrides, no
+        // dirichlet_bcs/beam_loads/face_pressures, no
+        // aero_field/gravity/centrifugal; loads only as point_loads).
+        // Each single-field mutation below — internally consistent
+        // where a cross-check exists (receipt.seed follows scene.seed)
+        // — must refuse naming the scene shape, not merely fail a
+        // downstream hash. JSON shapes verified against the serde
+        // structs in recover.rs/assemble.rs (DirichletBc,
+        // DistributedBeamLoad, FacePressureLoad, AeroPressureField,
+        // CentrifugalLoad, SectionConfig).
+        for (name, mutate) in [
+            (
+                "scene-shape-seed",
+                &(|v: &mut serde_json::Value| {
+                    v["scene"]["seed"] = serde_json::json!(7);
+                    v["run"]["receipt"]["seed"] = serde_json::json!(7);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "scene-shape-bar-area",
+                &(|v: &mut serde_json::Value| {
+                    v["scene"]["bar_area_m2"] = serde_json::json!(2.0e-4);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "scene-shape-sections",
+                &(|v: &mut serde_json::Value| {
+                    v["scene"]["sections"]["shell_thickness_m"] = serde_json::json!(0.01);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "scene-shape-dirichlet-bcs",
+                &(|v: &mut serde_json::Value| {
+                    v["scene"]["dirichlet_bcs"] =
+                        serde_json::json!([{"node": 0, "dof": 0, "value": 0.0}]);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "scene-shape-beam-loads",
+                &(|v: &mut serde_json::Value| {
+                    v["scene"]["beam_loads"] =
+                        serde_json::json!([{"element_id": 0, "force_per_m": [0.0, 0.0, -1.0]}]);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "scene-shape-face-pressures",
+                &(|v: &mut serde_json::Value| {
+                    v["scene"]["face_pressures"] =
+                        serde_json::json!([{"element_id": 0, "pressure_pa": 100.0}]);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "scene-shape-aero-field",
+                &(|v: &mut serde_json::Value| {
+                    v["scene"]["aero_field"] = serde_json::json!({"points": []});
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "scene-shape-gravity",
+                &(|v: &mut serde_json::Value| {
+                    v["scene"]["gravity_mps2"] = serde_json::json!([0.0, 0.0, -9.81]);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "scene-shape-centrifugal",
+                &(|v: &mut serde_json::Value| {
+                    v["scene"]["centrifugal"] = serde_json::json!({
+                        "omega_rad_s": [0.0, 0.0, 1.0],
+                        "origin_m": [0.0, 0.0, 0.0]
+                    });
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+        ] {
+            let err =
+                tampered(name, mutate).expect_err(&format!("tampered {name} must be refused"));
+            assert!(
+                matches!(err, WorkflowError::InvalidResults { .. })
+                    && format!("{err:?}").contains("scene shape"),
+                "{name}: {err:?}"
+            );
+        }
+        // Legacy control: stripping all nine scene keys still loads —
+        // the serde defaults equal the producer shape (seed 0,
+        // bar_area_m2 1.0e-4 via default_bar_area, sections default
+        // all-None, empty vecs, None options).
+        tampered(
+            "scene-shape-legacy-absent-keys",
+            &|v: &mut serde_json::Value| {
+                let scene = v["scene"].as_object_mut().unwrap();
+                for key in [
+                    "seed",
+                    "bar_area_m2",
+                    "sections",
+                    "dirichlet_bcs",
+                    "beam_loads",
+                    "face_pressures",
+                    "aero_field",
+                    "gravity_mps2",
+                    "centrifugal",
+                ] {
+                    scene.remove(key);
+                }
+            },
+        )
+        .expect("legacy results without the nine scene keys must load");
         // Genuine MeshProvenance-failure shape: exactly one
         // mesh_provenance_unavailable warning, record absent. The
         // empty-warnings genuine file above is the other shape.
