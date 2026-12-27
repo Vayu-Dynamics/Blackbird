@@ -5097,3 +5097,65 @@ fn remote_submit_refuses_wait_only_flags_without_wait_by_name() {
         );
     }
 }
+
+#[test]
+fn gpu_info_refuses_check_dims_only_flags_without_check_dims_by_name() {
+    let dir = temp_dir("gpu-info-check-dims-only");
+    // --demonstrate-refusal/--bytes-per-cell only affect the
+    // --check-dims budget check: without --check-dims both used to be
+    // silently dropped, exiting 0 with status "not_requested".
+    // --demonstrate-refusal without --check-dims: clap usage error.
+    let out = run(&dir, &["gpu-info", "--demonstrate-refusal"]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "gpu-info --demonstrate-refusal should exit 2\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let err = stderr(&out);
+    for name in ["--demonstrate-refusal", "--check-dims"] {
+        assert!(err.contains(name), "stderr names {name}: {err}");
+    }
+    assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+    // --bytes-per-cell (non-default) without --check-dims: refused by
+    // name before the GPU probe, so no adapter JSON reaches stdout.
+    let out = run(&dir, &["gpu-info", "--bytes-per-cell", "96"]);
+    assert!(
+        !out.status.success(),
+        "gpu-info --bytes-per-cell 96 should fail\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let err = stderr(&out);
+    for name in ["--bytes-per-cell", "--check-dims"] {
+        assert!(err.contains(name), "stderr names {name}: {err}");
+    }
+    assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+    // Positive controls: both flags are accepted with --check-dims,
+    // and an explicit --bytes-per-cell 55 equals the default, so it
+    // is not refused without --check-dims either.
+    let checked = assert_ok(
+        &run(
+            &dir,
+            &[
+                "gpu-info",
+                "--check-dims",
+                "16,16,16",
+                "--bytes-per-cell",
+                "96",
+                "--demonstrate-refusal",
+            ],
+        ),
+        "gpu-info check-dims with both flags",
+    );
+    assert_eq!(checked["vram_governor"]["status"], "accepted", "{checked}");
+    let explicit_default = assert_ok(
+        &run(&dir, &["gpu-info", "--bytes-per-cell", "55"]),
+        "gpu-info explicit default bytes-per-cell",
+    );
+    assert_eq!(
+        explicit_default["vram_governor"]["status"], "not_requested",
+        "{explicit_default}"
+    );
+}

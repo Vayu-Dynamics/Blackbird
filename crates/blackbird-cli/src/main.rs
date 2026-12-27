@@ -210,7 +210,7 @@ enum Commands {
         bytes_per_cell: u64,
         /// Report a governor refusal in JSON with exit 0 (demonstration
         /// mode). Without it a refused --check-dims exits 6 (budget).
-        #[arg(long)]
+        #[arg(long, requires = "check_dims")]
         demonstrate_refusal: bool,
         /// Include dynamic CUDA PTX runtime probe report (`blackbird-gpu --features cuda-ptx`)
         #[arg(long)]
@@ -7003,6 +7003,15 @@ fn cmd_gpu_info(
     demonstrate_refusal: bool,
     cuda: bool,
 ) -> Result<()> {
+    // --bytes-per-cell only sizes the --check-dims budget check;
+    // without --check-dims it was silently ignored. An explicit 55
+    // equals the default and is indistinguishable from it, so it is
+    // not refused. Refuse before probing the GPU.
+    anyhow::ensure!(
+        check_dims.is_some() || bytes_per_cell == 55,
+        "--bytes-per-cell only sizes the --check-dims budget check; \
+         pass --check-dims or drop --bytes-per-cell"
+    );
     let adapter = probe_gpu()?;
     let budget_check = if let Some(dims_str) = check_dims {
         let parts: Vec<u64> = dims_str
