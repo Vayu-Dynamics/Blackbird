@@ -703,6 +703,13 @@ pub struct WorkflowReport {
 /// Schema tag of the saved workflow results file (`results.json`).
 pub const WORKFLOW_RESULTS_SCHEMA: &str = "bb-workflow-results/1";
 
+/// The only units string the provenance producer records. No hash
+/// covers `provenance.units`, so load pins it exactly: a file
+/// claiming other units was hand-edited and would mislabel every
+/// SI number it carries. A future non-SI producer needs a schema
+/// bump or a generalised binding, not a silent pass here.
+pub const WORKFLOW_PROVENANCE_UNITS: &str = "SI (m, N, Pa, N*m)";
+
 /// Full saved output of [`run_structural_workflow`].
 ///
 /// This is the on-disk contract read by the UI results view and by any tool
@@ -3035,7 +3042,7 @@ fn run_structural_stages(
             run_id: run.receipt.run_id.clone(),
             results_hash: run.receipt.results_hash.clone(),
             solver_scene_hash: run.receipt.scene_hash.clone(),
-            units: "SI (m, N, Pa, N*m)".into(),
+            units: WORKFLOW_PROVENANCE_UNITS.into(),
             warnings: Vec::new(),
             equilibrium: equilibrium.clone(),
             convergence_state: ConvergenceState::NotAssessed,
@@ -5300,6 +5307,28 @@ mod tests {
                         .as_f64()
                         .unwrap();
                     v["provenance"]["material"]["youngs_modulus_pa"] = serde_json::json!(-e_pa);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            // Provenance producer constants: units/warnings/
+            // recorded_at_unix_seconds are covered by no hash; the
+            // sole producer records SI units, no warnings, and no
+            // timestamp (no clock source), so invented values refuse.
+            (
+                "provenance-units-imperial",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["units"] = serde_json::json!("imperial (in, lbf, psi)");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-warnings-invented",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["warnings"] = serde_json::json!(["mesh converged"]);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-recorded-at-invented",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["recorded_at_unix_seconds"] = serde_json::json!(1735689600u64);
                 }) as &dyn Fn(&mut serde_json::Value),
             ),
             // Face-bindings binding: the top-level face_bindings block
