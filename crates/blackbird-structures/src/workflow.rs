@@ -1206,6 +1206,30 @@ impl WorkflowResults {
                 "headline maxima do not match the stored displacement/stress rows".to_string(),
             ));
         }
+        // Bind the yield safety factor to its producer identity:
+        // recover.rs computes yield_pa / max(max_von_mises,
+        // max_abs_axial) (None iff peak stress is zero), and the
+        // bound failure allowable is that same yield_pa, since the
+        // workflow failure assessment refuses missing strength.
+        // Without this, a legacy file (empty receipt binding) could
+        // inflate or null the recorded safety factor and load clean.
+        if let Some(allowable) = allowable_value_pa {
+            let peak_stress = max_von_mises.max(max_abs_axial);
+            let expected = if peak_stress > 0.0 {
+                Some(allowable / peak_stress)
+            } else {
+                None
+            };
+            if results.min_safety_factor_yield != expected {
+                return Err(invalid(format!(
+                    "run results min_safety_factor_yield {:?} does not match \
+                     failure allowable {allowable} Pa / peak stress \
+                     {peak_stress} Pa ({expected:?}); results are derived \
+                     from the run, not free-standing",
+                    results.min_safety_factor_yield
+                )));
+            }
+        }
         let mut ranked: Vec<(usize, f64)> = results
             .element_stresses
             .iter()
@@ -5902,6 +5926,34 @@ mod tests {
         let legacy_path = out_dir.join("legacy-results.json");
         std::fs::write(&legacy_path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
         WorkflowResults::load(&legacy_path).expect("genuine legacy results must load");
+        // Legacy safety-factor tamper: inflating or nulling
+        // min_safety_factor_yield on the legacy-stripped file must
+        // refuse by name (the genuine legacy file above loads).
+        for (tag, value) in [
+            (
+                "legacy-safety-factor-inflated",
+                serde_json::json!(
+                    legacy["run"]["results"]["min_safety_factor_yield"]
+                        .as_f64()
+                        .expect("fixture records a safety factor")
+                        * 10.0
+                ),
+            ),
+            ("legacy-safety-factor-nulled", serde_json::Value::Null),
+        ] {
+            let mut tampered_legacy = legacy.clone();
+            tampered_legacy["run"]["results"]["min_safety_factor_yield"] = value;
+            let path = out_dir.join(format!("{tag}-results.json"));
+            std::fs::write(&path, serde_json::to_string_pretty(&tampered_legacy).unwrap())
+                .unwrap();
+            let err = WorkflowResults::load(&path)
+                .expect_err("tampered legacy safety factor must be refused");
+            assert!(matches!(err, WorkflowError::InvalidResults { .. }));
+            assert!(
+                format!("{err:?}").contains("min_safety_factor_yield"),
+                "{tag}: {err:?}"
+            );
+        }
         // Legacy face_bindings without tolerance provenance (and
         // without the additive error/confidence/candidate fields,
         // which default) still load: the internal confidence binding
