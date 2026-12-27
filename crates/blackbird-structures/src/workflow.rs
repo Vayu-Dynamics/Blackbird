@@ -1853,6 +1853,23 @@ impl WorkflowResults {
                     mesh_provenance.geometry_hash, p.body_hash
                 )));
             }
+            // Accept-or-fix: the sole producer knows no geometry/mesh
+            // revision here and always records both as None, so an
+            // invented revision label must not present as provenance.
+            // If a producer ever records real revisions, relax this
+            // pin to bind them instead of refusing.
+            if mesh_provenance.geometry_revision.is_some()
+                || mesh_provenance.mesh_revision.is_some()
+            {
+                return Err(invalid(format!(
+                    "mesh_provenance geometry_revision {:?} / \
+                     mesh_revision {:?} are not the producer values \
+                     (both absent: no geometry/mesh revision is known \
+                     to the producer); mesh provenance is derived \
+                     from the run, not free-standing",
+                    mesh_provenance.geometry_revision, mesh_provenance.mesh_revision
+                )));
+            }
         }
         Ok(())
     }
@@ -5577,6 +5594,20 @@ mod tests {
                 "provenance-warning-invented",
                 &(|v: &mut serde_json::Value| {
                     v["provenance"]["warnings"] = serde_json::json!(["solver diverged"]);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "mesh-provenance-geometry-revision-invented",
+                &(|v: &mut serde_json::Value| {
+                    v["mesh_provenance"]["geometry_revision"] =
+                        serde_json::json!("invented-geometry-revision");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "mesh-provenance-mesh-revision-invented",
+                &(|v: &mut serde_json::Value| {
+                    v["mesh_provenance"]["mesh_revision"] =
+                        serde_json::json!("invented-mesh-revision");
                 }) as &dyn Fn(&mut serde_json::Value),
             ),
             // Young's-modulus binding: provenance E is covered by no
