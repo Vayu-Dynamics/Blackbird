@@ -1338,6 +1338,26 @@ impl WorkflowResults {
                         .to_string(),
                 ));
             }
+            // The producer refuses empty fixed faces and load-free
+            // setups, so both recorded lists are non-empty with
+            // non-blank entries; emptying/blanking either would
+            // present false "none recorded" provenance. No
+            // uniqueness/order pin (duplicates are producer-legal);
+            // rename/extra/reorder is undetectable (names appear
+            // nowhere else in the file).
+            if p.fixed_face_names.is_empty()
+                || p.load_face_names.is_empty()
+                || p.fixed_face_names
+                    .iter()
+                    .chain(p.load_face_names.iter())
+                    .any(|name| name.trim().is_empty())
+            {
+                return Err(invalid(
+                    "provenance fixed_face_names/load_face_names must be \
+                     non-empty with non-blank entries"
+                        .to_string(),
+                ));
+            }
             let receipt = &self.run.receipt;
             for (field, recorded, actual) in [
                 ("run_id", p.run_id.as_str(), receipt.run_id.as_str()),
@@ -5653,6 +5673,34 @@ mod tests {
                     v["face_bindings"][0]["score_margin"] = serde_json::json!(gap / 2.0);
                 }) as &dyn Fn(&mut serde_json::Value),
             ),
+            // Provenance face names: the producer refuses empty fixed
+            // faces and load-free setups, so both recorded lists are
+            // non-empty with non-blank entries. Emptying/blanking
+            // either used to load clean ("none recorded").
+            (
+                "provenance-fixed-faces-empty",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["fixed_face_names"] = serde_json::json!([]);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-fixed-face-blank",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["fixed_face_names"] = serde_json::json!(["  "]);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-load-faces-empty",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["load_face_names"] = serde_json::json!([]);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-load-face-blank",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["load_face_names"] = serde_json::json!([""]);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
             (
                 "face-bindings-margin-negative",
                 &(|v: &mut serde_json::Value| {
@@ -5668,6 +5716,15 @@ mod tests {
                 "{name}: {err:?}"
             );
         }
+        // Duplicate fixed/load face names are producer-legal (no
+        // uniqueness pin), so they still load.
+        tampered("provenance-face-names-duplicated", &|v: &mut serde_json::Value| {
+            v["provenance"]["fixed_face_names"] =
+                serde_json::json!(["FixedSupport_01", "FixedSupport_01"]);
+            v["provenance"]["load_face_names"] =
+                serde_json::json!(["LoadFace_01", "LoadFace_01"]);
+        })
+        .expect("duplicate provenance face names must load");
         // Provenance without its top-level equilibrium duplicate is
         // divergent by construction and refused.
         let err = tampered("missing-duplicate", &|v: &mut serde_json::Value| {
