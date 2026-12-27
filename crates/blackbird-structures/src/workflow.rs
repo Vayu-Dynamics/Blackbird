@@ -1595,19 +1595,61 @@ impl WorkflowResults {
                     p.document_hash
                 )));
             }
-            if let Some(setup_hash) = &p.engineering_setup_hash {
-                if !is_sha256_hex(setup_hash) {
-                    return Err(invalid(format!(
-                        "provenance engineering_setup_hash '{setup_hash}' is not a \
-                         SHA-256 hash"
-                    )));
-                }
-            }
-            if p.part_id.trim().is_empty() {
-                return Err(invalid(
-                    "provenance part_id is blank; the solved part cannot be established"
-                        .to_string(),
-                ));
+            // Provenance identity: part_id and the document/body/
+            // setup hashes are covered by no other check in the
+            // file, so a grafted part or an invented hash loaded
+            // clean. The producer records case_name as
+            // "{doc.name}-{part_id}" and every hash as lowercase-hex
+            // SHA-256 (document_hash always; body_hash only when the
+            // kernel reported one; engineering_setup_hash unless its
+            // serialisation failed), so bind exactly that: part_id
+            // non-blank and the '-'-suffix of scene.case_name, and
+            // 64-char lowercase hex for document_hash and for
+            // body_hash/engineering_setup_hash when recorded (None
+            // is legacy/absent and still loads). Residuals, by
+            // construction: replacing a hash with a different valid
+            // 64-char lowercase-hex string is undetectable here (the
+            // document/body/setup inputs are not in the file to
+            // recompute from; freshness checks against the live
+            // document catch document/body swaps), truncating
+            // part_id to a shorter '-'-suffix of case_name still
+            // satisfies the suffix pin, and solver_scene_hash/
+            // results_hash are only cross-checked against the
+            // receipt above, whose own hash fields legacy files may
+            // leave empty, so their shape is not re-derived here.
+            let is_sha256_hex = |hash: &str| {
+                hash.len() == 64
+                    && hash
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            };
+            if p.part_id.trim().is_empty()
+                || !self
+                    .scene
+                    .case_name
+                    .ends_with(&format!("-{}", p.part_id))
+                || !is_sha256_hex(&p.document_hash)
+                || p.body_hash
+                    .as_deref()
+                    .is_some_and(|hash| !is_sha256_hex(hash))
+                || p.engineering_setup_hash
+                    .as_deref()
+                    .is_some_and(|hash| !is_sha256_hex(hash))
+            {
+                return Err(invalid(format!(
+                    "provenance part_id '{}' / document_hash '{}' / \
+                     body_hash {:?} / engineering_setup_hash {:?} do \
+                     not match the producer identity (part_id non-blank \
+                     and the '-'-suffix of scene case_name '{}', hashes \
+                     64-char lowercase-hex SHA-256 when recorded); \
+                     provenance is derived from the run, not \
+                     free-standing",
+                    p.part_id,
+                    p.document_hash,
+                    p.body_hash,
+                    p.engineering_setup_hash,
+                    self.scene.case_name
+                )));
             }
             if p.units != "SI (m, N, Pa, N*m)" {
                 return Err(invalid(format!(
@@ -5701,6 +5743,50 @@ mod tests {
                     v["provenance"]["load_face_names"] = serde_json::json!([""]);
                 }) as &dyn Fn(&mut serde_json::Value),
             ),
+            // Provenance identity: part_id is the '-'-suffix of
+            // scene.case_name and the document/body/setup hashes are
+            // 64-char lowercase-hex SHA-256 when recorded. A grafted
+            // or blanked part, or an invented non-hex hash, used to
+            // load clean.
+            (
+                "provenance-part-id-grafted",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["part_id"] = serde_json::json!("part-9999");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-part-id-empty",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["part_id"] = serde_json::json!("");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-part-id-blank",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["part_id"] = serde_json::json!("  ");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-document-hash-not-hex",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["document_hash"] =
+                        serde_json::json!("g".repeat(64));
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-body-hash-invented",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["body_hash"] =
+                        serde_json::json!("invented-body-hash");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "provenance-setup-hash-not-hex",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["engineering_setup_hash"] =
+                        serde_json::json!("setup-hash");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
             (
                 "face-bindings-margin-negative",
                 &(|v: &mut serde_json::Value| {
@@ -5725,6 +5811,22 @@ mod tests {
                 serde_json::json!(["LoadFace_01", "LoadFace_01"]);
         })
         .expect("duplicate provenance face names must load");
+        // Provenance identity positive controls: the genuine file
+        // (loaded above, body_hash absent) and a null
+        // engineering_setup_hash still load, as does a file with
+        // provenance removed entirely (legacy).
+        tampered("provenance-setup-hash-null", &|v: &mut serde_json::Value| {
+            v["provenance"]["engineering_setup_hash"] = serde_json::Value::Null;
+            v["provenance"]["body_hash"] = serde_json::Value::Null;
+        })
+        .expect("null provenance body/setup hashes must load");
+        // Genuine legacy also lacks mesh_provenance (the producer
+        // writes both together; mesh_provenance alone refuses).
+        tampered("provenance-removed", &|v: &mut serde_json::Value| {
+            v.as_object_mut().unwrap().remove("provenance");
+            v.as_object_mut().unwrap().remove("mesh_provenance");
+        })
+        .expect("provenance-removed legacy results must load");
         // Provenance without its top-level equilibrium duplicate is
         // divergent by construction and refused.
         let err = tampered("missing-duplicate", &|v: &mut serde_json::Value| {
