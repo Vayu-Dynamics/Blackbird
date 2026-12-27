@@ -507,7 +507,7 @@ enum WorkerCommands {
         #[arg(long, default_value = "127.0.0.1:7841")]
         bind: String,
         /// Bearer token value (prefer --token-env so it is not in shell history)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "token_env")]
         token: Option<String>,
         /// Environment variable holding the bearer token (default: BLACKBIRD_TOKEN)
         #[arg(long, value_name = "VAR")]
@@ -10470,8 +10470,10 @@ fn cmd_worker(action: WorkerCommands, ext_flags: &ExtFlags) -> Result<()> {
             token_env,
             max_bundle_bytes,
         } => {
-            // Token precedence: --token-env, then --token. The value is never
-            // printed or logged; only a boolean "token_configured" is emitted.
+            // --token and --token-env are mutually exclusive (clap
+            // conflicts_with): neither silently overrides the other. The
+            // value is never printed or logged; only a boolean
+            // "token_configured" is emitted.
             let secret = match (&token_env, &token) {
                 (Some(var), _) => std::env::var(var).map_err(|_| {
                     anyhow::anyhow!(

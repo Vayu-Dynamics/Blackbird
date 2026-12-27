@@ -5589,3 +5589,56 @@ fn ext_run_keep_without_load_is_refused_by_name() {
         assert!(err.contains("--load"), "stderr: {err}");
     }
 }
+
+#[test]
+fn worker_serve_refuses_token_and_token_env_together_by_name() {
+    let dir = temp_dir("worker-token-conflict");
+    let var = "BLACKBIRD_TEST_UNSET_TOKEN_VAR";
+    let run_unset = |args: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_blackbird"))
+            .args(args)
+            .current_dir(&dir)
+            .env_remove("RUST_LOG")
+            .env_remove(var)
+            .env_remove("BLACKBIRD_TOKEN")
+            .output()
+            .expect("spawn blackbird binary")
+    };
+    // --token + --token-env used to silently drop the literal token
+    // (undocumented precedence). Both orders must refuse by name.
+    for args in [
+        vec!["worker", "serve", "--token", "literal", "--token-env", var],
+        vec!["worker", "serve", "--token-env", var, "--token", "literal"],
+    ] {
+        let out = run_unset(&args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "worker serve --token + --token-env should exit 2\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+        let err = stderr(&out);
+        for name in ["--token", "--token-env"] {
+            assert!(err.contains(name), "stderr names {name}: {err}");
+        }
+        assert!(
+            err.contains("cannot be used with"),
+            "stderr names the conflict: {err}"
+        );
+    }
+    // Positive controls: each flag alone reaches token resolution.
+    let out = run_unset(&["worker", "serve", "--token-env", var]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains(var), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+    let out = run_unset(&["worker", "serve", "--token", ""]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("empty"),
+        "stderr names empty-token refusal: {}",
+        stderr(&out)
+    );
+    assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+}
