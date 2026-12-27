@@ -71,7 +71,8 @@ use crate::recover::{
 use crate::step_mesh::{
     generate_volume_mesh_from_step_with_controls, integrate_surface_load,
     map_cad_faces_to_surface_groups, surface_area, FaceMeshBinding, MeshControls, StepVolumeMesh,
-    SurfaceLoad, DEFAULT_MESH_TIMEOUT,
+    SurfaceLoad, DEFAULT_FACE_AMBIGUITY_SCORE_GAP, DEFAULT_FACE_AREA_REL_TOL,
+    DEFAULT_MESH_TIMEOUT,
 };
 
 #[derive(Debug, Error)]
@@ -933,6 +934,28 @@ impl WorkflowResults {
                         binding.surface_group, binding.kernel_face_id
                     ))
                 })?;
+                // The producer always binds under the DEFAULT_*
+                // constants for these two fields, so a recorded
+                // deviation is a rewrite even when confidence/margin
+                // are recomputed to match. Exact equality, as above;
+                // centroid_tol_m is mesh-derived and stays unpinned.
+                if tolerance.area_rel_tol != DEFAULT_FACE_AREA_REL_TOL
+                    || tolerance.ambiguity_score_gap != DEFAULT_FACE_AMBIGUITY_SCORE_GAP
+                {
+                    return Err(invalid(format!(
+                        "face_bindings surface_group '{}' (kernel face {}) \
+                         records tolerance area_rel_tol {} and \
+                         ambiguity_score_gap {} but the producer always \
+                         binds under area_rel_tol {DEFAULT_FACE_AREA_REL_TOL} \
+                         and ambiguity_score_gap \
+                         {DEFAULT_FACE_AMBIGUITY_SCORE_GAP}; the recorded \
+                         tolerance policy is not the producer's",
+                        binding.surface_group,
+                        binding.kernel_face_id,
+                        tolerance.area_rel_tol,
+                        tolerance.ambiguity_score_gap
+                    )));
+                }
                 if binding.area_rel_error > tolerance.area_rel_tol
                     || binding.centroid_error_m > tolerance.centroid_tol_m
                 {
@@ -5713,6 +5736,37 @@ mod tests {
                         .unwrap();
                     v["face_bindings"][0]["candidates_considered"] = serde_json::json!(2);
                     v["face_bindings"][0]["score_margin"] = serde_json::json!(gap / 2.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            // Tolerance constants: the producer always records
+            // area_rel_tol/ambiguity_score_gap at its DEFAULT_*
+            // constants (0.05/0.05), so a widened/narrowed recorded
+            // tolerance is a rewrite even when every derived field
+            // is recomputed to match. Positive controls: the genuine
+            // file (loaded above) and the tolerance-stripped legacy
+            // bindings (below) still load.
+            (
+                "face-bindings-tolerance-area-rel-tol-widened",
+                &(|v: &mut serde_json::Value| {
+                    for binding in v["face_bindings"].as_array_mut().unwrap() {
+                        binding["tolerance"]["area_rel_tol"] = serde_json::json!(0.5);
+                        let area_error = binding["area_rel_error"].as_f64().unwrap();
+                        let centroid_error = binding["centroid_error_m"].as_f64().unwrap();
+                        let centroid_tol =
+                            binding["tolerance"]["centroid_tol_m"].as_f64().unwrap();
+                        let normalized =
+                            0.5 * (area_error / 0.5) + 0.5 * (centroid_error / centroid_tol);
+                        binding["confidence"] =
+                            serde_json::json!((1.0 - normalized).clamp(0.0, 1.0));
+                    }
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "face-bindings-tolerance-ambiguity-gap-narrowed",
+                &(|v: &mut serde_json::Value| {
+                    for binding in v["face_bindings"].as_array_mut().unwrap() {
+                        binding["tolerance"]["ambiguity_score_gap"] = serde_json::json!(0.001);
+                    }
                 }) as &dyn Fn(&mut serde_json::Value),
             ),
             // Provenance face names: the producer refuses empty fixed
