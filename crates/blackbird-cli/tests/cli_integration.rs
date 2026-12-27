@@ -1072,6 +1072,102 @@ fn cad_import_step_and_edit_name_their_converters_and_refusals() {
         "cad edit union without --tool-step",
     );
     assert!(err.contains("--tool-step"), "stderr: {err}");
+
+    // --tool-step is only consumed by union/cut; fillet/chamfer/shell
+    // have no tool field, so passing it must refuse by name instead of
+    // silently dropping the tool file. The refusal happens before the
+    // external editor runs: stdout stays empty and no output is made.
+    for op in ["fillet", "chamfer", "shell"] {
+        let out_step = dir.join(format!("edited-{op}-tool.step"));
+        let out = run(
+            &dir,
+            &[
+                "cad",
+                "edit",
+                &fixture_arg,
+                out_step.to_str().unwrap(),
+                "--op",
+                op,
+                "--tool-step",
+                &fixture_arg,
+            ],
+        );
+        let err = assert_fails(&out, "cad edit non-boolean op with --tool-step");
+        assert!(
+            err.contains("--tool-step") && err.contains(op),
+            "stderr: {err}"
+        );
+        assert!(
+            err.contains("union") && err.contains("cut"),
+            "stderr: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+        assert!(!out_step.exists(), "{op} refusal must not create output");
+    }
+    // Unknown op with --tool-step keeps the existing unknown-op error.
+    let err = assert_fails(
+        &run(
+            &dir,
+            &[
+                "cad",
+                "edit",
+                &fixture_arg,
+                edited.to_str().unwrap(),
+                "--op",
+                "weld",
+                "--tool-step",
+                &fixture_arg,
+            ],
+        ),
+        "cad edit unknown op with --tool-step",
+    );
+    assert!(
+        err.contains("unknown B-rep op") && err.contains("weld"),
+        "stderr: {err}"
+    );
+    // Positive controls unchanged: union without --tool-step still
+    // requires it, and fillet without --tool-step still reaches the
+    // external-editor path (named freecadcmd refusal on empty PATH),
+    // not the --tool-step refusal.
+    let err = assert_fails(
+        &run(
+            &dir,
+            &[
+                "cad",
+                "edit",
+                &fixture_arg,
+                edited.to_str().unwrap(),
+                "--op",
+                "union",
+            ],
+        ),
+        "cad edit union without --tool-step (control)",
+    );
+    assert!(
+        err.contains("--tool-step is required for union"),
+        "stderr: {err}"
+    );
+    let err = assert_fails(
+        &run_env(
+            &dir,
+            &[
+                "cad",
+                "edit",
+                &fixture_arg,
+                edited.to_str().unwrap(),
+                "--op",
+                "fillet",
+                "--value",
+                "0.005",
+            ],
+            &[("PATH", &empty_path)],
+        ),
+        "cad edit fillet without --tool-step (control)",
+    );
+    assert!(
+        err.contains("freecadcmd") && err.contains("install FreeCAD"),
+        "stderr: {err}"
+    );
 }
 
 #[test]

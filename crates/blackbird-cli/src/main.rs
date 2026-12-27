@@ -5534,7 +5534,18 @@ fn cmd_cad_edit(
     value: f64,
     tool_step: Option<&str>,
 ) -> Result<()> {
-    let op = match op_str.to_ascii_lowercase().as_str() {
+    // Only union/cut carry a tool STEP; fillet/chamfer/shell have no
+    // tool field, so a --tool-step there would be silently dropped.
+    // Refuse by name before the external editor runs. Unknown ops keep
+    // the existing unknown-op error below.
+    let op_lower = op_str.to_ascii_lowercase();
+    if tool_step.is_some() && matches!(op_lower.as_str(), "fillet" | "chamfer" | "shell") {
+        anyhow::bail!(
+            "--tool-step is not used by --op {op_lower}; it is only consumed by union/cut, \
+             so refusing instead of silently dropping the tool file"
+        );
+    }
+    let op = match op_lower.as_str() {
         "fillet" => BrepEditOp::Fillet { radius_m: value },
         "chamfer" => BrepEditOp::Chamfer { distance_m: value },
         "shell" => BrepEditOp::Shell { thickness_m: value },
