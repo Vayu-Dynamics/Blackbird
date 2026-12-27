@@ -2860,7 +2860,13 @@ fn dispatch(cli: Cli) -> Result<()> {
         }
         None => None,
     };
+    // Captured before the launcher merge below: a profile derived
+    // from `--launcher`/`$BLACKBIRD_LAUNCHER` is not an explicit
+    // `--profile`, so commands that only read the profile when
+    // `--ext` selects a host must not refuse it.
+    let profile_explicit = cli.profile.is_some();
     let ext_flags = ExtFlags {
+        profile_explicit,
         profile: cli.profile.or_else(|| {
             launcher_selection
                 .as_ref()
@@ -7266,6 +7272,15 @@ fn cmd_verify(
     list_groups: bool,
     ext_flags: &ExtFlags,
 ) -> Result<()> {
+    if ext_flags.profile_explicit && ext_flags.ext.is_empty() {
+        let profile = ext_flags.profile.as_deref().unwrap_or("");
+        anyhow::bail!(
+            "--profile ({profile}) cannot be used without --ext: verify only boots the \
+             extension host for the gates --ext selects, so the boot profile --profile \
+             selects would be silently dropped (add --ext to select a gate, or drop \
+             --profile)"
+        );
+    }
     if ext_flags.ext.is_empty() && !ext_flags.dirs.is_empty() {
         let dirs = ext_flags
             .dirs
@@ -9686,6 +9701,10 @@ fn cmd_scenario(name: &str, out_dir: &Path, seed: u64, steps: Option<usize>) -> 
 /// The three global flags every extension-aware command reads.
 struct ExtFlags {
     profile: Option<String>,
+    /// Whether `profile` came from an explicit `--profile` flag, as
+    /// opposed to a launcher selection (`--launcher` /
+    /// `$BLACKBIRD_LAUNCHER`) merged in at dispatch.
+    profile_explicit: bool,
     ext: Vec<String>,
     dirs: Vec<PathBuf>,
 }

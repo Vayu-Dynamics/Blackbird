@@ -5399,6 +5399,69 @@ fn verify_refuses_ext_dir_without_ext_by_name() {
 }
 
 #[test]
+fn verify_refuses_profile_without_ext_by_name() {
+    let dir = temp_dir("verify-profile-conflicts");
+    // --profile only selects the extension boot profile for the host
+    // verify boots for --ext gates; without --ext no host is booted,
+    // so an explicit --profile (even an invalid one) would be
+    // silently dropped. Refuse it by name in either order.
+    for args in [
+        vec!["verify", "--list-groups", "--profile", "core"],
+        vec!["--profile", "banana", "verify", "--list-groups"],
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for name in ["--profile", "--ext"] {
+            assert!(err.contains(name), "{args:?} stderr names {name}: {err}");
+        }
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Positive controls: --list-groups alone still lists and exits 0,
+    // and a launcher-derived profile (no explicit --profile) is not
+    // refused. The launcher fixture is written the same way the
+    // launcher test above writes one.
+    assert_ok(
+        &run(&dir, &["verify", "--list-groups"]),
+        "verify --list-groups",
+    );
+    let file = dir.join("launcher.json");
+    let out = run(
+        &dir,
+        &[
+            "launcher",
+            "write",
+            "--profile",
+            "drones",
+            "--out",
+            file.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "launcher write: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_ok(
+        &run(
+            &dir,
+            &[
+                "--launcher",
+                file.to_str().unwrap(),
+                "verify",
+                "--list-groups",
+            ],
+        ),
+        "--launcher verify --list-groups",
+    );
+}
+
+#[test]
 fn remote_submit_refuses_wait_only_flags_without_wait_by_name() {
     let dir = temp_dir("remote-submit-wait-only");
     // --out-dir/--timeout-s are documented as --wait-only: without
