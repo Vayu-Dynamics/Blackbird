@@ -5018,3 +5018,82 @@ fn circuit_cli_solves_dc_transient_and_ac_and_refuses_bad_ranges() {
     );
     assert!(!bad.status.success());
 }
+
+#[test]
+fn remote_submit_refuses_wait_only_flags_without_wait_by_name() {
+    let dir = temp_dir("remote-submit-wait-only");
+    // --out-dir/--timeout-s are documented as --wait-only: without
+    // --wait the job used to be submitted and exit 0 queued with both
+    // flags silently ignored. The bundle path deliberately does not
+    // exist, so a refusal naming the flag (not a bundle-read error)
+    // also proves the check runs before any bundle read or submit.
+    // --token-env PATH: PATH is always set, so client construction
+    // succeeds and only the flag refusal / missing bundle can fail.
+    let base = [
+        "remote",
+        "submit",
+        "--url",
+        "http://127.0.0.1:1",
+        "--token-env",
+        "PATH",
+        "--bundle",
+        "missing-bundle.json",
+    ];
+    // --out-dir without --wait: clap usage error, exit 2.
+    let mut args = base.to_vec();
+    args.extend(["--out-dir", "somewhere"]);
+    let out = run(&dir, &args);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{args:?} should exit 2\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let err = stderr(&out);
+    for name in ["--out-dir", "--wait"] {
+        assert!(err.contains(name), "{args:?} stderr names {name}: {err}");
+    }
+    assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    // --timeout-s (non-default) without --wait: refused by name
+    // before the bundle is read or anything is submitted.
+    let mut args = base.to_vec();
+    args.extend(["--timeout-s", "10"]);
+    let out = run(&dir, &args);
+    assert!(
+        !out.status.success(),
+        "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let err = stderr(&out);
+    for name in ["--timeout-s", "--wait"] {
+        assert!(err.contains(name), "{args:?} stderr names {name}: {err}");
+    }
+    assert!(
+        !err.contains("reading bundle"),
+        "{args:?} must refuse before reading the bundle: {err}"
+    );
+    assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    // Positive controls: with --wait both flags are accepted (the run
+    // then fails on the missing bundle, not on the flags), and an
+    // explicit --timeout-s 3600 equals the default, so it is not
+    // refused without --wait either.
+    for extra in [
+        vec!["--wait", "--out-dir", "somewhere", "--timeout-s", "10"],
+        vec!["--timeout-s", "3600"],
+    ] {
+        let mut args = base.to_vec();
+        args.extend(extra);
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail on the missing bundle"
+        );
+        let err = stderr(&out);
+        assert!(
+            err.contains("reading bundle"),
+            "{args:?} should reach the bundle read: {err}"
+        );
+    }
+}

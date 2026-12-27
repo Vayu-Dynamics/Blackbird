@@ -567,7 +567,7 @@ enum RemoteCommands {
         #[arg(long, default_value_t = 3600)]
         timeout_s: u64,
         /// With --wait: write the verified result (or its quarantine) here
-        #[arg(long)]
+        #[arg(long, requires = "wait")]
         out_dir: Option<PathBuf>,
     },
     /// Fetch a job's result bundle and verify it locally
@@ -10507,6 +10507,15 @@ fn cmd_remote(action: RemoteCommands) -> Result<()> {
             timeout_s,
             out_dir,
         } => {
+            // --timeout-s only bounds the --wait poll; without --wait
+            // it was silently ignored while the job was submitted.
+            // An explicit 3600 equals the default and is
+            // indistinguishable from it, so it is not refused.
+            anyhow::ensure!(
+                wait || timeout_s == 3600,
+                "--timeout-s only bounds waiting for the result; \
+                 pass --wait or drop --timeout-s"
+            );
             let client = remote_client(&url, token_env.as_deref())?;
             let raw = std::fs::read_to_string(&bundle)
                 .with_context(|| format!("reading bundle {}", bundle.display()))?;
