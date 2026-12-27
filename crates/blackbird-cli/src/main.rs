@@ -4783,6 +4783,42 @@ fn cmd_run(
             remote.timeout_s
         );
     }
+    // --profile/--ext/--ext-dir only select the extension host a
+    // local run boots; a remote run boots no host here (the worker
+    // boots its own selection at `worker serve` launch), so each
+    // would be silently dropped. A launcher-derived profile is not
+    // an explicit --profile and is exempt, matching verify.
+    if remote.host_port.is_some()
+        && (ext_flags.profile_explicit || !ext_flags.ext.is_empty() || !ext_flags.dirs.is_empty())
+    {
+        let mut named: Vec<String> = Vec::new();
+        if ext_flags.profile_explicit {
+            named.push(format!(
+                "--profile ({})",
+                ext_flags.profile.as_deref().unwrap_or("")
+            ));
+        }
+        if !ext_flags.ext.is_empty() {
+            named.push(format!("--ext ({})", ext_flags.ext.join(", ")));
+        }
+        if !ext_flags.dirs.is_empty() {
+            let dirs = ext_flags
+                .dirs
+                .iter()
+                .map(|d| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            named.push(format!("--ext-dir ({dirs})"));
+        }
+        anyhow::bail!(
+            "{} cannot be combined with --remote: a remote run boots no \
+             extension host here, so the selection would be silently \
+             dropped; the worker boots its own selection at `worker \
+             serve` launch (drop the flag(s) or drop --remote to run \
+             locally)",
+            named.join(", ")
+        );
+    }
     if let Some(host_port) = remote.host_port {
         if is_rn {
             anyhow::bail!("--remote runs a scene JSON file, not a Rune script");

@@ -5462,6 +5462,103 @@ fn verify_refuses_profile_without_ext_by_name() {
 }
 
 #[test]
+fn run_remote_refuses_ext_selection_flags_by_name() {
+    let dir = temp_dir("run-remote-ext-flags");
+    // --profile/--ext/--ext-dir only select the extension host a
+    // local run boots; `run --remote` never boots one (the worker
+    // boots its own selection at `worker serve` launch), so each
+    // would be silently dropped. The scene path deliberately does
+    // not exist, so a refusal naming the flag (not a scene-read
+    // error) also proves the check runs before any scene read or
+    // submit. --ext-dir points at an existing directory so only the
+    // refusal can fail it.
+    let missing = dir.join("missing.json");
+    let missing_arg = missing.to_str().unwrap();
+    let ext_root = temp_dir("run-remote-ext-root");
+    let ext_root_arg = ext_root.to_str().unwrap();
+    for (args, flag) in [
+        (
+            vec![
+                "--profile",
+                "banana",
+                "run",
+                missing_arg,
+                "--remote",
+                "127.0.0.1:1",
+            ],
+            "--profile",
+        ),
+        (
+            vec!["--ext", "user.x", "run", missing_arg, "--remote", "127.0.0.1:1"],
+            "--ext",
+        ),
+        (
+            vec![
+                "--ext-dir",
+                ext_root_arg,
+                "run",
+                missing_arg,
+                "--remote",
+                "127.0.0.1:1",
+            ],
+            "--ext-dir",
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for name in [flag, "--remote"] {
+            assert!(err.contains(name), "{args:?} stderr names {name}: {err}");
+        }
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Controls: plain --remote reaches the scene read (not the
+    // refusal), and a launcher-derived profile (no explicit
+    // --profile) is not refused either. The launcher fixture is
+    // written the same way the launcher test above writes one.
+    let out = run(&dir, &["run", missing_arg, "--remote", "127.0.0.1:1"]);
+    let err = assert_fails(&out, "run --remote missing scene");
+    assert!(err.contains("reading scene"), "stderr: {err}");
+    assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+    let file = dir.join("launcher.json");
+    let out = run(
+        &dir,
+        &[
+            "launcher",
+            "write",
+            "--profile",
+            "drones",
+            "--out",
+            file.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "launcher write: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = run(
+        &dir,
+        &[
+            "--launcher",
+            file.to_str().unwrap(),
+            "run",
+            missing_arg,
+            "--remote",
+            "127.0.0.1:1",
+        ],
+    );
+    let err = assert_fails(&out, "--launcher run --remote missing scene");
+    assert!(err.contains("reading scene"), "stderr: {err}");
+    assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+}
+
+#[test]
 fn remote_submit_refuses_wait_only_flags_without_wait_by_name() {
     let dir = temp_dir("remote-submit-wait-only");
     // --out-dir/--timeout-s are documented as --wait-only: without
