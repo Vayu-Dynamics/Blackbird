@@ -1290,8 +1290,9 @@ impl WorkflowResults {
                 // The producer always binds under the DEFAULT_*
                 // constants for these two fields, so a recorded
                 // deviation is a rewrite even when confidence/margin
-                // are recomputed to match. Exact equality, as above;
-                // centroid_tol_m is mesh-derived and stays unpinned.
+                // are recomputed to match. Exact equality, as above.
+                // centroid_tol_m is mesh-derived and pinned below,
+                // beside mesh_provenance.
                 if tolerance.area_rel_tol != DEFAULT_FACE_AREA_REL_TOL
                     || tolerance.ambiguity_score_gap != DEFAULT_FACE_AMBIGUITY_SCORE_GAP
                 {
@@ -1308,6 +1309,41 @@ impl WorkflowResults {
                         tolerance.area_rel_tol,
                         tolerance.ambiguity_score_gap
                     )));
+                }
+                // centroid_tol_m is mesh-derived, not a constant: the
+                // producer stamps (global_size_m * 0.05).max(1e-5) on
+                // every binding, and provenance.mesh_global_size_m
+                // copies that same global size, so beside
+                // mesh_provenance every genuine binding satisfies the
+                // identity exactly (f64 equality, as above). A widened
+                // centroid_tol_m with confidence recomputed is a
+                // rewrite, not a legacy shape. Residual: a joint
+                // rewrite of centroid_tol_m and mesh_global_size_m
+                // that keeps the identity is undetectable here, and
+                // without mesh_provenance (or provenance) the same
+                // widened binding still loads — that pre-era shape
+                // cannot be distinguished from a genuine older file.
+                if self.mesh_provenance.is_some() {
+                    if let Some(provenance) = &self.provenance {
+                        let expected =
+                            (provenance.mesh_global_size_m * 0.05).max(1e-5);
+                        if tolerance.centroid_tol_m != expected {
+                            return Err(invalid(format!(
+                                "face_bindings surface_group '{}' (kernel face {}) \
+                                 records tolerance centroid_tol_m {} beside \
+                                 mesh_provenance but provenance \
+                                 mesh_global_size_m {} gives centroid_tol_m \
+                                 {expected}; the producer always binds under \
+                                 (mesh_global_size_m * 0.05).max(1e-5), so the \
+                                 recorded tolerance policy is not the \
+                                 producer's",
+                                binding.surface_group,
+                                binding.kernel_face_id,
+                                tolerance.centroid_tol_m,
+                                provenance.mesh_global_size_m
+                            )));
+                        }
+                    }
                 }
                 if binding.area_rel_error > tolerance.area_rel_tol
                     || binding.centroid_error_m > tolerance.centroid_tol_m
@@ -5655,6 +5691,41 @@ mod tests {
             std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
             WorkflowResults::load(&path)
         };
+        // Widen every binding's centroid_tol_m tenfold with confidence
+        // recomputed to the producer formula, so only a pin of
+        // centroid_tol_m itself can refuse it.
+        let widen_centroid_tol = |v: &mut serde_json::Value| {
+            for binding in v["face_bindings"].as_array_mut().unwrap() {
+                let area_tol = binding["tolerance"]["area_rel_tol"].as_f64().unwrap();
+                let area_error = binding["area_rel_error"].as_f64().unwrap();
+                let centroid_error = binding["centroid_error_m"].as_f64().unwrap();
+                let widened =
+                    binding["tolerance"]["centroid_tol_m"].as_f64().unwrap() * 10.0;
+                binding["tolerance"]["centroid_tol_m"] = serde_json::json!(widened);
+                let normalized =
+                    0.5 * (area_error / area_tol) + 0.5 * (centroid_error / widened);
+                binding["confidence"] =
+                    serde_json::json!((1.0 - normalized).clamp(0.0, 1.0));
+            }
+        };
+        // Rewrite provenance.mesh_global_size_m together with every
+        // binding's centroid_tol_m (and confidence), keeping the
+        // centroid era identity intact so a mesh-window mutation
+        // below is refused/accepted by the window check alone.
+        let set_global_size = |v: &mut serde_json::Value, global: f64| {
+            v["provenance"]["mesh_global_size_m"] = serde_json::json!(global);
+            let centroid_tol = (global * 0.05).max(1e-5);
+            for binding in v["face_bindings"].as_array_mut().unwrap() {
+                let area_tol = binding["tolerance"]["area_rel_tol"].as_f64().unwrap();
+                let area_error = binding["area_rel_error"].as_f64().unwrap();
+                let centroid_error = binding["centroid_error_m"].as_f64().unwrap();
+                binding["tolerance"]["centroid_tol_m"] = serde_json::json!(centroid_tol);
+                let normalized =
+                    0.5 * (area_error / area_tol) + 0.5 * (centroid_error / centroid_tol);
+                binding["confidence"] =
+                    serde_json::json!((1.0 - normalized).clamp(0.0, 1.0));
+            }
+        };
         for (name, mutate) in [
             (
                 "passed-flag",
@@ -6469,6 +6540,18 @@ mod tests {
                     }
                 }) as &dyn Fn(&mut serde_json::Value),
             ),
+            // Centroid tolerance era binding: centroid_tol_m is
+            // mesh-derived, (global_size_m * 0.05).max(1e-5) — here
+            // (0.5 * 0.05) = 0.025 — and provenance.mesh_global_size_m
+            // copies that same global size, so beside mesh_provenance
+            // a widened centroid_tol_m is a rewrite even with
+            // confidence recomputed. The same widening without
+            // mesh_provenance still loads (legacy control below), as
+            // does the genuine file (loaded above).
+            (
+                "face-bindings-centroid-tol-widened-beside-mesh-provenance",
+                &widen_centroid_tol as &dyn Fn(&mut serde_json::Value),
+            ),
             // Provenance face names: the producer refuses empty fixed
             // faces and load-free setups, so both recorded lists are
             // non-empty with non-blank entries. Emptying/blanking
@@ -6608,6 +6691,27 @@ mod tests {
             }
         })
         .expect("tolerance-absent legacy face bindings must load");
+        // The widened centroid_tol_m refuses naming the field and the
+        // era record it is pinned beside.
+        let err = tampered(
+            "face-bindings-centroid-tol-widened-named",
+            &widen_centroid_tol,
+        )
+        .expect_err("widened centroid_tol_m beside mesh_provenance must be refused");
+        assert!(
+            matches!(err, WorkflowError::InvalidResults { .. })
+                && format!("{err:?}").contains("centroid_tol_m")
+                && format!("{err:?}").contains("mesh_provenance"),
+            "{err:?}"
+        );
+        // Legacy control for the centroid era pin: the same widening
+        // without mesh_provenance is the pre-era shape and still
+        // loads — no era record, no pin.
+        tampered("face-bindings-centroid-tol-widened-legacy", &|v| {
+            v.as_object_mut().unwrap().remove("mesh_provenance");
+            widen_centroid_tol(v);
+        })
+        .expect("widened centroid_tol_m without mesh_provenance must load");
         // Provenance identity positive controls: the genuine file
         // (loaded above, body_hash absent) and a null
         // engineering_setup_hash still load, as does a file with
@@ -7487,7 +7591,7 @@ mod tests {
             ("above-one-sided", 1.0, None, Some(0.9)),
         ] {
             let mut mesh_window = base.clone();
-            mesh_window["provenance"]["mesh_global_size_m"] = serde_json::json!(global);
+            set_global_size(&mut mesh_window, global);
             mesh_window["provenance"]["mesh_min_size_m"] = serde_json::json!(min);
             mesh_window["provenance"]["mesh_max_size_m"] = serde_json::json!(max);
             let mesh_window_path = out_dir.join(format!("mesh-global-{name}-results.json"));
@@ -7508,7 +7612,7 @@ mod tests {
         }
         for (name, global) in [("at-min", 0.6), ("at-max", 0.9)] {
             let mut mesh_window = base.clone();
-            mesh_window["provenance"]["mesh_global_size_m"] = serde_json::json!(global);
+            set_global_size(&mut mesh_window, global);
             mesh_window["provenance"]["mesh_min_size_m"] = serde_json::json!(0.6);
             mesh_window["provenance"]["mesh_max_size_m"] = serde_json::json!(0.9);
             let mesh_window_path = out_dir.join(format!("mesh-global-{name}-results.json"));
