@@ -1891,6 +1891,24 @@ impl WorkflowResults {
                 ));
             }
         }
+        // Equilibrium/provenance pairing: both blocks were
+        // introduced together (E2) and the sole producer writes
+        // both Some, so equilibrium present with provenance absent
+        // is a hand-edited file presenting a passing equilibrium
+        // stripped of the provenance that binds it to its run.
+        // The mirror case (provenance without equilibrium) already
+        // refuses below, where provenance.equilibrium must equal
+        // the top-level report. Pre-E2 files carry neither block
+        // and still load.
+        if self.equilibrium.is_some() && self.provenance.is_none() {
+            return Err(invalid(
+                "equilibrium present without provenance: the \
+                 equilibrium/provenance pairing is broken (both are \
+                 written together, or neither in pre-E2 files); the \
+                 results file is inconsistent or hand-edited"
+                    .to_string(),
+            ));
+        }
         if let Some(eq) = &self.equilibrium {
             let recomputed = EquilibriumReport::new(
                 eq.applied_force_n,
@@ -6951,20 +6969,28 @@ mod tests {
         .expect("legacy-stripped results with empty binding must load");
         // Provenance identity positive controls: the genuine file
         // (loaded above, body_hash absent) and a null
-        // engineering_setup_hash still load, as does a file with
-        // provenance removed entirely (legacy).
+        // engineering_setup_hash still load.
         tampered("provenance-setup-hash-null", &|v: &mut serde_json::Value| {
             v["provenance"]["engineering_setup_hash"] = serde_json::Value::Null;
             v["provenance"]["body_hash"] = serde_json::Value::Null;
         })
         .expect("null provenance body/setup hashes must load");
-        // Genuine legacy also lacks mesh_provenance (the producer
-        // writes both together; mesh_provenance alone refuses).
-        tampered("provenance-removed", &|v: &mut serde_json::Value| {
+        // Equilibrium/provenance pairing: both blocks arrived
+        // together (E2) and the producer writes both Some, so
+        // stripping provenance (and mesh_provenance) while keeping
+        // the passing equilibrium refuses by name; genuine legacy
+        // lacks equilibrium too (both-removed controls above and
+        // below still load, as does the both-present genuine file).
+        let err = tampered("provenance-removed", &|v: &mut serde_json::Value| {
             v.as_object_mut().unwrap().remove("provenance");
             v.as_object_mut().unwrap().remove("mesh_provenance");
         })
-        .expect("provenance-removed legacy results must load");
+        .expect_err("equilibrium without provenance must be refused");
+        assert!(
+            matches!(err, WorkflowError::InvalidResults { .. })
+                && format!("{err:?}").contains("equilibrium/provenance pairing"),
+            "{err:?}"
+        );
         // Scene shape: the sole producer persists exactly one scene
         // shape (seed 0, bar_area_m2 1.0e-4, no section overrides, no
         // dirichlet_bcs/beam_loads/face_pressures, no
