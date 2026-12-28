@@ -2182,16 +2182,34 @@ impl WorkflowResults {
             // recompute from; freshness checks against the live
             // document catch document/body swaps), truncating
             // part_id to a shorter '-'-suffix of case_name still
-            // satisfies the suffix pin, and solver_scene_hash/
-            // results_hash are only cross-checked against the
-            // receipt above, whose own hash fields legacy files may
-            // leave empty, so their shape is not re-derived here.
+            // satisfies the suffix pin. The receipt identity trio
+            // (run_id/results_hash/solver_scene_hash) is likewise
+            // shape-pinned below: beside provenance those fields
+            // were only equality-checked against the receipt, so
+            // blanking or garbling them in both places (with
+            // mesh_provenance removed and the receipt binding trio
+            // emptied) loaded clean. The producer always writes
+            // 64-char lowercase-hex hashes and a
+            // struct-<12 lowercase hex> run_id (the input-hash
+            // prefix; an E2-era scene-hash prefix has the same
+            // shape), so no genuine era is refused. Residual:
+            // substituting a different valid-shaped hex string
+            // remains undetectable here when the binding trio is
+            // emptied, because nothing left in the file recomputes
+            // those hashes.
             let is_sha256_hex = |hash: &str| {
                 hash.len() == 64
                     && hash
                         .bytes()
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             };
+            let run_id_is_producer_shaped =
+                p.run_id.strip_prefix("struct-").is_some_and(|suffix| {
+                    suffix.len() == 12
+                        && suffix
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                });
             if p.part_id.trim().is_empty()
                 || !self
                     .scene
@@ -2204,19 +2222,29 @@ impl WorkflowResults {
                 || p.engineering_setup_hash
                     .as_deref()
                     .is_some_and(|hash| !is_sha256_hex(hash))
+                || !run_id_is_producer_shaped
+                || !is_sha256_hex(&p.results_hash)
+                || !is_sha256_hex(&p.solver_scene_hash)
             {
                 return Err(invalid(format!(
                     "provenance part_id '{}' / document_hash '{}' / \
-                     body_hash {:?} / engineering_setup_hash {:?} do \
-                     not match the producer identity (part_id non-blank \
-                     and the '-'-suffix of scene case_name '{}', hashes \
-                     64-char lowercase-hex SHA-256 when recorded); \
+                     body_hash {:?} / engineering_setup_hash {:?} / \
+                     run_id '{}' / results_hash '{}' / \
+                     solver_scene_hash '{}' do not match the producer \
+                     identity (part_id non-blank and the '-'-suffix of \
+                     scene case_name '{}', hashes 64-char lowercase-hex \
+                     SHA-256 when recorded, run_id \
+                     struct-<12 lowercase hex>, results_hash and \
+                     solver_scene_hash 64-char lowercase-hex SHA-256); \
                      provenance is derived from the run, not \
                      free-standing",
                     p.part_id,
                     p.document_hash,
                     p.body_hash,
                     p.engineering_setup_hash,
+                    p.run_id,
+                    p.results_hash,
+                    p.solver_scene_hash,
                     self.scene.case_name
                 )));
             }
@@ -7505,6 +7533,113 @@ mod tests {
             assert!(
                 format!("{err:?}").contains("voigt_stress_pa"),
                 "{tag} reason names voigt_stress_pa: {err:?}"
+            );
+        }
+        // Provenance receipt identity shape: run_id/results_hash/
+        // solver_scene_hash beside provenance were only equality-
+        // checked against the receipt, never shape-checked, so
+        // blanking or garbling them in both places (mesh_provenance
+        // removed, receipt binding trio emptied so the hash
+        // recomputation cannot refuse) loaded clean. The producer
+        // always writes 64-char lowercase-hex hashes and a
+        // struct-<12 lowercase hex> run_id, so pin exactly that
+        // shape. Residual: substituting a different valid-shaped
+        // hex string remains undetectable here.
+        let identity_shape = |tag: &str, mutate: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = base.clone();
+            value.as_object_mut().unwrap().remove("mesh_provenance");
+            for field in ["material_name", "material_hash", "input_hash"] {
+                value["run"]["receipt"][field] = serde_json::json!("");
+            }
+            mutate(&mut value);
+            let path = out_dir.join(format!("{tag}-results.json"));
+            std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+            WorkflowResults::load(&path)
+        };
+        // Controls: the genuine file, the binding-trio-emptied
+        // genuine-shaped file, a legacy no-provenance file, and an
+        // E2-shape run_id derived from the scene hash all load.
+        let genuine_path = out_dir.join("identity-shape-genuine-results.json");
+        std::fs::write(&genuine_path, serde_json::to_string_pretty(&base).unwrap()).unwrap();
+        WorkflowResults::load(&genuine_path).expect("genuine results must load");
+        identity_shape("identity-shape-trio-emptied-genuine", &|_v| {})
+            .expect("trio-emptied genuine-shaped identity must load");
+        let mut no_provenance = base.clone();
+        for key in ["equilibrium", "provenance", "mesh_provenance"] {
+            no_provenance.as_object_mut().unwrap().remove(key);
+        }
+        let no_provenance_path = out_dir.join("identity-shape-legacy-results.json");
+        std::fs::write(
+            &no_provenance_path,
+            serde_json::to_string_pretty(&no_provenance).unwrap(),
+        )
+        .unwrap();
+        WorkflowResults::load(&no_provenance_path).expect("legacy no-provenance results must load");
+        identity_shape("identity-shape-e2-run-id", &|v| {
+            let scene_hash = v["provenance"]["solver_scene_hash"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let run_id = format!("struct-{}", &scene_hash[..12]);
+            v["provenance"]["run_id"] = serde_json::json!(run_id);
+            v["run"]["receipt"]["run_id"] = serde_json::json!(run_id);
+        })
+        .expect("E2-shape struct-<scene_hash[..12]> run_id must load");
+        for (tag, field, mutate) in [
+            (
+                "identity-shape-blanked-trio",
+                "run_id",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["run_id"] = serde_json::json!("");
+                    v["provenance"]["results_hash"] = serde_json::json!("");
+                    v["provenance"]["solver_scene_hash"] = serde_json::json!("");
+                    v["run"]["receipt"]["run_id"] = serde_json::json!("");
+                    v["run"]["receipt"]["results_hash"] = serde_json::json!("");
+                    v["run"]["receipt"]["scene_hash"] = serde_json::json!("");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "identity-shape-non-hex-results-hash",
+                "results_hash",
+                &(|v: &mut serde_json::Value| {
+                    let garbage = "g".repeat(64);
+                    v["provenance"]["results_hash"] = serde_json::json!(garbage);
+                    v["run"]["receipt"]["results_hash"] = serde_json::json!(garbage);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "identity-shape-short-scene-hash",
+                "solver_scene_hash",
+                &(|v: &mut serde_json::Value| {
+                    let short =
+                        v["provenance"]["solver_scene_hash"].as_str().unwrap()[..32].to_string();
+                    v["provenance"]["solver_scene_hash"] = serde_json::json!(short);
+                    v["run"]["receipt"]["scene_hash"] = serde_json::json!(short);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "identity-shape-run-id-garbage",
+                "run_id",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["run_id"] = serde_json::json!("not-a-run-id");
+                    v["run"]["receipt"]["run_id"] = serde_json::json!("not-a-run-id");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "identity-shape-run-id-uppercase",
+                "run_id",
+                &(|v: &mut serde_json::Value| {
+                    v["provenance"]["run_id"] = serde_json::json!("struct-ABCDEF012345");
+                    v["run"]["receipt"]["run_id"] = serde_json::json!("struct-ABCDEF012345");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+        ] {
+            let err =
+                identity_shape(tag, mutate).expect_err(&format!("tampered {tag} must be refused"));
+            assert!(matches!(err, WorkflowError::InvalidResults { .. }));
+            assert!(
+                format!("{err:?}").contains(field),
+                "{tag} reason names {field}: {err:?}"
             );
         }
         legacy["run"]["results"]["nodal_displacements_m"]
