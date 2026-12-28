@@ -5576,6 +5576,80 @@ fn run_remote_refuses_ext_selection_flags_by_name() {
 }
 
 #[test]
+fn run_rn_refuses_ext_selection_flags_by_name() {
+    let dir = temp_dir("run-rn-ext-flags");
+    // --profile/--ext/--ext-dir only select the extension host a
+    // local scene run boots; the .rn branch of `run` never boots one
+    // (it reads the script and runs it in the Rune sandbox), so each
+    // would be silently dropped. The existing-script row proves the
+    // run no longer exits 0 having ignored the flag; the
+    // missing-script rows prove the refusal runs before the script
+    // is read (a refusal naming the flag, not a script-read error).
+    // --ext-dir points at an existing directory so only the refusal
+    // can fail it.
+    let good = write(&dir, "good.rn", "pub fn main() { 7 }\n");
+    let good_arg = good.to_str().unwrap();
+    let out = run(&dir, &["--ext", "banana", "run", good_arg]);
+    let err = assert_fails(&out, "--ext banana run good.rn");
+    for name in ["--ext", "banana"] {
+        assert!(err.contains(name), "stderr names {name}: {err}");
+    }
+    assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+    let missing = dir.join("missing.rn");
+    let missing_arg = missing.to_str().unwrap();
+    let ext_root = temp_dir("run-rn-ext-root");
+    let ext_root_arg = ext_root.to_str().unwrap();
+    for (args, flag) in [
+        (vec!["--profile", "banana", "run", missing_arg], "--profile"),
+        (vec!["--ext", "user.x", "run", missing_arg], "--ext"),
+        (
+            vec!["--ext-dir", ext_root_arg, "run", missing_arg],
+            "--ext-dir",
+        ),
+    ] {
+        let out = run(&dir, &args);
+        let err = assert_fails(&out, "run missing.rn with ext-selection flag");
+        assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        assert!(
+            !err.contains("reading Rune script"),
+            "{args:?} refused before script read: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Controls: a plain .rn run still exits 0, and a launcher-derived
+    // profile (no explicit --profile) is not refused. The launcher
+    // fixture is written the same way the launcher test above writes
+    // one.
+    let ran = assert_ok(&run(&dir, &["run", good_arg]), "run good.rn");
+    assert_eq!(ran["return_value"], 7, "{ran}");
+    let file = dir.join("launcher.json");
+    let out = run(
+        &dir,
+        &[
+            "launcher",
+            "write",
+            "--profile",
+            "drones",
+            "--out",
+            file.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "launcher write: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ran = assert_ok(
+        &run(
+            &dir,
+            &["--launcher", file.to_str().unwrap(), "run", good_arg],
+        ),
+        "--launcher run good.rn",
+    );
+    assert_eq!(ran["return_value"], 7, "{ran}");
+}
+
+#[test]
 fn remote_submit_refuses_wait_only_flags_without_wait_by_name() {
     let dir = temp_dir("remote-submit-wait-only");
     // --out-dir/--timeout-s are documented as --wait-only: without

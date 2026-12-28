@@ -4785,11 +4785,13 @@ fn cmd_run(
         );
     }
     // --profile/--ext/--ext-dir only select the extension host a
-    // local run boots; a remote run boots no host here (the worker
-    // boots its own selection at `worker serve` launch), so each
-    // would be silently dropped. A launcher-derived profile is not
-    // an explicit --profile and is exempt, matching verify.
-    if remote.host_port.is_some()
+    // local scene run boots; a remote run boots no host here (the
+    // worker boots its own selection at `worker serve` launch) and
+    // neither does a .rn script run (the Rune sandbox branch below
+    // never boots one), so each would be silently dropped. A
+    // launcher-derived profile is not an explicit --profile and is
+    // exempt, matching verify.
+    if (remote.host_port.is_some() || is_rn)
         && (ext_flags.profile_explicit || !ext_flags.ext.is_empty() || !ext_flags.dirs.is_empty())
     {
         let mut named: Vec<String> = Vec::new();
@@ -4811,11 +4813,20 @@ fn cmd_run(
                 .join(", ");
             named.push(format!("--ext-dir ({dirs})"));
         }
+        if remote.host_port.is_some() {
+            anyhow::bail!(
+                "{} cannot be combined with --remote: a remote run boots no \
+                 extension host here, so the selection would be silently \
+                 dropped; the worker boots its own selection at `worker \
+                 serve` launch (drop the flag(s) or drop --remote to run \
+                 locally)",
+                named.join(", ")
+            );
+        }
         anyhow::bail!(
-            "{} cannot be combined with --remote: a remote run boots no \
-             extension host here, so the selection would be silently \
-             dropped; the worker boots its own selection at `worker \
-             serve` launch (drop the flag(s) or drop --remote to run \
+            "{} cannot be combined with a .rn script run: a Rune script \
+             run boots no extension host, so the selection would be \
+             silently dropped (drop the flag(s) or run a scene JSON \
              locally)",
             named.join(", ")
         );
