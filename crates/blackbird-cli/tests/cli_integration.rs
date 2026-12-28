@@ -6218,3 +6218,79 @@ fn report_refuses_extension_flags_by_name() {
     assert_eq!(report["mode"], "subset", "{report}");
     assert_eq!(report["report_all_green"], true, "{report}");
 }
+
+#[test]
+fn ext_scaffold_refuses_extension_flags_by_name() {
+    let dir = temp_dir("ext-scaffold-ext-flags");
+    // --profile/--ext/--ext-dir are global flags, but `ext scaffold`
+    // only writes a new extension directory: it never boots an
+    // extension host and never discovers existing extensions, so each
+    // would be silently dropped (`--ext banana ext scaffold` used to
+    // exit 0 and write the scaffold, `--profile banana` was never
+    // validated, and a nonexistent `--ext-dir` was never checked).
+    // Refuse each by name, in either flag order, before anything is
+    // written.
+    for (args, flag) in [
+        (
+            vec!["--ext", "banana", "ext", "scaffold", "user.probe", "--out", "ext-root/user.probe"],
+            "--ext (banana)",
+        ),
+        (
+            vec!["ext", "scaffold", "user.probe", "--out", "ext-root/user.probe", "--ext", "banana"],
+            "--ext (banana)",
+        ),
+        (
+            vec!["--profile", "banana", "ext", "scaffold", "user.probe", "--out", "ext-root/user.probe"],
+            "--profile (banana)",
+        ),
+        (
+            vec!["--ext-dir", "no-such-ext-root", "ext", "scaffold", "user.probe", "--out", "ext-root/user.probe"],
+            "--ext-dir (no-such-ext-root)",
+        ),
+    ] {
+        let out = run(&dir, &args);
+        let err = assert_fails(&out, "ext scaffold with extension flag");
+        for name in [flag, "ext scaffold"] {
+            assert!(err.contains(name), "{args:?} stderr names {name}: {err}");
+        }
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+        assert!(
+            !dir.join("ext-root/user.probe").exists(),
+            "{args:?} must write nothing"
+        );
+    }
+    // Combined flags are all named in one refusal, not one at a time.
+    let out = run(
+        &dir,
+        &[
+            "--profile", "core", "--ext", "banana", "--ext-dir", "no-such-ext-root",
+            "ext", "scaffold", "user.probe", "--out", "ext-root/user.probe",
+        ],
+    );
+    let err = assert_fails(&out, "combined extension flags with ext scaffold");
+    for name in ["--profile (core)", "--ext (banana)", "--ext-dir (no-such-ext-root)"] {
+        assert!(err.contains(name), "stderr names {name}: {err}");
+    }
+    assert!(!dir.join("ext-root/user.probe").exists(), "must write nothing");
+    // Controls: plain scaffold still exits 0, and a launcher-derived
+    // profile (no explicit --profile) is not refused.
+    let out = run(
+        &dir,
+        &["ext", "scaffold", "user.probe", "--out", "ext-root/user.probe"],
+    );
+    assert_ok(&out, "ext scaffold");
+    let file = dir.join("launcher.json");
+    let out = run(
+        &dir,
+        &["launcher", "write", "--profile", "drones", "--out", file.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "launcher write: {}", stderr(&out));
+    let out = run(
+        &dir,
+        &[
+            "--launcher", file.to_str().unwrap(),
+            "ext", "scaffold", "user.second", "--out", "ext-root/user.second",
+        ],
+    );
+    assert_ok(&out, "--launcher ext scaffold");
+}

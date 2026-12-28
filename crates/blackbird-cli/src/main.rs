@@ -9940,18 +9940,58 @@ fn cmd_ext(action: ExtCommands, flags: &ExtFlags) -> Result<()> {
             description,
             author,
             force,
-        } => cmd_ext_scaffold(
-            &id,
-            out.as_deref(),
-            &backend,
-            &kind,
-            &mode,
-            target,
-            name,
-            description,
-            author,
-            force,
-        ),
+        } => {
+            // --profile/--ext/--ext-dir only select the extension host
+            // a command boots or the roots it discovers from; scaffold
+            // only writes a new extension directory and does neither,
+            // so each would be silently dropped (`--ext banana ext
+            // scaffold` exited 0 and wrote the scaffold, an invalid
+            // --profile was never validated, a missing --ext-dir never
+            // checked). Refuse by name before anything is written. A
+            // launcher-derived profile is not an explicit --profile
+            // and is exempt, matching report and verify.
+            if flags.profile_explicit || !flags.ext.is_empty() || !flags.dirs.is_empty() {
+                let mut named: Vec<String> = Vec::new();
+                if flags.profile_explicit {
+                    named.push(format!(
+                        "--profile ({})",
+                        flags.profile.as_deref().unwrap_or("")
+                    ));
+                }
+                if !flags.ext.is_empty() {
+                    named.push(format!("--ext ({})", flags.ext.join(", ")));
+                }
+                if !flags.dirs.is_empty() {
+                    let dirs = flags
+                        .dirs
+                        .iter()
+                        .map(|d| d.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    named.push(format!("--ext-dir ({dirs})"));
+                }
+                anyhow::bail!(
+                    "{} cannot be used with ext scaffold: scaffold only writes a new \
+                     extension directory and never boots an extension host or discovers \
+                     existing extensions, so the selection would be silently dropped \
+                     (drop the flag(s) to scaffold, or use `ext list`/`ext load` to \
+                     select existing extensions)",
+                    named.join(", ")
+                );
+            }
+            cmd_ext_scaffold(
+                &id,
+                out.as_deref(),
+                &backend,
+                &kind,
+                &mode,
+                target,
+                name,
+                description,
+                author,
+                force,
+            )
+        }
         ExtCommands::Build {
             dir,
             debug,
