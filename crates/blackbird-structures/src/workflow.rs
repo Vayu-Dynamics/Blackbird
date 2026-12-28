@@ -810,8 +810,10 @@ impl WorkflowResults {
         // defaults equal the producer shape (seed 0, bar_area_m2
         // 1.0e-4 via default_bar_area, sections default all-None,
         // empty vecs, None options), so legacy files with those
-        // keys absent still load. `analysis` is deliberately not
-        // pinned here.
+        // keys absent still load. `analysis` is not pinned here:
+        // pre-field legacy files default it to TrussLinearStatic,
+        // so it is pinned era-gated beside the receipt-solver check
+        // below instead.
         {
             let scene = &self.scene;
             let mut deviations: Vec<String> = Vec::new();
@@ -1492,6 +1494,31 @@ impl WorkflowResults {
         {
             return Err(invalid(
                 "run receipt status/seed/maxima do not match the embedded scene/results"
+                    .to_string(),
+            ));
+        }
+        // Pin scene.analysis on era-marked files: receipt.solver is
+        // derived from scene.analysis just below and
+        // provenance.solver is cross-checked against the receipt,
+        // so flipping all three to truss_linear_static with the
+        // receipt binding emptied would present this Tet4
+        // linear-static solve as a truss solve. The sole producer
+        // hard-codes LinearStatic, so a file carrying any
+        // current-era marker (equilibrium, provenance, or a
+        // non-empty receipt input_hash) must state linear_static.
+        // Marker-absent legacy files are untouched: pre-field files
+        // default analysis to TrussLinearStatic and still load
+        // (residual: such a file can still present as truss).
+        let era_marked = self.equilibrium.is_some()
+            || self.provenance.is_some()
+            || !receipt.input_hash.is_empty();
+        if era_marked && self.scene.analysis != StructAnalysisKind::LinearStatic {
+            return Err(invalid(
+                "embedded scene analysis is 'truss_linear_static', not \
+                 'linear_static': an era-marked results file (equilibrium, \
+                 provenance, or receipt input_hash present) was produced \
+                 by the linear-static workflow, so its analysis cannot \
+                 claim a truss solve"
                     .to_string(),
             ));
         }
@@ -6662,6 +6689,71 @@ mod tests {
             v["provenance"]["point_load_count"] = serde_json::json!(count + 1);
         })
         .expect("split half-force point loads must keep the moment sum and load");
+        // Scene-analysis pin, era-marked files only: receipt.solver
+        // is derived from scene.analysis and provenance.solver is
+        // cross-checked against the receipt, so flipping all three
+        // to truss_linear_static with the receipt binding emptied
+        // kept every stored block internally consistent and loaded
+        // clean, presenting the Tet4 linear-static solve as a truss
+        // solve. The sole producer hard-codes LinearStatic, so an
+        // era-marked file (equilibrium or provenance present, or a
+        // non-empty receipt input_hash) must state linear_static.
+        // Marker-absent legacy files keep the old rule: pre-field
+        // files default scene.analysis to TrussLinearStatic and
+        // still load.
+        let err = tampered("scene-analysis-truss", &|v: &mut serde_json::Value| {
+            for field in ["material_name", "material_hash", "input_hash"] {
+                v["run"]["receipt"][field] = serde_json::json!("");
+            }
+            v["scene"]["analysis"] = serde_json::json!("truss_linear_static");
+            v["run"]["receipt"]["solver"] = serde_json::json!("truss_linear_static");
+            v["provenance"]["solver"] = serde_json::json!("truss_linear_static");
+        })
+        .expect_err("era-marked truss analysis must be refused");
+        assert!(matches!(err, WorkflowError::InvalidResults { .. }));
+        for name in ["analysis", "linear_static"] {
+            assert!(
+                format!("{err:?}").contains(name),
+                "scene-analysis reason names {name}: {err:?}"
+            );
+        }
+        // Controls: the genuine current-era file loads (asserted
+        // above); stripping equilibrium/provenance/mesh_provenance
+        // with the receipt binding emptied and the scene.analysis
+        // key removed (serde default TrussLinearStatic) plus a
+        // truss receipt solver is the legacy shape and still loads,
+        // as does stating truss_linear_static explicitly in that
+        // marker-absent shape.
+        tampered(
+            "scene-analysis-legacy-default",
+            &|v: &mut serde_json::Value| {
+                let object = v.as_object_mut().unwrap();
+                object.remove("equilibrium");
+                object.remove("provenance");
+                object.remove("mesh_provenance");
+                for field in ["material_name", "material_hash", "input_hash"] {
+                    v["run"]["receipt"][field] = serde_json::json!("");
+                }
+                v["scene"].as_object_mut().unwrap().remove("analysis");
+                v["run"]["receipt"]["solver"] = serde_json::json!("truss_linear_static");
+            },
+        )
+        .expect("marker-absent legacy results without scene.analysis must load");
+        tampered(
+            "scene-analysis-legacy-explicit",
+            &|v: &mut serde_json::Value| {
+                let object = v.as_object_mut().unwrap();
+                object.remove("equilibrium");
+                object.remove("provenance");
+                object.remove("mesh_provenance");
+                for field in ["material_name", "material_hash", "input_hash"] {
+                    v["run"]["receipt"][field] = serde_json::json!("");
+                }
+                v["scene"]["analysis"] = serde_json::json!("truss_linear_static");
+                v["run"]["receipt"]["solver"] = serde_json::json!("truss_linear_static");
+            },
+        )
+        .expect("marker-absent legacy results stating truss analysis must load");
         // Legacy face_bindings without tolerance provenance (and
         // without the additive error/confidence/candidate fields,
         // which default) still load: the internal confidence binding
