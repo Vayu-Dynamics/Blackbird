@@ -98,9 +98,10 @@ enum Commands {
         /// Optional initial scene JSON when running a .rn script
         #[arg(long)]
         scene: Option<PathBuf>,
-        /// Deterministic seed override (default 0)
-        #[arg(long, default_value_t = 0)]
-        seed: u64,
+        /// Deterministic seed override (omitted: keep scene's seed;
+        /// .rn defaults 0)
+        #[arg(long)]
+        seed: Option<u64>,
         /// Emit single-line JSON progress events on stderr
         #[arg(long)]
         progress: bool,
@@ -4755,7 +4756,7 @@ struct RemoteRunOpts<'a> {
 fn cmd_run(
     target_file: &Path,
     scene_override: Option<&Path>,
-    seed: u64,
+    seed: Option<u64>,
     progress: bool,
     remote: RemoteRunOpts<'_>,
     ext_flags: &ExtFlags,
@@ -4869,7 +4870,7 @@ fn cmd_run(
             None
         };
         let cfg = ScriptConfig {
-            seed,
+            seed: seed.unwrap_or(0),
             ..Default::default()
         };
         let outcome = run_script(&source, initial_scene, &cfg)?;
@@ -4880,7 +4881,7 @@ fn cmd_run(
     let raw = std::fs::read_to_string(target_file)
         .with_context(|| format!("reading scene {}", target_file.display()))?;
     let mut scene = CaseScene::from_json_str(&raw)?;
-    if seed != 0 {
+    if let Some(seed) = seed {
         scene.seed = seed;
     }
     let base_dir = target_file
@@ -10890,7 +10891,7 @@ fn cmd_remote(action: RemoteCommands) -> Result<()> {
 /// progress, fetch and verify locally.
 fn cmd_run_remote(
     scene_file: &Path,
-    seed: u64,
+    seed: Option<u64>,
     progress: bool,
     host_port: &str,
     token_env: Option<&str>,
@@ -10899,7 +10900,7 @@ fn cmd_run_remote(
     let raw = std::fs::read_to_string(scene_file)
         .with_context(|| format!("reading scene {}", scene_file.display()))?;
     let mut scene = CaseScene::from_json_str(&raw)?;
-    if seed != 0 {
+    if let Some(seed) = seed {
         scene.seed = seed;
     }
     let base_dir = scene_file
@@ -10912,7 +10913,7 @@ fn cmd_run_remote(
     if let Some(blocker) = report.blockers.first() {
         anyhow::bail!("preflight blocker {}: {}", blocker.code, blocker.message);
     }
-    let scene_json = if seed != 0 {
+    let scene_json = if seed.is_some() {
         serde_json::to_string_pretty(&scene)?
     } else {
         raw

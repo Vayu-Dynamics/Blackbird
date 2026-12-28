@@ -594,6 +594,35 @@ fn scene_validate_and_run_panel_case_deterministically() {
 }
 
 #[test]
+fn run_seed_zero_overrides_scene_seed() {
+    let dir = temp_dir("run-seed-zero");
+    // Scene seed 7: an explicit --seed 0 must solve seed 0, not be
+    // indistinguishable from omitting the flag (which keeps 7).
+    let scene = write(
+        &dir,
+        "scene.json",
+        &PANEL_SCENE.replace("\"seed\": 0", "\"seed\": 7"),
+    );
+    let scene_arg = scene.to_str().unwrap();
+
+    let out = assert_ok(
+        &run(&dir, &["run", scene_arg, "--seed", "0"]),
+        "run panel scene seed 7 with --seed 0",
+    );
+    assert_eq!(out["receipt"]["seed"], 0, "{out}");
+
+    // Controls: no flag keeps the scene's seed; a non-zero flag
+    // overrides it.
+    let out = assert_ok(&run(&dir, &["run", scene_arg]), "run panel scene seed 7");
+    assert_eq!(out["receipt"]["seed"], 7, "{out}");
+    let out = assert_ok(
+        &run(&dir, &["run", scene_arg, "--seed", "9"]),
+        "run panel scene seed 7 with --seed 9",
+    );
+    assert_eq!(out["receipt"]["seed"], 9, "{out}");
+}
+
+#[test]
 fn run_refuses_ignored_scene_and_token_env_flags_by_name() {
     let dir = temp_dir("run-ignored-flags");
     let scene = write(&dir, "scene.json", PANEL_SCENE);
