@@ -3751,7 +3751,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             DevCommands::KrylovBench { blocks, iters } => cmd::dev::cmd_krylov_bench(blocks, iters),
         },
         Commands::Demo { progress, solvers } => cmd_demo(progress, solvers.as_deref()),
-        Commands::Report { group } => cmd_report(group.as_deref()),
+        Commands::Report { group } => cmd_report(group.as_deref(), &ext_flags),
         Commands::BenchmarkSuite {
             format,
             materials_dir,
@@ -7400,7 +7400,42 @@ fn cmd_verify(
     Ok(())
 }
 
-fn cmd_report(group: Option<&str>) -> Result<()> {
+fn cmd_report(group: Option<&str>, ext_flags: &ExtFlags) -> Result<()> {
+    // --profile/--ext/--ext-dir only select the extension host a
+    // command boots; report never boots one and its JSON has no
+    // extensions key, so each would be silently dropped (`report
+    // --ext banana` reported green core-only, an invalid --profile
+    // was never validated, a missing --ext-dir never checked).
+    // Extension gates run under `verify --ext <ids>`; report is
+    // core-only. A launcher-derived profile is not an explicit
+    // --profile and is exempt, matching verify and run --remote.
+    if ext_flags.profile_explicit || !ext_flags.ext.is_empty() || !ext_flags.dirs.is_empty() {
+        let mut named: Vec<String> = Vec::new();
+        if ext_flags.profile_explicit {
+            named.push(format!(
+                "--profile ({})",
+                ext_flags.profile.as_deref().unwrap_or("")
+            ));
+        }
+        if !ext_flags.ext.is_empty() {
+            named.push(format!("--ext ({})", ext_flags.ext.join(", ")));
+        }
+        if !ext_flags.dirs.is_empty() {
+            let dirs = ext_flags
+                .dirs
+                .iter()
+                .map(|d| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            named.push(format!("--ext-dir ({dirs})"));
+        }
+        anyhow::bail!(
+            "{} cannot be used with report: report never boots an extension host, so the \
+             selection would be silently dropped; extension gates run under `verify --ext \
+             <ids>` (drop the flag(s) for a core-only report)",
+            named.join(", ")
+        );
+    }
     let project_root = project_root()?;
     let groups = parse_verify_groups(group)?;
     let subset = groups.len() < VerifyGroup::all().len();

@@ -5802,3 +5802,101 @@ fn worker_serve_refuses_token_and_token_env_together_by_name() {
     );
     assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
 }
+
+#[test]
+fn report_refuses_extension_flags_by_name() {
+    let dir = temp_dir("report-ext-flags");
+    // --profile/--ext/--ext-dir are global flags, but `report` never
+    // boots an extension host and its JSON has no extensions key, so
+    // each would be silently dropped: `report --ext banana` used to
+    // report green core-only, `--profile banana` was never validated,
+    // and a nonexistent `--ext-dir` was never checked. Refuse each by
+    // name, in either flag order, pointing at `verify --ext` where
+    // extension gates actually run. The refusal runs before the
+    // project root is resolved, so a temp dir is fine here.
+    for (args, flag) in [
+        (
+            vec!["report", "--group", "tier", "--ext", "banana"],
+            "--ext (banana)",
+        ),
+        (
+            vec!["--ext", "banana", "report", "--group", "tier"],
+            "--ext (banana)",
+        ),
+        (
+            vec!["report", "--group", "tier", "--profile", "banana"],
+            "--profile (banana)",
+        ),
+        (
+            vec!["report", "--group", "tier", "--ext-dir", "no-such-ext-root"],
+            "--ext-dir (no-such-ext-root)",
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for name in [flag, "verify --ext"] {
+            assert!(err.contains(name), "{args:?} stderr names {name}: {err}");
+        }
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Combined flags are all named in one refusal, not one at a time.
+    let out = run(
+        &dir,
+        &["--profile", "core", "--ext", "banana", "report", "--group", "tier"],
+    );
+    let err = assert_fails(&out, "--profile core --ext banana report");
+    for name in ["--profile (core)", "--ext (banana)", "verify --ext"] {
+        assert!(err.contains(name), "stderr names {name}: {err}");
+    }
+    assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+    // Controls: the core-only subset report still exits 0 green, and
+    // a launcher-derived profile (no explicit --profile) is not
+    // refused. The launcher fixture is written the same way the
+    // launcher test above writes one; report runs from the repo
+    // root, as the gate does.
+    let repo = repo_path(&[]);
+    let report = assert_ok(
+        &run(&repo, &["report", "--group", "tier"]),
+        "report --group tier",
+    );
+    assert_eq!(report["mode"], "subset", "{report}");
+    assert_eq!(report["report_all_green"], true, "{report}");
+    let file = dir.join("launcher.json");
+    let out = run(
+        &dir,
+        &[
+            "launcher",
+            "write",
+            "--profile",
+            "drones",
+            "--out",
+            file.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "launcher write: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = assert_ok(
+        &run(
+            &repo,
+            &[
+                "--launcher",
+                file.to_str().unwrap(),
+                "report",
+                "--group",
+                "tier",
+            ],
+        ),
+        "--launcher report --group tier",
+    );
+    assert_eq!(report["mode"], "subset", "{report}");
+    assert_eq!(report["report_all_green"], true, "{report}");
+}
