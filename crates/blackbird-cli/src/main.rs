@@ -4330,6 +4330,20 @@ fn cmd_flight(action: FlightCommands) -> Result<()> {
                 "trim": trim,
             });
             println!("{}", serde_json::to_string_pretty(&out)?);
+            // Print-then-bail (the linearise --at-trim precedent): the
+            // JSON above keeps the unconverged point and its residuals
+            // inspectable, but the exit code must not read as success —
+            // a caller checking only the exit status would otherwise
+            // consume a non-trim point as a trim point.
+            if !trim.converged {
+                anyhow::bail!(
+                    "flight trim: trim did not converge (force residual {:?}, \
+                     moment residual {}); the JSON above is the unconverged \
+                     point, not a trim point",
+                    trim.force_residual,
+                    trim.moment_residual
+                );
+            }
             Ok(())
         }
         FlightCommands::Simulate {

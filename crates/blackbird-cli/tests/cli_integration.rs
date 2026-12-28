@@ -4744,6 +4744,28 @@ fn flight_trim_simulate_linearise_and_refusals() {
     let throttle = out["trim"]["throttle"].as_f64().unwrap();
     assert!((0.0..=1.0).contains(&throttle), "throttle {throttle}");
 
+    // Unconverged trim (5 m/s is below what this airframe can trim at):
+    // the JSON document still prints so the residual is inspectable, but
+    // the exit code must not read as success — a caller checking only
+    // the exit status would otherwise consume a non-trim point as trim.
+    let out = run(
+        &dir,
+        &["flight", "trim", "--params", params_arg, "--airspeed", "5"],
+    );
+    assert!(
+        !out.status.success(),
+        "unconverged flight trim should exit non-zero\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("did not converge"),
+        "stderr: {}",
+        stderr(&out)
+    );
+    let doc = stdout_json(&out);
+    assert_eq!(doc["trim"]["converged"], false, "{doc}");
+
     // Simulate: 1 s at dt 0.01 from the params block, fuel burns down.
     let out = assert_ok(
         &run(&dir, &["flight", "simulate", "--params", params_arg]),
