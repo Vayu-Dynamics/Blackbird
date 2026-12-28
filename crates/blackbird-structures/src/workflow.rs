@@ -57,6 +57,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::assemble::{ConstraintPreset, PointLoad};
+use crate::element::tet4_recover_stress;
 use crate::failure::{
     assess_failure, von_mises_pa, ElementStressDemand, FailureCriterion, FailureError,
     FailurePolicy, FailureReport,
@@ -1996,6 +1997,84 @@ impl WorkflowResults {
                             element.kind,
                             stress.axial_strain,
                             stress.voigt_stress_pa[0] / e_pa
+                        )));
+                    }
+                }
+            }
+            // Bind Tet4 Voigt stresses to the stored displacements:
+            // recovery derives each row with tet4_recover_stress from
+            // the same displacements persisted as
+            // nodal_displacements_m and the material record whose
+            // E/nu provenance copies (always both recorded by the
+            // producer), and Tet4 arithmetic is unchanged since that
+            // recovery was introduced, so exact f64 re-derivation
+            // (serde_json round-trips f64 exactly, no tolerance)
+            // reproduces every genuine row. Without this, scaled or
+            // zeroed displacements — or an in-range poisson_ratio
+            // rewrite, previously only range-checked — loaded clean
+            // beside stresses they never produced, once the receipt
+            // binding was emptied. E or nu absent, or provenance
+            // absent, skips the binding and still loads: that
+            // downgrade shape is the residual. A fully consistent
+            // re-derivation (displacements, stresses and every
+            // derived row rewritten together) is undetectable here,
+            // and rigid-body displacement modes are benign (they
+            // recover zero strain, so genuine stresses still match).
+            if let (Some(e_pa), Some(nu)) = (p.material.youngs_modulus_pa, p.material.poisson_ratio)
+            {
+                for (element, stress) in self
+                    .scene
+                    .mesh
+                    .elements
+                    .iter()
+                    .zip(results.element_stresses.iter())
+                {
+                    if element.kind != ElementKind::Tet4 {
+                        continue;
+                    }
+                    let mut pts = [[0.0_f64; 3]; 4];
+                    let mut u12 = [0.0_f64; 12];
+                    if element.nodes.len() != 4 {
+                        return Err(invalid(format!(
+                            "element {} is Tet4 with {} nodes, not 4; its \
+                             voigt_stress_pa cannot be re-derived",
+                            element.id,
+                            element.nodes.len()
+                        )));
+                    }
+                    for (a, &nid) in element.nodes.iter().enumerate() {
+                        let (Some(node), Some(displacement)) = (
+                            self.scene.mesh.nodes.get(nid),
+                            results.nodal_displacements_m.get(nid),
+                        ) else {
+                            return Err(invalid(format!(
+                                "element {} names node {nid}, outside the \
+                                 embedded mesh/displacements; its \
+                                 voigt_stress_pa cannot be re-derived",
+                                element.id
+                            )));
+                        };
+                        pts[a] = *node;
+                        u12[a * 3..a * 3 + 3].copy_from_slice(displacement);
+                    }
+                    let recovered = tet4_recover_stress(pts, u12, e_pa, nu).map_err(|e| {
+                        invalid(format!(
+                            "element {} voigt_stress_pa cannot be re-derived \
+                             from nodal_displacements_m with provenance \
+                             youngs_modulus_pa {e_pa} Pa / poisson_ratio \
+                             {nu}: {e}",
+                            element.id
+                        ))
+                    })?;
+                    if recovered != stress.voigt_stress_pa {
+                        return Err(invalid(format!(
+                            "element {} voigt_stress_pa {:?} Pa does not match \
+                             the stress re-derived from \
+                             nodal_displacements_m with provenance \
+                             youngs_modulus_pa {e_pa} Pa / poisson_ratio \
+                             {nu} ({recovered:?} Pa); stored stresses are \
+                             derived from the run, not free-standing",
+                            element.id, stress.voigt_stress_pa
                         )));
                     }
                 }
@@ -7248,6 +7327,85 @@ mod tests {
             "{:?}",
             loaded.failure.elements
         );
+        // Tet4 stress/displacement binding: stored Voigt stresses are
+        // recovered from the stored displacements with the provenance
+        // E/nu, so re-deriving them must reproduce every row exactly.
+        // Each case first downgrades the base (mesh_provenance removed,
+        // receipt binding trio emptied) so the scene/results hashes
+        // cannot refuse it — only the new binding can. Controls: the
+        // genuine file and the downgraded-untampered file load (here
+        // and above), as do the existing legacy / no-E / no-nu files
+        // above (E or nu absent, or provenance absent, skips the
+        // binding — the downgrade residual). A fully consistent
+        // re-derivation (displacements, stresses and every derived
+        // row rewritten together) remains undetectable, and
+        // rigid-body displacement modes are benign (zero strain).
+        let tet4_binding = |tag: &str, mutate: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = base.clone();
+            value.as_object_mut().unwrap().remove("mesh_provenance");
+            for field in ["material_name", "material_hash", "input_hash"] {
+                value["run"]["receipt"][field] = serde_json::json!("");
+            }
+            mutate(&mut value);
+            let path = out_dir.join(format!("{tag}-results.json"));
+            std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+            WorkflowResults::load(&path)
+        };
+        tet4_binding("tet4-binding-downgraded-genuine", &|_v| {})
+            .expect("downgraded untampered results must load");
+        for (tag, mutate) in [
+            (
+                "tet4-binding-displacements-doubled",
+                &(|v: &mut serde_json::Value| {
+                    for row in v["run"]["results"]["nodal_displacements_m"]
+                        .as_array_mut()
+                        .unwrap()
+                    {
+                        for component in row.as_array_mut().unwrap() {
+                            let value = component.as_f64().unwrap();
+                            *component = serde_json::json!(value * 2.0);
+                        }
+                    }
+                    for holder in ["results", "receipt"] {
+                        let max = v["run"][holder]["max_displacement_m"].as_f64().unwrap();
+                        v["run"][holder]["max_displacement_m"] = serde_json::json!(max * 2.0);
+                    }
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "tet4-binding-displacements-zeroed",
+                &(|v: &mut serde_json::Value| {
+                    for row in v["run"]["results"]["nodal_displacements_m"]
+                        .as_array_mut()
+                        .unwrap()
+                    {
+                        *row = serde_json::json!([0.0, 0.0, 0.0]);
+                    }
+                    v["run"]["results"]["max_displacement_m"] = serde_json::json!(0.0);
+                    v["run"]["receipt"]["max_displacement_m"] = serde_json::json!(0.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                // Genuine nu is 0.33 (Al 7075-T6); 0.30 is in the
+                // physical range, so only re-derivation can refuse it.
+                "tet4-binding-poisson-rewritten",
+                &(|v: &mut serde_json::Value| {
+                    assert_eq!(
+                        v["provenance"]["material"]["poisson_ratio"].as_f64(),
+                        Some(0.33)
+                    );
+                    v["provenance"]["material"]["poisson_ratio"] = serde_json::json!(0.30);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+        ] {
+            let err =
+                tet4_binding(tag, mutate).expect_err(&format!("tampered {tag} must be refused"));
+            assert!(matches!(err, WorkflowError::InvalidResults { .. }));
+            assert!(
+                format!("{err:?}").contains("voigt_stress_pa"),
+                "{tag} reason names voigt_stress_pa: {err:?}"
+            );
+        }
         legacy["run"]["results"]["nodal_displacements_m"]
             .as_array_mut()
             .unwrap()
