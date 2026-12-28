@@ -869,6 +869,84 @@ impl WorkflowResults {
                 )));
             }
         }
+        // Bind the embedded scene's point_loads to the stored
+        // applied_load_sum_n unconditionally (legacy files included):
+        // with provenance absent the loads were bound to nothing (the
+        // count check lives in the provenance branch), so a legacy
+        // file could scale, empty or move them — or invent a moment
+        // — and still present the stored results as that load case.
+        // The scene-shape pin above leaves point_loads the sole load
+        // source; the sole producer pushes only moment-[0.0; 3] loads
+        // and check_meaningful_loading refuses empty, out-of-mesh and
+        // non-finite ones before the solve. Assembly accumulates each
+        // load into f_global per node in list order and recovery sums
+        // f_global node-ascending into applied_load_sum_n, so the
+        // re-derivation must aggregate per node in list order first,
+        // then sum nodes ascending — a naive list-order sum can
+        // differ in the last ulp. Exact equality (serde_json
+        // round-trips f64 exactly); splitting one load into two
+        // half-force entries on the same node keeps the per-node
+        // aggregate and still loads. Residuals, stated not hidden:
+        // applied_load_moment_sum_nm is not bound here (pre-M0 files
+        // default moment to [0.0; 3], so a moment-sum pin would need
+        // its own legacy rule), and a redistribution preserving
+        // every per-node aggregate is undetectable — it is also
+        // physically the identical load case.
+        {
+            let node_count = self.scene.mesh.nodes.len();
+            let mut per_node = vec![[0.0_f64; 3]; node_count];
+            let mut deviations: Vec<String> = Vec::new();
+            if self.scene.point_loads.is_empty() {
+                deviations.push("point_loads is empty".to_string());
+            }
+            for load in &self.scene.point_loads {
+                if load.node >= node_count {
+                    deviations.push(format!(
+                        "point_loads node {} is outside the embedded mesh \
+                         ({node_count} nodes)",
+                        load.node
+                    ));
+                    continue;
+                }
+                if load.force.iter().any(|v| !v.is_finite()) {
+                    deviations.push(format!(
+                        "point_loads node {} force {:?} N is non-finite",
+                        load.node, load.force
+                    ));
+                }
+                if load.moment != [0.0; 3] {
+                    deviations.push(format!(
+                        "point_loads node {} moment {:?} N*m is not [0.0, 0.0, 0.0]",
+                        load.node, load.moment
+                    ));
+                }
+                for (slot, force) in per_node[load.node].iter_mut().zip(load.force) {
+                    *slot += force;
+                }
+            }
+            let mut applied_load_sum_n = [0.0_f64; 3];
+            for node_force in &per_node {
+                for (slot, force) in applied_load_sum_n.iter_mut().zip(node_force) {
+                    *slot += force;
+                }
+            }
+            if applied_load_sum_n != results.applied_load_sum_n {
+                deviations.push(format!(
+                    "point_loads sum to {applied_load_sum_n:?} N, not the stored \
+                     applied_load_sum_n {:?} N",
+                    results.applied_load_sum_n
+                ));
+            }
+            if !deviations.is_empty() {
+                return Err(invalid(format!(
+                    "embedded scene point_loads do not bind to the stored \
+                     applied_load_sum_n: {}; the producer persists non-empty, \
+                     in-mesh, finite, moment-free point_loads summing exactly \
+                     to applied_load_sum_n",
+                    deviations.join("; ")
+                )));
+            }
+        }
         if results.nodal_displacements_m.len() != self.scene.mesh.nodes.len() {
             return Err(invalid(format!(
                 "nodal_displacements_m has {} rows for {} embedded mesh nodes; \
@@ -6368,6 +6446,114 @@ mod tests {
                 "{tag}: {err:?}"
             );
         }
+        // Legacy point-load binding: with provenance absent, the
+        // embedded scene's point_loads were bound to nothing (the
+        // count check lives in the provenance branch), so a legacy
+        // file could scale, empty or move the loads — or invent a
+        // moment — and still present the stored results as that load
+        // case. The producer's loads are the sole load source (scene
+        // shape pin above), non-empty, in-mesh, finite, moment-free,
+        // and sum (per-node in list order, then node-ascending, as
+        // assembly/recovery accumulate) exactly to
+        // applied_load_sum_n. Each mutation below must refuse naming
+        // point_loads/applied_load_sum_n; the genuine legacy file
+        // above loads.
+        let genuine_loads = legacy["scene"]["point_loads"]
+            .as_array()
+            .expect("fixture records point loads")
+            .clone();
+        assert!(!genuine_loads.is_empty());
+        assert!(
+            genuine_loads[0]["force"][1].as_f64().unwrap() != 0.0,
+            "fixture load must carry a y force to double: {genuine_loads:?}"
+        );
+        let legacy_point_loads = |tag: &str, mutate: &dyn Fn(&mut serde_json::Value)| {
+            let mut tampered_legacy = legacy.clone();
+            mutate(&mut tampered_legacy);
+            let path = out_dir.join(format!("{tag}-results.json"));
+            std::fs::write(
+                &path,
+                serde_json::to_string_pretty(&tampered_legacy).unwrap(),
+            )
+            .unwrap();
+            WorkflowResults::load(&path)
+        };
+        for (tag, mutate) in [
+            (
+                "legacy-point-load-scaled",
+                &(|v: &mut serde_json::Value| {
+                    let force_y = v["scene"]["point_loads"][0]["force"][1].as_f64().unwrap();
+                    v["scene"]["point_loads"][0]["force"][1] = serde_json::json!(force_y * 2.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "legacy-point-loads-emptied",
+                &(|v: &mut serde_json::Value| {
+                    v["scene"]["point_loads"] = serde_json::json!([]);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "legacy-point-load-out-of-mesh",
+                &(|v: &mut serde_json::Value| {
+                    v["scene"]["point_loads"][0]["node"] = serde_json::json!(node_count);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "legacy-point-load-moment-invented",
+                &(|v: &mut serde_json::Value| {
+                    v["scene"]["point_loads"][0]["moment"] = serde_json::json!([0.0, 0.0, 1.0]);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                // Shifting applied and reaction oppositely keeps the
+                // stored equilibrium balanced, so only binding the
+                // sums to point_loads catches it.
+                "legacy-applied-reaction-shifted",
+                &(|v: &mut serde_json::Value| {
+                    let applied = v["run"]["results"]["applied_load_sum_n"][1]
+                        .as_f64()
+                        .unwrap();
+                    let reaction = v["run"]["results"]["reaction_sum_n"][1].as_f64().unwrap();
+                    v["run"]["results"]["applied_load_sum_n"][1] =
+                        serde_json::json!(applied + 10.0);
+                    v["run"]["results"]["reaction_sum_n"][1] = serde_json::json!(reaction - 10.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+        ] {
+            let err = legacy_point_loads(tag, mutate)
+                .expect_err(&format!("tampered {tag} must be refused"));
+            assert!(matches!(err, WorkflowError::InvalidResults { .. }));
+            for name in ["point_loads", "applied_load_sum_n"] {
+                assert!(
+                    format!("{err:?}").contains(name),
+                    "{tag} reason names {name}: {err:?}"
+                );
+            }
+        }
+        // Controls: pre-M0 files carry no moment key (serde default
+        // [0.0; 3], the producer value), and splitting one load into
+        // two half-force entries on the same node is the identical
+        // load case (per-node aggregate unchanged) — both load.
+        legacy_point_loads("legacy-point-loads-no-moment-keys", &|v| {
+            for load in v["scene"]["point_loads"].as_array_mut().unwrap() {
+                load.as_object_mut().unwrap().remove("moment");
+            }
+        })
+        .expect("legacy point loads without moment keys must load");
+        legacy_point_loads("legacy-point-load-split-in-half", &|v| {
+            let loads = v["scene"]["point_loads"].as_array_mut().unwrap();
+            let half: Vec<f64> = loads[0]["force"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c.as_f64().unwrap() / 2.0)
+                .collect();
+            loads[0]["force"] = serde_json::json!(half);
+            let mut twin = loads[0].clone();
+            twin["force"] = serde_json::json!(half);
+            loads.insert(1, twin);
+        })
+        .expect("split half-force point loads on one node must load");
         // Legacy face_bindings without tolerance provenance (and
         // without the additive error/confidence/candidate fields,
         // which default) still load: the internal confidence binding
