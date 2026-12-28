@@ -2420,6 +2420,84 @@ fn aircraft_test_refuses_extension_flags_by_name() {
 }
 
 #[test]
+fn study_run_refuses_extension_flags_by_name() {
+    let dir = temp_dir("study-run-ext-flags");
+    // Study run resolves base_scene inside the project directory
+    // (the cwd), so stage the trainer study + its base scene in
+    // the temp dir rather than pointing at the repo fixture.
+    let scene_src = repo_path(&["cases", "complex_trainer_vlm", "scene.json"]);
+    std::fs::copy(&scene_src, dir.join("scene.json")).expect("copy base scene");
+    let study_src = repo_path(&["cases", "design_study_trainer", "study.json"]);
+    let study_json = std::fs::read_to_string(&study_src)
+        .expect("read trainer study")
+        .replace("../complex_trainer_vlm/scene.json", "scene.json");
+    let study_path = write(&dir, "study.json", &study_json);
+    let study = study_path.to_str().unwrap();
+    // --profile/--ext/--ext-dir are global flags, but `study run`
+    // solves samples through run_design_study_file and never boots
+    // an extension host, so each would be silently dropped: an
+    // invalid --profile was never validated, `--ext banana` ran
+    // core-only, and a nonexistent --ext-dir was never checked.
+    // Refuse each by name, mirroring aircraft test. The refusal
+    // runs before the study file is read, so a missing study still
+    // names the flag rather than the file.
+    for (args, flag) in [
+        (
+            vec!["--profile", "banana", "study", "run", study, "--quiet"],
+            "--profile (banana)",
+        ),
+        (
+            vec!["study", "run", study, "--quiet", "--ext", "banana"],
+            "--ext (banana)",
+        ),
+        (
+            vec![
+                "--ext-dir",
+                "no-such-ext-root",
+                "study",
+                "run",
+                study,
+                "--quiet",
+            ],
+            "--ext-dir (no-such-ext-root)",
+        ),
+        (
+            vec!["--ext", "banana", "study", "run", "ghost.json"],
+            "--ext (banana)",
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        assert!(
+            err.contains(flag),
+            "{args:?} stderr names {flag}: {err}"
+        );
+        assert!(
+            err.contains("study run"),
+            "{args:?} stderr names the command: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Control: plain study run still solves the trainer study.
+    let out = assert_ok(
+        &run(&dir, &["study", "run", study, "--quiet"]),
+        "study run trainer (control)",
+    );
+    assert_eq!(out["study"], "trainer_wing_planform_study", "{out}");
+    assert_eq!(out["failed"], 0, "{out}");
+    assert!(
+        out["solved"].as_u64().unwrap_or(0) > 0,
+        "control solved no samples: {out}"
+    );
+}
+
+#[test]
 fn vlm_params_consumes_cad_wing_planform_and_refuses_invalid() {
     // F9: `vlm --params` reads the same WingParams JSON as
     // `cad build wing --params`, derives the planform/twist stations and
