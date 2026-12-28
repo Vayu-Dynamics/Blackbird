@@ -871,6 +871,115 @@ impl WorkflowResults {
                 )));
             }
         }
+        // Pin the embedded mesh to the sole producer's shape
+        // unconditionally (legacy files included): step_mesh keeps
+        // only Tet4 volume elements, renumbers their ids to exactly
+        // 0..n in order, records element_sets exactly
+        // {"volume": [0..n]}, and builds node_sets groups that are
+        // deduplicated, non-empty and in-range, after mesh.validate()
+        // gates connectivity/finite/unique/non-degenerate. Without
+        // this, a binding-emptied file (receipt input_hash empty, so
+        // scene_hash is not recomputed; mesh_provenance absent, so
+        // it is not validated) could flip tet4->quad4, rewrite
+        // connectivity, renumber ids consistently across
+        // mesh/stress/failure, or drop/invent sets and load clean.
+        // Node-set order is not pinned (pre-plan55-p1 genuine files
+        // are unsorted) and physical_tag is not pinned (Gmsh name
+        // or None).
+        {
+            let mesh = &self.scene.mesh;
+            let mut deviations: Vec<String> = Vec::new();
+            if mesh.nodes.is_empty() {
+                deviations.push("nodes is empty".to_string());
+            }
+            if mesh.elements.is_empty() {
+                deviations.push("elements is empty".to_string());
+            }
+            for (index, node) in mesh.nodes.iter().enumerate() {
+                if node.iter().any(|v| !v.is_finite()) {
+                    deviations.push(format!("node {index} coordinates {node:?} are non-finite"));
+                }
+            }
+            for (index, element) in mesh.elements.iter().enumerate() {
+                if element.id != index {
+                    deviations.push(format!(
+                        "element at index {index} has id {}, not {index}",
+                        element.id
+                    ));
+                }
+                if element.kind != ElementKind::Tet4 {
+                    deviations.push(format!(
+                        "element {index} kind is {:?}, not Tet4",
+                        element.kind
+                    ));
+                }
+                if element.nodes.len() != 4 {
+                    deviations.push(format!(
+                        "element {index} has {} nodes, not 4",
+                        element.nodes.len()
+                    ));
+                }
+                let mut seen: Vec<usize> = Vec::new();
+                for &node in &element.nodes {
+                    if node >= mesh.nodes.len() {
+                        deviations.push(format!(
+                            "element {index} node {node} is outside the embedded mesh \
+                             ({} nodes)",
+                            mesh.nodes.len()
+                        ));
+                    }
+                    if seen.contains(&node) {
+                        deviations
+                            .push(format!("element {index} lists node {node} more than once"));
+                    }
+                    seen.push(node);
+                }
+            }
+            let volume_ids: Vec<usize> = (0..mesh.elements.len()).collect();
+            if mesh.element_sets.len() != 1 || mesh.element_sets.get("volume") != Some(&volume_ids)
+            {
+                let mut names: Vec<&str> = mesh.element_sets.keys().map(String::as_str).collect();
+                names.sort_unstable();
+                deviations.push(format!(
+                    "element_sets holds {names:?}, not exactly {{\"volume\": [0..{}]}}",
+                    mesh.elements.len()
+                ));
+            }
+            let mut group_names: Vec<&str> = mesh.node_sets.keys().map(String::as_str).collect();
+            group_names.sort_unstable();
+            for name in group_names {
+                let group = &mesh.node_sets[name];
+                if group.is_empty() {
+                    deviations.push(format!("node_sets group '{name}' is empty"));
+                }
+                let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+                for &node in group {
+                    if node >= mesh.nodes.len() {
+                        deviations.push(format!(
+                            "node_sets group '{name}' node {node} is outside the \
+                             embedded mesh ({} nodes)",
+                            mesh.nodes.len()
+                        ));
+                    }
+                    if !seen.insert(node) {
+                        deviations.push(format!(
+                            "node_sets group '{name}' lists node {node} more than once"
+                        ));
+                    }
+                }
+            }
+            if !deviations.is_empty() {
+                return Err(invalid(format!(
+                    "embedded mesh shape is not the producer shape: {}; the \
+                     producer persists non-empty finite nodes, non-empty Tet4 \
+                     elements with ids exactly 0..n in order and four distinct \
+                     in-range nodes each, element_sets exactly \
+                     {{\"volume\": [0..n]}}, and node_sets groups that are \
+                     non-empty, in-range and duplicate-free",
+                    deviations.join("; ")
+                )));
+            }
+        }
         // Bind the embedded scene's point_loads to the stored
         // applied_load_sum_n unconditionally (legacy files included):
         // with provenance absent the loads were bound to nothing (the
@@ -3823,7 +3932,11 @@ mod tests {
                 nodes,
                 elements,
                 node_sets,
-                element_sets: std::collections::HashMap::new(),
+                // Mirror the step_mesh producer: exactly one "volume"
+                // element set holding every Tet4 id in order.
+                element_sets: [("volume".to_string(), (0..6).collect())]
+                    .into_iter()
+                    .collect(),
             },
             gmsh_version: "synthetic".into(),
             surface_groups,
@@ -6754,6 +6867,155 @@ mod tests {
             },
         )
         .expect("marker-absent legacy results stating truss analysis must load");
+        // Mesh-shape pin, unconditional: the embedded mesh's element
+        // kind/connectivity/id numbering, element_sets and unclaimed
+        // node_sets were bound to nothing once the receipt binding is
+        // emptied (scene_hash is only recomputed for a non-empty
+        // input_hash, mesh_provenance only validated when present),
+        // so a binding-emptied legacy file could flip tet4->quad4,
+        // rewrite connectivity, renumber ids consistently across
+        // mesh/stress/failure, or drop/invent sets and load clean.
+        // The sole producer (step_mesh) persists non-empty Tet4-only
+        // elements with ids exactly 0..n in order, element_sets
+        // exactly {"volume": [0..n]}, and node_sets groups that are
+        // non-empty, in-range and duplicate-free (order unpinned:
+        // pre-plan55-p1 genuine files are unsorted). physical_tag
+        // is not pinned (Gmsh name or None).
+        let legacy_mesh = |tag: &str, mutate: &dyn Fn(&mut serde_json::Value)| {
+            let mut tampered_legacy = legacy.clone();
+            mutate(&mut tampered_legacy);
+            let path = out_dir.join(format!("{tag}-results.json"));
+            std::fs::write(
+                &path,
+                serde_json::to_string_pretty(&tampered_legacy).unwrap(),
+            )
+            .unwrap();
+            WorkflowResults::load(&path)
+        };
+        for (tag, mutate) in [
+            (
+                "legacy-mesh-kind-quad4",
+                &(|v: &mut serde_json::Value| {
+                    v["scene"]["mesh"]["elements"][0]["kind"] = serde_json::json!("quad4");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "legacy-mesh-connectivity-out-of-range",
+                &(|v: &mut serde_json::Value| {
+                    v["scene"]["mesh"]["elements"][0]["nodes"][0] = serde_json::json!(999);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "legacy-mesh-connectivity-three-nodes",
+                &(|v: &mut serde_json::Value| {
+                    v["scene"]["mesh"]["elements"][0]["nodes"]
+                        .as_array_mut()
+                        .unwrap()
+                        .pop();
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "legacy-mesh-connectivity-duplicated-node",
+                &(|v: &mut serde_json::Value| {
+                    let first = v["scene"]["mesh"]["elements"][0]["nodes"][0].clone();
+                    v["scene"]["mesh"]["elements"][0]["nodes"][1] = first;
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "legacy-mesh-ids-renumbered",
+                &(|v: &mut serde_json::Value| {
+                    for element in v["scene"]["mesh"]["elements"].as_array_mut().unwrap() {
+                        let id = element["id"].as_u64().unwrap();
+                        element["id"] = serde_json::json!(id + 100);
+                    }
+                    for stress in v["run"]["results"]["element_stresses"]
+                        .as_array_mut()
+                        .unwrap()
+                    {
+                        let id = stress["element_id"].as_u64().unwrap();
+                        stress["element_id"] = serde_json::json!(id + 100);
+                    }
+                    for element in v["failure"]["elements"].as_array_mut().unwrap() {
+                        let id = element["element_id"].as_u64().unwrap();
+                        element["element_id"] = serde_json::json!(id + 100);
+                    }
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "legacy-mesh-element-sets-dropped",
+                &(|v: &mut serde_json::Value| {
+                    v["scene"]["mesh"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("element_sets");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "legacy-mesh-element-set-invented",
+                &(|v: &mut serde_json::Value| {
+                    v["scene"]["mesh"]["element_sets"]["invented"] = serde_json::json!([0]);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "legacy-mesh-volume-set-truncated",
+                &(|v: &mut serde_json::Value| {
+                    v["scene"]["mesh"]["element_sets"]["volume"]
+                        .as_array_mut()
+                        .unwrap()
+                        .pop();
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "legacy-mesh-unclaimed-node-set-duplicate",
+                &(|v: &mut serde_json::Value| {
+                    v["scene"]["mesh"]["node_sets"]["unclaimed_extra"] = serde_json::json!([0, 0]);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "legacy-mesh-node-set-out-of-range",
+                &(|v: &mut serde_json::Value| {
+                    v["scene"]["mesh"]["node_sets"]["unclaimed_extra"] = serde_json::json!([999]);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "legacy-mesh-node-set-empty-group",
+                &(|v: &mut serde_json::Value| {
+                    v["scene"]["mesh"]["node_sets"]["unclaimed_extra"] = serde_json::json!([]);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+        ] {
+            let err =
+                legacy_mesh(tag, mutate).expect_err(&format!("tampered {tag} must be refused"));
+            assert!(matches!(err, WorkflowError::InvalidResults { .. }));
+            assert!(
+                format!("{err:?}").contains("mesh shape"),
+                "{tag} reason names mesh shape: {err:?}"
+            );
+        }
+        // Controls: the genuine current-era file and the genuine
+        // legacy-stripped file load (both asserted above); a legacy
+        // node-set group reordered (order unpinned) loads; and
+        // physical_tag named on every element loads, as does its
+        // absence (the genuine fixture).
+        legacy_mesh("legacy-mesh-node-set-reordered", &|v| {
+            v["scene"]["mesh"]["node_sets"]["face_fixed"]
+                .as_array_mut()
+                .unwrap()
+                .reverse();
+        })
+        .expect("legacy results with a reordered node set must load");
+        legacy_mesh("legacy-mesh-physical-tag-named", &|v| {
+            for element in v["scene"]["mesh"]["elements"].as_array_mut().unwrap() {
+                element["physical_tag"] = serde_json::json!("solid");
+            }
+        })
+        .expect("legacy results with named physical_tag must load");
+        legacy_mesh("legacy-mesh-physical-tag-absent", &|v| {
+            for element in v["scene"]["mesh"]["elements"].as_array_mut().unwrap() {
+                element.as_object_mut().unwrap().remove("physical_tag");
+            }
+        })
+        .expect("legacy results without physical_tag must load");
         // Legacy face_bindings without tolerance provenance (and
         // without the additive error/confidence/candidate fields,
         // which default) still load: the internal confidence binding
