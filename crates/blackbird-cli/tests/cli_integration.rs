@@ -3941,6 +3941,94 @@ fn scaffold_rune_solver(dir: &Path, root: &str, id: &str, answer: &str) {
 
 const PROBE_ANSWER: &str = "{ \"cl\": 0.42, \"cd\": 0.013, \"cm\": -0.05 }";
 
+/// Cargo build flags are refused where the backend never runs cargo (and
+/// `--wasm-target` where it never targets WASM), instead of exiting 0,
+/// rewriting pins, and silently dropping every flag the user passed.
+#[test]
+fn ext_build_refuses_cargo_flags_the_backend_ignores() {
+    let dir = temp_dir("ext-build-cargo-flags");
+    scaffold_rune_solver(&dir, "ext-root", "user.probe", PROBE_ANSWER);
+
+    // Positive control: a plain Rune build succeeds.
+    let out = run(&dir, &["ext", "build", "ext-root/user.probe"]);
+    assert_ok(&out, "plain ext build of a rune mod");
+    let manifest = dir.join("ext-root/user.probe/extension.json");
+    let snapshot = std::fs::read(&manifest).expect("read manifest after plain build");
+
+    // Every cargo flag at once: refused, each flag and the backend named,
+    // and the manifest (pins included) untouched.
+    let out = run(
+        &dir,
+        &[
+            "ext",
+            "build",
+            "ext-root/user.probe",
+            "--debug",
+            "--cargo",
+            "nonexistent-cargo-xyz",
+            "--target-dir",
+            "some-target-dir",
+            "--wasm-target",
+            "wasm32-wasip1",
+            "--offline",
+        ],
+    );
+    let err = assert_fails(&out, "ext build of a rune mod with cargo flags");
+    for flag in [
+        "--debug",
+        "--cargo",
+        "--target-dir",
+        "--wasm-target",
+        "--offline",
+    ] {
+        assert!(err.contains(flag), "refusal must name {flag}: {err}");
+    }
+    assert!(err.contains("rune"), "refusal must name the backend: {err}");
+    assert_eq!(
+        std::fs::read(&manifest).expect("read manifest after refused build"),
+        snapshot,
+        "a refused build must not rewrite extension.json"
+    );
+
+    // A native build honours the other cargo flags but never
+    // `--wasm-target`: refused naming that flag, before cargo runs (the
+    // nonexistent cargo proves the refusal comes first).
+    let out = run(
+        &dir,
+        &[
+            "ext",
+            "scaffold",
+            "user.native",
+            "--out",
+            "ext-root/user.native",
+            "--backend",
+            "native",
+            "--kind",
+            "solver",
+        ],
+    );
+    assert_ok(&out, "ext scaffold native");
+    let out = run(
+        &dir,
+        &[
+            "ext",
+            "build",
+            "ext-root/user.native",
+            "--wasm-target",
+            "wasm32-wasip1",
+            "--cargo",
+            "nonexistent-cargo-xyz",
+        ],
+    );
+    let err = assert_fails(&out, "ext build of a native mod with --wasm-target");
+    assert!(
+        err.contains("--wasm-target"),
+        "refusal must name --wasm-target: {err}"
+    );
+    assert!(err.contains("native"), "refusal must name the backend: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `--ext` naming an id discovery never found, and a profile/`--ext` conflict,
 /// are refused naming the id and the fix; the positive control answers.
 #[test]

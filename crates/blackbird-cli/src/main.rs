@@ -10107,6 +10107,60 @@ fn cmd_ext_build(
     record_pins: bool,
 ) -> Result<()> {
     let dir = resolve_extension_dir(flags, dir)?;
+    // Cargo flags only reach cargo for the compiled backends: the
+    // builder reads them in its native/wasm arm and ignores them for
+    // declarative/rune/process (and `--wasm-target` for native), so
+    // passing them there used to exit 0, rewrite pins, and silently
+    // drop every flag. Refuse by name before building. A manifest
+    // that does not parse, or whose backend is missing, unknown, or
+    // `builtin`, is not refused here: `build_extension` owns those
+    // errors and reports them better.
+    let backend = std::fs::read_to_string(dir.join(blackbird_ext_host::builder::MANIFEST_NAME))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|manifest| {
+            manifest
+                .get("backend")
+                .and_then(|backend| backend.as_str())
+                .map(str::to_string)
+        });
+    if let Some(backend) = backend.as_deref() {
+        let mut ignored: Vec<&str> = Vec::new();
+        if matches!(backend, "declarative" | "rune" | "process") {
+            if debug {
+                ignored.push("--debug");
+            }
+            if cargo.is_some() {
+                ignored.push("--cargo");
+            }
+            if target_dir.is_some() {
+                ignored.push("--target-dir");
+            }
+            if wasm_target.is_some() {
+                ignored.push("--wasm-target");
+            }
+            if offline {
+                ignored.push("--offline");
+            }
+        } else if backend == "native" && wasm_target.is_some() {
+            ignored.push("--wasm-target");
+        }
+        if !ignored.is_empty() {
+            anyhow::bail!(
+                "{} is a `{backend}` extension, so {} would be ignored: \
+                 cargo build flags only apply to the native/wasm backends \
+                 (and `--wasm-target` only to wasm); drop {} or change \
+                 the manifest `backend`",
+                dir.display(),
+                ignored.join(", "),
+                if ignored.len() == 1 {
+                    "that flag"
+                } else {
+                    "those flags"
+                },
+            );
+        }
+    }
     let opts = BuildOptions {
         release: !debug,
         cargo,
