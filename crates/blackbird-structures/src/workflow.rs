@@ -1843,6 +1843,27 @@ impl WorkflowResults {
                     "provenance mesh/load counts do not match the stored scene".to_string(),
                 ));
             }
+            // Ultimate/yield binding, named: the material gate
+            // refuses ultimate < yield (equality allowed) in every
+            // producer era that wrote provenance, so ultimate below
+            // yield is a hand edit beside or without a
+            // mesh_provenance record. Checked before the
+            // material-completeness refusal below so the refusal
+            // names both fields instead of the generic shape error.
+            if let (Some(ultimate), Some(yield_strength)) = (
+                p.material.ultimate_strength_pa,
+                p.material.yield_strength_pa,
+            ) {
+                if ultimate < yield_strength {
+                    return Err(invalid(format!(
+                        "provenance material ultimate_strength_pa {ultimate} Pa \
+                         is below yield_strength_pa {yield_strength} Pa: the \
+                         producer material gate already refused ultimate below \
+                         yield, so this file was hand-edited — provenance is \
+                         derived from the run, not free-standing"
+                    )));
+                }
+            }
             // The sole producer solves only with a material record that
             // passed `validate_for_linear_static_workflow`: isotropic
             // elastic and strength blocks are both present (so all four
@@ -1921,8 +1942,9 @@ impl WorkflowResults {
             // singular for the isotropic law), and ultimate > 0.
             // Completeness above guarantees poisson/ultimate are
             // recorded; provenance-absent files never reach this
-            // branch. Ultimate >= yield is deliberately not bound
-            // here.
+            // branch. Ultimate >= yield is bound above, before the
+            // material-completeness refusal, so it names both
+            // fields.
             if p.material.density_kg_m3 <= 0.0
                 || p.material
                     .poisson_ratio
@@ -7285,6 +7307,62 @@ mod tests {
                 "provenance without {field} must refuse naming it: {err}"
             );
         }
+        // Provenance ultimate/yield binding: the material gate
+        // refuses ultimate < yield in every producer era that
+        // wrote provenance, so ultimate below yield is a hand
+        // edit and must refuse naming both fields, beside or
+        // without a mesh_provenance record. Control: ultimate ==
+        // yield loads (the gate allows equality).
+        let yield_pa = base["provenance"]["material"]["yield_strength_pa"]
+            .as_f64()
+            .unwrap();
+        let mut ultimate_below_yield = base.clone();
+        ultimate_below_yield["provenance"]["material"]["ultimate_strength_pa"] =
+            serde_json::json!(yield_pa / 2.0);
+        let ultimate_below_yield_path =
+            out_dir.join("provenance-ultimate-below-yield-results.json");
+        std::fs::write(
+            &ultimate_below_yield_path,
+            serde_json::to_string_pretty(&ultimate_below_yield).unwrap(),
+        )
+        .unwrap();
+        let err = WorkflowResults::load(&ultimate_below_yield_path)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ultimate_strength_pa") && err.contains("yield_strength_pa"),
+            "ultimate below yield must refuse naming both: {err}"
+        );
+        let mut ultimate_equals_yield = base.clone();
+        ultimate_equals_yield["provenance"]["material"]["ultimate_strength_pa"] =
+            serde_json::json!(yield_pa);
+        let ultimate_equals_yield_path =
+            out_dir.join("provenance-ultimate-equals-yield-results.json");
+        std::fs::write(
+            &ultimate_equals_yield_path,
+            serde_json::to_string_pretty(&ultimate_equals_yield).unwrap(),
+        )
+        .unwrap();
+        WorkflowResults::load(&ultimate_equals_yield_path).expect("ultimate == yield must load");
+        let mut ultimate_below_yield_legacy = ultimate_below_yield.clone();
+        ultimate_below_yield_legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("mesh_provenance");
+        let ultimate_below_yield_legacy_path =
+            out_dir.join("provenance-ultimate-below-yield-legacy-results.json");
+        std::fs::write(
+            &ultimate_below_yield_legacy_path,
+            serde_json::to_string_pretty(&ultimate_below_yield_legacy).unwrap(),
+        )
+        .unwrap();
+        let err = WorkflowResults::load(&ultimate_below_yield_legacy_path)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ultimate_strength_pa") && err.contains("yield_strength_pa"),
+            "ultimate below yield without mesh_provenance must refuse naming both: {err}"
+        );
         // Mesh-settings positive controls: global size below the
         // recorded [min, max] window still loads (that producer gate
         // postdates provenance, so genuine older files may carry it),
