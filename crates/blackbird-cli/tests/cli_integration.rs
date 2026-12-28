@@ -6407,3 +6407,134 @@ fn ext_validate_refuses_profile_and_ext_flags_by_name() {
     assert_ok(&out, "--launcher ext validate");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ext_build_refuses_selection_flags_by_name() {
+    let dir = temp_dir("ext-build-ext-flags");
+    scaffold_rune_solver(&dir, "ext-root", "user.probe", "{ \"cl\": 0.42 }");
+    // --profile/--ext select which extensions a booted host loads and
+    // --ext-dir adds discovery roots; `ext build` does neither for a
+    // directory target (it builds that directory and rewrites its
+    // pins), and for an id target discovery only validates the
+    // profile string and loads/selects nothing. So `--ext banana ext
+    // build <dir>`, `--profile banana/core ext build <dir>`, and
+    // `--ext-dir <missing> ext build <dir>` all used to exit 0 with
+    // the selection silently dropped. Refuse each by name, in either
+    // flag order, before anything is built or rewritten. --ext-dir
+    // stays honoured for the id form, where it is a discovery root.
+    let out = run(&dir, &["ext", "build", "ext-root/user.probe"]);
+    assert_ok(&out, "plain ext build of a rune mod");
+    let manifest = dir.join("ext-root/user.probe/extension.json");
+    let snapshot = std::fs::read(&manifest).expect("read manifest after plain build");
+    for (args, flag) in [
+        (
+            vec!["--ext", "banana", "ext", "build", "ext-root/user.probe"],
+            "--ext (banana)",
+        ),
+        (
+            vec!["ext", "build", "ext-root/user.probe", "--ext", "banana"],
+            "--ext (banana)",
+        ),
+        (
+            vec!["--profile", "banana", "ext", "build", "ext-root/user.probe"],
+            "--profile (banana)",
+        ),
+        (
+            vec!["--profile", "core", "ext", "build", "ext-root/user.probe"],
+            "--profile (core)",
+        ),
+        (
+            vec!["--profile", "standard", "ext", "build", "ext-root/user.probe"],
+            "--profile (standard)",
+        ),
+        (
+            vec![
+                "--ext-dir",
+                "no-such-ext-root",
+                "ext",
+                "build",
+                "ext-root/user.probe",
+            ],
+            "--ext-dir (no-such-ext-root)",
+        ),
+        (
+            vec![
+                "--ext", "banana", "--ext-dir", "ext-root", "ext", "build", "user.probe",
+            ],
+            "--ext (banana)",
+        ),
+        (
+            vec![
+                "--profile", "core", "--ext-dir", "ext-root", "ext", "build", "user.probe",
+            ],
+            "--profile (core)",
+        ),
+    ] {
+        let out = run(&dir, &args);
+        let err = assert_fails(&out, "ext build with selection flag");
+        for name in [flag, "ext build"] {
+            assert!(err.contains(name), "{args:?} stderr names {name}: {err}");
+        }
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+        assert_eq!(
+            std::fs::read(&manifest).expect("read manifest after refused build"),
+            snapshot,
+            "{args:?} must not rewrite extension.json"
+        );
+    }
+    // Combined flags are all named once in one refusal, not one at a time.
+    let out = run(
+        &dir,
+        &[
+            "--profile",
+            "core",
+            "--ext",
+            "banana",
+            "--ext-dir",
+            "no-such-ext-root",
+            "ext",
+            "build",
+            "ext-root/user.probe",
+        ],
+    );
+    let err = assert_fails(&out, "combined selection flags with ext build");
+    for name in ["--profile (core)", "--ext (banana)", "--ext-dir (no-such-ext-root)"] {
+        assert_eq!(
+            err.matches(name).count(),
+            1,
+            "stderr names {name} exactly once: {err}"
+        );
+    }
+    assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+    assert_eq!(
+        std::fs::read(&manifest).expect("read manifest after refused build"),
+        snapshot,
+        "a refused build must not rewrite extension.json"
+    );
+    // Controls: --ext-dir still selects the roots the id form discovers
+    // from, and a launcher-derived profile (no explicit --profile) is
+    // not refused.
+    let out = run(
+        &dir,
+        &["--ext-dir", "ext-root", "ext", "build", "user.probe"],
+    );
+    assert_ok(&out, "ext build by id with --ext-dir");
+    let file = dir.join("launcher.json");
+    let out = run(
+        &dir,
+        &["launcher", "write", "--profile", "drones", "--out", file.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "launcher write: {}", stderr(&out));
+    let out = run(
+        &dir,
+        &[
+            "--launcher",
+            file.to_str().unwrap(),
+            "ext",
+            "build",
+            "ext-root/user.probe",
+        ],
+    );
+    assert_ok(&out, "--launcher ext build");
+    let _ = std::fs::remove_dir_all(&dir);
+}

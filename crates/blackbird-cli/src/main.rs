@@ -10243,6 +10243,49 @@ fn cmd_ext_build(
     offline: bool,
     record_pins: bool,
 ) -> Result<()> {
+    // --profile/--ext select which extensions a booted host loads;
+    // build never loads: a directory target is built as-is (the
+    // directory form bypasses discovery entirely), and an id target
+    // only discovers to find that id, validating the profile string
+    // and selecting nothing. --ext-dir likewise only adds discovery
+    // roots, so for a directory target it is never consulted (a
+    // missing root was never even checked). Each would be silently
+    // dropped while the build rewrote pins and exited 0 (`--ext
+    // banana ext build <dir>`, `--profile core ext build <dir>`).
+    // Refuse by name before resolving or building anything; the id
+    // form keeps honouring --ext-dir as a discovery root. A
+    // launcher-derived profile is not an explicit --profile and is
+    // exempt, matching scaffold and validate.
+    let mut named: Vec<String> = Vec::new();
+    if flags.profile_explicit {
+        named.push(format!(
+            "--profile ({})",
+            flags.profile.as_deref().unwrap_or("")
+        ));
+    }
+    if !flags.ext.is_empty() {
+        named.push(format!("--ext ({})", flags.ext.join(", ")));
+    }
+    if !flags.dirs.is_empty() && dir.is_dir() {
+        let dirs = flags
+            .dirs
+            .iter()
+            .map(|d| d.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        named.push(format!("--ext-dir ({dirs})"));
+    }
+    if !named.is_empty() {
+        anyhow::bail!(
+            "{} cannot be used with ext build: build never loads extensions, \
+             it builds the one directory (or id) named and rewrites its pins, \
+             so the selection would be silently dropped (drop the flag(s) to \
+             build, or use `ext list`/`ext load` to select extensions; for \
+             --ext-dir, drop it or pass an extension id so it can add \
+             discovery roots)",
+            named.join(", ")
+        );
+    }
     let dir = resolve_extension_dir(flags, dir)?;
     // Cargo flags only reach cargo for the compiled backends: the
     // builder reads them in its native/wasm arm and ignores them for
