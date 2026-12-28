@@ -10034,7 +10034,39 @@ fn cmd_ext(action: ExtCommands, flags: &ExtFlags) -> Result<()> {
             offline,
             !no_pins,
         ),
-        ExtCommands::Validate { id } => cmd_ext_validate(flags, id.as_deref()),
+        ExtCommands::Validate { id } => {
+            // --profile/--ext select which extensions a booted host
+            // loads; validate never loads: it discovers (honouring
+            // --ext-dir roots) and validates every discovered
+            // extension, or the one id named, so each would be
+            // silently dropped (`--ext banana ext validate` exited 0
+            // with "valid": true, `--profile core` validated
+            // everything the core profile would not load). Refuse by
+            // name. A launcher-derived profile is not an explicit
+            // --profile and is exempt, matching scaffold and verify.
+            if flags.profile_explicit || !flags.ext.is_empty() {
+                let mut named: Vec<String> = Vec::new();
+                if flags.profile_explicit {
+                    named.push(format!(
+                        "--profile ({})",
+                        flags.profile.as_deref().unwrap_or("")
+                    ));
+                }
+                if !flags.ext.is_empty() {
+                    named.push(format!("--ext ({})", flags.ext.join(", ")));
+                }
+                anyhow::bail!(
+                    "{} cannot be used with ext validate: validate never loads \
+                     extensions, it discovers and validates every discovered \
+                     extension (or the one id named), so the selection would be \
+                     silently dropped (drop the flag(s) to validate, or use \
+                     `ext list`/`ext load` to select extensions; --ext-dir still \
+                     adds discovery roots)",
+                    named.join(", ")
+                );
+            }
+            cmd_ext_validate(flags, id.as_deref())
+        }
         ExtCommands::Load { id } => cmd_ext_verb(flags, &id, ExtVerb::Load),
         ExtCommands::Unload { id } => cmd_ext_verb(flags, &id, ExtVerb::Unload),
         ExtCommands::Reload { id } => cmd_ext_verb(flags, &id, ExtVerb::Reload),

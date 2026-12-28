@@ -6331,3 +6331,79 @@ fn ext_scaffold_refuses_extension_flags_by_name() {
     );
     assert_ok(&out, "--launcher ext scaffold");
 }
+
+#[test]
+fn ext_validate_refuses_profile_and_ext_flags_by_name() {
+    let dir = temp_dir("ext-validate-ext-flags");
+    scaffold_rune_solver(&dir, "ext-root", "user.probe", "{ \"cl\": 0.42 }");
+    // --profile/--ext select which extensions a booted host loads;
+    // `ext validate` never loads: it discovers (honouring --ext-dir
+    // roots) and validates every discovered extension, or the one id
+    // named. So `--ext banana ext validate` used to exit 0 with
+    // "valid": true for user.probe, and `--profile core ext validate`
+    // likewise validated everything the core profile would not load.
+    // Refuse each by name, in either flag order.
+    for (args, flag) in [
+        (
+            vec!["--ext", "banana", "--ext-dir", "ext-root", "ext", "validate"],
+            "--ext (banana)",
+        ),
+        (
+            vec!["--ext-dir", "ext-root", "ext", "validate", "--ext", "banana"],
+            "--ext (banana)",
+        ),
+        (
+            vec!["--profile", "core", "--ext-dir", "ext-root", "ext", "validate"],
+            "--profile (core)",
+        ),
+        (
+            vec![
+                "--ext", "user.probe", "--ext-dir", "ext-root", "ext", "validate", "user.probe",
+            ],
+            "--ext (user.probe)",
+        ),
+    ] {
+        let out = run(&dir, &args);
+        let err = assert_fails(&out, "ext validate with selection flag");
+        for name in [flag, "ext validate"] {
+            assert!(err.contains(name), "{args:?} stderr names {name}: {err}");
+        }
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Combined flags are all named in one refusal, not one at a time.
+    let out = run(
+        &dir,
+        &[
+            "--profile", "core", "--ext", "banana", "--ext-dir", "ext-root", "ext", "validate",
+        ],
+    );
+    let err = assert_fails(&out, "combined selection flags with ext validate");
+    for name in ["--profile (core)", "--ext (banana)"] {
+        assert!(err.contains(name), "stderr names {name}: {err}");
+    }
+    // Controls: --ext-dir still selects the roots validate walks, and
+    // a launcher-derived profile (no explicit --profile) is not refused.
+    let out = run(&dir, &["--ext-dir", "ext-root", "ext", "validate"]);
+    let report = assert_ok(&out, "ext validate with --ext-dir");
+    assert_eq!(report["valid"], true);
+    assert_eq!(report["checked"], 1);
+    let file = dir.join("launcher.json");
+    let out = run(
+        &dir,
+        &["launcher", "write", "--profile", "drones", "--out", file.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "launcher write: {}", stderr(&out));
+    let out = run(
+        &dir,
+        &[
+            "--launcher",
+            file.to_str().unwrap(),
+            "--ext-dir",
+            "ext-root",
+            "ext",
+            "validate",
+        ],
+    );
+    assert_ok(&out, "--launcher ext validate");
+    let _ = std::fs::remove_dir_all(&dir);
+}
