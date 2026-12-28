@@ -4613,6 +4613,106 @@ fn ext_inspect_on_a_refused_manifest_names_the_refusal() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `--profile`/`--ext` select which extensions a booted host loads;
+/// `ext inspect` never loads: it discovers (honouring `--ext-dir`
+/// roots) and reads one manifest. So `--ext banana ext inspect
+/// user.probe` used to exit 0 with the detail, and `--profile core`
+/// likewise inspected what the core profile would not load. Refuse
+/// each by name.
+#[test]
+fn ext_inspect_refuses_profile_and_ext_flags_by_name() {
+    let dir = temp_dir("ext-inspect-ext-flags");
+    scaffold_rune_solver(&dir, "ext-root", "user.probe", PROBE_ANSWER);
+    for (args, flag) in [
+        (
+            vec![
+                "--ext",
+                "banana",
+                "--ext-dir",
+                "ext-root",
+                "ext",
+                "inspect",
+                "user.probe",
+            ],
+            "--ext (banana)",
+        ),
+        (
+            vec![
+                "--profile",
+                "core",
+                "--ext-dir",
+                "ext-root",
+                "ext",
+                "inspect",
+                "user.probe",
+            ],
+            "--profile (core)",
+        ),
+    ] {
+        let out = run(&dir, &args);
+        let err = assert_fails(&out, "ext inspect with selection flag");
+        for name in [flag, "ext inspect"] {
+            assert!(err.contains(name), "{args:?} stderr names {name}: {err}");
+        }
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Combined flags are all named in one refusal, not one at a time.
+    let out = run(
+        &dir,
+        &[
+            "--profile",
+            "core",
+            "--ext",
+            "banana",
+            "--ext-dir",
+            "ext-root",
+            "ext",
+            "inspect",
+            "user.probe",
+        ],
+    );
+    let err = assert_fails(&out, "combined selection flags with ext inspect");
+    for name in ["--profile (core)", "--ext (banana)"] {
+        assert!(err.contains(name), "stderr names {name}: {err}");
+    }
+    // Controls: plain --ext-dir still selects the roots inspect
+    // discovers from, and a launcher-derived profile (no explicit
+    // --profile) is not refused.
+    let out = run(
+        &dir,
+        &["--ext-dir", "ext-root", "ext", "inspect", "user.probe"],
+    );
+    let report = assert_ok(&out, "ext inspect with --ext-dir");
+    assert_eq!(report["detail"]["summary"]["id"], "user.probe");
+    let file = dir.join("launcher.json");
+    let out = run(
+        &dir,
+        &[
+            "launcher",
+            "write",
+            "--profile",
+            "drones",
+            "--out",
+            file.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success(), "launcher write: {}", stderr(&out));
+    let out = run(
+        &dir,
+        &[
+            "--launcher",
+            file.to_str().unwrap(),
+            "--ext-dir",
+            "ext-root",
+            "ext",
+            "inspect",
+            "user.probe",
+        ],
+    );
+    assert_ok(&out, "--launcher ext inspect");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `ext list --filter` with no match keeps the unfiltered total and says so;
 /// the plain and matching forms still list the mods.
 #[test]

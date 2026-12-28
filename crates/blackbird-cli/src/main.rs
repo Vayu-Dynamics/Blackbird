@@ -9952,7 +9952,37 @@ struct ExtHost {
 fn cmd_ext(action: ExtCommands, flags: &ExtFlags) -> Result<()> {
     match action {
         ExtCommands::List { filter, boot } => cmd_ext_list(flags, filter.as_deref(), boot),
-        ExtCommands::Inspect { id } => cmd_ext_inspect(flags, &id),
+        ExtCommands::Inspect { id } => {
+            // --profile/--ext select which extensions a booted host
+            // loads; inspect never loads: it discovers (honouring
+            // --ext-dir roots) and reads one manifest, so each would
+            // be silently dropped (`--ext banana ext inspect <id>`
+            // exited 0 with the detail, `--profile core` inspected
+            // what the core profile would not load). Refuse by name.
+            // A launcher-derived profile is not an explicit
+            // --profile and is exempt, matching validate.
+            if flags.profile_explicit || !flags.ext.is_empty() {
+                let mut named: Vec<String> = Vec::new();
+                if flags.profile_explicit {
+                    named.push(format!(
+                        "--profile ({})",
+                        flags.profile.as_deref().unwrap_or("")
+                    ));
+                }
+                if !flags.ext.is_empty() {
+                    named.push(format!("--ext ({})", flags.ext.join(", ")));
+                }
+                anyhow::bail!(
+                    "{} cannot be used with ext inspect: inspect never loads \
+                     extensions, it discovers and reads one manifest, so the \
+                     selection would be silently dropped (drop the flag(s) to \
+                     inspect, or use `ext list`/`ext load` to select \
+                     extensions; --ext-dir still adds discovery roots)",
+                    named.join(", ")
+                );
+            }
+            cmd_ext_inspect(flags, &id)
+        }
         ExtCommands::Scaffold {
             id,
             out,
