@@ -4131,6 +4131,11 @@ fn cmd_cfd(action: CfdCommands) -> Result<()> {
                     .with_context(|| format!("writing CSV profile {}", path.display()))?;
             }
             let snap = &run.snapshot;
+            // The solver stops at whichever bound comes first
+            // (--t-end or --max-steps) and returns the snapshot
+            // either way, so a step budget exhausted early is a
+            // partial state, not a finished run.
+            let reached_t_end = snap.time_s >= t_end - 1e-12 * t_end.max(1.0);
             let out = serde_json::json!({
                 "case": "1D calorically perfect-gas shock tube (HLLC + MUSCL/minmod + SSP-RK2; transmissive ends)",
                 "gas": {"gamma": gamma, "r_gas": r_gas},
@@ -4145,6 +4150,7 @@ fn cmd_cfd(action: CfdCommands) -> Result<()> {
                 },
                 "snapshot": {
                     "time_s": snap.time_s,
+                    "reached_t_end": reached_t_end,
                     "steps": snap.steps,
                     "min_dt_s": snap.min_dt_s,
                     "mass": snap.mass,
@@ -4155,6 +4161,24 @@ fn cmd_cfd(action: CfdCommands) -> Result<()> {
                 "csv_out": csv_out.as_ref().map(|p| p.display().to_string()),
             });
             println!("{}", serde_json::to_string_pretty(&out)?);
+            // Print-then-refuse (the flight-trim precedent): the
+            // CSV/JSON above keep the partial snapshot inspectable,
+            // but the exit code must not read as success — a caller
+            // checking only the exit status would otherwise consume
+            // an unfinished run as the --t-end state.
+            if !reached_t_end {
+                return Err(CliError::verdict(
+                    "compressible_step_budget_exhausted",
+                    format!(
+                        "cfd compressible-1d: --max-steps {max_steps} exhausted \
+                         after {} step(s) at t={} s, before --t-end {t_end} s; \
+                         the snapshot above is the partial state, not the \
+                         finished run — raise --max-steps or lower --t-end",
+                        snap.steps, snap.time_s
+                    ),
+                )
+                .into());
+            }
             Ok(())
         }
     }

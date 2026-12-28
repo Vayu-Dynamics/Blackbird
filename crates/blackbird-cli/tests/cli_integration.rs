@@ -1567,12 +1567,42 @@ fn cfd_compressible_shock_tube_reports_diagnostics_and_csv() {
     assert!(diag["energy_relative_drift"].as_f64().unwrap() < 1e-12);
     assert_eq!(out["snapshot"]["positivity_retries"], 0);
     assert_eq!(out["csv_out"].as_str().unwrap(), csv_arg);
+    // The finished run reached its --t-end and says so.
+    assert_eq!(out["snapshot"]["reached_t_end"], true, "{out}");
+    let time_s = out["snapshot"]["time_s"].as_f64().unwrap();
+    assert!((time_s - 0.2).abs() < 1e-9, "snapshot time {time_s}");
 
     // CSV profile exists with the header and one row per cell.
     let csv = std::fs::read_to_string(&csv_path).expect("CSV profile was written");
     let lines: Vec<&str> = csv.lines().collect();
     assert_eq!(lines.first().copied(), Some("x_m,rho_kg_m3,u_m_s,p_pa"));
     assert_eq!(lines.len(), 1 + 200);
+
+    // A step budget exhausted before --t-end is a partial snapshot,
+    // not a finished run: the JSON still prints (inspectable), but
+    // the exit code must not read as success and stderr names both
+    // flags the caller can change.
+    let partial_out = run(
+        &dir,
+        &[
+            "cfd",
+            "compressible-1d",
+            "--cells",
+            "200",
+            "--t-end",
+            "0.2",
+            "--max-steps",
+            "1",
+        ],
+    );
+    let err = assert_fails(&partial_out, "cfd compressible-1d max-steps exhausted");
+    assert!(err.contains("--max-steps"), "stderr: {err}");
+    assert!(err.contains("--t-end"), "stderr: {err}");
+    let partial = stdout_json(&partial_out);
+    assert_eq!(partial["snapshot"]["steps"], 1, "{partial}");
+    assert_eq!(partial["snapshot"]["reached_t_end"], false, "{partial}");
+    let partial_time = partial["snapshot"]["time_s"].as_f64().unwrap();
+    assert!(partial_time < 0.2, "partial snapshot time {partial_time}");
 
     // Bad gas and bad grid refuse by name.
     let err = assert_fails(
