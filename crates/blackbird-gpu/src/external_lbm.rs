@@ -7,6 +7,7 @@
 //! Bouzidi interpolated curved-wall bounce-back, Smagorinsky LES, and
 //! momentum-exchange aerodynamic force integration (`CD`, `CL`, `CS`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
@@ -1252,6 +1253,24 @@ fn try_solve_gpu(
     steps: usize,
     cancel: &blackbird_core::CancelToken,
 ) -> Result<ExternalLbmResult, GpuError> {
+    try_solve_gpu_inner(grid, flow, ref_area_cells, cs_smag, steps, cancel, None)
+}
+
+/// `first_chunk_done`, when present, is stored `true` (Release) once
+/// the first warmup chunk has been submitted and awaited, so a caller
+/// cancelling mid-phase can wait for that handshake instead of
+/// guessing when setup finished: a cancel landing during setup
+/// returns the setup message (no "submitted chunks"), however long
+/// adapter/shader setup takes on a slow device.
+fn try_solve_gpu_inner(
+    grid: &VoxelGrid,
+    flow: &ExternalLbmFlow,
+    ref_area_cells: f64,
+    cs_smag: f32,
+    steps: usize,
+    cancel: &blackbird_core::CancelToken,
+    first_chunk_done: Option<&AtomicBool>,
+) -> Result<ExternalLbmResult, GpuError> {
     // Poll during setup too: adapter/device request, buffer upload
     // and shader compilation precede the first submission, and a
     // cancel landing there must not wait for all of it. Each stage
@@ -1477,8 +1496,24 @@ fn try_solve_gpu(
         wg_y,
     };
     let mut planner = crate::lbm::GpuChunkPlanner::new();
+    // Split off the first warmup chunk for the handshake above. The
+    // planner starts at 1 step, so the first call submits exactly the
+    // chunk the unsplit call would have submitted first and the
+    // remaining boundaries/dispatch are unchanged.
+    let warmup_end = window_start as u32;
+    let first_end = warmup_end.min(1);
     runner.run_chunked(
-        0..window_start as u32,
+        0..first_end,
+        steps_u32,
+        "external LBM warmup (before the averaging window)",
+        cancel,
+        &mut planner,
+    )?;
+    if let Some(flag) = first_chunk_done {
+        flag.store(true, Ordering::Release);
+    }
+    runner.run_chunked(
+        first_end..warmup_end,
         steps_u32,
         "external LBM warmup (before the averaging window)",
         cancel,
@@ -1943,12 +1978,32 @@ mod tests {
         let flow = ExternalLbmFlow::new(0.04, 25_000.0, 9.6).expect("valid lattice flow");
         let token = blackbird_core::CancelToken::new();
         let solver_token = token.clone();
+        let first_chunk_done = std::sync::Arc::new(AtomicBool::new(false));
+        let solver_first_chunk_done = first_chunk_done.clone();
         let handle = std::thread::spawn(move || {
-            try_solve_gpu(&grid, &flow, 9.6 * 9.6, 0.14, 200_000, &solver_token)
+            try_solve_gpu_inner(
+                &grid,
+                &flow,
+                9.6 * 9.6,
+                0.14,
+                200_000,
+                &solver_token,
+                Some(&solver_first_chunk_done),
+            )
         });
-        // Long enough that adapter/shader setup has finished and
-        // steps are actually submitted when the cancel lands.
-        std::thread::sleep(std::time::Duration::from_secs(4));
+        // Wait for the handshake, not a fixed sleep: adapter/shader
+        // setup can outlast any guessed delay on a slow device, and a
+        // cancel landing there returns the setup message without
+        // "submitted chunks". The deadline is only a hang guard; a
+        // finished handle (no adapter, or an early error) also breaks
+        // the wait so those arms below still decide the outcome.
+        let wait_start = Instant::now();
+        while !first_chunk_done.load(Ordering::Acquire) {
+            if handle.is_finished() || wait_start.elapsed() >= std::time::Duration::from_secs(120) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let cancel_at = Instant::now();
         token.cancel();
         let result = handle.join().expect("external LBM thread panicked");
