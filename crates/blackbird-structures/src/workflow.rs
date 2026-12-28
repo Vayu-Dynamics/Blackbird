@@ -1710,6 +1710,73 @@ impl WorkflowResults {
                 receipt.solver
             )));
         }
+        // Pin the receipt identity shapes unconditionally: the sole
+        // producer (recover.rs) always writes a
+        // struct-<12 lowercase hex> run_id (input-hash prefix; an
+        // E2-era scene-hash prefix has the same shape), 64-char
+        // lowercase-hex scene_hash/results_hash, and a
+        // CARGO_PKG_VERSION solver_version. Beside provenance these
+        // were shape-pinned only via the provenance copies, and
+        // with a non-empty input_hash the recomputation below
+        // covers run_id/scene_hash/results_hash — but with
+        // provenance removed and the material binding trio emptied
+        // (legacy shape), blanking/garbling all of them, or the
+        // solver_version, loaded clean. No genuine era is refused:
+        // every producer era wrote these shapes. Residual:
+        // substituting different valid-shaped values remains
+        // undetectable here when the binding trio is emptied,
+        // because nothing left in the file recomputes them.
+        let is_sha256_hex = |hash: &str| {
+            hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        let run_id_is_producer_shaped =
+            receipt
+                .run_id
+                .strip_prefix("struct-")
+                .is_some_and(|suffix| {
+                    suffix.len() == 12
+                        && suffix
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                });
+        let solver_version_is_producer_shaped = {
+            let (core, suffix) = match receipt.solver_version.find(['-', '+']) {
+                Some(idx) => (
+                    &receipt.solver_version[..idx],
+                    Some(&receipt.solver_version[idx + 1..]),
+                ),
+                None => (receipt.solver_version.as_str(), None),
+            };
+            let parts: Vec<&str> = core.split('.').collect();
+            parts.len() == 3
+                && parts
+                    .iter()
+                    .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                && suffix.is_none_or(|s| {
+                    !s.is_empty()
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+                })
+        };
+        if !run_id_is_producer_shaped
+            || !is_sha256_hex(&receipt.scene_hash)
+            || !is_sha256_hex(&receipt.results_hash)
+            || !solver_version_is_producer_shaped
+        {
+            return Err(invalid(format!(
+                "run receipt run_id '{}' / scene_hash (provenance \
+                 solver_scene_hash) '{}' / \
+                 results_hash '{}' / solver_version '{}' do not match the producer \
+                 identity (run_id struct-<12 lowercase hex>, scene_hash and \
+                 results_hash 64-char lowercase-hex SHA-256, solver_version \
+                 semver-shaped); the receipt identity was blanked, garbled, or \
+                 hand-edited",
+                receipt.run_id, receipt.scene_hash, receipt.results_hash, receipt.solver_version
+            )));
+        }
         // Current-era receipts carry the material binding; legacy ones
         // have all three fields empty (unverified material, still
         // loadable). A partial binding is grafted. Only current-era
@@ -8099,6 +8166,61 @@ mod tests {
                 &(|v: &mut serde_json::Value| {
                     v["provenance"]["run_id"] = serde_json::json!("struct-ABCDEF012345");
                     v["run"]["receipt"]["run_id"] = serde_json::json!("struct-ABCDEF012345");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            // Receipt-only identity: with provenance (and
+            // equilibrium) removed and the binding trio emptied,
+            // the receipt run_id/scene_hash/results_hash were
+            // never shape-checked at all — the provenance pin
+            // above only covers files that keep provenance, and
+            // the trio recomputation only runs with a non-empty
+            // input_hash. Blanking/garbling them loaded clean.
+            (
+                "identity-shape-receipt-only-blanked",
+                "run_id",
+                &(|v: &mut serde_json::Value| {
+                    let object = v.as_object_mut().unwrap();
+                    object.remove("equilibrium");
+                    object.remove("provenance");
+                    v["run"]["receipt"]["run_id"] = serde_json::json!("");
+                    v["run"]["receipt"]["scene_hash"] = serde_json::json!("");
+                    v["run"]["receipt"]["results_hash"] = serde_json::json!("");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "identity-shape-receipt-only-garbled",
+                "scene_hash",
+                &(|v: &mut serde_json::Value| {
+                    let object = v.as_object_mut().unwrap();
+                    object.remove("equilibrium");
+                    object.remove("provenance");
+                    v["run"]["receipt"]["run_id"] = serde_json::json!("not-a-run-id");
+                    v["run"]["receipt"]["scene_hash"] = serde_json::json!("g".repeat(64));
+                    v["run"]["receipt"]["results_hash"] = serde_json::json!("short");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            // solver_version is likewise only equality-checked
+            // against provenance; blanking it in the receipt
+            // (provenance removed) loaded clean. The producer
+            // writes CARGO_PKG_VERSION (semver-shaped).
+            (
+                "identity-shape-receipt-solver-version-blank",
+                "solver_version",
+                &(|v: &mut serde_json::Value| {
+                    let object = v.as_object_mut().unwrap();
+                    object.remove("equilibrium");
+                    object.remove("provenance");
+                    v["run"]["receipt"]["solver_version"] = serde_json::json!("");
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
+                "identity-shape-receipt-solver-version-garbage",
+                "solver_version",
+                &(|v: &mut serde_json::Value| {
+                    let object = v.as_object_mut().unwrap();
+                    object.remove("equilibrium");
+                    object.remove("provenance");
+                    v["run"]["receipt"]["solver_version"] = serde_json::json!("banana");
                 }) as &dyn Fn(&mut serde_json::Value),
             ),
         ] {
