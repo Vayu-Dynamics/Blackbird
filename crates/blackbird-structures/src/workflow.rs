@@ -1881,17 +1881,48 @@ impl WorkflowResults {
                         .to_string(),
                 ));
             }
+            // Provenance material completeness: the producer gate
+            // (validate_for_linear_static_workflow) requires
+            // isotropic elastic {e_pa, nu} and strength {yield_pa,
+            // ultimate_pa} before any solve, and MaterialProvenance
+            // copies all of them, so a provenance block with
+            // youngs_modulus_pa / poisson_ratio /
+            // ultimate_strength_pa absent (None) is not a legacy
+            // shape any producer wrote — it is a hand-edited
+            // downgrade that would also skip the E and Tet4
+            // stress/displacement bindings below. Refuse by name.
+            // Provenance-absent legacy files never reach this
+            // branch and still load.
+            let missing_material_fields: Vec<&str> = [
+                ("youngs_modulus_pa", p.material.youngs_modulus_pa),
+                ("poisson_ratio", p.material.poisson_ratio),
+                ("ultimate_strength_pa", p.material.ultimate_strength_pa),
+            ]
+            .into_iter()
+            .filter_map(|(field, value)| value.is_none().then_some(field))
+            .collect();
+            if !missing_material_fields.is_empty() {
+                return Err(invalid(format!(
+                    "provenance material is missing {} (None); the producer \
+                     gate requires isotropic elastic and strength, so a \
+                     genuine provenance block always records \
+                     youngs_modulus_pa, poisson_ratio and \
+                     ultimate_strength_pa — provenance is derived from \
+                     the run, not free-standing",
+                    missing_material_fields.join(", ")
+                )));
+            }
             // Provenance material physical ranges: density/poisson/
             // ultimate are covered by no hash and were only
             // finite-checked above, so physically impossible values
             // loaded clean. The producer gate enforces the same
             // ranges since provenance was introduced: density > 0,
-            // poisson in (-1, 0.5) exclusive when recorded (both
-            // boundaries are singular for the isotropic law), and
-            // ultimate > 0 when recorded. Absent poisson/ultimate
-            // (None) is legacy and still loads; provenance-absent
-            // files never reach this branch. Ultimate >= yield is
-            // deliberately not bound here.
+            // poisson in (-1, 0.5) exclusive (both boundaries are
+            // singular for the isotropic law), and ultimate > 0.
+            // Completeness above guarantees poisson/ultimate are
+            // recorded; provenance-absent files never reach this
+            // branch. Ultimate >= yield is deliberately not bound
+            // here.
             if p.material.density_kg_m3 <= 0.0
                 || p.material
                     .poisson_ratio
@@ -1965,8 +1996,9 @@ impl WorkflowResults {
             // round-trips f64 exactly, no invented tolerance.
             // Bar2/Tri3 axial_strain is a recovered strain, not
             // voigt[0] / E, and Quad4 is never produced, so those
-            // rows are excluded. E absent (None) is legacy and
-            // still loads; a recorded E must be positive.
+            // rows are excluded. E absent (None) refuses in the
+            // completeness check above; a recorded E must be
+            // positive.
             if let Some(e_pa) = p.material.youngs_modulus_pa {
                 if e_pa <= 0.0 {
                     return Err(invalid(format!(
@@ -2013,9 +2045,9 @@ impl WorkflowResults {
             // zeroed displacements — or an in-range poisson_ratio
             // rewrite, previously only range-checked — loaded clean
             // beside stresses they never produced, once the receipt
-            // binding was emptied. E or nu absent, or provenance
-            // absent, skips the binding and still loads: that
-            // downgrade shape is the residual. A fully consistent
+            // binding was emptied. E or nu absent refuses in the
+            // completeness check above; provenance absent skips
+            // the binding and still loads (legacy). A fully consistent
             // re-derivation (displacements, stresses and every
             // derived row rewritten together) is undetectable here,
             // and rigid-body displacement modes are benign (they
@@ -6027,8 +6059,8 @@ mod tests {
             // voigt_stress_pa[0] / E for Beam2/Tet4/Hex8 rows (this
             // fixture is Tet4), so a hand-edited E breaks that
             // identity on every such row and must refuse. E <= 0 is
-            // refused outright; absent/None E is legacy and loads
-            // (positive control below).
+            // refused outright; absent/None E refuses in the
+            // material-completeness check (covered below).
             (
                 "provenance-youngs-modulus-doubled",
                 &(|v: &mut serde_json::Value| {
@@ -7223,45 +7255,36 @@ mod tests {
         .unwrap();
         WorkflowResults::load(&legacy_bindings_path)
             .expect("legacy face_bindings without tolerance must load");
-        // Legacy provenance without a recorded Young's modulus
-        // (key absent, so None) still loads: the E binding only
-        // applies when E is recorded.
-        let mut legacy_no_e = base.clone();
-        legacy_no_e["provenance"]["material"]
-            .as_object_mut()
-            .unwrap()
-            .remove("youngs_modulus_pa");
-        let legacy_no_e_path = out_dir.join("legacy-no-youngs-modulus-results.json");
-        std::fs::write(
-            &legacy_no_e_path,
-            serde_json::to_string_pretty(&legacy_no_e).unwrap(),
-        )
-        .unwrap();
-        let loaded = WorkflowResults::load(&legacy_no_e_path)
-            .expect("legacy provenance without youngs_modulus_pa must load");
-        assert_eq!(loaded.provenance.unwrap().material.youngs_modulus_pa, None);
-        // Legacy provenance without poisson_ratio/ultimate_strength_pa
-        // (keys absent, so None) still loads: the physical-range
-        // binding only applies when they are recorded.
-        let mut legacy_no_poisson_ultimate = base.clone();
-        for field in ["poisson_ratio", "ultimate_strength_pa"] {
-            legacy_no_poisson_ultimate["provenance"]["material"]
+        // Provenance material completeness: the producer gate
+        // (validate_for_linear_static_workflow) requires isotropic
+        // elastic {e_pa, nu} and strength {yield_pa, ultimate_pa}
+        // before any solve, and MaterialProvenance copies all of
+        // them, so a provenance block missing youngs_modulus_pa,
+        // poisson_ratio or ultimate_strength_pa (key absent, so
+        // None) is not a legacy shape any producer wrote — it is a
+        // hand-edited downgrade that would also skip the E/Tet4
+        // bindings, and must refuse by name. (Provenance-absent
+        // legacy files still load, above.)
+        for field in ["youngs_modulus_pa", "poisson_ratio", "ultimate_strength_pa"] {
+            let mut incomplete = base.clone();
+            incomplete["provenance"]["material"]
                 .as_object_mut()
                 .unwrap()
                 .remove(field);
+            let incomplete_path = out_dir.join(format!("provenance-no-{field}-results.json"));
+            std::fs::write(
+                &incomplete_path,
+                serde_json::to_string_pretty(&incomplete).unwrap(),
+            )
+            .unwrap();
+            let err = WorkflowResults::load(&incomplete_path)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(field),
+                "provenance without {field} must refuse naming it: {err}"
+            );
         }
-        let legacy_no_poisson_ultimate_path =
-            out_dir.join("legacy-no-poisson-ultimate-results.json");
-        std::fs::write(
-            &legacy_no_poisson_ultimate_path,
-            serde_json::to_string_pretty(&legacy_no_poisson_ultimate).unwrap(),
-        )
-        .unwrap();
-        let loaded = WorkflowResults::load(&legacy_no_poisson_ultimate_path)
-            .expect("legacy provenance without poisson/ultimate must load");
-        let material = loaded.provenance.unwrap().material;
-        assert_eq!(material.poisson_ratio, None);
-        assert_eq!(material.ultimate_strength_pa, None);
         // Mesh-settings positive controls: global size below the
         // recorded [min, max] window still loads (that producer gate
         // postdates provenance, so genuine older files may carry it),
