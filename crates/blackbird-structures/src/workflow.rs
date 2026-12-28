@@ -1662,6 +1662,26 @@ impl WorkflowResults {
                     .to_string(),
             ));
         }
+        // Era pin: mesh_provenance (3ce99d3) postdates the receipt
+        // material binding (already present at b6e9eea), so a file
+        // carrying a mesh_provenance record was written by a producer
+        // that also wrote the binding trio — an all-empty trio beside
+        // it cannot be a legacy receipt, it is an emptied binding
+        // disabling the scene/results hash recomputation below.
+        // E2-era provenance without mesh_provenance (including the
+        // genuine mesh_provenance_unavailable shape) must still load
+        // with an empty binding: that shape remains
+        // binding-emptiable, the residual this pin cannot close.
+        if self.mesh_provenance.is_some() && binding_fields.iter().all(|f| f.is_empty()) {
+            return Err(invalid(
+                "mesh_provenance is present but the run receipt material binding \
+                 (material_name/material_hash/input_hash) is empty: \
+                 mesh_provenance postdates the material binding, so this file \
+                 cannot be a legacy receipt — its binding was emptied, disabling \
+                 scene/results hash verification"
+                    .to_string(),
+            ));
+        }
         if !receipt.input_hash.is_empty() {
             if receipt.material_name != self.scene.material {
                 return Err(invalid(format!(
@@ -6745,6 +6765,10 @@ mod tests {
         ))
         .unwrap();
         let err = tampered("moment-sum-zeroed", &|v: &mut serde_json::Value| {
+            // mesh_provenance stripped with the emptied binding so
+            // this case reaches the moment-sum pin, not the
+            // mesh-provenance receipt-binding pin below.
+            v.as_object_mut().unwrap().remove("mesh_provenance");
             for field in ["material_name", "material_hash", "input_hash"] {
                 v["run"]["receipt"][field] = serde_json::json!("");
             }
@@ -6784,6 +6808,9 @@ mod tests {
         })
         .expect("equilibrium-absent legacy results with zeroed moment sums must load");
         tampered("moment-sum-split-load", &|v: &mut serde_json::Value| {
+            // mesh_provenance stripped with the emptied binding
+            // (see moment-sum-zeroed above).
+            v.as_object_mut().unwrap().remove("mesh_provenance");
             for field in ["material_name", "material_hash", "input_hash"] {
                 v["run"]["receipt"][field] = serde_json::json!("");
             }
@@ -6815,6 +6842,10 @@ mod tests {
         // files default scene.analysis to TrussLinearStatic and
         // still load.
         let err = tampered("scene-analysis-truss", &|v: &mut serde_json::Value| {
+            // mesh_provenance stripped with the emptied binding so
+            // this case reaches the scene-analysis pin, not the
+            // mesh-provenance receipt-binding pin below.
+            v.as_object_mut().unwrap().remove("mesh_provenance");
             for field in ["material_name", "material_hash", "input_hash"] {
                 v["run"]["receipt"][field] = serde_json::json!("");
             }
@@ -6867,6 +6898,77 @@ mod tests {
             },
         )
         .expect("marker-absent legacy results stating truss analysis must load");
+        // Mesh-provenance receipt binding: mesh_provenance arrived
+        // after the receipt material binding, so a file carrying a
+        // mesh_provenance record was written by a producer that also
+        // wrote the material_name/material_hash/input_hash trio.
+        // Emptying the trio while keeping mesh_provenance therefore
+        // cannot be a legacy receipt — it disables the scene/results
+        // hash recomputation below and must refuse, including when
+        // the scene is then edited in a way only the scene hash
+        // would catch (case_name prefix renamed, '-part_id' suffix
+        // kept so the provenance identity pin still passes).
+        // Residual: the mesh_provenance_unavailable / E2-era shape
+        // (provenance present or absent, mesh_provenance absent)
+        // remains binding-emptiable, because a genuine
+        // MeshProvenance-derivation failure records exactly that
+        // shape with a full binding and an emptied one is
+        // indistinguishable from it at load.
+        for (tag, rename_case) in [
+            ("mesh-provenance-binding-emptied", false),
+            ("mesh-provenance-binding-emptied-case-renamed", true),
+        ] {
+            let err = tampered(tag, &|v: &mut serde_json::Value| {
+                for field in ["material_name", "material_hash", "input_hash"] {
+                    v["run"]["receipt"][field] = serde_json::json!("");
+                }
+                if rename_case {
+                    let part_id = v["provenance"]["part_id"].as_str().unwrap().to_string();
+                    v["scene"]["case_name"] = serde_json::json!(format!("renamed-case-{part_id}"));
+                }
+            })
+            .expect_err(&format!("tampered {tag} must be refused"));
+            assert!(matches!(err, WorkflowError::InvalidResults { .. }));
+            for name in ["mesh_provenance", "material_name", "input_hash"] {
+                assert!(
+                    format!("{err:?}").contains(name),
+                    "{tag} reason names {name}: {err:?}"
+                );
+            }
+        }
+        // Controls: the genuine current-era file loads; emptying
+        // the trio with mesh_provenance removed is the residual
+        // E2-era shape and still loads; and the fully stripped
+        // legacy shape (no equilibrium/provenance/mesh_provenance,
+        // trio empty) still loads.
+        tampered(
+            "mesh-provenance-binding-genuine",
+            &|_v: &mut serde_json::Value| {},
+        )
+        .expect("genuine current-era results must load");
+        tampered(
+            "mesh-provenance-binding-emptied-record-removed",
+            &|v: &mut serde_json::Value| {
+                v.as_object_mut().unwrap().remove("mesh_provenance");
+                for field in ["material_name", "material_hash", "input_hash"] {
+                    v["run"]["receipt"][field] = serde_json::json!("");
+                }
+            },
+        )
+        .expect("binding-emptied results without mesh_provenance must load");
+        tampered(
+            "mesh-provenance-binding-legacy-stripped",
+            &|v: &mut serde_json::Value| {
+                let object = v.as_object_mut().unwrap();
+                object.remove("equilibrium");
+                object.remove("provenance");
+                object.remove("mesh_provenance");
+                for field in ["material_name", "material_hash", "input_hash"] {
+                    v["run"]["receipt"][field] = serde_json::json!("");
+                }
+            },
+        )
+        .expect("legacy-stripped results with empty binding must load");
         // Mesh-shape pin, unconditional: the embedded mesh's element
         // kind/connectivity/id numbering, element_sets and unclaimed
         // node_sets were bound to nothing once the receipt binding is
