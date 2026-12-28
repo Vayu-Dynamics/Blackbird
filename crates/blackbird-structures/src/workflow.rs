@@ -1751,6 +1751,30 @@ impl WorkflowResults {
             ));
         }
         if !receipt.input_hash.is_empty() {
+            // Pin the material_hash shape before recomputing from
+            // it: the producer writes sha256_hex of the material
+            // record (recover.rs), always 64-char lowercase hex, but
+            // input_hash/run_id below are recomputed FROM
+            // material_hash, so an invented string with both
+            // recomputed to match would otherwise load clean beside
+            // mesh_provenance. Residual: substituting a different
+            // valid-shaped hex string is undetectable here, because
+            // the material record itself is not in the file to
+            // recompute from. Legacy empty-trio receipts never enter
+            // this branch and still load.
+            let material_hash_is_sha256_hex = receipt.material_hash.len() == 64
+                && receipt
+                    .material_hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            if !material_hash_is_sha256_hex {
+                return Err(invalid(format!(
+                    "run receipt material_hash '{}' is not a 64-char lowercase-hex \
+                     SHA-256; the producer hashes the material record, so this \
+                     binding was invented or hand-edited",
+                    receipt.material_hash
+                )));
+            }
             if receipt.material_name != self.scene.material {
                 return Err(invalid(format!(
                     "run receipt material '{}' does not match the embedded scene \
@@ -6807,6 +6831,57 @@ mod tests {
                 && format!("{err:?}").contains("999"),
             "{err:?}"
         );
+        // Receipt material_hash shape pin: the producer writes
+        // material_hash as sha256_hex of the material record
+        // (64-char lowercase hex), but validate_consistency only
+        // recomputed input_hash/run_id FROM material_hash, so an
+        // invented material_hash with input_hash/run_id recomputed
+        // to match loaded clean beside mesh_provenance. Pin the
+        // shape inside the non-empty input_hash branch.
+        let err = tampered(
+            "receipt-material-hash-invented",
+            &|v: &mut serde_json::Value| {
+                let scene_hash = v["run"]["receipt"]["scene_hash"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                let invented = "invented-material";
+                let input_hash = sha256_hex(format!("{scene_hash}{invented}").as_bytes());
+                v["run"]["receipt"]["material_hash"] = serde_json::json!(invented);
+                v["run"]["receipt"]["input_hash"] = serde_json::json!(input_hash);
+                let run_id = format!("struct-{}", &input_hash[..12]);
+                v["run"]["receipt"]["run_id"] = serde_json::json!(run_id);
+                v["provenance"]["run_id"] = serde_json::json!(run_id);
+            },
+        )
+        .expect_err("invented material_hash beside mesh_provenance must be refused");
+        assert!(
+            matches!(err, WorkflowError::InvalidResults { .. })
+                && format!("{err:?}").contains("material_hash"),
+            "{err:?}"
+        );
+        // Controls: the genuine file loads, and the legacy shape
+        // (equilibrium/provenance/mesh_provenance stripped, receipt
+        // binding trio empty) still loads — the shape pin only runs
+        // inside the non-empty input_hash branch.
+        tampered(
+            "receipt-material-hash-genuine",
+            &|_v: &mut serde_json::Value| {},
+        )
+        .expect("genuine results with producer material_hash must load");
+        tampered(
+            "receipt-material-hash-legacy-stripped",
+            &|v: &mut serde_json::Value| {
+                let object = v.as_object_mut().unwrap();
+                object.remove("equilibrium");
+                object.remove("provenance");
+                object.remove("mesh_provenance");
+                for field in ["material_name", "material_hash", "input_hash"] {
+                    v["run"]["receipt"][field] = serde_json::json!("");
+                }
+            },
+        )
+        .expect("legacy-stripped results with empty binding must load");
         // Provenance identity positive controls: the genuine file
         // (loaded above, body_hash absent) and a null
         // engineering_setup_hash still load, as does a file with
