@@ -886,10 +886,17 @@ impl WorkflowResults {
         // differ in the last ulp. Exact equality (serde_json
         // round-trips f64 exactly); splitting one load into two
         // half-force entries on the same node keeps the per-node
-        // aggregate and still loads. Residuals, stated not hidden:
-        // applied_load_moment_sum_nm is not bound here (pre-M0 files
-        // default moment to [0.0; 3], so a moment-sum pin would need
-        // its own legacy rule), and a redistribution preserving
+        // aggregate and still loads. When an equilibrium block is
+        // present, applied_load_moment_sum_nm binds too: recovery
+        // sums node_position x f_global node-ascending about the
+        // origin (recover.rs), and the rotational-couple term is
+        // zero here because point-load moments are pinned [0.0; 3]
+        // below and every other load source is pinned empty above,
+        // so the cross sum over the per-node aggregates re-derives
+        // it exactly. Equilibrium-absent legacy files keep the old
+        // rule — their moment sum may predate the field (pre-M0
+        // files default moment to [0.0; 3]) and stays unbound.
+        // Residual, stated not hidden: a redistribution preserving
         // every per-node aggregate is undetectable — it is also
         // physically the identical load case.
         {
@@ -937,12 +944,30 @@ impl WorkflowResults {
                     results.applied_load_sum_n
                 ));
             }
+            if self.equilibrium.is_some() {
+                let mut applied_load_moment_sum_nm = [0.0_f64; 3];
+                for (p, f) in self.scene.mesh.nodes.iter().zip(&per_node) {
+                    applied_load_moment_sum_nm[0] += p[1] * f[2] - p[2] * f[1];
+                    applied_load_moment_sum_nm[1] += p[2] * f[0] - p[0] * f[2];
+                    applied_load_moment_sum_nm[2] += p[0] * f[1] - p[1] * f[0];
+                }
+                if applied_load_moment_sum_nm != results.applied_load_moment_sum_nm {
+                    deviations.push(format!(
+                        "point_loads moment-sum to {applied_load_moment_sum_nm:?} N*m \
+                         about the origin, not the stored \
+                         applied_load_moment_sum_nm {:?} N*m",
+                        results.applied_load_moment_sum_nm
+                    ));
+                }
+            }
             if !deviations.is_empty() {
                 return Err(invalid(format!(
                     "embedded scene point_loads do not bind to the stored \
-                     applied_load_sum_n: {}; the producer persists non-empty, \
-                     in-mesh, finite, moment-free point_loads summing exactly \
-                     to applied_load_sum_n",
+                     applied_load_sum_n/applied_load_moment_sum_nm: {}; the \
+                     producer persists non-empty, in-mesh, finite, moment-free \
+                     point_loads summing exactly to applied_load_sum_n and, \
+                     when equilibrium is present, moment-summing exactly to \
+                     applied_load_moment_sum_nm",
                     deviations.join("; ")
                 )));
             }
@@ -6554,6 +6579,89 @@ mod tests {
             loads.insert(1, twin);
         })
         .expect("split half-force point loads on one node must load");
+        // Moment-sum binding, equilibrium-present files only: the
+        // point loads bind to applied_load_sum_n above, but the
+        // stored applied_load_moment_sum_nm was bound to nothing
+        // once the receipt binding is emptied — zeroing both moment
+        // sums in results and equilibrium (derived fields
+        // recomputed, provenance copy following) kept every stored
+        // block internally consistent and loaded clean, presenting
+        // a moment-free load case the point loads contradict.
+        // Recovery derives the moment sum as sum over nodes
+        // ascending of node_position x per-node force aggregate
+        // (point-load moments are pinned [0.0; 3] above), so an
+        // equilibrium-present file must re-derive exactly.
+        // Equilibrium-absent legacy files keep the old rule: their
+        // moment sum may predate the field and stays unbound.
+        assert_ne!(
+            report.run.results.applied_load_moment_sum_nm, [0.0; 3],
+            "fixture moment sum must be non-zero to zero it"
+        );
+        let zeroed_equilibrium = serde_json::to_value(EquilibriumReport::new(
+            report.equilibrium.applied_force_n,
+            report.equilibrium.reaction_force_n,
+            [0.0; 3],
+            [0.0; 3],
+        ))
+        .unwrap();
+        let err = tampered("moment-sum-zeroed", &|v: &mut serde_json::Value| {
+            for field in ["material_name", "material_hash", "input_hash"] {
+                v["run"]["receipt"][field] = serde_json::json!("");
+            }
+            v["run"]["results"]["applied_load_moment_sum_nm"] = serde_json::json!([0.0, 0.0, 0.0]);
+            v["run"]["results"]["reaction_moment_sum_nm"] = serde_json::json!([0.0, 0.0, 0.0]);
+            v["equilibrium"] = zeroed_equilibrium.clone();
+            v["provenance"]["equilibrium"] = zeroed_equilibrium.clone();
+        })
+        .expect_err("zeroed moment sums with equilibrium present must be refused");
+        assert!(matches!(err, WorkflowError::InvalidResults { .. }));
+        for name in ["point_loads", "applied_load_moment_sum_nm"] {
+            assert!(
+                format!("{err:?}").contains(name),
+                "moment-sum reason names {name}: {err:?}"
+            );
+        }
+        // Controls: the genuine current-era file loads; stripping
+        // equilibrium/provenance/mesh_provenance with the moment
+        // sums zeroed is the legacy shape and still loads; and
+        // splitting one load into two half-force entries on the
+        // same node (provenance count following, receipt binding
+        // emptied for the edited scene) keeps the per-node
+        // aggregate, so the re-derived moment sum is unchanged
+        // and it still loads.
+        tampered("moment-sum-genuine", &|_v: &mut serde_json::Value| {})
+            .expect("genuine current-era results must load");
+        tampered("moment-sum-zeroed-legacy", &|v: &mut serde_json::Value| {
+            let object = v.as_object_mut().unwrap();
+            object.remove("equilibrium");
+            object.remove("provenance");
+            object.remove("mesh_provenance");
+            for field in ["material_name", "material_hash", "input_hash"] {
+                v["run"]["receipt"][field] = serde_json::json!("");
+            }
+            v["run"]["results"]["applied_load_moment_sum_nm"] = serde_json::json!([0.0, 0.0, 0.0]);
+            v["run"]["results"]["reaction_moment_sum_nm"] = serde_json::json!([0.0, 0.0, 0.0]);
+        })
+        .expect("equilibrium-absent legacy results with zeroed moment sums must load");
+        tampered("moment-sum-split-load", &|v: &mut serde_json::Value| {
+            for field in ["material_name", "material_hash", "input_hash"] {
+                v["run"]["receipt"][field] = serde_json::json!("");
+            }
+            let loads = v["scene"]["point_loads"].as_array_mut().unwrap();
+            let half: Vec<f64> = loads[0]["force"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c.as_f64().unwrap() / 2.0)
+                .collect();
+            loads[0]["force"] = serde_json::json!(half);
+            let mut twin = loads[0].clone();
+            twin["force"] = serde_json::json!(half);
+            loads.insert(1, twin);
+            let count = v["provenance"]["point_load_count"].as_u64().unwrap();
+            v["provenance"]["point_load_count"] = serde_json::json!(count + 1);
+        })
+        .expect("split half-force point loads must keep the moment sum and load");
         // Legacy face_bindings without tolerance provenance (and
         // without the additive error/confidence/candidate fields,
         // which default) still load: the internal confidence binding
