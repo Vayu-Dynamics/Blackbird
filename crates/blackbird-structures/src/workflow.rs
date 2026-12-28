@@ -1989,10 +1989,7 @@ impl WorkflowResults {
             // recorded, min <= max, and element family exactly "tet4".
             // Absent min/max (None) is legacy and still loads;
             // provenance-absent files never reach this branch. Global
-            // inside [min, max] is deliberately NOT bound here: that
-            // producer gate postdates provenance, so genuine older
-            // files may record a global size outside the window and
-            // must still load.
+            // inside [min, max] is bound below.
             if !p.mesh_global_size_m.is_finite()
                 || p.mesh_global_size_m <= 0.0
                 || p.mesh_min_size_m
@@ -2016,6 +2013,26 @@ impl WorkflowResults {
                     p.mesh_min_size_m,
                     p.mesh_max_size_m,
                     p.mesh_element_family
+                )));
+            }
+            // Mesh-window binding: the producer gate refusing a
+            // global size outside [min, max] applies in every era
+            // that wrote provenance, and the producer copies the
+            // sizes verbatim, so an out-of-window global is a hand
+            // edit beside or without a mesh_provenance record.
+            // Absent min/max (None) binds nothing on that side.
+            if p.mesh_min_size_m
+                .is_some_and(|min| p.mesh_global_size_m < min)
+                || p.mesh_max_size_m
+                    .is_some_and(|max| p.mesh_global_size_m > max)
+            {
+                return Err(invalid(format!(
+                    "provenance mesh_global_size_m {} is outside the recorded \
+                     [mesh_min_size_m {:?}, mesh_max_size_m {:?}] window: \
+                     the producer mesh gate already refused a global size \
+                     outside the window, so this file was hand-edited — \
+                     provenance is derived from the run, not free-standing",
+                    p.mesh_global_size_m, p.mesh_min_size_m, p.mesh_max_size_m
                 )));
             }
             if let Some(allowable) = allowable_value_pa {
@@ -7442,26 +7459,82 @@ mod tests {
             err.contains("ultimate_strength_pa") && err.contains("yield_strength_pa"),
             "ultimate below yield without mesh_provenance must refuse naming both: {err}"
         );
-        // Mesh-settings positive controls: global size below the
-        // recorded [min, max] window still loads (that producer gate
-        // postdates provenance, so genuine older files may carry it),
-        // and absent min/max (None) still loads.
-        let mut mesh_window = base.clone();
-        mesh_window["provenance"]["mesh_global_size_m"] = serde_json::json!(0.5);
-        mesh_window["provenance"]["mesh_min_size_m"] = serde_json::json!(0.6);
-        mesh_window["provenance"]["mesh_max_size_m"] = serde_json::json!(0.9);
-        let mesh_window_path = out_dir.join("mesh-global-below-window-results.json");
+        // Mesh-window binding: the [min, max] window gate applies
+        // in every era that wrote provenance, so a global size
+        // outside the recorded window is a hand edit and must
+        // refuse naming all three fields (below-window,
+        // above-window, and one-sided windows), beside or without
+        // a mesh_provenance record. Controls: global == min and
+        // global == max load, and absent min/max (None) still
+        // loads.
+        for (name, global, min, max) in [
+            ("below-window", 0.5, Some(0.6), Some(0.9)),
+            ("above-window", 1.0, Some(0.6), Some(0.9)),
+            ("below-one-sided", 0.5, Some(0.6), None),
+            ("above-one-sided", 1.0, None, Some(0.9)),
+        ] {
+            let mut mesh_window = base.clone();
+            mesh_window["provenance"]["mesh_global_size_m"] = serde_json::json!(global);
+            mesh_window["provenance"]["mesh_min_size_m"] = serde_json::json!(min);
+            mesh_window["provenance"]["mesh_max_size_m"] = serde_json::json!(max);
+            let mesh_window_path = out_dir.join(format!("mesh-global-{name}-results.json"));
+            std::fs::write(
+                &mesh_window_path,
+                serde_json::to_string_pretty(&mesh_window).unwrap(),
+            )
+            .unwrap();
+            let err = WorkflowResults::load(&mesh_window_path)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("mesh_global_size_m")
+                    && err.contains("mesh_min_size_m")
+                    && err.contains("mesh_max_size_m"),
+                "global {name} must refuse naming all three fields: {err}"
+            );
+        }
+        for (name, global) in [("at-min", 0.6), ("at-max", 0.9)] {
+            let mut mesh_window = base.clone();
+            mesh_window["provenance"]["mesh_global_size_m"] = serde_json::json!(global);
+            mesh_window["provenance"]["mesh_min_size_m"] = serde_json::json!(0.6);
+            mesh_window["provenance"]["mesh_max_size_m"] = serde_json::json!(0.9);
+            let mesh_window_path = out_dir.join(format!("mesh-global-{name}-results.json"));
+            std::fs::write(
+                &mesh_window_path,
+                serde_json::to_string_pretty(&mesh_window).unwrap(),
+            )
+            .unwrap();
+            let loaded = WorkflowResults::load(&mesh_window_path)
+                .unwrap_or_else(|e| panic!("global {name} must load: {e}"));
+            let provenance = loaded.provenance.unwrap();
+            assert_eq!(provenance.mesh_global_size_m, global);
+            assert_eq!(provenance.mesh_min_size_m, Some(0.6));
+            assert_eq!(provenance.mesh_max_size_m, Some(0.9));
+        }
+        let mut mesh_window_legacy = base.clone();
+        mesh_window_legacy["provenance"]["mesh_global_size_m"] = serde_json::json!(0.5);
+        mesh_window_legacy["provenance"]["mesh_min_size_m"] = serde_json::json!(0.6);
+        mesh_window_legacy["provenance"]["mesh_max_size_m"] = serde_json::json!(0.9);
+        mesh_window_legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("mesh_provenance");
+        let mesh_window_legacy_path = out_dir.join("mesh-global-below-window-legacy-results.json");
         std::fs::write(
-            &mesh_window_path,
-            serde_json::to_string_pretty(&mesh_window).unwrap(),
+            &mesh_window_legacy_path,
+            serde_json::to_string_pretty(&mesh_window_legacy).unwrap(),
         )
         .unwrap();
-        let loaded = WorkflowResults::load(&mesh_window_path)
-            .expect("global below [min, max] must still load");
-        let provenance = loaded.provenance.unwrap();
-        assert_eq!(provenance.mesh_global_size_m, 0.5);
-        assert_eq!(provenance.mesh_min_size_m, Some(0.6));
-        assert_eq!(provenance.mesh_max_size_m, Some(0.9));
+        let err = WorkflowResults::load(&mesh_window_legacy_path)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("mesh_global_size_m")
+                && err.contains("mesh_min_size_m")
+                && err.contains("mesh_max_size_m"),
+            "global below [min, max] without mesh_provenance must refuse \
+             naming all three fields: {err}"
+        );
         let mut mesh_no_window = base.clone();
         mesh_no_window["provenance"]["mesh_min_size_m"] = serde_json::Value::Null;
         mesh_no_window["provenance"]["mesh_max_size_m"] = serde_json::Value::Null;
