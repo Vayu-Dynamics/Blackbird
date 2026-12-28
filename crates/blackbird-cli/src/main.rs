@@ -1503,7 +1503,8 @@ enum MaterialsCommands {
     Curve {
         /// Material name (e.g. "Al 7075-T6") or file stem (e.g. al_7075_t6)
         name: String,
-        /// Points on the drawn curve
+        /// Points on the drawn curve (8..=100000; the sweep needs
+        /// at least 8 points)
         #[arg(long, default_value_t = 200)]
         samples: usize,
         /// Materials directory; defaults to "materials" relative to the current directory
@@ -5274,13 +5275,16 @@ fn cmd_materials_show(name: &str, dir: Option<&Path>) -> Result<()> {
 /// and the numbers in a report come from the same computation.
 fn cmd_materials_curve(name: &str, samples: usize, dir: Option<&Path>) -> Result<()> {
     // Resource cap (adversarial cycle 9): --samples 100000000
-    // allocated a point per sample (and --samples 0 was silently
-    // raised to 8, answering a different question). One output
-    // row per sample, so the budget is an output budget.
+    // allocated a point per sample. One output row per sample, so
+    // the budget is an output budget. The floor is the library's:
+    // StressStrainCurve floors the sweep at samples.max(8), so
+    // --samples 1..=7 used to exit 0 with an 8-point sweep the
+    // caller did not ask for, answering a different question.
     anyhow::ensure!(
-        (1..=100_000).contains(&samples),
-        "--samples {samples} is outside 1..=100000 (one output row per sample): \
-         reduce --samples"
+        (8..=100_000).contains(&samples),
+        "--samples {samples} is outside 8..=100000: the curve sweep needs \
+         at least 8 points, and a smaller value was silently raised to 8 \
+         (one output row per sample)"
     );
     let record = blackbird_structures::load_material(name, dir)
         .with_context(|| format!("material '{name}' not found"))?;

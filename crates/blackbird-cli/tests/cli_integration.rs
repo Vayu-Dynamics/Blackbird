@@ -3547,12 +3547,29 @@ fn direct_solver_resource_caps_and_extremes_refuse_by_name() {
         // (0 was silently raised to 8); struct modes unbounded.
         (vec!["materials", "curve", "Al 7075-T6", "--samples", "100000000"], "--samples"),
         (vec!["materials", "curve", "Al 7075-T6", "--samples", "0"], "--samples"),
+        // The library floors the sweep at 8 points (samples.max(8)),
+        // so 1..=7 used to exit 0 with an 8-point sweep the caller
+        // did not ask for; the CLI floor names that minimum.
+        (vec!["materials", "curve", "Al 7075-T6", "--samples", "1"], "8..=100000"),
+        (vec!["materials", "curve", "Al 7075-T6", "--samples", "7"], "8..=100000"),
         (vec!["struct", "modal", "cases/structures_cantilever/scene.json", "--modes", "100000000"], "--modes"),
         (vec!["struct", "buckling", "cases/structures_cantilever/scene.json", "--modes", "100000000"], "--modes"),
     ] {
         let err = assert_fails(&run(&dir, &args), "c8 cap refusal");
         assert!(err.contains(needle), "{args:?} stderr should name {needle}: {err}");
     }
+    // Boundary control: --samples 8 is the library floor itself
+    // and still runs.
+    let materials = repo_path(&["materials"]);
+    let materials_arg = materials.to_str().unwrap().to_string();
+    let curve = assert_ok(
+        &run(
+            &dir,
+            &["materials", "curve", "al_7075_t6", "--samples", "8", "--dir", &materials_arg],
+        ),
+        "materials curve --samples 8",
+    );
+    assert!(curve["points"].as_array().unwrap().len() >= 8, "{curve}");
     // At-cap / ordinary inputs still run.
     let out = assert_ok(&run(&dir, &["struct", "optimize", "--nx", "18", "--ny", "6"]), "struct optimize default");
     assert!(out["final_compliance_j"].as_f64().unwrap().is_finite(), "{out}");
