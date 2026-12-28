@@ -2923,7 +2923,16 @@ fn dispatch(cli: Cli) -> Result<()> {
             alpha_start,
             alpha_end,
             alpha_step,
-        } => cmd_polar(&airfoil, re, mach, ncrit, alpha_start, alpha_end, alpha_step),
+        } => cmd_polar(
+            &airfoil,
+            re,
+            mach,
+            ncrit,
+            alpha_start,
+            alpha_end,
+            alpha_step,
+            &ext_flags,
+        ),
         Commands::Scene {
             action: SceneCommands::Validate { case_file },
         } => cmd_scene_validate(&case_file),
@@ -5048,6 +5057,7 @@ fn polar_sweep_step(alpha_start: f64, alpha_end: f64, alpha_step: f64) -> Result
     Ok(alpha_step.abs())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_polar(
     airfoil_spec: &str,
     re: f64,
@@ -5056,7 +5066,44 @@ fn cmd_polar(
     alpha_start: f64,
     alpha_end: f64,
     alpha_step: f64,
+    ext_flags: &ExtFlags,
 ) -> Result<()> {
+    // --profile/--ext/--ext-dir only select the extension host a
+    // command boots; polar solves through the core panel solver and
+    // never boots one, so each would be silently dropped
+    // (`--ext banana` ran core-only, an invalid --profile was never
+    // validated, a missing --ext-dir never checked). Refuse by name
+    // before loading the airfoil, mirroring study run/aircraft
+    // test/report. A launcher-derived profile is not an explicit
+    // --profile and is exempt, matching report.
+    if ext_flags.profile_explicit || !ext_flags.ext.is_empty() || !ext_flags.dirs.is_empty() {
+        let mut named: Vec<String> = Vec::new();
+        if ext_flags.profile_explicit {
+            named.push(format!(
+                "--profile ({})",
+                ext_flags.profile.as_deref().unwrap_or("")
+            ));
+        }
+        if !ext_flags.ext.is_empty() {
+            named.push(format!("--ext ({})", ext_flags.ext.join(", ")));
+        }
+        if !ext_flags.dirs.is_empty() {
+            let dirs = ext_flags
+                .dirs
+                .iter()
+                .map(|d| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            named.push(format!("--ext-dir ({dirs})"));
+        }
+        anyhow::bail!(
+            "{} cannot be used with polar: polar never boots an \
+             extension host, so the selection would be silently dropped; extension \
+             gates run under `verify --ext <ids>` (drop the flag(s) for a core-only \
+             polar)",
+            named.join(", ")
+        );
+    }
     let t0 = Instant::now();
     let foil = load_airfoil_from_spec(airfoil_spec, None)?;
     let cfg = Panel2dConfig {
