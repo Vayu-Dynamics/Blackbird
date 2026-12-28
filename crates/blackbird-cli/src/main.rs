@@ -5602,6 +5602,22 @@ fn cmd_cad_import_step(
         .unwrap_or_else(|| step_file.with_extension("stl"));
     let validated = import_step_external(step_file, &stl_path, units, conv)?;
     println!("{}", serde_json::to_string_pretty(&validated.report)?);
+    // Print-then-refuse (the cad validate / flight trim precedent):
+    // the report above keeps the validation errors inspectable, but
+    // the exit code must not read as success — a caller checking
+    // only the exit status would otherwise consume a mesh the
+    // validator refused as solver-ready.
+    if !validated.report.valid_for_solver {
+        return Err(CliError::verdict(
+            "cad_import_step_invalid",
+            format!(
+                "STEP import tessellated to {} but the mesh is not \
+                 valid_for_solver; see the report above",
+                stl_path.display()
+            ),
+        )
+        .into());
+    }
     Ok(())
 }
 

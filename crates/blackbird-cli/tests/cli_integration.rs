@@ -994,6 +994,64 @@ fn cad_import_step_and_edit_name_their_converters_and_refusals() {
         assert!(err.contains("gmsh") && err.contains("install"), "stderr: {err}");
     }
 
+    // Converter succeeds but tessellates to an invalid mesh (open,
+    // non-watertight): the report still prints so its errors are
+    // inspectable, but the exit code must not read as success — a
+    // caller checking only the exit status would otherwise consume
+    // a mesh the validator refused. A fake gmsh on PATH writes a
+    // single-triangle STL to the -o target. Unix-only: the fake is
+    // a shell script.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fake_bin = dir.join("fake-bin");
+        std::fs::create_dir_all(&fake_bin).unwrap();
+        let fake_gmsh = fake_bin.join("gmsh");
+        std::fs::write(
+            &fake_gmsh,
+            "#!/bin/sh\n\
+             out=\"\"\n\
+             while [ $# -gt 0 ]; do\n\
+             if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; fi\n\
+             shift\n\
+             done\n\
+             printf 'solid open\\n facet normal 0 0 1\\n  outer loop\\n   vertex 0 0 0\\n   vertex 1 0 0\\n   vertex 0 1 0\\n  endloop\\n endfacet\\nendsolid open\\n' > \"$out\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_gmsh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", fake_bin.display());
+        let invalid_stl = dir.join("open.stl");
+        let out = run_env(
+            &dir,
+            &[
+                "cad",
+                "import-step",
+                &fixture_arg,
+                "--units",
+                "m",
+                "--tool",
+                "gmsh",
+                "--out-stl",
+                invalid_stl.to_str().unwrap(),
+            ],
+            &[("PATH", &path)],
+        );
+        assert!(
+            !out.status.success(),
+            "import-step of an invalid mesh should exit non-zero\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        assert!(
+            stderr(&out).contains("valid_for_solver"),
+            "stderr: {}",
+            stderr(&out)
+        );
+        let report = stdout_json(&out);
+        assert_eq!(report["valid_for_solver"], false, "{report}");
+        assert!(!report["errors"].as_array().unwrap().is_empty(), "{report}");
+    }
+
     // Unknown converter, missing file, junk header, missing --units:
     // each refusal names what to fix.
     let err = assert_fails(
