@@ -1389,8 +1389,12 @@ impl WorkflowResults {
         // Every row's allowable is cloned from the single material
         // record, so its source and reference_temperature_k are
         // identical on all rows; track the first row's and refuse a
-        // graft on any later row. Uniformity only: no range or
-        // non-empty pin, so a uniform rewrite on all rows remains
+        // graft on any later row. Beside mesh_provenance the source
+        // also cannot be blank: the producer's material gate refuses
+        // a blank/whitespace record source before solving, so a
+        // uniformly blanked source is a hand edit, not a legacy
+        // shape. A uniform rewrite to a different non-blank source
+        // (and any reference_temperature_k rewrite) remains
         // undetectable (known residual).
         let mut allowable_source: Option<&str> = None;
         let mut allowable_reference_temperature_k: Option<Option<f64>> = None;
@@ -1463,6 +1467,15 @@ impl WorkflowResults {
                 }
             } else {
                 allowable_value_pa = Some(allowable.value_pa);
+            }
+            if self.mesh_provenance.is_some() && allowable.source.trim().is_empty() {
+                return Err(invalid(format!(
+                    "failure allowable source for element {} is blank beside \
+                     mesh_provenance: mesh_provenance marks a producer era whose \
+                     material gate already required a record source, so a blank \
+                     allowable source is a hand edit, not a legacy shape",
+                    element.element_id
+                )));
             }
             if let Some(expected) = allowable_source {
                 if allowable.source != expected {
@@ -7580,6 +7593,63 @@ mod tests {
             "{:?}",
             loaded.failure.elements
         );
+        // Failure allowable source era binding: the producer's
+        // material gate refuses a blank/whitespace record source and
+        // every row's allowable source is cloned from that record, so
+        // blanking the source on ALL rows beside mesh_provenance
+        // (uniformity still passes) is a hand edit, not a legacy
+        // shape. Without mesh_provenance the same blanking still
+        // loads (pre-era residual), as does a uniform rewrite to a
+        // different non-blank source (undetectable residual).
+        for (name, source) in [
+            ("blank", ""),
+            ("whitespace", "  \t "),
+        ] {
+            let mut blank_source = base.clone();
+            for element in blank_source["failure"]["elements"].as_array_mut().unwrap() {
+                element["allowables"][0]["source"] = serde_json::json!(source);
+            }
+            let blank_source_path =
+                out_dir.join(format!("failure-allowable-source-{name}-results.json"));
+            std::fs::write(
+                &blank_source_path,
+                serde_json::to_string_pretty(&blank_source).unwrap(),
+            )
+            .unwrap();
+            let err = WorkflowResults::load(&blank_source_path)
+                .expect_err("blank allowable source beside mesh_provenance must refuse")
+                .to_string();
+            assert!(
+                err.contains("source") && err.contains("mesh_provenance"),
+                "{name}: {err}"
+            );
+            let mut blank_source_legacy = blank_source.clone();
+            blank_source_legacy
+                .as_object_mut()
+                .unwrap()
+                .remove("mesh_provenance");
+            let blank_source_legacy_path =
+                out_dir.join(format!("failure-allowable-source-{name}-legacy-results.json"));
+            std::fs::write(
+                &blank_source_legacy_path,
+                serde_json::to_string_pretty(&blank_source_legacy).unwrap(),
+            )
+            .unwrap();
+            WorkflowResults::load(&blank_source_legacy_path)
+                .expect("blank allowable source without mesh_provenance must still load");
+        }
+        let mut rewritten_source = base.clone();
+        for element in rewritten_source["failure"]["elements"].as_array_mut().unwrap() {
+            element["allowables"][0]["source"] = serde_json::json!("rewritten source");
+        }
+        let rewritten_source_path = out_dir.join("failure-allowable-source-rewritten-results.json");
+        std::fs::write(
+            &rewritten_source_path,
+            serde_json::to_string_pretty(&rewritten_source).unwrap(),
+        )
+        .unwrap();
+        WorkflowResults::load(&rewritten_source_path)
+            .expect("uniform non-blank source rewrite must load (known residual)");
         // Tet4 stress/displacement binding: stored Voigt stresses are
         // recovered from the stored displacements with the provenance
         // E/nu, so re-deriving them must reproduce every row exactly.
