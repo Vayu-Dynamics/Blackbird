@@ -1237,7 +1237,15 @@ impl WorkflowResults {
             // serde_json round-trips f64 exactly, so no invented
             // tolerance), and candidates/margin must satisfy the
             // producer's identities. Tolerance absent is a legacy
-            // binding and still loads on the unconditional checks.
+            // binding and still loads on the unconditional checks —
+            // unless mesh_provenance is present: tolerance provenance
+            // predates the mesh_provenance record, so a producer era
+            // that wrote mesh_provenance always recorded the policy,
+            // and stripping it beside that record is a hand edit
+            // disabling the confidence/margin identities below, not a
+            // legacy shape. Residual: without mesh_provenance the
+            // same stripped binding still loads — that pre-era shape
+            // cannot be distinguished from a genuine older file here.
             if !binding.area_rel_error.is_finite()
                 || binding.area_rel_error < 0.0
                 || !binding.centroid_error_m.is_finite()
@@ -1259,6 +1267,16 @@ impl WorkflowResults {
                     binding.centroid_error_m,
                     binding.confidence,
                     binding.score_margin
+                )));
+            }
+            if self.mesh_provenance.is_some() && binding.tolerance.is_none() {
+                return Err(invalid(format!(
+                    "face_bindings surface_group '{}' (kernel face {}) records no \
+                     tolerance policy beside mesh_provenance: tolerance provenance \
+                     predates mesh_provenance, so a producer that wrote \
+                     mesh_provenance always recorded the policy — its absence is a \
+                     hand edit, not a legacy binding",
+                    binding.surface_group, binding.kernel_face_id
                 )));
             }
             if let Some(tolerance) = binding.tolerance {
@@ -6494,6 +6512,22 @@ mod tests {
                 }) as &dyn Fn(&mut serde_json::Value),
             ),
             (
+                // Era-gated tolerance provenance: every producer
+                // binding records its tolerance policy, and that
+                // predates mesh_provenance, so tolerance stripped
+                // beside a mesh_provenance record is a hand edit
+                // disabling the confidence/margin identities, not a
+                // legacy binding. Tolerance absent without
+                // mesh_provenance still loads (positive control
+                // below).
+                "face-bindings-tolerance-removed-beside-mesh-provenance",
+                &(|v: &mut serde_json::Value| {
+                    for binding in v["face_bindings"].as_array_mut().unwrap() {
+                        binding.as_object_mut().unwrap().remove("tolerance");
+                    }
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
+            (
                 "face-bindings-margin-negative",
                 &(|v: &mut serde_json::Value| {
                     v["face_bindings"][0]["candidates_considered"] = serde_json::json!(2);
@@ -6534,6 +6568,16 @@ mod tests {
                 serde_json::json!(["LoadFace_01", "LoadFace_01"]);
         })
         .expect("duplicate provenance face names must load");
+        // Legacy control for the era-gated tolerance pin: tolerance
+        // absent without mesh_provenance is the pre-era binding shape
+        // and still loads on the unconditional quality checks.
+        tampered("face-bindings-tolerance-removed-legacy", &|v: &mut serde_json::Value| {
+            v.as_object_mut().unwrap().remove("mesh_provenance");
+            for binding in v["face_bindings"].as_array_mut().unwrap() {
+                binding.as_object_mut().unwrap().remove("tolerance");
+            }
+        })
+        .expect("tolerance-absent legacy face bindings must load");
         // Provenance identity positive controls: the genuine file
         // (loaded above, body_hash absent) and a null
         // engineering_setup_hash still load, as does a file with
@@ -7282,8 +7326,15 @@ mod tests {
         // Legacy face_bindings without tolerance provenance (and
         // without the additive error/confidence/candidate fields,
         // which default) still load: the internal confidence binding
-        // only applies when a tolerance policy is recorded.
+        // only applies when a tolerance policy is recorded. Genuine
+        // legacy also lacks mesh_provenance (tolerance provenance
+        // predates it; beside that record, stripped tolerance
+        // refuses — tamper case above).
         let mut legacy_bindings = base.clone();
+        legacy_bindings
+            .as_object_mut()
+            .unwrap()
+            .remove("mesh_provenance");
         for binding in legacy_bindings["face_bindings"].as_array_mut().unwrap() {
             let object = binding.as_object_mut().unwrap();
             for field in [
