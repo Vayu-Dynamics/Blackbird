@@ -64,7 +64,7 @@ use crate::failure::{
 };
 use crate::material::{load_material, MaterialError, MaterialRecord};
 use crate::mesh::{ElementKind, MeshError, MeshResourceLimits};
-use crate::mesh_provenance::{MeshProvenance, MeshProvenanceInputs};
+use crate::mesh_provenance::{CadFaceAssociation, MeshProvenance, MeshProvenanceInputs};
 use crate::recover::{
     run_struct_scene_with_material, validate_struct_results, RecoverError, StructAnalysisKind,
     StructRunOutput, StructScene,
@@ -2443,6 +2443,44 @@ impl WorkflowResults {
                      from the run, not free-standing",
                     mesh_provenance.geometry_revision, mesh_provenance.mesh_revision
                 )));
+            }
+            // Accept-or-fix: the sole producer never records a
+            // CAD-face association in mesh provenance — it passes an
+            // empty cad_face_by_physical_group (the scene mesh is
+            // volume-only; the real face bindings persist separately
+            // in face_bindings), so every physical group and boundary
+            // element records cad_face Unavailable. A Known
+            // association beside mesh_provenance is invented even
+            // when self-consistent (validate_against only checks
+            // boundary rows against their group). If a producer ever
+            // records real associations, relax this pin to bind
+            // them instead of refusing. Era gate is inherent: only
+            // files carrying mesh_provenance reach this check.
+            for group in &mesh_provenance.physical_groups {
+                if group.cad_face != CadFaceAssociation::Unavailable {
+                    return Err(invalid(format!(
+                        "mesh_provenance physical_groups cad_face {:?} for \
+                         group '{}' is not the producer value (unavailable: \
+                         the producer records no CAD-face association in \
+                         mesh provenance; face bindings persist separately); \
+                         mesh provenance is derived from the run, not \
+                         free-standing",
+                        group.cad_face, group.name
+                    )));
+                }
+            }
+            for boundary in &mesh_provenance.boundary_elements {
+                if boundary.cad_face != CadFaceAssociation::Unavailable {
+                    return Err(invalid(format!(
+                        "mesh_provenance boundary_elements cad_face {:?} \
+                         for element {} (physical group {:?}) is not the \
+                         producer value (unavailable: the producer records \
+                         no CAD-face association in mesh provenance; face \
+                         bindings persist separately); mesh provenance is \
+                         derived from the run, not free-standing",
+                        boundary.cad_face, boundary.element_id, boundary.physical_group
+                    )));
+                }
             }
         }
         Ok(())
@@ -6712,6 +6750,63 @@ mod tests {
             widen_centroid_tol(v);
         })
         .expect("widened centroid_tol_m without mesh_provenance must load");
+        // CAD-face era binding: the sole producer never records a
+        // CAD-face association in mesh provenance (it passes an empty
+        // cad_face_by_physical_group; the real face bindings persist
+        // separately in face_bindings), so beside mesh_provenance a
+        // Known cad_face is invented even when fully self-consistent.
+        // The fixture mesh is untagged, so tag one element "volume",
+        // rebuild mesh_provenance from that mesh, and re-sync the
+        // receipt/provenance scene hash, input hash and run_id, so
+        // only the cad_face pin can refuse the invented association.
+        let tagged_results = |cad_face_by_physical_group: BTreeMap<String, usize>| {
+            let mut tagged = saved.clone();
+            tagged.scene.mesh.elements[0].physical_tag = Some("volume".to_string());
+            tagged.mesh_provenance = Some(
+                MeshProvenance::from_mesh(
+                    &tagged.scene.mesh,
+                    &MeshProvenanceInputs {
+                        source_part_id: Some("part-0001".to_string()),
+                        cad_face_by_physical_group,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            );
+            let scene_hash = tagged.scene.canonical_hash().unwrap();
+            tagged.run.receipt.scene_hash = scene_hash.clone();
+            let input_hash = sha256_hex(
+                format!("{}{}", scene_hash, tagged.run.receipt.material_hash).as_bytes(),
+            );
+            tagged.run.receipt.run_id = format!("struct-{}", &input_hash[..12]);
+            tagged.run.receipt.input_hash = input_hash;
+            let provenance = tagged.provenance.as_mut().unwrap();
+            provenance.solver_scene_hash = scene_hash;
+            provenance.run_id = tagged.run.receipt.run_id.clone();
+            tagged
+        };
+        // Positive control: the tagged mesh with the producer's
+        // Unavailable association loads.
+        let control = tagged_results(BTreeMap::new());
+        assert_eq!(control.mesh_provenance.as_ref().unwrap().physical_groups.len(), 1);
+        let control_path = out_dir.join("cad-face-unavailable-results.json");
+        control.save(&control_path).unwrap();
+        WorkflowResults::load(&control_path)
+            .expect("tagged mesh with unavailable cad_face must load");
+        // Invented association: {"status":"known","kernel_face_id":999}
+        // on the "volume" group refuses naming cad_face and the group.
+        let invented = tagged_results(BTreeMap::from([("volume".to_string(), 999usize)]));
+        let invented_path = out_dir.join("cad-face-known-results.json");
+        invented.save(&invented_path).unwrap();
+        let err = WorkflowResults::load(&invented_path)
+            .expect_err("invented cad_face beside mesh_provenance must be refused");
+        assert!(
+            matches!(err, WorkflowError::InvalidResults { .. })
+                && format!("{err:?}").contains("cad_face")
+                && format!("{err:?}").contains("volume")
+                && format!("{err:?}").contains("999"),
+            "{err:?}"
+        );
         // Provenance identity positive controls: the genuine file
         // (loaded above, body_hash absent) and a null
         // engineering_setup_hash still load, as does a file with
