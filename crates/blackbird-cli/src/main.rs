@@ -3241,6 +3241,30 @@ fn dispatch(cli: Cli) -> Result<()> {
                     let body = std::fs::read_to_string(file).with_context(|| {
                         format!("reading recorded Open-Meteo response {}", file.display())
                     })?;
+                    // The recorded response must echo the coordinates
+                    // it was recorded at: parse_open_meteo_response
+                    // only binds the place when latitude/longitude
+                    // are numeric, so a fixture without them would
+                    // freeze unlocated weather under the requested
+                    // --lat/--lon. Refuse by field and file instead.
+                    let recorded: serde_json::Value =
+                        serde_json::from_str(&body).with_context(|| {
+                            format!("parsing recorded Open-Meteo response {}", file.display())
+                        })?;
+                    for field in ["latitude", "longitude"] {
+                        anyhow::ensure!(
+                            recorded
+                                .get(field)
+                                .and_then(serde_json::Value::as_f64)
+                                .is_some_and(f64::is_finite),
+                            "recorded Open-Meteo response {} has no numeric \
+                             finite '{field}' echo: a --from-file fixture must \
+                             carry the latitude/longitude it was recorded at, \
+                             refusing to freeze unlocated weather under \
+                             --lat/--lon",
+                            file.display()
+                        );
+                    }
                     let wx = blackbird_data::parse_open_meteo_response(
                         &body,
                         &format!("recorded response file {}", file.display()),

@@ -3050,6 +3050,43 @@ fn weather_fixture_replay_is_offline_and_malformed_is_named() {
         "weather fixture negative latitude",
     );
     assert!((out["weather"]["latitude"].as_f64().unwrap() + 33.9).abs() < 1e-9, "{out}");
+
+    // Unlocated fixture: no latitude/longitude echo, so the weather
+    // cannot be bound to the place it was recorded at. Refused
+    // naming the field and file; nothing frozen under --lat/--lon.
+    let unlocated = write(&dir, "open_meteo_unlocated.json", r#"{
+        "hourly": {"time": ["2026-12-13T00:00"], "temperature_2m": [18.5],
+                   "surface_pressure": [1013.2], "wind_speed_10m": [36.0],
+                   "wind_direction_10m": [270.0]}
+    }"#);
+    let unlocated_out = dir.join("frozen_unlocated");
+    let err = assert_fails(
+        &run(&dir, &["weather", "--lat", "22.57", "--lon", "88.36",
+                     "--from-file", unlocated.to_str().unwrap(),
+                     "--out-dir", unlocated_out.to_str().unwrap()]),
+        "weather unlocated fixture",
+    );
+    assert!(err.contains("latitude"), "stderr: {err}");
+    assert!(err.contains("open_meteo_unlocated.json"), "stderr: {err}");
+    assert!(!unlocated_out.exists(), "nothing frozen from an unlocated fixture");
+
+    // String-typed latitude echo is not a place binding either.
+    let string_lat = write(&dir, "open_meteo_string_lat.json", r#"{
+        "latitude": "22.5625", "longitude": 88.375,
+        "hourly": {"time": ["2026-12-13T00:00"], "temperature_2m": [18.5],
+                   "surface_pressure": [1013.2], "wind_speed_10m": [36.0],
+                   "wind_direction_10m": [270.0]}
+    }"#);
+    let string_lat_out = dir.join("frozen_string_lat");
+    let err = assert_fails(
+        &run(&dir, &["weather", "--lat", "22.57", "--lon", "88.36",
+                     "--from-file", string_lat.to_str().unwrap(),
+                     "--out-dir", string_lat_out.to_str().unwrap()]),
+        "weather string-latitude fixture",
+    );
+    assert!(err.contains("latitude"), "stderr: {err}");
+    assert!(err.contains("open_meteo_string_lat.json"), "stderr: {err}");
+    assert!(!string_lat_out.exists(), "nothing frozen from a string-latitude fixture");
 }
 
 // ---------------------------------------------------------------------------
