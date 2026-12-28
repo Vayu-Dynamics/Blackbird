@@ -3176,7 +3176,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 Ok(())
             }
             AircraftCommands::List { input } => cmd_aircraft_list(&input),
-            AircraftCommands::Test { scene_file } => cmd_aircraft_test(&scene_file),
+            AircraftCommands::Test { scene_file } => cmd_aircraft_test(&scene_file, &ext_flags),
         },
         Commands::Mesh { action } => match action {
             MeshCommands::Generate { scene, out } => cmd_mesh_generate(&scene, &out),
@@ -7144,7 +7144,43 @@ fn cmd_aircraft_list(input: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cmd_aircraft_test(scene_file: &Path) -> Result<()> {
+fn cmd_aircraft_test(scene_file: &Path, ext_flags: &ExtFlags) -> Result<()> {
+    // --profile/--ext/--ext-dir only select the extension host a
+    // command boots; aircraft test runs the scene through plain
+    // run_scene and never boots one, so each would be silently
+    // dropped (`--ext banana` tested core-only, an invalid
+    // --profile was never validated, a missing --ext-dir never
+    // checked). Refuse by name before reading the scene file,
+    // mirroring report/ext-scaffold. A launcher-derived profile is
+    // not an explicit --profile and is exempt, matching report.
+    if ext_flags.profile_explicit || !ext_flags.ext.is_empty() || !ext_flags.dirs.is_empty() {
+        let mut named: Vec<String> = Vec::new();
+        if ext_flags.profile_explicit {
+            named.push(format!(
+                "--profile ({})",
+                ext_flags.profile.as_deref().unwrap_or("")
+            ));
+        }
+        if !ext_flags.ext.is_empty() {
+            named.push(format!("--ext ({})", ext_flags.ext.join(", ")));
+        }
+        if !ext_flags.dirs.is_empty() {
+            let dirs = ext_flags
+                .dirs
+                .iter()
+                .map(|d| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            named.push(format!("--ext-dir ({dirs})"));
+        }
+        anyhow::bail!(
+            "{} cannot be used with aircraft test: aircraft test never boots an \
+             extension host, so the selection would be silently dropped; extension \
+             gates run under `verify --ext <ids>` (drop the flag(s) for a core-only \
+             aircraft test)",
+            named.join(", ")
+        );
+    }
     let raw = std::fs::read_to_string(scene_file)
         .with_context(|| format!("reading scene {}", scene_file.display()))?;
     let scene = CaseScene::from_json_str(&raw)
