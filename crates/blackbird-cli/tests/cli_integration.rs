@@ -4308,6 +4308,101 @@ fn document_refuses_extension_flags_by_name() {
 }
 
 #[test]
+fn results_refuses_extension_flags_by_name() {
+    let dir = temp_dir("results-ext-flags");
+    let receipt = write(
+        &dir,
+        "receipt.json",
+        r#"{"run_id":"r2","solver":"panel2d","solver_version":"0.1.0","status":"completed","results_hash":"def","headline_coefficients":{"cl":0.5}}"#,
+    );
+    let receipt_arg = receipt.to_str().unwrap().to_string();
+    // --profile/--ext/--ext-dir are global flags, but `results
+    // summary` only reads the results file and never boots an
+    // extension host, so each would be silently dropped: an
+    // invalid --profile was never validated, `--ext banana` ran
+    // core-only, and a nonexistent --ext-dir was never checked.
+    // Refuse each by name, mirroring document, before the file
+    // read: the precedence case summarises a nonexistent file,
+    // so a refusal naming that file would prove the flag check
+    // ran too late.
+    for (args, flags) in [
+        (
+            vec!["--profile", "banana", "results", "summary", &receipt_arg],
+            vec!["--profile (banana)"],
+        ),
+        (
+            vec!["results", "summary", &receipt_arg, "--ext", "banana"],
+            vec!["--ext (banana)"],
+        ),
+        (
+            vec![
+                "results",
+                "summary",
+                &receipt_arg,
+                "--ext-dir",
+                "no-such-ext-root",
+            ],
+            vec!["--ext-dir (no-such-ext-root)"],
+        ),
+        (
+            vec![
+                "--profile",
+                "banana",
+                "results",
+                "summary",
+                &receipt_arg,
+                "--ext",
+                "banana",
+                "--ext-dir",
+                "no-such-ext-root",
+            ],
+            vec![
+                "--profile (banana)",
+                "--ext (banana)",
+                "--ext-dir (no-such-ext-root)",
+            ],
+        ),
+        (
+            vec![
+                "--profile",
+                "banana",
+                "results",
+                "summary",
+                "no-such-results.json",
+            ],
+            vec!["--profile (banana)"],
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for flag in flags {
+            assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        }
+        assert!(
+            err.contains("results"),
+            "{args:?} stderr names the command: {err}"
+        );
+        assert!(
+            !err.contains("no-such-results.json"),
+            "{args:?} refusal must precede the file read: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Control: plain results summary still succeeds.
+    let v = assert_ok(
+        &run(&dir, &["results", "summary", &receipt_arg]),
+        "results summary (control)",
+    );
+    assert_eq!(v["data"]["run_id"], "r2", "{v}");
+}
+
+#[test]
 fn lbm_bench_and_cheap_proof_reports_tell_the_truth() {
     let dir = temp_dir("lbm-surfaces");
 
