@@ -3069,9 +3069,50 @@ fn dispatch(cli: Cli) -> Result<()> {
                 samples,
                 dir,
             } => cmd_materials_curve(&name, samples, dir.as_deref()),        },
-        Commands::Reference { action } => match action {
-            ReferenceCommands::List => cmd_reference_list(),
-        },
+        Commands::Reference { action } => {
+            // --profile/--ext/--ext-dir only select the extension
+            // host a command boots; reference only reads the
+            // reference-library manifest and never boots one, so
+            // each would be silently dropped (`--ext banana`
+            // listed core-only, an invalid --profile was never
+            // validated, a missing --ext-dir never checked).
+            // Refuse by name before the manifest read, mirroring
+            // tier/script/prefs. A launcher-derived profile is not
+            // an explicit --profile and is exempt, matching
+            // tier/script/prefs.
+            if ext_flags.profile_explicit || !ext_flags.ext.is_empty() || !ext_flags.dirs.is_empty()
+            {
+                let mut named: Vec<String> = Vec::new();
+                if ext_flags.profile_explicit {
+                    named.push(format!(
+                        "--profile ({})",
+                        ext_flags.profile.as_deref().unwrap_or("")
+                    ));
+                }
+                if !ext_flags.ext.is_empty() {
+                    named.push(format!("--ext ({})", ext_flags.ext.join(", ")));
+                }
+                if !ext_flags.dirs.is_empty() {
+                    let dirs = ext_flags
+                        .dirs
+                        .iter()
+                        .map(|d| d.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    named.push(format!("--ext-dir ({dirs})"));
+                }
+                anyhow::bail!(
+                    "{} cannot be used with reference: reference never boots an \
+                     extension host, so the selection would be silently dropped; extension \
+                     gates run under `verify --ext <ids>` (drop the flag(s) for a core-only \
+                     reference)",
+                    named.join(", ")
+                );
+            }
+            match action {
+                ReferenceCommands::List => cmd_reference_list(),
+            }
+        }
         Commands::Cad {
             action:
                 CadCommands::Validate {

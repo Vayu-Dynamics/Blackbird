@@ -3650,6 +3650,79 @@ fn tier_refuses_extension_flags_by_name() {
 }
 
 #[test]
+fn reference_refuses_extension_flags_by_name() {
+    let dir = temp_dir("reference-ext-flags");
+    // --profile/--ext/--ext-dir are global flags, but `reference`
+    // only reads the reference-library manifest and never boots
+    // an extension host, so each would be silently dropped: an
+    // invalid --profile was never validated, `--ext banana`
+    // listed core-only, and a nonexistent --ext-dir was never
+    // checked. Refuse each by name, mirroring tier/script/prefs,
+    // before the manifest read: run in a temp dir with no
+    // manifest, so a refusal that named manifest.json would
+    // prove the flag check ran too late.
+    for (args, flags) in [
+        (
+            vec!["--profile", "banana", "reference", "list"],
+            vec!["--profile (banana)"],
+        ),
+        (
+            vec!["reference", "list", "--ext", "banana"],
+            vec!["--ext (banana)"],
+        ),
+        (
+            vec!["--ext-dir", "no-such-ext-root", "reference", "list"],
+            vec!["--ext-dir (no-such-ext-root)"],
+        ),
+        (
+            vec![
+                "--profile",
+                "banana",
+                "reference",
+                "list",
+                "--ext",
+                "banana",
+                "--ext-dir",
+                "no-such-ext-root",
+            ],
+            vec![
+                "--profile (banana)",
+                "--ext (banana)",
+                "--ext-dir (no-such-ext-root)",
+            ],
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for flag in flags {
+            assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        }
+        assert!(
+            err.contains("reference"),
+            "{args:?} stderr names the command: {err}"
+        );
+        assert!(
+            !err.contains("manifest.json"),
+            "{args:?} refusal must precede the manifest read: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Control: plain reference list from the repo root still works.
+    let repo = repo_path(&[]);
+    let manifest = assert_ok(&run(&repo, &["reference", "list"]), "reference list");
+    assert!(
+        manifest.to_string().contains("entries") || manifest.is_array(),
+        "{manifest}"
+    );
+}
+
+#[test]
 fn lbm_bench_and_cheap_proof_reports_tell_the_truth() {
     let dir = temp_dir("lbm-surfaces");
 
