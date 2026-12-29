@@ -10180,8 +10180,9 @@ mod tests {
     }
 
     /// Smallest results record that `load` accepts (legacy empty receipt
-    /// binding, empty mesh/results/failure rows), distinguished only by
-    /// scene case name, for save-path tests.
+    /// binding trio, producer-shaped single-Tet4 mesh and zero
+    /// results/failure rows), distinguished only by scene case name, for
+    /// save-path tests.
     fn minimal_results(case_name: &str) -> WorkflowResults {
         use crate::recover::{LoadPathSummary, StructReceipt, StructResults};
         WorkflowResults {
@@ -10195,14 +10196,28 @@ mod tests {
                 bar_area_m2: 1.0e-4,
                 sections: Default::default(),
                 mesh: crate::mesh::StructMesh {
-                    nodes: vec![[0.0, 0.0, 0.0]],
-                    elements: Vec::new(),
+                    nodes: vec![
+                        [0.0, 0.0, 0.0],
+                        [1.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0],
+                        [0.0, 0.0, 1.0],
+                    ],
+                    elements: vec![crate::mesh::ElementRecord {
+                        id: 0,
+                        kind: crate::mesh::ElementKind::Tet4,
+                        nodes: vec![0, 1, 2, 3],
+                        physical_tag: None,
+                    }],
                     node_sets: [("face_1".to_string(), vec![0])].into_iter().collect(),
-                    element_sets: Default::default(),
+                    element_sets: [("volume".to_string(), vec![0])].into_iter().collect(),
                 },
                 dirichlet_bcs: Vec::new(),
-                constraint_presets: Vec::new(),
-                point_loads: Vec::new(),
+                constraint_presets: vec![ConstraintPreset::Fixed { nodes: vec![0] }],
+                point_loads: vec![PointLoad {
+                    node: 0,
+                    force: [0.0, 0.0, 0.0],
+                    moment: [0.0, 0.0, 0.0],
+                }],
                 beam_loads: Vec::new(),
                 face_pressures: Vec::new(),
                 aero_field: None,
@@ -10211,16 +10226,16 @@ mod tests {
             },
             run: StructRunOutput {
                 receipt: StructReceipt {
-                    run_id: "struct-minimal".into(),
-                    scene_hash: String::new(),
+                    run_id: "struct-0123456789ab".into(),
+                    scene_hash: "0123456789abcdef".repeat(4),
                     material_name: String::new(),
                     material_hash: String::new(),
                     input_hash: String::new(),
                     solver: "truss_linear_static".into(),
-                    solver_version: "test".into(),
+                    solver_version: env!("CARGO_PKG_VERSION").into(),
                     seed: 0,
                     status: "completed".into(),
-                    results_hash: String::new(),
+                    results_hash: "0123456789abcdef".repeat(4),
                     max_displacement_m: 0.0,
                     max_abs_axial_stress_pa: 0.0,
                     max_von_mises_pa: 0.0,
@@ -10234,20 +10249,45 @@ mod tests {
                     applied_load_sum_n: [0.0; 3],
                     reaction_moment_sum_nm: [0.0; 3],
                     applied_load_moment_sum_nm: [0.0; 3],
-                    nodal_displacements_m: vec![[0.0, 0.0, 0.0]],
-                    element_stresses: Vec::new(),
+                    nodal_displacements_m: vec![[0.0, 0.0, 0.0]; 4],
+                    element_stresses: vec![crate::recover::ElementStressResult {
+                        element_id: 0,
+                        axial_strain: 0.0,
+                        axial_stress_pa: 0.0,
+                        von_mises_pa: 0.0,
+                        principal_stresses_pa: [0.0; 3],
+                        tresca_pa: 0.0,
+                        voigt_stress_pa: [0.0; 6],
+                    }],
                     load_path: LoadPathSummary {
-                        top_element_ids: Vec::new(),
+                        top_element_ids: vec![0],
                         peak_von_mises_pa: 0.0,
                         summary:
-                            "peak von Mises 0.000 MPa; primary load path carried by elements []"
+                            "peak von Mises 0.000 MPa; primary load path carried by elements [0]"
                                 .into(),
                     },
                 },
             },
             failure: FailureReport {
                 criterion: FailureCriterion::VonMisesYield,
-                elements: Vec::new(),
+                elements: vec![crate::failure::FailureAssessment {
+                    element_id: 0,
+                    criterion: FailureCriterion::VonMisesYield,
+                    utilisation: 0.0,
+                    safety_factor: None,
+                    governing_stress_pa: 0.0,
+                    allowables: vec![crate::failure::AllowableProvenance {
+                        material: "Al 7075-T6".into(),
+                        source: "MMPDS-01 (2003) Table 3.7.4.0(b) & ASM Aerospace \
+                                 Specification Metals Inc. (7075-T6 sheet/plate)"
+                            .into(),
+                        property: "strength.yield_pa".into(),
+                        value_pa: 503_000_000.0,
+                        reference_temperature_k: None,
+                    }],
+                    accepted: None,
+                    display_band: None,
+                }],
                 min_safety_factor: None,
                 all_accepted: None,
                 required_safety_factor: None,
