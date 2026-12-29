@@ -2010,6 +2010,29 @@ impl WorkflowResults {
                         .to_string(),
                 ));
             }
+            // Era pin: the producer's meaningful-loading gate refuses
+            // a load acting entirely on fixed nodes, so a run whose
+            // every load face is also a fixed face never persists.
+            // Beside mesh_provenance (the era record) load_face_names
+            // wholly inside fixed_face_names is therefore a hand
+            // edit, not a producer shape. Partial overlap is
+            // producer-legal (the free part carries the load) and
+            // duplicates stay legal; without mesh_provenance the same
+            // subset is the pre-era shape and still loads.
+            if self.mesh_provenance.is_some()
+                && p.load_face_names
+                    .iter()
+                    .all(|name| p.fixed_face_names.contains(name))
+            {
+                return Err(invalid(format!(
+                    "provenance load_face_names {:?} are all in \
+                     fixed_face_names beside mesh_provenance: the producer \
+                     refuses loading that acts entirely on fixed faces, so \
+                     mesh_provenance-era provenance never records every load \
+                     face as fixed",
+                    p.load_face_names
+                )));
+            }
             let receipt = &self.run.receipt;
             for (field, recorded, actual) in [
                 ("run_id", p.run_id.as_str(), receipt.run_id.as_str()),
@@ -6883,6 +6906,41 @@ mod tests {
                 serde_json::json!(["LoadFace_01", "LoadFace_01"]);
         })
         .expect("duplicate provenance face names must load");
+        // Load-subset-of-fixed era binding: the producer's
+        // meaningful-loading gate refuses a load acting entirely on
+        // fixed nodes, so beside mesh_provenance load_face_names
+        // wholly inside fixed_face_names refuses naming the field
+        // and the era record.
+        let err = tampered(
+            "provenance-load-faces-all-fixed-beside-mesh-provenance",
+            &|v: &mut serde_json::Value| {
+                v["provenance"]["load_face_names"] = serde_json::json!(["FixedSupport_01"]);
+            },
+        )
+        .expect_err("load faces all fixed beside mesh_provenance must be refused");
+        assert!(
+            matches!(err, WorkflowError::InvalidResults { .. })
+                && format!("{err:?}").contains("load_face_names")
+                && format!("{err:?}").contains("mesh_provenance"),
+            "{err:?}"
+        );
+        // Legacy control: the same load subset without
+        // mesh_provenance is the pre-era shape and still loads.
+        tampered("provenance-load-faces-all-fixed-legacy", &|v| {
+            v.as_object_mut().unwrap().remove("mesh_provenance");
+            v["provenance"]["load_face_names"] = serde_json::json!(["FixedSupport_01"]);
+        })
+        .expect("load faces all fixed without mesh_provenance must load");
+        // Partial-overlap control: one load face fixed and one free
+        // is producer-legal beside mesh_provenance and still loads.
+        tampered(
+            "provenance-load-faces-partial-overlap",
+            &|v: &mut serde_json::Value| {
+                v["provenance"]["load_face_names"] =
+                    serde_json::json!(["FixedSupport_01", "LoadFace_01"]);
+            },
+        )
+        .expect("partial load/fixed overlap beside mesh_provenance must load");
         // Legacy control for the era-gated tolerance pin: tolerance
         // absent without mesh_provenance is the pre-era binding shape
         // and still loads on the unconditional quality checks.
