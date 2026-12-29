@@ -1572,6 +1572,39 @@ impl WorkflowResults {
                 }
             }
         }
+        // Era pin: the producer resolves the fixed face through a
+        // bound surface group (the Fixed preset holds that group's
+        // nodes), and that resolution predates mesh_provenance, so
+        // beside mesh_provenance every Fixed node must lie in the
+        // union of node_sets[binding.surface_group] over
+        // face_bindings; a Fixed node in no bound surface group
+        // (e.g. the bindings covering it dropped — face_bindings
+        // is covered by no hash, so no re-sync is needed) is a
+        // hand edit, not a legacy shape. Without mesh_provenance
+        // the same file is the pre-era shape and still loads
+        // (known residual). Residual: this is necessary, not
+        // sufficient — a Fixed set covered by bound groups other
+        // than the resolved fixed face's own group still passes.
+        if self.mesh_provenance.is_some() {
+            for &node in fixed_nodes {
+                let bound = self.face_bindings.iter().any(|binding| {
+                    self.scene
+                        .mesh
+                        .node_sets
+                        .get(&binding.surface_group)
+                        .is_some_and(|group| group.contains(&node))
+                });
+                if !bound {
+                    return Err(invalid(format!(
+                        "scene constraint_presets Fixed node {node} lies in no bound \
+                         surface group beside mesh_provenance; mesh_provenance marks a \
+                         producer era whose fixed-face resolution already bound the \
+                         fixed face to a surface group holding every Fixed node, so \
+                         this Fixed node is a hand edit, not a legacy shape"
+                    )));
+                }
+            }
+        }
         // Bind the failure block to its inputs: it is covered by no
         // hash, and the sole producer assesses the element stresses
         // under FailurePolicy::default() (VonMisesYield, no required
@@ -8782,6 +8815,68 @@ mod tests {
         small_pair.save(&small_pair_path).unwrap();
         WorkflowResults::load(&small_pair_path)
             .expect("small cancelling pair beside mesh_provenance must still load");
+        WorkflowResults::load(&report.results_path).expect("genuine results must load");
+        // Fixed-nodes bound-group era binding: the producer
+        // resolves the fixed face through a bound surface group,
+        // so beside mesh_provenance every Fixed node lies in the
+        // union of node_sets[binding.surface_group] over
+        // face_bindings. face_bindings is covered by no hash, so
+        // dropping the face_fixed/face_bottom/face_front
+        // bindings (no hash re-sync needed) leaves Fixed node 0
+        // in no bound group and must refuse beside
+        // mesh_provenance. Without mesh_provenance the same file
+        // still loads (pre-era residual), dropping only
+        // face_fixed still loads (face_bottom/face_front/
+        // face_top/face_back still cover every Fixed node), and
+        // the genuine file loads (above).
+        for group in ["face_fixed", "face_bottom", "face_front"] {
+            assert!(
+                saved
+                    .face_bindings
+                    .iter()
+                    .any(|binding| binding.surface_group == group),
+                "genuine face_bindings bind {group}"
+            );
+        }
+        let mut unbound_fixed = saved.clone();
+        unbound_fixed.face_bindings.retain(|binding| {
+            !matches!(
+                binding.surface_group.as_str(),
+                "face_fixed" | "face_bottom" | "face_front"
+            )
+        });
+        let unbound_fixed_path = out_dir.join("fixed-nodes-unbound-group-results.json");
+        unbound_fixed.save(&unbound_fixed_path).unwrap();
+        let err = WorkflowResults::load(&unbound_fixed_path)
+            .expect_err("Fixed node in no bound surface group beside mesh_provenance must refuse");
+        assert!(matches!(err, WorkflowError::InvalidResults { .. }), "{err}");
+        let err = err.to_string();
+        assert!(
+            err.contains("Fixed node 0")
+                && err.contains("bound surface group")
+                && err.contains("mesh_provenance"),
+            "{err}"
+        );
+        let mut unbound_fixed_legacy = unbound_fixed.clone();
+        unbound_fixed_legacy.mesh_provenance = None;
+        let unbound_fixed_legacy_path =
+            out_dir.join("fixed-nodes-unbound-group-legacy-results.json");
+        unbound_fixed_legacy
+            .save(&unbound_fixed_legacy_path)
+            .unwrap();
+        WorkflowResults::load(&unbound_fixed_legacy_path)
+            .expect("Fixed node in no bound surface group without mesh_provenance must still load");
+        let mut drop_fixed_binding_only = saved.clone();
+        drop_fixed_binding_only
+            .face_bindings
+            .retain(|binding| binding.surface_group != "face_fixed");
+        let drop_fixed_binding_only_path =
+            out_dir.join("fixed-nodes-drop-fixed-binding-only-results.json");
+        drop_fixed_binding_only
+            .save(&drop_fixed_binding_only_path)
+            .unwrap();
+        WorkflowResults::load(&drop_fixed_binding_only_path)
+            .expect("dropping only the face_fixed binding beside mesh_provenance must still load");
         WorkflowResults::load(&report.results_path).expect("genuine results must load");
         // Tet4 stress/displacement binding: stored Voigt stresses are
         // recovered from the stored displacements with the provenance
