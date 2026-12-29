@@ -2950,7 +2950,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             }
         }
         Commands::Study { action } => match action {
-            StudyCommands::Validate { study_file } => cmd_study_validate(&study_file),
+            StudyCommands::Validate { study_file } => cmd_study_validate(&study_file, &ext_flags),
             StudyCommands::Run {
                 study_file,
                 out,
@@ -5607,7 +5607,43 @@ fn cmd_script_fmt(script_file: &Path, check_only: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_study_validate(study_file: &Path) -> Result<()> {
+fn cmd_study_validate(study_file: &Path, ext_flags: &ExtFlags) -> Result<()> {
+    // --profile/--ext/--ext-dir only select the extension host a
+    // command boots; study validate only loads and validates the
+    // study and never boots one, so each would be silently
+    // dropped (`--ext banana` validated core-only, an invalid
+    // --profile was never validated, a missing --ext-dir never
+    // checked). Refuse by name before reading the study file,
+    // mirroring study run. A launcher-derived profile is not an
+    // explicit --profile and is exempt, matching study run.
+    if ext_flags.profile_explicit || !ext_flags.ext.is_empty() || !ext_flags.dirs.is_empty() {
+        let mut named: Vec<String> = Vec::new();
+        if ext_flags.profile_explicit {
+            named.push(format!(
+                "--profile ({})",
+                ext_flags.profile.as_deref().unwrap_or("")
+            ));
+        }
+        if !ext_flags.ext.is_empty() {
+            named.push(format!("--ext ({})", ext_flags.ext.join(", ")));
+        }
+        if !ext_flags.dirs.is_empty() {
+            let dirs = ext_flags
+                .dirs
+                .iter()
+                .map(|d| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            named.push(format!("--ext-dir ({dirs})"));
+        }
+        anyhow::bail!(
+            "{} cannot be used with study validate: study validate never boots an \
+             extension host, so the selection would be silently dropped; extension \
+             gates run under `verify --ext <ids>` (drop the flag(s) for a core-only \
+             study validate)",
+            named.join(", ")
+        );
+    }
     let root = project_root()?;
     // Load and validate share the runner's one resolution path, so what
     // `study validate` admits is exactly what `study run` will solve.
