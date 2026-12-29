@@ -481,8 +481,29 @@ impl CapabilityDecl {
                 })
             }
             (_, Some(t)) => {
-                parse_capability_address(t)?;
+                let (target_kind, _) = parse_capability_address(t)?;
                 sealed_target_check(ext_id, self.mode, t)?;
+                // An override/wrap edits a capability of its own
+                // kind; a target naming a different kind can never
+                // take effect as declared. The sealed check above
+                // runs first, so a cross-kind sealed target still
+                // refuses as sealed, not as a kind mismatch.
+                if target_kind != self.kind {
+                    return Err(ExtError::BadManifest {
+                        path: "<manifest>".to_string(),
+                        reason: format!(
+                            "{at}.kind is `{}` but {at}.target `{t}` is a `{}` \
+                             capability: mode `{}` edits a capability of its own \
+                             kind — set {at}.kind to `{}` or point {at}.target \
+                             at a `{}:...` address",
+                            self.kind.as_str(),
+                            target_kind.as_str(),
+                            self.mode.as_str(),
+                            target_kind.as_str(),
+                            self.kind.as_str()
+                        ),
+                    });
+                }
             }
         }
         Ok(())
@@ -1367,6 +1388,72 @@ mod tests {
         m.id = "user.evil".to_string();
         m.validate()
             .expect("builtin as a later segment must validate");
+    }
+
+    /// An override/wrap edits a capability of its own kind: a
+    /// declaration whose target address names a different kind
+    /// (`solver` declaration targeting an `asset_pack`) can never
+    /// take effect as declared and must refuse at validate,
+    /// naming both kinds and the target. The sealed check runs
+    /// first, so a cross-kind sealed target still refuses as
+    /// sealed, not as a kind mismatch.
+    #[test]
+    fn capability_target_kind_mismatch_is_refused() {
+        // Override with a mismatched target kind.
+        let m = manifest_with(vec![cap_edit(
+            "user.x",
+            CapabilityMode::Override,
+            "asset_pack:builtin.materials",
+        )]);
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("capabilities[0]"), "{err}");
+        assert!(err.contains("solver"), "{err}");
+        assert!(err.contains("asset_pack"), "{err}");
+        assert!(err.contains("asset_pack:builtin.materials"), "{err}");
+
+        // Wrap with a mismatched target kind refuses the same way.
+        let m = manifest_with(vec![cap_edit(
+            "user.x",
+            CapabilityMode::Wrap,
+            "asset_pack:builtin.materials",
+        )]);
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("capabilities[0]"), "{err}");
+        assert!(err.contains("solver"), "{err}");
+        assert!(err.contains("asset_pack"), "{err}");
+        assert!(err.contains("asset_pack:builtin.materials"), "{err}");
+
+        // A matching-kind target validates.
+        let m = manifest_with(vec![cap_edit(
+            "user.x",
+            CapabilityMode::Override,
+            "solver:builtin.vlm",
+        )]);
+        m.validate()
+            .expect("matching-kind override target must validate");
+
+        // A cross-kind sealed target still refuses as sealed:
+        // the sealed check precedes the kind check.
+        let m = manifest_with(vec![cap_edit(
+            "user.x",
+            CapabilityMode::Override,
+            "preflight:bad_reynolds",
+        )]);
+        let err = m.validate().unwrap_err();
+        assert!(matches!(err, ExtError::SealedTarget { .. }), "{err}");
+
+        // The JSON path (a hand-written extension.json) refuses too.
+        let m = manifest_with(vec![cap_edit(
+            "user.x",
+            CapabilityMode::Override,
+            "asset_pack:builtin.materials",
+        )]);
+        let text = m.to_json_string().unwrap();
+        let err = ExtensionManifest::from_json_str(&text, "extension.json")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("capabilities[0]"), "{err}");
+        assert!(err.contains("asset_pack:builtin.materials"), "{err}");
     }
 
     #[test]
