@@ -2597,6 +2597,81 @@ fn aircraft_list_refuses_extension_flags_by_name() {
 }
 
 #[test]
+fn scene_validate_refuses_extension_flags_by_name() {
+    let dir = temp_dir("scene-validate-ext-flags");
+    let scene = write(&dir, "scene.json", PANEL_SCENE);
+    let scene = scene.to_str().unwrap();
+    // --profile/--ext/--ext-dir are global flags, but `scene
+    // validate` only reads, parses, and preflights the scene and
+    // never boots an extension host, so each would be silently
+    // dropped: an invalid --profile was never validated, `--ext
+    // banana` validated core-only, and a nonexistent --ext-dir was
+    // never checked. Refuse each by name, mirroring aircraft list.
+    // The refusal runs before the scene file is read, so a missing
+    // scene still names the flag rather than the file.
+    for (args, flags) in [
+        (
+            vec!["--profile", "banana", "scene", "validate", scene],
+            vec!["--profile (banana)"],
+        ),
+        (
+            vec!["scene", "validate", scene, "--ext", "banana"],
+            vec!["--ext (banana)"],
+        ),
+        (
+            vec!["--ext-dir", "no-such-ext-root", "scene", "validate", scene],
+            vec!["--ext-dir (no-such-ext-root)"],
+        ),
+        (
+            vec![
+                "--profile",
+                "banana",
+                "--ext",
+                "banana",
+                "--ext-dir",
+                "no-such-ext-root",
+                "scene",
+                "validate",
+                scene,
+            ],
+            vec![
+                "--profile (banana)",
+                "--ext (banana)",
+                "--ext-dir (no-such-ext-root)",
+            ],
+        ),
+        (
+            vec!["--ext", "banana", "scene", "validate", "ghost.json"],
+            vec!["--ext (banana)"],
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for flag in flags {
+            assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        }
+        assert!(
+            err.contains("scene validate"),
+            "{args:?} stderr names the command: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Control: plain scene validate still validates the panel scene.
+    let validated = assert_ok(
+        &run(&dir, &["scene", "validate", scene]),
+        "scene validate (control)",
+    );
+    assert_eq!(validated["valid"], true, "{validated}");
+    assert_eq!(validated["case_name"], "cli_it_panel", "{validated}");
+}
+
+#[test]
 fn study_run_refuses_extension_flags_by_name() {
     let dir = temp_dir("study-run-ext-flags");
     // Study run resolves base_scene inside the project directory

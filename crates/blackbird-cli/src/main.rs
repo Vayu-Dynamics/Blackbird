@@ -2977,7 +2977,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         ),
         Commands::Scene {
             action: SceneCommands::Validate { case_file },
-        } => cmd_scene_validate(&case_file),
+        } => cmd_scene_validate(&case_file, &ext_flags),
         Commands::Document { action } => match action {
             DocumentCommands::Validate { file, materials_dir } => {
                 cmd_document_validate(&file, materials_dir.as_deref())
@@ -5766,7 +5766,44 @@ fn read_input(path: &Path, what: &str) -> Result<String> {
     })
 }
 
-fn cmd_scene_validate(case_file: &Path) -> Result<()> {
+fn cmd_scene_validate(case_file: &Path, ext_flags: &ExtFlags) -> Result<()> {
+    // --profile/--ext/--ext-dir only select the extension host a
+    // command boots; scene validate only reads, parses, and
+    // preflights the scene and never boots one, so each would be
+    // silently dropped (`--ext banana` validated core-only, an
+    // invalid --profile was never validated, a missing --ext-dir
+    // never checked). Refuse by name before reading the scene
+    // file, mirroring aircraft list. A launcher-derived profile
+    // is not an explicit --profile and is exempt, matching
+    // aircraft list.
+    if ext_flags.profile_explicit || !ext_flags.ext.is_empty() || !ext_flags.dirs.is_empty() {
+        let mut named: Vec<String> = Vec::new();
+        if ext_flags.profile_explicit {
+            named.push(format!(
+                "--profile ({})",
+                ext_flags.profile.as_deref().unwrap_or("")
+            ));
+        }
+        if !ext_flags.ext.is_empty() {
+            named.push(format!("--ext ({})", ext_flags.ext.join(", ")));
+        }
+        if !ext_flags.dirs.is_empty() {
+            let dirs = ext_flags
+                .dirs
+                .iter()
+                .map(|d| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            named.push(format!("--ext-dir ({dirs})"));
+        }
+        anyhow::bail!(
+            "{} cannot be used with scene validate: scene validate never boots an \
+             extension host, so the selection would be silently dropped; extension \
+             gates run under `verify --ext <ids>` (drop the flag(s) for a core-only \
+             scene validate)",
+            named.join(", ")
+        );
+    }
     // Name the path: a bare "No such file or directory (os error 2)"
     // does not tell the user which of their files was not found.
     let raw = read_input(case_file, "scene")?;
