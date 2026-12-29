@@ -706,6 +706,39 @@ impl ExtensionManifest {
                     )));
                 }
             }
+            // The address a declaration claims — its own address
+            // for `add`, its target for `override`/`wrap` — must
+            // be unique within one manifest: the host install
+            // path refuses a second claim on one address from
+            // the same manifest whatever the priorities, so two
+            // edits of one target (or an `add` plus an edit of
+            // the added address) passing validate only failed
+            // later, at install, as a duplicate against itself.
+            // Distinct claimed addresses stay legal, including
+            // the same target id under a different kind.
+            let claimed = |decl: &CapabilityDecl| -> String {
+                match (&decl.mode, &decl.target) {
+                    (CapabilityMode::Add, _) => decl.address(),
+                    (_, Some(t)) => t.clone(),
+                    // `cap.validate` above already refused an
+                    // edit with no target; keep this total.
+                    (_, None) => decl.address(),
+                }
+            };
+            if let Some(j) = self.capabilities[..i]
+                .iter()
+                .position(|earlier| claimed(earlier) == claimed(cap))
+            {
+                return Err(bad(format!(
+                    "capabilities[{i}] duplicates claimed capability address `{}` \
+                     already claimed at capabilities[{j}]: one manifest may claim \
+                     each capability address once (an `add` claims its own address, \
+                     an `override`/`wrap` claims its target) — remove or retarget \
+                     one declaration (distinct claimed addresses, including the \
+                     same target id under a different kind, stay legal)",
+                    claimed(cap)
+                )));
+            }
         }
         // A file pin path must be unique within one manifest:
         // two pins for the same path (identical, or worse with
@@ -1220,6 +1253,100 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("solver:user.dup"), "{err}");
+    }
+
+    /// The address a declaration *claims* — its own address for
+    /// `add`, its target for `override`/`wrap` — must be unique
+    /// within one manifest: the host install path
+    /// (`plan_install`) refuses a second claim on one address
+    /// from the same manifest whatever the priorities, so two
+    /// edits of one target (or an `add` plus an edit of the
+    /// added address) passing validate only failed later, at
+    /// install, as a duplicate against itself. Distinct claimed
+    /// addresses stay legal, including the same target id under
+    /// a different kind.
+    #[test]
+    fn duplicate_claimed_capability_addresses_in_one_manifest_are_refused() {
+        // override + override of one target, distinct
+        // declaration ids and priorities.
+        let mut second = cap_edit(
+            "user.second",
+            CapabilityMode::Override,
+            "solver:builtin.vlm",
+        );
+        second.priority = 20;
+        let m = manifest_with(vec![
+            cap_edit("user.first", CapabilityMode::Override, "solver:builtin.vlm"),
+            second,
+        ]);
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("solver:builtin.vlm"), "{err}");
+        assert!(err.contains("capabilities[0]"), "{err}");
+        assert!(err.contains("capabilities[1]"), "{err}");
+
+        // override + wrap of one target.
+        let m = manifest_with(vec![
+            cap_edit("user.first", CapabilityMode::Override, "solver:builtin.vlm"),
+            cap_edit("user.second", CapabilityMode::Wrap, "solver:builtin.vlm"),
+        ]);
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("solver:builtin.vlm"), "{err}");
+        assert!(err.contains("capabilities[1]"), "{err}");
+
+        // add + override of the added address, and the same
+        // pair in the other order.
+        let m = manifest_with(vec![
+            cap_add("user.x"),
+            cap_edit("user.y", CapabilityMode::Override, "solver:user.x"),
+        ]);
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("solver:user.x"), "{err}");
+        assert!(err.contains("capabilities[1]"), "{err}");
+        let m = manifest_with(vec![
+            cap_edit("user.y", CapabilityMode::Wrap, "solver:user.x"),
+            cap_add("user.x"),
+        ]);
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("solver:user.x"), "{err}");
+        assert!(err.contains("capabilities[1]"), "{err}");
+
+        // Distinct claimed addresses stay legal: an add beside
+        // an override of a builtin, and two edits of different
+        // targets.
+        let m = manifest_with(vec![
+            cap_add("user.x"),
+            cap_edit("user.y", CapabilityMode::Override, "solver:builtin.vlm"),
+            cap_edit("user.z", CapabilityMode::Wrap, "solver:builtin.panel"),
+        ]);
+        m.validate()
+            .expect("distinct claimed addresses must validate");
+
+        // The same target id under a different kind is a
+        // different claimed address.
+        let mut other_kind = cap_edit(
+            "user.pack",
+            CapabilityMode::Override,
+            "asset_pack:builtin.vlm",
+        );
+        other_kind.kind = CapabilityKind::AssetPack;
+        let m = manifest_with(vec![
+            cap_edit("user.first", CapabilityMode::Override, "solver:builtin.vlm"),
+            other_kind,
+        ]);
+        m.validate()
+            .expect("same target id under different kinds must validate");
+
+        // The JSON path (a hand-written extension.json) refuses too.
+        let m = manifest_with(vec![
+            cap_edit("user.first", CapabilityMode::Override, "solver:builtin.vlm"),
+            cap_edit("user.second", CapabilityMode::Wrap, "solver:builtin.vlm"),
+        ]);
+        let text = m.to_json_string().unwrap();
+        let err = ExtensionManifest::from_json_str(&text, "extension.json")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("solver:builtin.vlm"), "{err}");
+        assert!(err.contains("capabilities[1]"), "{err}");
     }
 
     /// A file pin path must be unique within one manifest: two
