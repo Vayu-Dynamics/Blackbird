@@ -3915,7 +3915,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         },
         Commands::Cfd { action } => cmd_cfd(action),
         Commands::Flight { action } => cmd_flight(action),
-        Commands::Multiphysics { action } => cmd_multiphysics(action),
+        Commands::Multiphysics { action } => cmd_multiphysics(action, &ext_flags),
         Commands::Opt { action } => cmd_opt(action),
         Commands::Cluster { action } => cmd::cluster::run(action),
         Commands::Circuit { action } => cmd::circuit::run(action),
@@ -4635,7 +4635,43 @@ fn cmd_flight(action: FlightCommands) -> Result<()> {
     }
 }
 
-fn cmd_multiphysics(action: MultiphysicsCommands) -> Result<()> {
+fn cmd_multiphysics(action: MultiphysicsCommands, ext_flags: &ExtFlags) -> Result<()> {
+    // --profile/--ext/--ext-dir only select the extension host a
+    // command boots; no multiphysics arm (cht/acoustics/emag/fsi)
+    // boots one — each solves through a core model — so each would
+    // be silently dropped (`--ext banana` ran core-only, an invalid
+    // --profile was never validated, a missing --ext-dir never
+    // checked). Refuse by name before solver validation, mirroring
+    // unsteady. A launcher-derived profile is not an explicit
+    // --profile and is exempt, matching unsteady.
+    if ext_flags.profile_explicit || !ext_flags.ext.is_empty() || !ext_flags.dirs.is_empty() {
+        let mut named: Vec<String> = Vec::new();
+        if ext_flags.profile_explicit {
+            named.push(format!(
+                "--profile ({})",
+                ext_flags.profile.as_deref().unwrap_or("")
+            ));
+        }
+        if !ext_flags.ext.is_empty() {
+            named.push(format!("--ext ({})", ext_flags.ext.join(", ")));
+        }
+        if !ext_flags.dirs.is_empty() {
+            let dirs = ext_flags
+                .dirs
+                .iter()
+                .map(|d| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            named.push(format!("--ext-dir ({dirs})"));
+        }
+        anyhow::bail!(
+            "{} cannot be used with multiphysics: multiphysics never boots an \
+             extension host, so the selection would be silently dropped; extension \
+             gates run under `verify --ext <ids>` (drop the flag(s) for a core-only \
+             multiphysics run)",
+            named.join(", ")
+        );
+    }
     match action {
         MultiphysicsCommands::Cht { k_solid, h_conv, t_base, t_inf } => {
             use blackbird_solvers::cht::{ChtConfig, solve_conjugate_heat_transfer};

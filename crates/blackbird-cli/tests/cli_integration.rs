@@ -2750,6 +2750,61 @@ fn unsteady_refuses_extension_flags_by_name() {
 }
 
 #[test]
+fn multiphysics_refuses_extension_flags_by_name() {
+    let dir = temp_dir("multiphysics-ext-flags");
+    // --profile/--ext/--ext-dir are global flags, but no
+    // `multiphysics` arm (cht/acoustics/emag/fsi) boots an extension
+    // host, so each would be silently dropped: an invalid --profile
+    // was never validated, `--ext banana` ran core-only, and a
+    // nonexistent --ext-dir was never checked. Refuse each by name,
+    // mirroring unsteady. The refusal runs before solver validation,
+    // so a negative --t-base still names the flag rather than t_base_k.
+    for (args, flag) in [
+        (
+            vec!["--profile", "banana", "multiphysics", "cht"],
+            "--profile (banana)",
+        ),
+        (
+            vec!["multiphysics", "cht", "--ext", "banana"],
+            "--ext (banana)",
+        ),
+        (
+            vec!["--ext-dir", "no-such-ext-root", "multiphysics", "emag"],
+            "--ext-dir (no-such-ext-root)",
+        ),
+        (
+            vec!["--ext", "banana", "multiphysics", "cht", "--t-base", "-5"],
+            "--ext (banana)",
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        assert!(
+            err.contains("multiphysics"),
+            "{args:?} stderr names the command: {err}"
+        );
+        assert!(
+            !err.contains("t_base_k"),
+            "{args:?} refusal precedes solver validation: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Control: plain multiphysics cht still solves.
+    let out = assert_ok(
+        &run(&dir, &["multiphysics", "cht"]),
+        "multiphysics cht (control)",
+    );
+    assert!(out["t_interface_k"].is_number(), "{out}");
+}
+
+#[test]
 fn vlm_params_consumes_cad_wing_planform_and_refuses_invalid() {
     // F9: `vlm --params` reads the same WingParams JSON as
     // `cad build wing --params`, derives the planform/twist stations and
