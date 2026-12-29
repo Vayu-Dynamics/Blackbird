@@ -2463,7 +2463,7 @@ impl WorkflowResults {
             // (producer-legal when a face carries two specs)
             // raises the bound, so an added duplicate name can
             // mask padded point loads; the matching lower bound
-            // is a separate slice.
+            // is pinned immediately below.
             if self.mesh_provenance.is_some() {
                 let max_binding_nodes = self
                     .face_bindings
@@ -2481,6 +2481,50 @@ impl WorkflowResults {
                          mesh_provenance marks a producer era whose per-spec load \
                          integration already emitted at most one point load per \
                          bound-group node per load face, so excess point_loads \
+                         are a hand edit, not a legacy shape",
+                        self.scene.point_loads.len(),
+                        p.load_face_names.len()
+                    )));
+                }
+            }
+            // Era pin (the lower-bound match to the excess pin
+            // above): the producer integrates each load spec over
+            // its resolved bound surface group, emitting a point
+            // load for every group node (integrate_surface_load
+            // collects through a BTreeMap in every branch), and
+            // records one load_face_names entry per spec,
+            // duplicates preserved, so beside mesh_provenance
+            // point_loads.len() cannot fall below
+            // load_face_names.len() times the smallest
+            // face_bindings node_count (each spec's group is one
+            // of the bound groups, so its node count is at least
+            // that minimum); deficient point loads (e.g. one load
+            // merged into another with point_load_count and the
+            // hashes re-synced) are a hand edit, not a legacy
+            // shape. Without mesh_provenance the same count is
+            // the pre-era shape and still loads (known residual).
+            // Residual: this is necessary, not sufficient —
+            // counts at or above the bound can still be invented,
+            // and a smaller unrelated bound group lowers the
+            // minimum, so the bound can sit below the genuine
+            // count and mask a merged or dropped load.
+            if self.mesh_provenance.is_some() {
+                let min_binding_nodes = self
+                    .face_bindings
+                    .iter()
+                    .map(|binding| binding.node_count)
+                    .min()
+                    .unwrap_or(0);
+                let point_load_floor = p.load_face_names.len().saturating_mul(min_binding_nodes);
+                if self.scene.point_loads.len() < point_load_floor {
+                    return Err(invalid(format!(
+                        "scene point_loads hold {} point load(s), fewer than the \
+                         {point_load_floor} that the {} load_face_names recorded \
+                         beside mesh_provenance integrate over bound surface \
+                         groups of at least {min_binding_nodes} node(s); \
+                         mesh_provenance marks a producer era whose per-spec load \
+                         integration already emitted a point load for every \
+                         bound-group node per load face, so deficient point_loads \
                          are a hand edit, not a legacy shape",
                         self.scene.point_loads.len(),
                         p.load_face_names.len()
@@ -5334,9 +5378,11 @@ mod tests {
         // distinct load name (3 > 2, distinct union 4 <= 6 so
         // the count pin admits it) refuses. Without
         // mesh_provenance the same file still loads (pre-era
-        // residual), and duplicates stay legal: only distinct
-        // names count. Residual: contained groups other than
-        // the resolved load faces' own groups count toward the
+        // residual). Duplicates from two specs on one face stay
+        // legal (the genuine fixture has one); doubling the
+        // names without the loads they record is refused by the
+        // deficient-count pin below. Residual: contained groups
+        // other than the resolved load faces' own groups count toward the
         // bound, so a renamed load face can still load while
         // the genuine groups remain contained.
         let contained_load_groups = |results: &WorkflowResults| {
@@ -5397,8 +5443,20 @@ mod tests {
             .extend(genuine_load_names);
         let duplicate_load_path = out_dir.join("load-groups-duplicate-results.json");
         duplicate_load.save(&duplicate_load_path).unwrap();
-        WorkflowResults::load(&duplicate_load_path)
-            .expect("duplicate load face names at the contained bound must still load");
+        // Doubling the names passes this contained-groups pin
+        // (only distinct names count) but records six specs
+        // against twelve point loads, so the deficient-count
+        // pin below refuses it beside mesh_provenance.
+        let err = WorkflowResults::load(&duplicate_load_path)
+            .expect_err("doubled load face names beside mesh_provenance must refuse");
+        assert!(matches!(err, WorkflowError::InvalidResults { .. }), "{err}");
+        let err = err.to_string();
+        assert!(
+            err.contains("point_loads")
+                && err.contains("load_face_names")
+                && err.contains("mesh_provenance"),
+            "{err}"
+        );
         // Partial-overlap control in genuine shape: renaming
         // TopFace to the fixed face leaves one load face fixed
         // and one free, with both resolved groups contained in
@@ -5473,6 +5531,68 @@ mod tests {
         excess_loads_legacy.save(&excess_loads_legacy_path).unwrap();
         WorkflowResults::load(&excess_loads_legacy_path)
             .expect("excess point loads without mesh_provenance must still load");
+
+        // Point-loads deficient-count era binding: the producer
+        // integrates each load spec over its resolved bound
+        // surface group, emitting a point load for every group
+        // node, and records one load_face_names entry per spec,
+        // so beside mesh_provenance point_loads.len() cannot fall
+        // below load_face_names.len() times the smallest
+        // face_bindings node_count. Boundary: the genuine fixture
+        // sits exactly at the bound (3 specs x smallest group 4 =
+        // 12 loads) and loads. Merging entry 4's force and moment
+        // into entry 0 and removing entry 4 (11 loads, sums
+        // unchanged) with point_load_count and the scene/input
+        // hashes re-synced refuses. Without mesh_provenance the
+        // same file still loads (pre-era residual).
+        let min_binding_nodes = saved
+            .face_bindings
+            .iter()
+            .map(|binding| binding.node_count)
+            .min()
+            .unwrap();
+        assert_eq!(min_binding_nodes, 4);
+        assert_eq!(
+            saved.provenance.as_ref().unwrap().load_face_names.len() * min_binding_nodes,
+            12
+        );
+        WorkflowResults::load(&results_path)
+            .expect("genuine results at the point-loads deficient-count bound must load");
+        let mut deficient_loads = saved.clone();
+        let merged = deficient_loads.scene.point_loads[4].clone();
+        for axis in 0..3 {
+            deficient_loads.scene.point_loads[0].force[axis] += merged.force[axis];
+            deficient_loads.scene.point_loads[0].moment[axis] += merged.moment[axis];
+        }
+        deficient_loads.scene.point_loads.remove(4);
+        assert_eq!(deficient_loads.scene.point_loads.len(), 11);
+        deficient_loads
+            .provenance
+            .as_mut()
+            .unwrap()
+            .point_load_count = 11;
+        resync_hashes(&mut deficient_loads);
+        let deficient_loads_path = out_dir.join("point-loads-deficient-count-results.json");
+        deficient_loads.save(&deficient_loads_path).unwrap();
+        let err = WorkflowResults::load(&deficient_loads_path)
+            .expect_err("deficient point loads beside mesh_provenance must refuse");
+        assert!(matches!(err, WorkflowError::InvalidResults { .. }), "{err}");
+        let err = err.to_string();
+        assert!(
+            err.contains("point_loads")
+                && err.contains("load_face_names")
+                && err.contains("mesh_provenance"),
+            "{err}"
+        );
+        let mut deficient_loads_legacy = deficient_loads.clone();
+        deficient_loads_legacy.mesh_provenance = None;
+        let deficient_loads_legacy_path =
+            out_dir.join("point-loads-deficient-count-legacy-results.json");
+        deficient_loads_legacy
+            .save(&deficient_loads_legacy_path)
+            .unwrap();
+        WorkflowResults::load(&deficient_loads_legacy_path)
+            .expect("deficient point loads without mesh_provenance must still load");
 
         // Analysis record persisted in the engineering model.
         let eng = doc.engineering.as_ref().expect("engineering persisted");
@@ -7783,15 +7903,33 @@ mod tests {
                 && format!("{err:?}").contains("required_safety_factor"),
             "{err:?}"
         );
-        // Duplicate fixed/load face names are producer-legal (no
-        // uniqueness pin), so they still load.
-        tampered("provenance-face-names-duplicated", &|v: &mut serde_json::Value| {
+        // Duplicate fixed face names are producer-legal (no
+        // uniqueness pin), so they still load. Duplicate load
+        // face names from two specs on one face are likewise
+        // legal, but duplicating the name without the second
+        // spec's point loads records two specs against four
+        // loads, so the deficient-count pin refuses it beside
+        // mesh_provenance.
+        tampered("provenance-fixed-face-names-duplicated", &|v: &mut serde_json::Value| {
             v["provenance"]["fixed_face_names"] =
                 serde_json::json!(["FixedSupport_01", "FixedSupport_01"]);
-            v["provenance"]["load_face_names"] =
-                serde_json::json!(["LoadFace_01", "LoadFace_01"]);
         })
-        .expect("duplicate provenance face names must load");
+        .expect("duplicate fixed face names must load");
+        let err = tampered(
+            "provenance-load-face-names-duplicated",
+            &|v: &mut serde_json::Value| {
+                v["provenance"]["load_face_names"] =
+                    serde_json::json!(["LoadFace_01", "LoadFace_01"]);
+            },
+        )
+        .expect_err("duplicated load face name without its loads must refuse");
+        assert!(
+            matches!(err, WorkflowError::InvalidResults { .. })
+                && format!("{err:?}").contains("point_loads")
+                && format!("{err:?}").contains("load_face_names")
+                && format!("{err:?}").contains("mesh_provenance"),
+            "{err:?}"
+        );
         // Load-subset-of-fixed era binding: the producer's
         // meaningful-loading gate refuses a load acting entirely on
         // fixed nodes, so beside mesh_provenance load_face_names
@@ -9502,13 +9640,28 @@ mod tests {
         WorkflowResults::load(&meaningless_loads_legacy_path)
             .expect("meaningless point loads without mesh_provenance must still load");
         let mut small_pair = saved.clone();
-        prepend_cancelling_pair(&mut small_pair, 1.0);
-        // The prepended pair also breaks the ascending-runs bound
-        // (3 runs over 1 recorded load face), which the runs era
-        // pin below now refuses on its own; record the load face
-        // three times (duplicates are producer-legal, one entry
-        // per spec) so this control isolates the meaningful-
-        // loading gate tolerance it was written for.
+        // A prepended pair would break the ascending-runs bound
+        // and, recorded as three specs, the deficient-count
+        // floor (6 loads under 3 x 4), so reshape the control
+        // into three genuine-shape blocks (12 loads, 3 ascending
+        // runs, the load face recorded three times as three
+        // specs on one face): the first block carries the
+        // genuine loads, the other two are zero except a small
+        // cancelling pair at the same node, leaving every sum
+        // exact. This isolates the meaningful-loading gate
+        // tolerance it was written for.
+        let genuine_loads = saved.scene.point_loads.clone();
+        small_pair.scene.point_loads =
+            [genuine_loads.clone(), genuine_loads.clone(), genuine_loads].concat();
+        for load in &mut small_pair.scene.point_loads[4..] {
+            load.force = [0.0; 3];
+            load.moment = [0.0; 3];
+        }
+        small_pair.scene.point_loads[4].force[0] = 1.0;
+        small_pair.scene.point_loads[8].force[0] = -1.0;
+        small_pair.provenance.as_mut().unwrap().point_load_count =
+            small_pair.scene.point_loads.len();
+        resync_hashes(&mut small_pair);
         small_pair.provenance.as_mut().unwrap().load_face_names = vec![
             "LoadFace_01".into(),
             "LoadFace_01".into(),
