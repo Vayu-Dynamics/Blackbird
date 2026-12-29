@@ -4086,6 +4086,137 @@ fn materials_refuses_extension_flags_by_name() {
 }
 
 #[test]
+fn project_refuses_extension_flags_by_name() {
+    let dir = temp_dir("project-ext-flags");
+    let scene = write(&dir, "scene.json", PANEL_SCENE);
+    let scene_arg = scene.to_str().unwrap().to_string();
+    let valid = dir.join("valid.blackbird.json");
+    let valid_arg = valid.to_str().unwrap().to_string();
+    // A valid project for the load cases, made without any
+    // extension flag.
+    assert_ok(
+        &run(
+            &dir,
+            &["project", "save", &valid_arg, "--scene", &scene_arg],
+        ),
+        "project save (setup)",
+    );
+    assert!(valid.exists(), "setup project save must write the file");
+    // --profile/--ext/--ext-dir are global flags, but `project`
+    // save/load only read/write the project file and never boot
+    // an extension host, so each would be silently dropped: an
+    // invalid --profile was never validated, `--ext banana`
+    // saved/loaded core-only, and a nonexistent --ext-dir was
+    // never checked. Refuse each by name, mirroring materials,
+    // before the scene read / project write / project read: the
+    // refused save must create no output file, and the
+    // precedence case loads a nonexistent project, so a refusal
+    // naming that file would prove the flag check ran too late.
+    let refused_out = dir.join("refused.blackbird.json");
+    let refused_arg = refused_out.to_str().unwrap().to_string();
+    for (args, flags) in [
+        (
+            vec![
+                "--profile",
+                "banana",
+                "project",
+                "save",
+                &refused_arg,
+                "--scene",
+                &scene_arg,
+            ],
+            vec!["--profile (banana)"],
+        ),
+        (
+            vec!["project", "load", &valid_arg, "--ext", "banana"],
+            vec!["--ext (banana)"],
+        ),
+        (
+            vec![
+                "project",
+                "load",
+                &valid_arg,
+                "--ext-dir",
+                "no-such-ext-root",
+            ],
+            vec!["--ext-dir (no-such-ext-root)"],
+        ),
+        (
+            vec![
+                "--profile",
+                "banana",
+                "project",
+                "load",
+                &valid_arg,
+                "--ext",
+                "banana",
+                "--ext-dir",
+                "no-such-ext-root",
+            ],
+            vec![
+                "--profile (banana)",
+                "--ext (banana)",
+                "--ext-dir (no-such-ext-root)",
+            ],
+        ),
+        (
+            vec![
+                "--profile",
+                "banana",
+                "project",
+                "load",
+                "no-such-project.blackbird.json",
+            ],
+            vec!["--profile (banana)"],
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for flag in flags {
+            assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        }
+        assert!(
+            err.contains("project"),
+            "{args:?} stderr names the command: {err}"
+        );
+        assert!(
+            !err.contains("no-such-project.blackbird.json"),
+            "{args:?} refusal must precede the project read: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    assert!(
+        !refused_out.exists(),
+        "refused project save must not create the output file"
+    );
+    // Control: plain save + load round-trip still succeeds.
+    let round_trip = dir.join("round-trip.blackbird.json");
+    let round_trip_arg = round_trip.to_str().unwrap().to_string();
+    assert_ok(
+        &run(
+            &dir,
+            &["project", "save", &round_trip_arg, "--scene", &scene_arg],
+        ),
+        "project save (control)",
+    );
+    assert!(round_trip.exists(), "control project save must write");
+    let loaded = assert_ok(
+        &run(&dir, &["project", "load", &round_trip_arg]),
+        "project load (control)",
+    );
+    assert!(
+        loaded.to_string().contains("cli_it_panel"),
+        "control load names the scene case: {loaded}"
+    );
+}
+
+#[test]
 fn lbm_bench_and_cheap_proof_reports_tell_the_truth() {
     let dir = temp_dir("lbm-surfaces");
 

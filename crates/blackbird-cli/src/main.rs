@@ -3005,17 +3005,56 @@ fn dispatch(cli: Cli) -> Result<()> {
             }
             ResultsCommands::Bundle { file, out } => cmd_results_bundle(&file, out.as_deref()),
         },
-        Commands::Project {
-            action:
+        Commands::Project { action } => {
+            // --profile/--ext/--ext-dir only select the extension
+            // host a command boots; project save/load only
+            // read/write the project file and never boot one, so
+            // each would be silently dropped (`--ext banana`
+            // saved/loaded core-only, an invalid --profile was
+            // never validated, a missing --ext-dir never
+            // checked). Refuse by name before the scene read /
+            // project write / project read, mirroring materials,
+            // so a refused `project save` writes nothing. A
+            // launcher-derived profile is not an explicit
+            // --profile and is exempt, matching materials.
+            if ext_flags.profile_explicit || !ext_flags.ext.is_empty() || !ext_flags.dirs.is_empty()
+            {
+                let mut named: Vec<String> = Vec::new();
+                if ext_flags.profile_explicit {
+                    named.push(format!(
+                        "--profile ({})",
+                        ext_flags.profile.as_deref().unwrap_or("")
+                    ));
+                }
+                if !ext_flags.ext.is_empty() {
+                    named.push(format!("--ext ({})", ext_flags.ext.join(", ")));
+                }
+                if !ext_flags.dirs.is_empty() {
+                    let dirs = ext_flags
+                        .dirs
+                        .iter()
+                        .map(|d| d.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    named.push(format!("--ext-dir ({dirs})"));
+                }
+                anyhow::bail!(
+                    "{} cannot be used with project: project never boots an \
+                     extension host, so the selection would be silently dropped; extension \
+                     gates run under `verify --ext <ids>` (drop the flag(s) for a core-only \
+                     project)",
+                    named.join(", ")
+                );
+            }
+            match action {
                 ProjectCommands::Save {
                     project_file,
                     scene,
                     name,
-                },
-        } => cmd_project_save(&project_file, &scene, name.as_deref()),
-        Commands::Project {
-            action: ProjectCommands::Load { project_file },
-        } => cmd_project_load(&project_file),
+                } => cmd_project_save(&project_file, &scene, name.as_deref()),
+                ProjectCommands::Load { project_file } => cmd_project_load(&project_file),
+            }
+        }
         Commands::Prefs { action } => {
             // --profile/--ext/--ext-dir only select the extension
             // host a command boots; prefs only reads/writes the
