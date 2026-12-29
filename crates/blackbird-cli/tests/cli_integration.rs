@@ -3395,6 +3395,111 @@ fn script_fmt_formats_or_refuses_without_rewriting_bad_scripts() {
 }
 
 #[test]
+fn script_refuses_extension_flags_by_name() {
+    let dir = temp_dir("script-ext-flags");
+    let good = write(&dir, "good.rn", "pub fn main() { 7 }\n");
+    let good_arg = good.to_str().unwrap().to_string();
+    // --profile/--ext/--ext-dir are global flags, but `script`
+    // check/fmt only admit/format the Rune source and never boot
+    // an extension host, so each would be silently dropped: an
+    // invalid --profile was never validated, `--ext banana` ran
+    // core-only, and a nonexistent --ext-dir was never checked.
+    // Refuse each by name, mirroring prefs/vcs, before the
+    // subcommand dispatch so a refused `script fmt` rewrites
+    // nothing.
+    for (args, flags) in [
+        (
+            vec!["--profile", "banana", "script", "check", &good_arg],
+            vec!["--profile (banana)"],
+        ),
+        (
+            vec!["script", "check", &good_arg, "--ext", "banana"],
+            vec!["--ext (banana)"],
+        ),
+        (
+            vec![
+                "--ext-dir",
+                "no-such-ext-root",
+                "script",
+                "check",
+                &good_arg,
+            ],
+            vec!["--ext-dir (no-such-ext-root)"],
+        ),
+        (
+            vec![
+                "--profile",
+                "banana",
+                "script",
+                "check",
+                &good_arg,
+                "--ext",
+                "banana",
+                "--ext-dir",
+                "no-such-ext-root",
+            ],
+            vec![
+                "--profile (banana)",
+                "--ext (banana)",
+                "--ext-dir (no-such-ext-root)",
+            ],
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for flag in flags {
+            assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        }
+        assert!(
+            err.contains("script"),
+            "{args:?} stderr names the command: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // A refused `script fmt` must leave the file byte-identical.
+    let unformatted = "pub fn main() {    7 }\n";
+    let fmt_file = write(&dir, "fmt.rn", unformatted);
+    let fmt_arg = fmt_file.to_str().unwrap().to_string();
+    let out = run(&dir, &["--ext", "banana", "script", "fmt", &fmt_arg]);
+    assert!(
+        !out.status.success(),
+        "refused script fmt should fail\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("--ext (banana)"),
+        "refused script fmt stderr names the flag: {}",
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).is_empty(),
+        "refused script fmt stdout: {}",
+        stdout(&out)
+    );
+    assert_eq!(std::fs::read_to_string(&fmt_file).unwrap(), unformatted);
+    // Controls: plain check admits the script and plain fmt
+    // formats it.
+    let checked = assert_ok(
+        &run(&dir, &["script", "check", &good_arg]),
+        "script check good",
+    );
+    assert_eq!(checked["valid"], true, "{checked}");
+    let done = assert_ok(&run(&dir, &["script", "fmt", &fmt_arg]), "script fmt");
+    assert_eq!(done["formatted"], true, "{done}");
+    assert_eq!(
+        std::fs::read_to_string(&fmt_file).unwrap(),
+        "pub fn main() {\n    7\n}\n"
+    );
+}
+
+#[test]
 fn gpu_info_tier_and_weather_refusals_are_named_and_offline() {
     let dir = temp_dir("gpu-tier-weather");
 
