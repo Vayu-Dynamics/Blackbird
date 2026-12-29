@@ -2627,6 +2627,28 @@ impl WorkflowResults {
             // records real associations, relax this pin to bind
             // them instead of refusing. Era gate is inherent: only
             // files carrying mesh_provenance reach this check.
+            // Accept-or-fix: the sole producer builds physical_groups
+            // from a BTreeMap, so the recorded names are strictly
+            // ascending and unique (documented "sorted by name").
+            // validate_against collapses the record to a BTreeMap,
+            // erasing duplicates and order, so a duplicated or
+            // out-of-order row beside mesh_provenance is a hand edit,
+            // not a producer shape. Era gate is inherent: only files
+            // carrying mesh_provenance reach this check; legacy files
+            // without the record still load.
+            for pair in mesh_provenance.physical_groups.windows(2) {
+                if pair[1].name <= pair[0].name {
+                    return Err(invalid(format!(
+                        "mesh_provenance physical_groups names '{}' then \
+                         '{}' are not the producer order (strictly \
+                         ascending, unique: the producer builds \
+                         physical_groups from a BTreeMap, sorted by \
+                         name); mesh provenance is derived from the \
+                         run, not free-standing",
+                        pair[0].name, pair[1].name
+                    )));
+                }
+            }
             for group in &mesh_provenance.physical_groups {
                 if group.cad_face != CadFaceAssociation::Unavailable {
                     return Err(invalid(format!(
@@ -7052,6 +7074,101 @@ mod tests {
                 && format!("{err:?}").contains("cad_face")
                 && format!("{err:?}").contains("volume")
                 && format!("{err:?}").contains("999"),
+            "{err:?}"
+        );
+        // Physical-group order era binding: the producer builds
+        // physical_groups from a BTreeMap, so names are strictly
+        // ascending and unique (documented "sorted by name"), but
+        // validate_against collapses the record to a BTreeMap, so a
+        // duplicated or out-of-order group row loaded clean beside
+        // mesh_provenance. Refuse a non-ascending adjacent pair by
+        // name; without mesh_provenance there is no record to pin.
+        let mut duplicated = control.clone();
+        let duplicate_group = duplicated
+            .mesh_provenance
+            .as_ref()
+            .unwrap()
+            .physical_groups[0]
+            .clone();
+        duplicated
+            .mesh_provenance
+            .as_mut()
+            .unwrap()
+            .physical_groups
+            .push(duplicate_group);
+        let duplicated_path = out_dir.join("physical-groups-duplicated-results.json");
+        duplicated.save(&duplicated_path).unwrap();
+        let err = WorkflowResults::load(&duplicated_path)
+            .expect_err("duplicated physical group beside mesh_provenance must be refused");
+        assert!(
+            matches!(err, WorkflowError::InvalidResults { .. })
+                && format!("{err:?}").contains("physical_groups")
+                && format!("{err:?}").contains("volume"),
+            "{err:?}"
+        );
+        // Legacy control: the same file without mesh_provenance is
+        // the pre-era shape and still loads — no era record, no pin.
+        let mut duplicated_legacy = duplicated.clone();
+        duplicated_legacy.mesh_provenance = None;
+        let duplicated_legacy_path =
+            out_dir.join("physical-groups-duplicated-legacy-results.json");
+        duplicated_legacy.save(&duplicated_legacy_path).unwrap();
+        WorkflowResults::load(&duplicated_legacy_path)
+            .expect("results without mesh_provenance must load");
+        // Reversed order: tag a second element "aaa" so the producer
+        // emits ["aaa", "volume"], then reverse the recorded rows.
+        let mut two_group = saved.clone();
+        two_group.scene.mesh.elements[0].physical_tag = Some("volume".to_string());
+        two_group.scene.mesh.elements[1].physical_tag = Some("aaa".to_string());
+        two_group.mesh_provenance = Some(
+            MeshProvenance::from_mesh(
+                &two_group.scene.mesh,
+                &MeshProvenanceInputs {
+                    source_part_id: Some("part-0001".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let scene_hash = two_group.scene.canonical_hash().unwrap();
+        two_group.run.receipt.scene_hash = scene_hash.clone();
+        let input_hash = sha256_hex(
+            format!("{}{}", scene_hash, two_group.run.receipt.material_hash).as_bytes(),
+        );
+        two_group.run.receipt.run_id = format!("struct-{}", &input_hash[..12]);
+        two_group.run.receipt.input_hash = input_hash;
+        let provenance = two_group.provenance.as_mut().unwrap();
+        provenance.solver_scene_hash = scene_hash;
+        provenance.run_id = two_group.run.receipt.run_id.clone();
+        let group_names: Vec<&str> = two_group
+            .mesh_provenance
+            .as_ref()
+            .unwrap()
+            .physical_groups
+            .iter()
+            .map(|group| group.name.as_str())
+            .collect();
+        assert_eq!(group_names, ["aaa", "volume"]);
+        // Positive control: producer order loads.
+        let two_group_path = out_dir.join("physical-groups-ordered-results.json");
+        two_group.save(&two_group_path).unwrap();
+        WorkflowResults::load(&two_group_path)
+            .expect("producer-ordered physical groups must load");
+        two_group
+            .mesh_provenance
+            .as_mut()
+            .unwrap()
+            .physical_groups
+            .reverse();
+        let reversed_path = out_dir.join("physical-groups-reversed-results.json");
+        two_group.save(&reversed_path).unwrap();
+        let err = WorkflowResults::load(&reversed_path)
+            .expect_err("reversed physical groups beside mesh_provenance must be refused");
+        assert!(
+            matches!(err, WorkflowError::InvalidResults { .. })
+                && format!("{err:?}").contains("physical_groups")
+                && format!("{err:?}").contains("aaa")
+                && format!("{err:?}").contains("volume"),
             "{err:?}"
         );
         // Receipt material_hash shape pin: the producer writes
