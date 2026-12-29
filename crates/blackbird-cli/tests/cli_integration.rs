@@ -3018,6 +3018,69 @@ fn flight_refuses_extension_flags_by_name() {
 }
 
 #[test]
+fn cfd_refuses_extension_flags_by_name() {
+    let dir = temp_dir("cfd-ext-flags");
+    // --profile/--ext/--ext-dir are global flags, but `cfd
+    // rans-unstructured|lbm-external|vlm-viscous|compressible-1d`
+    // never boots an extension host, so each would be silently
+    // dropped: an invalid --profile was never validated, `--ext
+    // banana` ran core-only, and a nonexistent --ext-dir was never
+    // checked. Refuse each by name, mirroring flight. The refusal
+    // runs before any solver (or mesh file) is touched, so a
+    // missing --msh file still names the flag, not the file.
+    for (args, flag) in [
+        (
+            vec!["--profile", "banana", "cfd", "vlm-viscous"],
+            "--profile (banana)",
+        ),
+        (
+            vec!["cfd", "compressible-1d", "--ext", "banana"],
+            "--ext (banana)",
+        ),
+        (
+            vec!["--ext-dir", "no-such-ext-root", "cfd", "rans-unstructured"],
+            "--ext-dir (no-such-ext-root)",
+        ),
+        (
+            vec![
+                "--ext",
+                "banana",
+                "cfd",
+                "rans-unstructured",
+                "--msh",
+                "no_such_file.msh",
+            ],
+            "--ext (banana)",
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        assert!(
+            err.contains("cfd"),
+            "{args:?} stderr names the command: {err}"
+        );
+        assert!(
+            !err.contains("no_such_file.msh"),
+            "{args:?} refusal precedes loading the mesh: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Control: plain cfd vlm-viscous still runs.
+    let out = assert_ok(
+        &run(&dir, &["cfd", "vlm-viscous"]),
+        "cfd vlm-viscous (control)",
+    );
+    assert!(out["inviscid"]["cl"].is_number(), "control output: {out}");
+}
+
+#[test]
 fn vlm_params_consumes_cad_wing_planform_and_refuses_invalid() {
     // F9: `vlm --params` reads the same WingParams JSON as
     // `cad build wing --params`, derives the planform/twist stations and
