@@ -3578,6 +3578,78 @@ fn gpu_info_tier_and_weather_refusals_are_named_and_offline() {
 }
 
 #[test]
+fn tier_refuses_extension_flags_by_name() {
+    let dir = temp_dir("tier-ext-flags");
+    // --profile/--ext/--ext-dir are global flags, but `tier` only
+    // probes the hardware tier and never boots an extension host,
+    // so each would be silently dropped: an invalid --profile was
+    // never validated, `--ext banana` probed core-only, and a
+    // nonexistent --ext-dir was never checked. Refuse each by
+    // name, mirroring script/prefs/vcs, before the GPU probe so a
+    // refused `tier` prints no Tier: banner.
+    for (args, flags) in [
+        (
+            vec!["--profile", "banana", "tier"],
+            vec!["--profile (banana)"],
+        ),
+        (vec!["tier", "--ext", "banana"], vec!["--ext (banana)"]),
+        (
+            vec!["--ext-dir", "no-such-ext-root", "tier"],
+            vec!["--ext-dir (no-such-ext-root)"],
+        ),
+        (
+            vec![
+                "--profile",
+                "banana",
+                "tier",
+                "--ext",
+                "banana",
+                "--ext-dir",
+                "no-such-ext-root",
+            ],
+            vec![
+                "--profile (banana)",
+                "--ext (banana)",
+                "--ext-dir (no-such-ext-root)",
+            ],
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for flag in flags {
+            assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        }
+        assert!(
+            err.contains("tier"),
+            "{args:?} stderr names the command: {err}"
+        );
+        assert!(
+            !err.contains("Tier:"),
+            "{args:?} refused tier must not probe/print the banner: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Control: plain tier still probes and reports a known tier.
+    let tier = assert_ok(&run(&dir, &["tier"]), "tier");
+    assert!(
+        [
+            "discrete_gpu",
+            "integrated_gpu",
+            "cpu_fallback",
+            "software_fallback"
+        ]
+        .contains(&tier["tier"].as_str().unwrap()),
+        "{tier}"
+    );
+}
+
+#[test]
 fn lbm_bench_and_cheap_proof_reports_tell_the_truth() {
     let dir = temp_dir("lbm-surfaces");
 

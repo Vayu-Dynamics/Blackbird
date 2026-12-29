@@ -3316,7 +3316,48 @@ fn dispatch(cli: Cli) -> Result<()> {
             demonstrate_refusal,
             cuda,
         } => cmd_gpu_info(check_dims.as_deref(), bytes_per_cell, demonstrate_refusal, cuda),
-        Commands::Tier => cmd_tier(),
+        Commands::Tier => {
+            // --profile/--ext/--ext-dir only select the extension
+            // host a command boots; tier only probes the hardware
+            // tier and never boots one, so each would be silently
+            // dropped (`--ext banana` probed core-only, an invalid
+            // --profile was never validated, a missing --ext-dir
+            // never checked). Refuse by name before cmd_tier, so
+            // a refused tier runs no GPU probe, mirroring
+            // script/prefs/vcs. A launcher-derived profile is not
+            // an explicit --profile and is exempt, matching
+            // script/prefs/vcs.
+            if ext_flags.profile_explicit || !ext_flags.ext.is_empty() || !ext_flags.dirs.is_empty()
+            {
+                let mut named: Vec<String> = Vec::new();
+                if ext_flags.profile_explicit {
+                    named.push(format!(
+                        "--profile ({})",
+                        ext_flags.profile.as_deref().unwrap_or("")
+                    ));
+                }
+                if !ext_flags.ext.is_empty() {
+                    named.push(format!("--ext ({})", ext_flags.ext.join(", ")));
+                }
+                if !ext_flags.dirs.is_empty() {
+                    let dirs = ext_flags
+                        .dirs
+                        .iter()
+                        .map(|d| d.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    named.push(format!("--ext-dir ({dirs})"));
+                }
+                anyhow::bail!(
+                    "{} cannot be used with tier: tier never boots an \
+                     extension host, so the selection would be silently dropped; extension \
+                     gates run under `verify --ext <ids>` (drop the flag(s) for a core-only \
+                     tier)",
+                    named.join(", ")
+                );
+            }
+            cmd_tier()
+        }
         Commands::Weather { lat, lon, out_dir, from_file } => {
             // Coordinates are refused by flag name before any file or
             // network access, so a bad lat/lon is never masked by either.
