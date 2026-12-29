@@ -2902,7 +2902,50 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Ext { action } => cmd_ext(action, &ext_flags),
         Commands::Vcs { action } => cmd_vcs(action, &ext_flags),
         Commands::Worker { action } => cmd_worker(action, &ext_flags),
-        Commands::Remote { action } => cmd_remote(action),
+        Commands::Remote { action } => {
+            // --profile/--ext/--ext-dir only select the extension
+            // host a command boots; remote
+            // health/jobs/cancel/bundle/submit/result/
+            // colab-notebook never boot a local one, so each
+            // would be silently dropped (`--ext banana` bundled
+            // core-only, an invalid --profile was never
+            // validated, a missing --ext-dir never checked).
+            // Refuse by name before cmd_remote, mirroring
+            // results, so the guard runs before any scene/bundle
+            // read, network call or output write. A
+            // launcher-derived profile is not an explicit
+            // --profile and is exempt, matching results.
+            if ext_flags.profile_explicit || !ext_flags.ext.is_empty() || !ext_flags.dirs.is_empty()
+            {
+                let mut named: Vec<String> = Vec::new();
+                if ext_flags.profile_explicit {
+                    named.push(format!(
+                        "--profile ({})",
+                        ext_flags.profile.as_deref().unwrap_or("")
+                    ));
+                }
+                if !ext_flags.ext.is_empty() {
+                    named.push(format!("--ext ({})", ext_flags.ext.join(", ")));
+                }
+                if !ext_flags.dirs.is_empty() {
+                    let dirs = ext_flags
+                        .dirs
+                        .iter()
+                        .map(|d| d.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    named.push(format!("--ext-dir ({dirs})"));
+                }
+                anyhow::bail!(
+                    "{} cannot be used with remote: remote never boots an \
+                     extension host, so the selection would be silently dropped; extension \
+                     gates run under `verify --ext <ids>` (drop the flag(s) for a core-only \
+                     remote command)",
+                    named.join(", ")
+                );
+            }
+            cmd_remote(action)
+        }
         Commands::Script { action } => {
             // --profile/--ext/--ext-dir only select the extension
             // host a command boots; script check/fmt only admit

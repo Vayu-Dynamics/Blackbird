@@ -4403,6 +4403,121 @@ fn results_refuses_extension_flags_by_name() {
 }
 
 #[test]
+fn remote_refuses_extension_flags_by_name() {
+    let dir = temp_dir("remote-ext-flags");
+    // --profile/--ext/--ext-dir are global flags, but `remote`
+    // health/jobs/cancel/bundle/submit/result/colab-notebook
+    // never boot a local extension host, so each would be
+    // silently dropped: an invalid --profile was never
+    // validated, `--ext banana` bundled core-only, and a
+    // nonexistent --ext-dir was never checked. Refuse each by
+    // name, mirroring results, before the subcommand dispatch:
+    // the precedence cases bundle a nonexistent scene, so a
+    // refusal naming that file would prove the flag check ran
+    // too late, and a refused bundle must write no output.
+    for (args, flags) in [
+        (
+            vec![
+                "--profile",
+                "banana",
+                "remote",
+                "bundle",
+                "no-such-scene.json",
+                "--out",
+                "bundle.json",
+            ],
+            vec!["--profile (banana)"],
+        ),
+        (
+            vec![
+                "remote",
+                "bundle",
+                "no-such-scene.json",
+                "--out",
+                "bundle.json",
+                "--ext",
+                "banana",
+            ],
+            vec!["--ext (banana)"],
+        ),
+        (
+            vec![
+                "remote",
+                "bundle",
+                "no-such-scene.json",
+                "--out",
+                "bundle.json",
+                "--ext-dir",
+                "no-such-ext-root",
+            ],
+            vec!["--ext-dir (no-such-ext-root)"],
+        ),
+        (
+            vec![
+                "--profile",
+                "banana",
+                "remote",
+                "bundle",
+                "no-such-scene.json",
+                "--out",
+                "bundle.json",
+                "--ext",
+                "banana",
+                "--ext-dir",
+                "no-such-ext-root",
+            ],
+            vec![
+                "--profile (banana)",
+                "--ext (banana)",
+                "--ext-dir (no-such-ext-root)",
+            ],
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for flag in flags {
+            assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        }
+        assert!(
+            err.contains("remote"),
+            "{args:?} stderr names the command: {err}"
+        );
+        assert!(
+            !err.contains("no-such-scene.json"),
+            "{args:?} refusal must precede the scene read: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+        assert!(
+            !dir.join("bundle.json").exists(),
+            "{args:?} refused bundle must write no output"
+        );
+    }
+    // Control: plain remote bundle still reaches the scene read.
+    let out = run(
+        &dir,
+        &[
+            "remote",
+            "bundle",
+            "no-such-scene.json",
+            "--out",
+            "bundle.json",
+        ],
+    );
+    assert!(!out.status.success(), "control should fail on the file");
+    let err = stderr(&out);
+    assert!(
+        err.contains("no-such-scene.json"),
+        "control reaches the scene read: {err}"
+    );
+}
+
+#[test]
 fn lbm_bench_and_cheap_proof_reports_tell_the_truth() {
     let dir = temp_dir("lbm-surfaces");
 
