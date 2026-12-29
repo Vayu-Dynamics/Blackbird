@@ -3917,7 +3917,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Flight { action } => cmd_flight(action),
         Commands::Multiphysics { action } => cmd_multiphysics(action, &ext_flags),
         Commands::Opt { action } => cmd_opt(action, &ext_flags),
-        Commands::Cluster { action } => cmd::cluster::run(action),
+        Commands::Cluster { action } => cmd::cluster::run(action, &ext_flags),
         Commands::Circuit { action } => cmd::circuit::run(action),
     }
 }
@@ -10175,14 +10175,14 @@ fn cmd_scenario(name: &str, out_dir: &Path, seed: u64, steps: Option<usize>) -> 
 // ---------------------------------------------------------------------------
 
 /// The three global flags every extension-aware command reads.
-struct ExtFlags {
-    profile: Option<String>,
+pub(crate) struct ExtFlags {
+    pub(crate) profile: Option<String>,
     /// Whether `profile` came from an explicit `--profile` flag, as
     /// opposed to a launcher selection (`--launcher` /
     /// `$BLACKBIRD_LAUNCHER`) merged in at dispatch.
-    profile_explicit: bool,
-    ext: Vec<String>,
-    dirs: Vec<PathBuf>,
+    pub(crate) profile_explicit: bool,
+    pub(crate) ext: Vec<String>,
+    pub(crate) dirs: Vec<PathBuf>,
 }
 
 impl ExtFlags {

@@ -7,9 +7,44 @@
 
 use anyhow::Result;
 
-use crate::{ClusterCommands, MAX_CLI_CLUSTER_RANKS, read_input};
+use crate::{ClusterCommands, ExtFlags, MAX_CLI_CLUSTER_RANKS, read_input};
 
-pub fn run(action: ClusterCommands) -> Result<()> {
+pub fn run(action: ClusterCommands, ext_flags: &ExtFlags) -> Result<()> {
+    // --profile/--ext/--ext-dir only select the extension host a
+    // command boots; `cluster inventory|partition` never boots one —
+    // it probes GPUs and splits slabs through core models — so each
+    // would be silently dropped (`--ext banana` ran core-only, an
+    // invalid --profile was never validated, a missing --ext-dir
+    // never checked). Refuse by name before the partition caps,
+    // mirroring opt. A launcher-derived profile is not an explicit
+    // --profile and is exempt, matching opt.
+    if ext_flags.profile_explicit || !ext_flags.ext.is_empty() || !ext_flags.dirs.is_empty() {
+        let mut named: Vec<String> = Vec::new();
+        if ext_flags.profile_explicit {
+            named.push(format!(
+                "--profile ({})",
+                ext_flags.profile.as_deref().unwrap_or("")
+            ));
+        }
+        if !ext_flags.ext.is_empty() {
+            named.push(format!("--ext ({})", ext_flags.ext.join(", ")));
+        }
+        if !ext_flags.dirs.is_empty() {
+            let dirs = ext_flags
+                .dirs
+                .iter()
+                .map(|d| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            named.push(format!("--ext-dir ({dirs})"));
+        }
+        anyhow::bail!(
+            "{} cannot be used with cluster: cluster never boots an extension host, so \
+             the selection would be silently dropped; extension gates run under \
+             `verify --ext <ids>` (drop the flag(s) for a core-only cluster run)",
+            named.join(", ")
+        );
+    }
     match action {
         ClusterCommands::Inventory => {
             let inv = blackbird_cluster::probe_multi_gpu_inventory();
