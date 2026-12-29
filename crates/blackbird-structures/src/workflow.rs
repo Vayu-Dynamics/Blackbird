@@ -1468,7 +1468,13 @@ impl WorkflowResults {
         // also cannot be blank: the producer's material gate refuses
         // a blank/whitespace record source before solving, so a
         // uniformly blanked source is a hand edit, not a legacy
-        // shape. A uniform rewrite to a different non-blank source
+        // shape. The same gate refuses a blank/whitespace record
+        // name, recorded as every row's allowable material (and as
+        // scene.material / provenance.material.name /
+        // receipt.material_name, which are only equality-checked
+        // against each other), so beside mesh_provenance a blank
+        // allowable material is likewise a hand edit. A uniform
+        // rewrite to a different non-blank source or material name
         // (and any reference_temperature_k rewrite) remains
         // undetectable (known residual).
         let mut allowable_source: Option<&str> = None;
@@ -1542,6 +1548,15 @@ impl WorkflowResults {
                 }
             } else {
                 allowable_value_pa = Some(allowable.value_pa);
+            }
+            if self.mesh_provenance.is_some() && allowable.material.trim().is_empty() {
+                return Err(invalid(format!(
+                    "failure allowable material for element {} is blank beside \
+                     mesh_provenance: mesh_provenance marks a producer era whose \
+                     material gate already required a record name, so a blank \
+                     allowable material is a hand edit, not a legacy shape",
+                    element.element_id
+                )));
             }
             if self.mesh_provenance.is_some() && allowable.source.trim().is_empty() {
                 return Err(invalid(format!(
@@ -8272,6 +8287,69 @@ mod tests {
         .unwrap();
         WorkflowResults::load(&rewritten_source_path)
             .expect("uniform non-blank source rewrite must load (known residual)");
+        // Failure allowable material era binding: the producer's
+        // material gate refuses a blank/whitespace record name
+        // (material.rs validate_for_linear_static_workflow) and that
+        // name is recorded as scene.material, provenance.material.name,
+        // receipt.material_name and every allowable's material, so
+        // rewriting all four to whitespace beside mesh_provenance —
+        // with the scene/input hashes and run_id recomputed to match,
+        // so only the era pin can refuse — is a hand edit, not a
+        // legacy shape; the equality checks between the four copies
+        // all still pass. Without mesh_provenance the same rewrite
+        // still loads (pre-era residual: the era predates
+        // mesh_provenance, so no pin applies there).
+        for (name, material) in [("blank", ""), ("whitespace", "  \t ")] {
+            let mut blank_material = saved.clone();
+            blank_material.scene.material = material.to_string();
+            blank_material.provenance.as_mut().unwrap().material.name =
+                material.to_string();
+            blank_material.run.receipt.material_name = material.to_string();
+            for element in &mut blank_material.failure.elements {
+                element.allowables[0].material = material.to_string();
+            }
+            let scene_hash = blank_material.scene.canonical_hash().unwrap();
+            blank_material.run.receipt.scene_hash = scene_hash.clone();
+            let input_hash = sha256_hex(
+                format!(
+                    "{}{}",
+                    scene_hash, blank_material.run.receipt.material_hash
+                )
+                .as_bytes(),
+            );
+            blank_material.run.receipt.run_id = format!("struct-{}", &input_hash[..12]);
+            blank_material.run.receipt.input_hash = input_hash;
+            let provenance = blank_material.provenance.as_mut().unwrap();
+            provenance.solver_scene_hash = scene_hash;
+            provenance.run_id = blank_material.run.receipt.run_id.clone();
+            let blank_material_path =
+                out_dir.join(format!("failure-allowable-material-{name}-results.json"));
+            blank_material.save(&blank_material_path).unwrap();
+            let err = WorkflowResults::load(&blank_material_path)
+                .expect_err("blank allowable material beside mesh_provenance must refuse")
+                .to_string();
+            assert!(
+                err.contains("allowable material") && err.contains("mesh_provenance"),
+                "{name}: {err}"
+            );
+            let mut blank_material_legacy = blank_material.clone();
+            blank_material_legacy.mesh_provenance = None;
+            if name == "blank" {
+                // Empty material_name is a partial binding in any era;
+                // the legacy control is the whitespace shape, whose
+                // binding trio stays non-empty.
+                continue;
+            }
+            let blank_material_legacy_path = out_dir.join(format!(
+                "failure-allowable-material-{name}-legacy-results.json"
+            ));
+            blank_material_legacy
+                .save(&blank_material_legacy_path)
+                .unwrap();
+            WorkflowResults::load(&blank_material_legacy_path).expect(
+                "blank allowable material without mesh_provenance must still load",
+            );
+        }
         // Tet4 stress/displacement binding: stored Voigt stresses are
         // recovered from the stored displacements with the provenance
         // E/nu, so re-deriving them must reproduce every row exactly.
