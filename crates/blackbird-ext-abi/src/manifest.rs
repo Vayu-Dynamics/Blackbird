@@ -656,6 +656,22 @@ impl ExtensionManifest {
                 }
             }
         }
+        // A file pin path must be unique within one manifest:
+        // two pins for the same path (identical, or worse with
+        // conflicting sha256/size) make pin verification
+        // ambiguous. The producer's `pin_file` replaces a
+        // same-path pin and the builder dedups, so a duplicate
+        // can only arrive hand-written. Only the spellings that
+        // name the same file are folded together — backslash
+        // separators and a leading `./`; case is not folded, so
+        // a case-distinct path is a different pin.
+        let pin_key = |path: &str| -> String {
+            let mut key = path.replace('\\', "/");
+            while let Some(rest) = key.strip_prefix("./") {
+                key = rest.to_string();
+            }
+            key
+        };
         for (i, f) in self.files.iter().enumerate() {
             if f.path.trim().is_empty() {
                 return Err(bad(format!("files[{i}].path is empty")));
@@ -667,6 +683,18 @@ impl ExtensionManifest {
                 return Err(bad(format!(
                     "files[{i}].sha256 is not 64 hex characters: pin the lower-case SHA-256 \
                      of the file's bytes"
+                )));
+            }
+            if let Some(j) = self.files[..i]
+                .iter()
+                .position(|earlier| pin_key(&earlier.path) == pin_key(&f.path))
+            {
+                return Err(bad(format!(
+                    "files[{i}] duplicates file pin `{}` already pinned at files[{j}]: \
+                     file pin paths must be unique within one manifest — remove one pin \
+                     (the producer replaces a same-path pin, so a duplicate can only be \
+                     hand-written)",
+                    pin_key(&f.path)
                 )));
             }
         }
@@ -1141,6 +1169,91 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("solver:user.dup"), "{err}");
+    }
+
+    /// A file pin path must be unique within one manifest: two
+    /// pins for the same path (identical, or worse with
+    /// conflicting sha256/size) make pin verification ambiguous
+    /// — the producer's `pin_file` replaces a same-path pin and
+    /// the builder dedups, so a duplicate can only arrive
+    /// hand-written. `./` and backslash spellings name the same
+    /// file and count as duplicates; case is not folded, so a
+    /// case-distinct path is a different pin.
+    #[test]
+    fn duplicate_file_pins_in_one_manifest_are_refused() {
+        fn pin(path: &str, sha: char, size: u64) -> ExtFilePin {
+            ExtFilePin {
+                path: path.to_string(),
+                sha256: sha.to_string().repeat(64),
+                size,
+            }
+        }
+        fn manifest_with_files(files: Vec<ExtFilePin>) -> ExtensionManifest {
+            let mut m = manifest_with(vec![cap_add("user.dup")]);
+            m.files = files;
+            m
+        }
+
+        // Identical duplicate pins.
+        let m = manifest_with_files(vec![
+            pin("data/file.bin", 'a', 10),
+            pin("data/file.bin", 'a', 10),
+        ]);
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("files[0]"), "{err}");
+        assert!(err.contains("files[1]"), "{err}");
+        assert!(err.contains("data/file.bin"), "{err}");
+        assert!(err.contains("remove one"), "{err}");
+
+        // Same path, conflicting sha256 and size.
+        let m = manifest_with_files(vec![
+            pin("data/file.bin", 'a', 10),
+            pin("data/file.bin", 'b', 11),
+        ]);
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("files[0]"), "{err}");
+        assert!(err.contains("files[1]"), "{err}");
+        assert!(err.contains("data/file.bin"), "{err}");
+
+        // `./` alias of the same path.
+        let m = manifest_with_files(vec![
+            pin("data/file.bin", 'a', 10),
+            pin("./data/file.bin", 'a', 10),
+        ]);
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("files[1]"), "{err}");
+        assert!(err.contains("data/file.bin"), "{err}");
+
+        // Backslash alias of the same path.
+        let m = manifest_with_files(vec![
+            pin("data/file.bin", 'a', 10),
+            pin("data\\file.bin", 'a', 10),
+        ]);
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("files[1]"), "{err}");
+        assert!(err.contains("data/file.bin"), "{err}");
+
+        // Distinct paths, and a case-distinct path (no
+        // case-folding), stay legal.
+        let m = manifest_with_files(vec![
+            pin("data/file.bin", 'a', 10),
+            pin("data/other.bin", 'b', 11),
+            pin("Data/File.bin", 'c', 12),
+        ]);
+        m.validate()
+            .expect("distinct and case-distinct pins must validate");
+
+        // The JSON path (a hand-written extension.json) refuses too.
+        let m = manifest_with_files(vec![
+            pin("data/file.bin", 'a', 10),
+            pin("data/file.bin", 'b', 11),
+        ]);
+        let text = m.to_json_string().unwrap();
+        let err = ExtensionManifest::from_json_str(&text, "extension.json")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("files[1]"), "{err}");
+        assert!(err.contains("data/file.bin"), "{err}");
     }
 
     #[test]
