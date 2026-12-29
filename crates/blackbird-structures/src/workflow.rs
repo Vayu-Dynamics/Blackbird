@@ -1125,7 +1125,12 @@ impl WorkflowResults {
         // displacement. Without this, a hand-edited legacy file could
         // drop/replace/duplicate the preset (or point it outside the
         // mesh) and still present results as if that support had
-        // constrained the solve. Node order is not pinned.
+        // constrained the solve. Node order is pinned beside
+        // mesh_provenance only (era pin below): the producer sorts
+        // the resolved fixed nodes ascending and dedups them, and
+        // that sort predates mesh_provenance, so an era file's
+        // Fixed nodes are strictly ascending, while pre-era files
+        // may be unsorted.
         let fixed_nodes = match self.scene.constraint_presets.as_slice() {
             [ConstraintPreset::Fixed { nodes }] => nodes,
             presets => {
@@ -1178,6 +1183,28 @@ impl WorkflowResults {
         // mesh_provenance the same set is the pre-era shape and
         // still loads (known residual).
         if self.mesh_provenance.is_some() {
+            // Era pin: the producer sorts the resolved fixed nodes
+            // ascending and dedups them (sort_unstable + dedup)
+            // before persisting the Fixed preset, and that sort
+            // predates mesh_provenance, so beside mesh_provenance
+            // a non-ascending adjacent pair is a hand edit (e.g. a
+            // reversed preset with the scene/input hashes
+            // re-synced), not a legacy shape. Without
+            // mesh_provenance the same order is the pre-era shape
+            // and still loads (known residual).
+            for pair in fixed_nodes.windows(2) {
+                if pair[1] <= pair[0] {
+                    return Err(invalid(format!(
+                        "scene constraint_presets Fixed nodes are not strictly \
+                         ascending beside mesh_provenance ({} followed by {}); \
+                         mesh_provenance marks a producer era whose fixed-node \
+                         resolution already sorted and deduped the resolved \
+                         fixed face, so this order is a hand edit, not a \
+                         legacy shape",
+                        pair[0], pair[1]
+                    )));
+                }
+            }
             let fixed_positions: Vec<[f64; 3]> = fixed_nodes
                 .iter()
                 .map(|&node| self.scene.mesh.nodes[node])
@@ -8522,6 +8549,53 @@ mod tests {
             .unwrap();
         WorkflowResults::load(&reversed_group_legacy_path)
             .expect("reversed node set without mesh_provenance must still load");
+        // Fixed-nodes order era binding: the producer sorts the
+        // resolved fixed nodes ascending and dedups them
+        // (sort_unstable + dedup), and that sort predates
+        // mesh_provenance, so beside mesh_provenance a reversed
+        // Fixed preset — with the scene/input hashes and run_id
+        // recomputed to match, so only the era pin can refuse — is
+        // a hand edit, not a legacy shape. Without mesh_provenance
+        // the same file still loads (pre-era residual), and the
+        // genuine file loads (asserted above).
+        let mut reversed_fixed = saved.clone();
+        let ConstraintPreset::Fixed { nodes } = &mut reversed_fixed.scene.constraint_presets[0]
+        else {
+            panic!("genuine scene holds a Fixed preset");
+        };
+        assert!(nodes.len() > 1, "genuine fixed face has several nodes");
+        assert!(
+            nodes.windows(2).all(|pair| pair[0] < pair[1]),
+            "genuine fixed nodes are strictly ascending: {nodes:?}"
+        );
+        nodes.reverse();
+        let scene_hash = reversed_fixed.scene.canonical_hash().unwrap();
+        reversed_fixed.run.receipt.scene_hash = scene_hash.clone();
+        let input_hash = sha256_hex(
+            format!("{}{}", scene_hash, reversed_fixed.run.receipt.material_hash).as_bytes(),
+        );
+        reversed_fixed.run.receipt.run_id = format!("struct-{}", &input_hash[..12]);
+        reversed_fixed.run.receipt.input_hash = input_hash;
+        let provenance = reversed_fixed.provenance.as_mut().unwrap();
+        provenance.solver_scene_hash = scene_hash;
+        provenance.run_id = reversed_fixed.run.receipt.run_id.clone();
+        let reversed_fixed_path = out_dir.join("fixed-nodes-reversed-results.json");
+        reversed_fixed.save(&reversed_fixed_path).unwrap();
+        let err = WorkflowResults::load(&reversed_fixed_path)
+            .expect_err("reversed fixed nodes beside mesh_provenance must refuse")
+            .to_string();
+        assert!(
+            err.contains("constraint_presets") && err.contains("mesh_provenance"),
+            "{err}"
+        );
+        let mut reversed_fixed_legacy = reversed_fixed.clone();
+        reversed_fixed_legacy.mesh_provenance = None;
+        let reversed_fixed_legacy_path = out_dir.join("fixed-nodes-reversed-legacy-results.json");
+        reversed_fixed_legacy
+            .save(&reversed_fixed_legacy_path)
+            .unwrap();
+        WorkflowResults::load(&reversed_fixed_legacy_path)
+            .expect("reversed fixed nodes without mesh_provenance must still load");
         // Tet4 stress/displacement binding: stored Voigt stresses are
         // recovered from the stored displacements with the provenance
         // E/nu, so re-deriving them must reproduce every row exactly.
