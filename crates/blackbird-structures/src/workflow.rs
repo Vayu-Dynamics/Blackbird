@@ -1509,6 +1509,43 @@ impl WorkflowResults {
                         }
                     }
                 }
+                // Candidates-considered upper bound, era-gated beside
+                // mesh_provenance like the score-margin pin above:
+                // the producer counts only surface groups already
+                // within tolerance (its pool is
+                // volume.surface_groups, filtered), so the count
+                // cannot exceed the number of surface groups in the
+                // mesh, for which the embedded scene.mesh.node_sets
+                // group count is the in-file record. A larger count
+                // beside mesh_provenance is invented, not a legacy
+                // shape. Accept-or-fix (decision pending): the
+                // producer pool is volume.surface_groups while this
+                // pin reads the in-file node_sets — if a genuine
+                // producer era can persist fewer node_sets groups
+                // than surface_groups, this bound needs the pool
+                // persisted (or the pin relaxed) rather than a
+                // silent pass. Residual: without mesh_provenance the
+                // same over-bound count still loads — that pre-era
+                // shape cannot be distinguished from a genuine older
+                // file here.
+                if self.mesh_provenance.is_some()
+                    && binding.candidates_considered > self.scene.mesh.node_sets.len()
+                {
+                    return Err(invalid(format!(
+                        "face_bindings surface_group '{}' (kernel face {}) \
+                         records candidates_considered {} beside \
+                         mesh_provenance but the embedded mesh holds only \
+                         {} node_sets group(s); the producer counts only \
+                         surface groups within tolerance, so \
+                         candidates_considered cannot exceed the surface \
+                         group count beside mesh_provenance — the recorded \
+                         count is not producer output",
+                        binding.surface_group,
+                        binding.kernel_face_id,
+                        binding.candidates_considered,
+                        self.scene.mesh.node_sets.len()
+                    )));
+                }
             }
         }
         // Bind the failure block to its inputs: it is covered by no
@@ -7111,6 +7148,45 @@ mod tests {
             v["face_bindings"][0]["score_margin"] = serde_json::json!(1.0);
         })
         .expect("over-bound score_margin without mesh_provenance must load");
+        // Candidates-considered era binding: the producer only
+        // counts surface groups already within tolerance, so beside
+        // mesh_provenance a count past the embedded mesh's node_sets
+        // groups (six in this fixture) refuses naming the field and
+        // the era record. score_margin 0.05 sits at the ambiguity
+        // gap and inside the producer bound above, so only the
+        // candidates pin can refuse this tamper.
+        let err = tampered(
+            "face-bindings-candidates-over-node-sets-named",
+            &|v: &mut serde_json::Value| {
+                v["face_bindings"][0]["candidates_considered"] = serde_json::json!(999);
+                v["face_bindings"][0]["score_margin"] = serde_json::json!(0.05);
+            },
+        )
+        .expect_err("candidates_considered past node_sets beside mesh_provenance must be refused");
+        assert!(
+            matches!(err, WorkflowError::InvalidResults { .. })
+                && format!("{err:?}").contains("candidates_considered")
+                && format!("{err:?}").contains("mesh_provenance"),
+            "{err:?}"
+        );
+        // Legacy control: the same invented count without
+        // mesh_provenance is the pre-era shape and still loads.
+        tampered("face-bindings-candidates-over-node-sets-legacy", &|v| {
+            v.as_object_mut().unwrap().remove("mesh_provenance");
+            v["face_bindings"][0]["candidates_considered"] = serde_json::json!(999);
+            v["face_bindings"][0]["score_margin"] = serde_json::json!(0.05);
+        })
+        .expect("candidates_considered past node_sets without mesh_provenance must load");
+        // Boundary control: exactly the fixture's six node_sets
+        // groups is producer-legal beside mesh_provenance.
+        tampered(
+            "face-bindings-candidates-at-node-sets-boundary",
+            &|v: &mut serde_json::Value| {
+                v["face_bindings"][0]["candidates_considered"] = serde_json::json!(6);
+                v["face_bindings"][0]["score_margin"] = serde_json::json!(0.05);
+            },
+        )
+        .expect("candidates_considered at the node_sets count must load");
         // CAD-face era binding: the sole producer never records a
         // CAD-face association in mesh provenance (it passes an empty
         // cad_face_by_physical_group; the real face bindings persist
