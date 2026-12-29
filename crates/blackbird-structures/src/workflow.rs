@@ -2221,8 +2221,12 @@ impl WorkflowResults {
             // non-blank entries; emptying/blanking either would
             // present false "none recorded" provenance. No
             // uniqueness/order pin (duplicates are producer-legal);
-            // rename/extra/reorder is undetectable (names appear
-            // nowhere else in the file).
+            // beside mesh_provenance, extra distinct names beyond
+            // the face_bindings count are refused by the era pin
+            // below, but rename/reorder and extra names at or
+            // under that bound remain undetectable (names appear
+            // nowhere else in the file) — necessary, not
+            // sufficient.
             if p.fixed_face_names.is_empty()
                 || p.load_face_names.is_empty()
                 || p.fixed_face_names
@@ -2258,6 +2262,41 @@ impl WorkflowResults {
                      face as fixed",
                     p.load_face_names
                 )));
+            }
+            // Era pin: the producer records one face_bindings
+            // entry per topology face and every distinct fixed/load
+            // name resolves injectively to one of those faces (the
+            // name bijection), so beside mesh_provenance the
+            // distinct names in fixed_face_names ∪ load_face_names
+            // cannot exceed face_bindings.len(); excess distinct
+            // names are a hand edit, not a legacy shape. Only
+            // distinct names count (duplicates are producer-legal:
+            // one load_face_names entry per spec, a face carrying
+            // two specs repeats). Without mesh_provenance the same
+            // excess is the pre-era shape and still loads (known
+            // residual). Residual: this is necessary, not
+            // sufficient — invented or renamed names at or under
+            // the bound still load, since the names appear nowhere
+            // else in the file to check against.
+            if self.mesh_provenance.is_some() {
+                let distinct_face_names = p
+                    .fixed_face_names
+                    .iter()
+                    .chain(p.load_face_names.iter())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len();
+                if distinct_face_names > self.face_bindings.len() {
+                    return Err(invalid(format!(
+                        "provenance fixed_face_names/load_face_names hold \
+                         {distinct_face_names} distinct face names, more than the {} \
+                         face_bindings recorded beside mesh_provenance; \
+                         mesh_provenance marks a producer era that already recorded \
+                         one face binding per topology face with every fixed/load \
+                         name resolving injectively to a bound face, so excess \
+                         distinct face names are a hand edit, not a legacy shape",
+                        self.face_bindings.len()
+                    )));
+                }
             }
             // Era pin: the producer appends one strictly-ascending
             // unique-node block per load spec (integrate_surface_load
@@ -4941,6 +4980,92 @@ mod tests {
         WorkflowResults::load(&descending_loads_legacy_path)
             .expect("excess point-load ascending runs without mesh_provenance must still load");
         WorkflowResults::load(&results_path).expect("genuine results must load");
+
+        // Provenance face-names count era binding: the producer
+        // records one face_bindings entry per topology face and
+        // every distinct fixed/load name resolves injectively to
+        // one of those faces, so beside mesh_provenance the
+        // distinct names in fixed_face_names ∪ load_face_names
+        // cannot exceed face_bindings.len(). This fixture: 6
+        // bindings, fixed [FixedSupport_01], 3 load entries
+        // (LoadFace_01 twice + TopFace), distinct union 3.
+        // Appending 3 invented distinct fixed names sits exactly
+        // at the bound (6 == 6) and loads; a 4th (7 > 6) refuses.
+        // Without mesh_provenance the same excess still loads
+        // (pre-era residual), and duplicates stay legal: only
+        // distinct names count.
+        assert_eq!(saved.face_bindings.len(), 6);
+        let saved_provenance = saved.provenance.as_ref().unwrap();
+        assert_eq!(
+            saved_provenance.fixed_face_names,
+            vec!["FixedSupport_01".to_string()]
+        );
+        assert_eq!(saved_provenance.load_face_names.len(), 3);
+        let distinct_face_names = |results: &WorkflowResults| {
+            let provenance = results.provenance.as_ref().unwrap();
+            provenance
+                .fixed_face_names
+                .iter()
+                .chain(provenance.load_face_names.iter())
+                .collect::<BTreeSet<_>>()
+                .len()
+        };
+        assert_eq!(distinct_face_names(&saved), 3);
+        let mut at_bound = saved.clone();
+        at_bound
+            .provenance
+            .as_mut()
+            .unwrap()
+            .fixed_face_names
+            .extend([
+                "InventedFixed_01".to_string(),
+                "InventedFixed_02".to_string(),
+                "InventedFixed_03".to_string(),
+            ]);
+        assert_eq!(distinct_face_names(&at_bound), 6);
+        let at_bound_path = out_dir.join("provenance-face-names-at-bound-results.json");
+        at_bound.save(&at_bound_path).unwrap();
+        WorkflowResults::load(&at_bound_path)
+            .expect("distinct provenance face names at the binding bound must load");
+        let mut excess_names = at_bound.clone();
+        excess_names
+            .provenance
+            .as_mut()
+            .unwrap()
+            .fixed_face_names
+            .push("InventedFixed_04".to_string());
+        assert_eq!(distinct_face_names(&excess_names), 7);
+        let excess_names_path = out_dir.join("provenance-face-names-excess-results.json");
+        excess_names.save(&excess_names_path).unwrap();
+        let err = WorkflowResults::load(&excess_names_path)
+            .expect_err("excess provenance face names beside mesh_provenance must refuse");
+        assert!(matches!(err, WorkflowError::InvalidResults { .. }), "{err}");
+        let err = err.to_string();
+        assert!(
+            err.contains("fixed_face_names")
+                && err.contains("load_face_names")
+                && err.contains("face_bindings")
+                && err.contains("mesh_provenance"),
+            "{err}"
+        );
+        let mut excess_names_legacy = excess_names.clone();
+        excess_names_legacy.mesh_provenance = None;
+        let excess_names_legacy_path =
+            out_dir.join("provenance-face-names-excess-legacy-results.json");
+        excess_names_legacy.save(&excess_names_legacy_path).unwrap();
+        WorkflowResults::load(&excess_names_legacy_path)
+            .expect("excess provenance face names without mesh_provenance must still load");
+        let mut duplicate_fixed = saved.clone();
+        duplicate_fixed
+            .provenance
+            .as_mut()
+            .unwrap()
+            .fixed_face_names = vec!["FixedSupport_01".to_string(); 10];
+        assert_eq!(distinct_face_names(&duplicate_fixed), 3);
+        let duplicate_fixed_path = out_dir.join("provenance-face-names-duplicate-results.json");
+        duplicate_fixed.save(&duplicate_fixed_path).unwrap();
+        WorkflowResults::load(&duplicate_fixed_path)
+            .expect("duplicate provenance fixed face names must still load");
 
         // Analysis record persisted in the engineering model.
         let eng = doc.engineering.as_ref().expect("engineering persisted");
