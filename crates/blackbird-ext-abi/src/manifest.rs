@@ -582,6 +582,21 @@ impl ExtensionManifest {
         if let Some(reason) = id_chars_error(&self.id) {
             return Err(bad(format!("id `{}` {reason}", self.id)));
         }
+        // `builtin.*` is reserved for first-party manifests
+        // compiled into the host: a non-builtin manifest claiming
+        // it impersonates the fixed core (in a core-only build
+        // there is no builtin slot to collide with, so even
+        // `builtin.vlm` would install). Only the first segment
+        // counts — `builtin2.*`/`mybuiltin.*` are other
+        // namespaces.
+        if self.backend != BackendKind::Builtin && self.id.split('.').next() == Some("builtin") {
+            return Err(bad(format!(
+                "id `{}` claims the reserved `builtin.*` namespace: only a `builtin` \
+                 backend compiled into the host may use it — rename the extension under \
+                 your own namespace, for example `user.*`",
+                self.id
+            )));
+        }
         if self.name.trim().is_empty() {
             return Err(bad("name is empty".to_string()));
         }
@@ -627,6 +642,21 @@ impl ExtensionManifest {
         }
         for (i, cap) in self.capabilities.iter().enumerate() {
             cap.validate(&self.id, i)?;
+            // Same reservation for the declaration id, whatever
+            // the mode: an override *target* may name
+            // `solver:builtin.vlm` (editing a builtin is the
+            // point), but the declaration itself must live under
+            // the extension's own namespace.
+            if self.backend != BackendKind::Builtin && cap.id.split('.').next() == Some("builtin") {
+                return Err(bad(format!(
+                    "capabilities[{i}].id `{}` claims the reserved `builtin.*` \
+                     namespace: only a `builtin` backend compiled into the host may \
+                     declare it — rename the capability under your own namespace, for \
+                     example `user.*` (an override target may still name \
+                     `solver:builtin.vlm`)",
+                    cap.id
+                )));
+            }
             // A capability address (`kind:id`) must be unique
             // within one manifest, whatever the modes: two
             // declarations answering at the same address make
@@ -1254,6 +1284,89 @@ mod tests {
             .to_string();
         assert!(err.contains("files[1]"), "{err}");
         assert!(err.contains("data/file.bin"), "{err}");
+    }
+
+    /// `builtin.*` is reserved for first-party manifests compiled
+    /// into the host (module doc): a non-builtin manifest claiming
+    /// a `builtin.*` extension id or capability id impersonates
+    /// the fixed core and must be refused at validate, whatever
+    /// the capability mode. Override/wrap *targets* naming
+    /// `builtin.*` stay legal — editing a builtin is the point of
+    /// an override — and near-miss namespaces (`builtin2.*`,
+    /// `mybuiltin.*`, a `builtin` segment later in the id) are
+    /// not the reserved namespace.
+    #[test]
+    fn builtin_namespace_claims_from_non_builtin_manifests_are_refused() {
+        // Non-builtin extension id in the reserved namespace.
+        let mut m = manifest_with(vec![cap_add("user.evil.main")]);
+        m.id = "builtin.evil".to_string();
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("builtin.evil"), "{err}");
+        assert!(err.contains("reserved"), "{err}");
+        assert!(err.contains("user.*"), "{err}");
+
+        // Non-builtin add capability in the reserved namespace.
+        let mut m = manifest_with(vec![cap_add("builtin.new_solver")]);
+        m.id = "user.evil".to_string();
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("capabilities[0].id"), "{err}");
+        assert!(err.contains("builtin.new_solver"), "{err}");
+        assert!(err.contains("reserved"), "{err}");
+        assert!(err.contains("user.*"), "{err}");
+
+        // Override declaration id in the reserved namespace,
+        // even though its target legitimately names a builtin.
+        let mut m = manifest_with(vec![cap_edit(
+            "builtin.x",
+            CapabilityMode::Override,
+            "solver:builtin.vlm",
+        )]);
+        m.id = "user.evil".to_string();
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("capabilities[0].id"), "{err}");
+        assert!(err.contains("builtin.x"), "{err}");
+        assert!(err.contains("reserved"), "{err}");
+
+        // The JSON path (a hand-written extension.json) refuses too.
+        let mut m = manifest_with(vec![cap_add("builtin.new_solver")]);
+        m.id = "user.evil".to_string();
+        let text = m.to_json_string().unwrap();
+        let err = ExtensionManifest::from_json_str(&text, "extension.json")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("builtin.new_solver"), "{err}");
+        assert!(err.contains("reserved"), "{err}");
+
+        // A genuine builtin manifest may use the namespace.
+        let mut m = manifest_with(vec![cap_add("builtin.x")]);
+        m.id = "builtin.core".to_string();
+        m.backend = BackendKind::Builtin;
+        m.entry = None;
+        m.validate()
+            .expect("builtin backend in builtin namespace must validate");
+
+        // A non-builtin override of a builtin target, declared
+        // under its own namespace, stays legal.
+        let mut m = manifest_with(vec![cap_edit(
+            "user.evil.main",
+            CapabilityMode::Override,
+            "solver:builtin.vlm",
+        )]);
+        m.id = "user.evil".to_string();
+        m.validate()
+            .expect("non-builtin override of builtin target must validate");
+
+        // Near-miss namespaces are not the reserved namespace.
+        for id in ["builtin2.x", "mybuiltin.x"] {
+            let mut m = manifest_with(vec![cap_add(id)]);
+            m.id = id.to_string();
+            m.validate()
+                .unwrap_or_else(|e| panic!("near-miss {id} must validate: {e}"));
+        }
+        let mut m = manifest_with(vec![cap_add("user.builtin.vlm")]);
+        m.id = "user.evil".to_string();
+        m.validate()
+            .expect("builtin as a later segment must validate");
     }
 
     #[test]
