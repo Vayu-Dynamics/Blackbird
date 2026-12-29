@@ -884,9 +884,11 @@ impl WorkflowResults {
         // it is not validated) could flip tet4->quad4, rewrite
         // connectivity, renumber ids consistently across
         // mesh/stress/failure, or drop/invent sets and load clean.
-        // Node-set order is not pinned (pre-plan55-p1 genuine files
-        // are unsorted) and physical_tag is not pinned (Gmsh name
-        // or None).
+        // Node-set order is pinned beside mesh_provenance only:
+        // step_mesh sorts every surface group ascending and that
+        // sort predates mesh_provenance, so an era file's groups
+        // are strictly ascending, while pre-era files may be
+        // unsorted. physical_tag is not pinned (Gmsh name or None).
         {
             let mesh = &self.scene.mesh;
             let mut deviations: Vec<String> = Vec::new();
@@ -968,6 +970,29 @@ impl WorkflowResults {
                         ));
                     }
                 }
+                // Era pin: step_mesh sorts every surface group
+                // ascending, and that sort predates mesh_provenance,
+                // so beside mesh_provenance a non-ascending adjacent
+                // pair is a hand edit (e.g. a reversed group with
+                // mesh_hash and the scene/input hashes re-synced),
+                // not a legacy shape. Without mesh_provenance the
+                // same order is the pre-era shape and still loads
+                // (known residual).
+                if self.mesh_provenance.is_some() {
+                    for pair in group.windows(2) {
+                        if pair[1] <= pair[0] {
+                            deviations.push(format!(
+                                "node_sets group '{name}' is not strictly ascending \
+                                 beside mesh_provenance ({} followed by {}); \
+                                 mesh_provenance marks a producer era whose \
+                                 step_mesh already sorted every surface group, \
+                                 so this order is a hand edit, not a legacy shape",
+                                pair[0], pair[1]
+                            ));
+                            break;
+                        }
+                    }
+                }
             }
             if !deviations.is_empty() {
                 return Err(invalid(format!(
@@ -976,7 +1001,8 @@ impl WorkflowResults {
                      elements with ids exactly 0..n in order and four distinct \
                      in-range nodes each, element_sets exactly \
                      {{\"volume\": [0..n]}}, and node_sets groups that are \
-                     non-empty, in-range and duplicate-free",
+                     non-empty, in-range, duplicate-free and, beside \
+                     mesh_provenance, strictly ascending",
                     deviations.join("; ")
                 )));
             }
@@ -8428,6 +8454,74 @@ mod tests {
         WorkflowResults::load(&truncated_fixed_legacy_path)
             .expect("one fixed node without mesh_provenance must still load");
         WorkflowResults::load(&report.results_path).expect("genuine results must load");
+        // Node-set order era binding: step_mesh sorts every surface
+        // group ascending, and that sort predates mesh_provenance,
+        // so beside mesh_provenance a reversed node_sets group —
+        // with mesh_provenance rebuilt from the reversed mesh (new
+        // mesh_hash) and the scene/input hashes and run_id
+        // recomputed to match, so only the era pin can refuse — is
+        // a hand edit, not a legacy shape. Without mesh_provenance
+        // the same file still loads (pre-era residual), and the
+        // genuine file loads (asserted above).
+        let mut reversed_group = saved.clone();
+        let genuine_provenance = reversed_group.mesh_provenance.clone().unwrap();
+        let group = reversed_group
+            .scene
+            .mesh
+            .node_sets
+            .get_mut("face_fixed")
+            .expect("genuine mesh holds a face_fixed node set");
+        assert!(
+            group.len() > 1,
+            "genuine face_fixed group has several nodes"
+        );
+        assert!(
+            group.windows(2).all(|pair| pair[0] < pair[1]),
+            "genuine face_fixed group is strictly ascending: {group:?}"
+        );
+        group.reverse();
+        reversed_group.mesh_provenance = Some(
+            MeshProvenance::from_mesh(
+                &reversed_group.scene.mesh,
+                &MeshProvenanceInputs {
+                    source_part_id: genuine_provenance.source_part_id.clone(),
+                    geometry_revision: genuine_provenance.geometry_revision.clone(),
+                    geometry_hash: genuine_provenance.geometry_hash.clone(),
+                    mesh_revision: genuine_provenance.mesh_revision.clone(),
+                    cad_face_by_physical_group: Default::default(),
+                },
+            )
+            .unwrap(),
+        );
+        let scene_hash = reversed_group.scene.canonical_hash().unwrap();
+        reversed_group.run.receipt.scene_hash = scene_hash.clone();
+        let input_hash = sha256_hex(
+            format!("{}{}", scene_hash, reversed_group.run.receipt.material_hash).as_bytes(),
+        );
+        reversed_group.run.receipt.run_id = format!("struct-{}", &input_hash[..12]);
+        reversed_group.run.receipt.input_hash = input_hash;
+        let provenance = reversed_group.provenance.as_mut().unwrap();
+        provenance.solver_scene_hash = scene_hash;
+        provenance.run_id = reversed_group.run.receipt.run_id.clone();
+        let reversed_group_path = out_dir.join("node-set-reversed-results.json");
+        reversed_group.save(&reversed_group_path).unwrap();
+        let err = WorkflowResults::load(&reversed_group_path)
+            .expect_err("reversed node set beside mesh_provenance must refuse")
+            .to_string();
+        assert!(
+            err.contains("node_sets")
+                && err.contains("face_fixed")
+                && err.contains("mesh_provenance"),
+            "{err}"
+        );
+        let mut reversed_group_legacy = reversed_group.clone();
+        reversed_group_legacy.mesh_provenance = None;
+        let reversed_group_legacy_path = out_dir.join("node-set-reversed-legacy-results.json");
+        reversed_group_legacy
+            .save(&reversed_group_legacy_path)
+            .unwrap();
+        WorkflowResults::load(&reversed_group_legacy_path)
+            .expect("reversed node set without mesh_provenance must still load");
         // Tet4 stress/displacement binding: stored Voigt stresses are
         // recovered from the stored displacements with the provenance
         // E/nu, so re-deriving them must reproduce every row exactly.
