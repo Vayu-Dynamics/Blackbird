@@ -2259,6 +2259,43 @@ impl WorkflowResults {
                     p.load_face_names
                 )));
             }
+            // Era pin: the producer appends one strictly-ascending
+            // unique-node block per load spec (integrate_surface_load
+            // collects through a BTreeMap in every branch) and
+            // records one load_face_names entry per spec, duplicates
+            // preserved, and that block shape predates
+            // mesh_provenance, so beside mesh_provenance the
+            // ascending runs in point_loads (1 + the adjacent pairs
+            // whose node does not increase) cannot exceed
+            // load_face_names.len(); excess runs (e.g. the loads
+            // re-sorted descending with the hashes re-synced) are a
+            // hand edit, not a legacy shape. Without mesh_provenance
+            // the same order is the pre-era shape and still loads
+            // (known residual). Residual: this is necessary, not
+            // sufficient — runs at or under the bound can still be
+            // invented, and a duplicated load_face_names entry
+            // (producer-legal when a face carries two specs) raises
+            // the bound, so an added duplicate name can mask extra
+            // runs.
+            if self.mesh_provenance.is_some() && !self.scene.point_loads.is_empty() {
+                let ascending_runs = 1 + self
+                    .scene
+                    .point_loads
+                    .windows(2)
+                    .filter(|pair| pair[1].node <= pair[0].node)
+                    .count();
+                if ascending_runs > p.load_face_names.len() {
+                    return Err(invalid(format!(
+                        "scene point_loads hold {ascending_runs} ascending runs, more \
+                         than the {} load_face_names recorded beside mesh_provenance; \
+                         mesh_provenance marks a producer era whose per-spec load \
+                         integration already appended one strictly-ascending \
+                         unique-node block per load face, so excess ascending runs \
+                         are a hand edit, not a legacy shape",
+                        p.load_face_names.len()
+                    )));
+                }
+            }
             let receipt = &self.run.receipt;
             for (field, recorded, actual) in [
                 ("run_id", p.run_id.as_str(), receipt.run_id.as_str()),
@@ -4835,6 +4872,75 @@ mod tests {
         assert_eq!(saved.scene.point_loads.len(), 12);
         let total_saved: f64 = saved.scene.point_loads.iter().map(|l| l.force[1]).sum();
         assert!((total_saved + 1150.0).abs() < 1e-4, "{total_saved}");
+
+        // Point-loads ascending-runs era binding: the producer
+        // appends one strictly-ascending unique-node block per
+        // load spec (integrate_surface_load collects through a
+        // BTreeMap in every branch) and records one
+        // load_face_names entry per spec, duplicates preserved
+        // (LoadFace_01 twice here), so beside mesh_provenance
+        // the ascending runs in point_loads cannot exceed
+        // load_face_names.len(). Boundary: the genuine fixture
+        // sits exactly at the bound (3 runs == 3 load faces)
+        // and loads (above). Stable-sorting the 12 loads
+        // descending by node makes every adjacent pair
+        // non-ascending (12 runs > 3 faces) while preserving
+        // each node's aggregate, so with the scene/input hashes
+        // and run_id re-synced only the era pin can refuse.
+        // Without mesh_provenance the same file still loads
+        // (pre-era residual).
+        let ascending_runs = |results: &WorkflowResults| {
+            1 + results
+                .scene
+                .point_loads
+                .windows(2)
+                .filter(|pair| pair[1].node <= pair[0].node)
+                .count()
+        };
+        assert_eq!(saved.provenance.as_ref().unwrap().load_face_names.len(), 3);
+        assert_eq!(ascending_runs(&saved), 3);
+        let resync_hashes = |results: &mut WorkflowResults| {
+            let scene_hash = results.scene.canonical_hash().unwrap();
+            results.run.receipt.scene_hash = scene_hash.clone();
+            let input_hash = sha256_hex(
+                format!("{}{}", scene_hash, results.run.receipt.material_hash).as_bytes(),
+            );
+            results.run.receipt.run_id = format!("struct-{}", &input_hash[..12]);
+            results.run.receipt.input_hash = input_hash;
+            let provenance = results.provenance.as_mut().unwrap();
+            provenance.solver_scene_hash = scene_hash;
+            provenance.run_id = results.run.receipt.run_id.clone();
+        };
+        let mut descending_loads = saved.clone();
+        descending_loads
+            .scene
+            .point_loads
+            .sort_by_key(|load| std::cmp::Reverse(load.node));
+        assert_eq!(ascending_runs(&descending_loads), 12);
+        resync_hashes(&mut descending_loads);
+        let descending_loads_path = out_dir.join("point-loads-descending-results.json");
+        descending_loads.save(&descending_loads_path).unwrap();
+        let err = WorkflowResults::load(&descending_loads_path)
+            .expect_err("excess point-load ascending runs beside mesh_provenance must refuse");
+        assert!(matches!(err, WorkflowError::InvalidResults { .. }), "{err}");
+        let err = err.to_string();
+        assert!(
+            err.contains("point_loads")
+                && err.contains("ascending runs")
+                && err.contains("load_face_names")
+                && err.contains("mesh_provenance"),
+            "{err}"
+        );
+        let mut descending_loads_legacy = descending_loads.clone();
+        descending_loads_legacy.mesh_provenance = None;
+        let descending_loads_legacy_path =
+            out_dir.join("point-loads-descending-legacy-results.json");
+        descending_loads_legacy
+            .save(&descending_loads_legacy_path)
+            .unwrap();
+        WorkflowResults::load(&descending_loads_legacy_path)
+            .expect("excess point-load ascending runs without mesh_provenance must still load");
+        WorkflowResults::load(&results_path).expect("genuine results must load");
 
         // Analysis record persisted in the engineering model.
         let eng = doc.engineering.as_ref().expect("engineering persisted");
@@ -8837,7 +8943,9 @@ mod tests {
         assert!(matches!(err, WorkflowError::InvalidResults { .. }), "{err}");
         let err = err.to_string();
         assert!(
-            err.contains("point_loads") && err.contains("mesh_provenance"),
+            err.contains("point_loads")
+                && err.contains("meaningful-loading")
+                && err.contains("mesh_provenance"),
             "{err}"
         );
         let mut meaningless_loads_legacy = meaningless_loads.clone();
@@ -8851,6 +8959,17 @@ mod tests {
             .expect("meaningless point loads without mesh_provenance must still load");
         let mut small_pair = saved.clone();
         prepend_cancelling_pair(&mut small_pair, 1.0);
+        // The prepended pair also breaks the ascending-runs bound
+        // (3 runs over 1 recorded load face), which the runs era
+        // pin below now refuses on its own; record the load face
+        // three times (duplicates are producer-legal, one entry
+        // per spec) so this control isolates the meaningful-
+        // loading gate tolerance it was written for.
+        small_pair.provenance.as_mut().unwrap().load_face_names = vec![
+            "LoadFace_01".into(),
+            "LoadFace_01".into(),
+            "LoadFace_01".into(),
+        ];
         let small_pair_path = out_dir.join("point-loads-small-pair-results.json");
         small_pair.save(&small_pair_path).unwrap();
         WorkflowResults::load(&small_pair_path)
