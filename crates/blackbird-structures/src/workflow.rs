@@ -2298,6 +2298,57 @@ impl WorkflowResults {
                     )));
                 }
             }
+            // Era pin: the producer resolves each distinct fixed
+            // face through its bound surface group and contributes
+            // that group's entire node set to the Fixed preset
+            // (duplicates in fixed_face_names re-extend the same
+            // group, then sort/dedup), and that resolution
+            // predates mesh_provenance, so beside mesh_provenance
+            // at least as many bound surface groups must lie
+            // wholly contained in the Fixed nodes as there are
+            // distinct fixed_face_names; fewer contained groups
+            // (e.g. a Fixed node dropped with fixed_node_count
+            // and the hashes re-synced) is a hand edit, not a
+            // legacy shape. Without mesh_provenance the same file
+            // is the pre-era shape and still loads (known
+            // residual). Residual: this is necessary, not
+            // sufficient — contained groups other than the
+            // resolved fixed faces' own groups count toward the
+            // bound, and extra Fixed nodes inside bound groups
+            // still pass, so a swapped or padded Fixed set can
+            // load.
+            if self.mesh_provenance.is_some() {
+                let distinct_fixed_face_names = p
+                    .fixed_face_names
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len();
+                let contained_groups = self
+                    .face_bindings
+                    .iter()
+                    .filter(|binding| {
+                        self.scene
+                            .mesh
+                            .node_sets
+                            .get(&binding.surface_group)
+                            .is_some_and(|group| {
+                                group.iter().all(|node| fixed_nodes.contains(node))
+                            })
+                    })
+                    .count();
+                if contained_groups < distinct_fixed_face_names {
+                    return Err(invalid(format!(
+                        "provenance fixed_face_names hold {distinct_fixed_face_names} \
+                         distinct fixed face name(s) but only {contained_groups} bound \
+                         surface group(s) are contained in the Fixed nodes beside \
+                         mesh_provenance; mesh_provenance marks a producer era whose \
+                         fixed-face resolution already contributed each distinct fixed \
+                         face's entire bound surface group to the Fixed preset, so \
+                         fewer contained groups than distinct fixed_face_names is a \
+                         hand edit, not a legacy shape"
+                    )));
+                }
+            }
             // Era pin: the producer appends one strictly-ascending
             // unique-node block per load spec (integrate_surface_load
             // collects through a BTreeMap in every branch) and
@@ -4989,8 +5040,11 @@ mod tests {
         // cannot exceed face_bindings.len(). This fixture: 6
         // bindings, fixed [FixedSupport_01], 3 load entries
         // (LoadFace_01 twice + TopFace), distinct union 3.
-        // Appending 3 invented distinct fixed names sits exactly
+        // Appending 3 invented distinct load names sits exactly
         // at the bound (6 == 6) and loads; a 4th (7 > 6) refuses.
+        // (Invented fixed names would now refuse earlier under
+        // the fixed-groups contained pin below: only 1 bound
+        // group is contained in the Fixed nodes.)
         // Without mesh_provenance the same excess still loads
         // (pre-era residual), and duplicates stay legal: only
         // distinct names count.
@@ -5016,11 +5070,11 @@ mod tests {
             .provenance
             .as_mut()
             .unwrap()
-            .fixed_face_names
+            .load_face_names
             .extend([
-                "InventedFixed_01".to_string(),
-                "InventedFixed_02".to_string(),
-                "InventedFixed_03".to_string(),
+                "InventedLoad_01".to_string(),
+                "InventedLoad_02".to_string(),
+                "InventedLoad_03".to_string(),
             ]);
         assert_eq!(distinct_face_names(&at_bound), 6);
         let at_bound_path = out_dir.join("provenance-face-names-at-bound-results.json");
@@ -5032,8 +5086,8 @@ mod tests {
             .provenance
             .as_mut()
             .unwrap()
-            .fixed_face_names
-            .push("InventedFixed_04".to_string());
+            .load_face_names
+            .push("InventedLoad_04".to_string());
         assert_eq!(distinct_face_names(&excess_names), 7);
         let excess_names_path = out_dir.join("provenance-face-names-excess-results.json");
         excess_names.save(&excess_names_path).unwrap();
@@ -5066,6 +5120,89 @@ mod tests {
         duplicate_fixed.save(&duplicate_fixed_path).unwrap();
         WorkflowResults::load(&duplicate_fixed_path)
             .expect("duplicate provenance fixed face names must still load");
+
+        // Fixed-groups contained era binding: the producer
+        // contributes each distinct fixed face's entire bound
+        // surface group to the Fixed preset, so beside
+        // mesh_provenance the bound groups wholly contained in
+        // the Fixed nodes must number at least the distinct
+        // fixed_face_names. Boundary: the genuine fixture sits
+        // exactly at the bound (1 contained group == 1 distinct
+        // fixed name) and loads. Popping one Fixed node (4 -> 3)
+        // leaves no bound group contained, so with
+        // fixed_node_count and the scene/input hashes re-synced
+        // only the era pin can refuse. Without mesh_provenance
+        // the same truncated file still loads (pre-era
+        // residual), and duplicates stay legal: only distinct
+        // names count.
+        let contained_groups = |results: &WorkflowResults| {
+            let ConstraintPreset::Fixed { nodes } = &results.scene.constraint_presets[0] else {
+                panic!("genuine fixture holds exactly one Fixed preset");
+            };
+            results
+                .face_bindings
+                .iter()
+                .filter(|binding| {
+                    results
+                        .scene
+                        .mesh
+                        .node_sets
+                        .get(&binding.surface_group)
+                        .is_some_and(|group| group.iter().all(|node| nodes.contains(node)))
+                })
+                .count()
+        };
+        assert_eq!(contained_groups(&saved), 1);
+        WorkflowResults::load(&results_path)
+            .expect("genuine results at the contained-groups bound must load");
+        let mut truncated_fixed = saved.clone();
+        let ConstraintPreset::Fixed { nodes } = &mut truncated_fixed.scene.constraint_presets[0]
+        else {
+            panic!("genuine fixture holds exactly one Fixed preset");
+        };
+        assert_eq!(nodes.len(), 4);
+        nodes.pop();
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(contained_groups(&truncated_fixed), 0);
+        truncated_fixed
+            .provenance
+            .as_mut()
+            .unwrap()
+            .fixed_node_count = 3;
+        resync_hashes(&mut truncated_fixed);
+        let truncated_fixed_path = out_dir.join("fixed-groups-truncated-results.json");
+        truncated_fixed.save(&truncated_fixed_path).unwrap();
+        let err = WorkflowResults::load(&truncated_fixed_path)
+            .expect_err("truncated Fixed nodes beside mesh_provenance must refuse");
+        assert!(matches!(err, WorkflowError::InvalidResults { .. }), "{err}");
+        let err = err.to_string();
+        assert!(
+            err.contains("fixed_face_names")
+                && err.contains("contained")
+                && err.contains("mesh_provenance"),
+            "{err}"
+        );
+        let mut truncated_fixed_legacy = truncated_fixed.clone();
+        truncated_fixed_legacy.mesh_provenance = None;
+        let truncated_fixed_legacy_path =
+            out_dir.join("fixed-groups-truncated-legacy-results.json");
+        truncated_fixed_legacy
+            .save(&truncated_fixed_legacy_path)
+            .unwrap();
+        WorkflowResults::load(&truncated_fixed_legacy_path)
+            .expect("truncated Fixed nodes without mesh_provenance must still load");
+        let mut duplicate_fixed_contained = saved.clone();
+        duplicate_fixed_contained
+            .provenance
+            .as_mut()
+            .unwrap()
+            .fixed_face_names = vec!["FixedSupport_01".to_string(); 10];
+        let duplicate_fixed_contained_path = out_dir.join("fixed-groups-duplicate-results.json");
+        duplicate_fixed_contained
+            .save(&duplicate_fixed_contained_path)
+            .unwrap();
+        WorkflowResults::load(&duplicate_fixed_contained_path)
+            .expect("duplicate fixed face names at the contained bound must still load");
 
         // Analysis record persisted in the engineering model.
         let eng = doc.engineering.as_ref().expect("engineering persisted");
@@ -9109,10 +9246,13 @@ mod tests {
         // bindings (no hash re-sync needed) leaves Fixed node 0
         // in no bound group and must refuse beside
         // mesh_provenance. Without mesh_provenance the same file
-        // still loads (pre-era residual), dropping only
-        // face_fixed still loads (face_bottom/face_front/
-        // face_top/face_back still cover every Fixed node), and
-        // the genuine file loads (above).
+        // still loads (pre-era residual). Dropping only
+        // face_fixed used to still load (face_bottom/face_front/
+        // face_top/face_back still cover every Fixed node), but
+        // the fixed-groups contained pin now refuses it: no
+        // remaining bound group lies wholly inside the Fixed
+        // nodes, so contained groups (0) fall below the distinct
+        // fixed_face_names (1). The genuine file loads (above).
         for group in ["face_fixed", "face_bottom", "face_front"] {
             assert!(
                 saved
@@ -9159,8 +9299,16 @@ mod tests {
         drop_fixed_binding_only
             .save(&drop_fixed_binding_only_path)
             .unwrap();
-        WorkflowResults::load(&drop_fixed_binding_only_path)
-            .expect("dropping only the face_fixed binding beside mesh_provenance must still load");
+        let err = WorkflowResults::load(&drop_fixed_binding_only_path)
+            .expect_err("dropping only the face_fixed binding beside mesh_provenance must refuse");
+        assert!(matches!(err, WorkflowError::InvalidResults { .. }), "{err}");
+        let err = err.to_string();
+        assert!(
+            err.contains("fixed_face_names")
+                && err.contains("contained")
+                && err.contains("mesh_provenance"),
+            "{err}"
+        );
         WorkflowResults::load(&report.results_path).expect("genuine results must load");
         // Point-loads bound-group era binding: the producer
         // resolves each load face through a bound surface group
