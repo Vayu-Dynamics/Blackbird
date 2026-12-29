@@ -2295,8 +2295,9 @@ fn fuzzed_extension_and_capability_ids_are_refused_by_name() {
     std::fs::remove_dir_all(&root).ok();
 }
 
-/// P3 fuzz list: duplicate capability ids are refused, within one manifest
-/// and across two mods adding the same address.
+/// P3 fuzz list: duplicate capability ids are refused — within one
+/// manifest at discovery/validate (the manifest never becomes an entry),
+/// and across two mods adding the same address at install.
 #[test]
 fn duplicate_capability_ids_are_refused_naming_the_address_and_owner() {
     let root = test_root("fuzz-duplicate-same");
@@ -2323,8 +2324,18 @@ fn duplicate_capability_ids_are_refused_naming_the_address_and_owner() {
         .load("user.fuzz.dup")
         .expect_err("duplicate capability ids inside one manifest must be refused")
         .to_string();
+    // Refused earlier than install: validate rejects the manifest at
+    // discovery, so load reports the owning extension's manifest as
+    // refused there, naming the duplicated address and both indices.
+    assert!(err.contains("user.fuzz.dup"), "{err}");
+    assert!(err.contains("refused at discovery"), "{err}");
     assert!(err.contains("solver:user.fuzz.dup.main"), "{err}");
-    assert!(err.contains("already provided"), "{err}");
+    assert!(
+        err.contains("capabilities[1] duplicates capability address"),
+        "{err}"
+    );
+    assert!(err.contains("already declared at capabilities[0]"), "{err}");
+    assert_eq!(registry.rejected().len(), 1, "the refusal is recorded");
     assert_eq!(registry.loaded_count(), 0, "nothing was installed");
     std::fs::remove_dir_all(&root).ok();
 
