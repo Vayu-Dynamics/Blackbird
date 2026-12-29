@@ -3308,7 +3308,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 Ok(())
             }
-            AircraftCommands::List { input } => cmd_aircraft_list(&input),
+            AircraftCommands::List { input } => cmd_aircraft_list(&input, &ext_flags),
             AircraftCommands::Test { scene_file } => cmd_aircraft_test(&scene_file, &ext_flags),
         },
         Commands::Mesh { action } => match action {
@@ -7672,7 +7672,43 @@ fn cmd_aircraft_build(
     Ok(out)
 }
 
-fn cmd_aircraft_list(input: &Path) -> Result<()> {
+fn cmd_aircraft_list(input: &Path, ext_flags: &ExtFlags) -> Result<()> {
+    // --profile/--ext/--ext-dir only select the extension host a
+    // command boots; aircraft list only loads and prints the
+    // assembly and never boots one, so each would be silently
+    // dropped (`--ext banana` listed core-only, an invalid
+    // --profile was never validated, a missing --ext-dir never
+    // checked). Refuse by name before reading the assembly file,
+    // mirroring aircraft test. A launcher-derived profile is not an
+    // explicit --profile and is exempt, matching aircraft test.
+    if ext_flags.profile_explicit || !ext_flags.ext.is_empty() || !ext_flags.dirs.is_empty() {
+        let mut named: Vec<String> = Vec::new();
+        if ext_flags.profile_explicit {
+            named.push(format!(
+                "--profile ({})",
+                ext_flags.profile.as_deref().unwrap_or("")
+            ));
+        }
+        if !ext_flags.ext.is_empty() {
+            named.push(format!("--ext ({})", ext_flags.ext.join(", ")));
+        }
+        if !ext_flags.dirs.is_empty() {
+            let dirs = ext_flags
+                .dirs
+                .iter()
+                .map(|d| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            named.push(format!("--ext-dir ({dirs})"));
+        }
+        anyhow::bail!(
+            "{} cannot be used with aircraft list: aircraft list never boots an \
+             extension host, so the selection would be silently dropped; extension \
+             gates run under `verify --ext <ids>` (drop the flag(s) for a core-only \
+             aircraft list)",
+            named.join(", ")
+        );
+    }
     let assembly = load_assembly_file(input)?;
     let components: Vec<serde_json::Value> = assembly
         .components

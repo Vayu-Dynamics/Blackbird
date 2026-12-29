@@ -2507,6 +2507,96 @@ fn aircraft_test_refuses_extension_flags_by_name() {
 }
 
 #[test]
+fn aircraft_list_refuses_extension_flags_by_name() {
+    let dir = temp_dir("aircraft-list-ext-flags");
+    let assembly = write(
+        &dir,
+        "assembly.json",
+        r#"{"name":"cli-it-trainer","components":[
+             {"kind":"wing","material":"Al 7075-T6","name":"main_wing",
+              "params":{"kind":"wing","span_m":4.0,"root_chord_m":1.0,
+                        "tip_chord_m":0.8,"thickness_ratio":0.12,
+                        "span_stations":5,"chord_points":12}}]}"#,
+    );
+    let assembly = assembly.to_str().unwrap();
+    // --profile/--ext/--ext-dir are global flags, but `aircraft list`
+    // only loads and prints the assembly and never boots an
+    // extension host, so each would be silently dropped: an invalid
+    // --profile was never validated, `--ext banana` listed core-only,
+    // and a nonexistent --ext-dir was never checked. Refuse each by
+    // name, mirroring aircraft test. The refusal runs before the
+    // assembly file is read, so a missing assembly still names the
+    // flag rather than the file.
+    for (args, flags) in [
+        (
+            vec!["--profile", "banana", "aircraft", "list", assembly],
+            vec!["--profile (banana)"],
+        ),
+        (
+            vec!["aircraft", "list", assembly, "--ext", "banana"],
+            vec!["--ext (banana)"],
+        ),
+        (
+            vec![
+                "--ext-dir",
+                "no-such-ext-root",
+                "aircraft",
+                "list",
+                assembly,
+            ],
+            vec!["--ext-dir (no-such-ext-root)"],
+        ),
+        (
+            vec![
+                "--profile",
+                "banana",
+                "--ext",
+                "banana",
+                "--ext-dir",
+                "no-such-ext-root",
+                "aircraft",
+                "list",
+                assembly,
+            ],
+            vec![
+                "--profile (banana)",
+                "--ext (banana)",
+                "--ext-dir (no-such-ext-root)",
+            ],
+        ),
+        (
+            vec!["--ext", "banana", "aircraft", "list", "ghost.json"],
+            vec!["--ext (banana)"],
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for flag in flags {
+            assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        }
+        assert!(
+            err.contains("aircraft list"),
+            "{args:?} stderr names the command: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Control: plain aircraft list still lists the one-wing assembly.
+    let listed = assert_ok(
+        &run(&dir, &["aircraft", "list", assembly]),
+        "aircraft list (control)",
+    );
+    let components = listed.as_array().expect("list is a JSON array");
+    assert_eq!(components.len(), 1, "{listed}");
+    assert_eq!(components[0]["name"], "main_wing", "{listed}");
+}
+
+#[test]
 fn study_run_refuses_extension_flags_by_name() {
     let dir = temp_dir("study-run-ext-flags");
     // Study run resolves base_scene inside the project directory
