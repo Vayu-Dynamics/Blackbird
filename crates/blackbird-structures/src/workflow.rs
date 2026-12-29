@@ -1218,6 +1218,30 @@ impl WorkflowResults {
                      set is a hand edit, not a legacy shape"
                 ))
             })?;
+            // Era pin: the producer's pre-solve meaningful-loading
+            // gate (check_meaningful_loading, §9.5) runs on the
+            // exact point_loads it persists — refusing an empty
+            // set, loads cancelling at every node, and loads acting
+            // entirely on fixed nodes — and that gate predates
+            // mesh_provenance, so beside mesh_provenance a
+            // point_loads set the gate refuses (e.g. a huge
+            // cancelling pair prepended at a fixed node, with
+            // point_load_count and the hashes re-synced) is a hand
+            // edit, not a legacy shape. Without mesh_provenance the
+            // same set is the pre-era shape and still loads (known
+            // residual). A small cancelling pair under the gate
+            // tolerance stays undetectable, exactly as it is at the
+            // producer gate itself.
+            check_meaningful_loading(&self.scene.point_loads, &self.scene.mesh.nodes, fixed_nodes)
+                .map_err(|e| {
+                    invalid(format!(
+                        "scene point_loads fail the meaningful-loading gate beside \
+                     mesh_provenance: {e}; mesh_provenance marks a producer era \
+                     whose pre-solve gate already refused meaningless loading \
+                     on the exact persisted point_loads, so this load set is a \
+                     hand edit, not a legacy shape"
+                    ))
+                })?;
         }
         let mesh_element_ids: Vec<usize> = self.scene.mesh.elements.iter().map(|e| e.id).collect();
         let stress_element_ids: Vec<usize> = results
@@ -8672,6 +8696,93 @@ mod tests {
             .unwrap();
         WorkflowResults::load(&reversed_fixed_legacy_path)
             .expect("reversed fixed nodes without mesh_provenance must still load");
+        // Point-loads meaningful-loading era binding: the producer's
+        // pre-solve meaningful-loading gate (check_meaningful_loading,
+        // §9.5) runs on the exact point_loads it persists, and that
+        // gate predates mesh_provenance, so beside mesh_provenance a
+        // point_loads set the gate refuses is a hand edit, not a
+        // legacy shape. Prepending a huge cancelling pair at one
+        // fixed node leaves the applied force/moment sums exact
+        // (the pair cancels before the genuine loads are summed),
+        // so with provenance point_load_count and the scene/input
+        // hashes and run_id recomputed to match, only the era pin
+        // can refuse: the free-node load is then within the gate
+        // tolerance of the summed magnitudes. Without
+        // mesh_provenance the same file still loads (pre-era
+        // residual), a small cancelling pair beside mesh_provenance
+        // still loads (under the gate tolerance, as at the
+        // producer), and the genuine file loads.
+        let resync_hashes = |results: &mut WorkflowResults| {
+            let scene_hash = results.scene.canonical_hash().unwrap();
+            results.run.receipt.scene_hash = scene_hash.clone();
+            let input_hash = sha256_hex(
+                format!("{}{}", scene_hash, results.run.receipt.material_hash).as_bytes(),
+            );
+            results.run.receipt.run_id = format!("struct-{}", &input_hash[..12]);
+            results.run.receipt.input_hash = input_hash;
+            let provenance = results.provenance.as_mut().unwrap();
+            provenance.solver_scene_hash = scene_hash;
+            provenance.run_id = results.run.receipt.run_id.clone();
+        };
+        let fixed_node = {
+            let ConstraintPreset::Fixed { nodes } = &saved.scene.constraint_presets[0] else {
+                panic!("genuine scene holds a Fixed preset");
+            };
+            *nodes
+                .iter()
+                .find(|&&node| {
+                    let position = saved.scene.mesh.nodes[node];
+                    position[1] != 0.0 || position[2] != 0.0
+                })
+                .expect("a fixed node off the x axis")
+        };
+        let prepend_cancelling_pair = |results: &mut WorkflowResults, magnitude: f64| {
+            results.scene.point_loads.splice(
+                0..0,
+                [
+                    PointLoad {
+                        node: fixed_node,
+                        force: [magnitude, 0.0, 0.0],
+                        moment: [0.0; 3],
+                    },
+                    PointLoad {
+                        node: fixed_node,
+                        force: [-magnitude, 0.0, 0.0],
+                        moment: [0.0; 3],
+                    },
+                ],
+            );
+            results.provenance.as_mut().unwrap().point_load_count += 2;
+            resync_hashes(results);
+        };
+        let mut meaningless_loads = saved.clone();
+        prepend_cancelling_pair(&mut meaningless_loads, 2f64.powi(50));
+        let meaningless_loads_path = out_dir.join("point-loads-meaningless-results.json");
+        meaningless_loads.save(&meaningless_loads_path).unwrap();
+        let err = WorkflowResults::load(&meaningless_loads_path)
+            .expect_err("meaningless point loads beside mesh_provenance must refuse");
+        assert!(matches!(err, WorkflowError::InvalidResults { .. }), "{err}");
+        let err = err.to_string();
+        assert!(
+            err.contains("point_loads") && err.contains("mesh_provenance"),
+            "{err}"
+        );
+        let mut meaningless_loads_legacy = meaningless_loads.clone();
+        meaningless_loads_legacy.mesh_provenance = None;
+        let meaningless_loads_legacy_path =
+            out_dir.join("point-loads-meaningless-legacy-results.json");
+        meaningless_loads_legacy
+            .save(&meaningless_loads_legacy_path)
+            .unwrap();
+        WorkflowResults::load(&meaningless_loads_legacy_path)
+            .expect("meaningless point loads without mesh_provenance must still load");
+        let mut small_pair = saved.clone();
+        prepend_cancelling_pair(&mut small_pair, 1.0);
+        let small_pair_path = out_dir.join("point-loads-small-pair-results.json");
+        small_pair.save(&small_pair_path).unwrap();
+        WorkflowResults::load(&small_pair_path)
+            .expect("small cancelling pair beside mesh_provenance must still load");
+        WorkflowResults::load(&report.results_path).expect("genuine results must load");
         // Tet4 stress/displacement binding: stored Voigt stresses are
         // recovered from the stored displacements with the provenance
         // E/nu, so re-deriving them must reproduce every row exactly.
