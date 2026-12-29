@@ -481,7 +481,7 @@ impl CapabilityDecl {
                 })
             }
             (_, Some(t)) => {
-                let (target_kind, _) = parse_capability_address(t)?;
+                let (target_kind, target_id) = parse_capability_address(t)?;
                 sealed_target_check(ext_id, self.mode, t)?;
                 // An override/wrap edits a capability of its own
                 // kind; a target naming a different kind can never
@@ -501,6 +501,35 @@ impl CapabilityDecl {
                             self.mode.as_str(),
                             target_kind.as_str(),
                             self.kind.as_str()
+                        ),
+                    });
+                }
+                // The target id must be a well-formed namespaced
+                // id under the same character rules as a
+                // declaration id: a target without a `.`, with an
+                // empty segment, whitespace or a path separator
+                // can never name a registered capability. The
+                // sealed and kind checks above run first, so a
+                // sealed target whose id has no `.`
+                // (`preflight:bad_reynolds`) still refuses as
+                // sealed, not as a malformed id.
+                if !target_id.contains('.') {
+                    return Err(ExtError::BadManifest {
+                        path: "<manifest>".to_string(),
+                        reason: format!(
+                            "{at}.target `{t}` is not a well-formed capability \
+                             address: the id `{target_id}` is not namespaced: build \
+                             it as `<kind>:<namespace>.<name>`, for example \
+                             `solver:builtin.vlm`"
+                        ),
+                    });
+                }
+                if let Some(reason) = id_chars_error(&target_id) {
+                    return Err(ExtError::BadManifest {
+                        path: "<manifest>".to_string(),
+                        reason: format!(
+                            "{at}.target `{t}` is not a well-formed capability \
+                             address: the id `{target_id}` {reason}"
                         ),
                     });
                 }
@@ -1581,6 +1610,70 @@ mod tests {
             .to_string();
         assert!(err.contains("capabilities[0]"), "{err}");
         assert!(err.contains("asset_pack:builtin.materials"), "{err}");
+    }
+
+    /// An override/wrap target id must be a well-formed
+    /// namespaced id (`<namespace>.<name>`, the same character
+    /// rules as a declaration id): a target without a `.`, with
+    /// an empty segment, whitespace or a path separator can
+    /// never name a registered capability, so it must refuse at
+    /// validate naming `capabilities[i].target` and the address,
+    /// rather than only failing later at install. The sealed
+    /// check runs first, so a sealed target whose id has no `.`
+    /// (`preflight:bad_reynolds`) still refuses as sealed.
+    #[test]
+    fn malformed_capability_target_ids_are_refused_at_validate() {
+        for (mode, target) in [
+            (CapabilityMode::Override, "solver:vlm"),
+            (CapabilityMode::Wrap, "solver:user..x"),
+            (CapabilityMode::Override, "solver: user.x"),
+            (CapabilityMode::Override, "solver:user/x"),
+        ] {
+            let m = manifest_with(vec![cap_edit("user.x", mode, target)]);
+            let err = m.validate().unwrap_err();
+            assert!(
+                matches!(err, ExtError::BadManifest { .. }),
+                "{target}: {err}"
+            );
+            let err = err.to_string();
+            assert!(err.contains("capabilities[0].target"), "{target}: {err}");
+            assert!(err.contains(target), "{target}: {err}");
+        }
+
+        // Well-formed target ids stay legal, including a
+        // multi-segment namespace and a digit-led segment.
+        for (mode, target) in [
+            (CapabilityMode::Override, "solver:builtin.vlm"),
+            (CapabilityMode::Wrap, "solver:user.demo.main"),
+            (CapabilityMode::Override, "solver:user.3mf"),
+        ] {
+            let m = manifest_with(vec![cap_edit("user.x", mode, target)]);
+            m.validate()
+                .unwrap_or_else(|e| panic!("legal target {target} must validate: {e}"));
+        }
+
+        // A sealed target still refuses as sealed, not as a
+        // malformed id: the sealed check precedes this check.
+        let m = manifest_with(vec![cap_edit(
+            "user.x",
+            CapabilityMode::Override,
+            "preflight:bad_reynolds",
+        )]);
+        let err = m.validate().unwrap_err();
+        assert!(matches!(err, ExtError::SealedTarget { .. }), "{err}");
+
+        // The JSON path (a hand-written extension.json) refuses too.
+        let m = manifest_with(vec![cap_edit(
+            "user.x",
+            CapabilityMode::Override,
+            "solver:vlm",
+        )]);
+        let text = m.to_json_string().unwrap();
+        let err = ExtensionManifest::from_json_str(&text, "extension.json")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("capabilities[0].target"), "{err}");
+        assert!(err.contains("solver:vlm"), "{err}");
     }
 
     #[test]
