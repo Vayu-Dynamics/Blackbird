@@ -2703,6 +2703,100 @@ fn propwash_refuses_extension_flags_by_name() {
 }
 
 #[test]
+fn prefs_refuses_extension_flags_by_name() {
+    let dir = temp_dir("prefs-ext-flags");
+    let home = dir.to_str().unwrap().to_string();
+    // --profile/--ext/--ext-dir are global flags, but `prefs`
+    // only reads/writes the persisted preferences file and never
+    // boots an extension host, so each would be silently dropped:
+    // an invalid --profile was never validated, `--ext banana`
+    // ran core-only, and a nonexistent --ext-dir was never
+    // checked. Refuse each by name, mirroring propwash. The
+    // refusal runs before the prefs subcommand dispatch, so a
+    // refused `prefs set` writes no preferences.json.
+    for (args, flags) in [
+        (
+            vec!["--profile", "banana", "prefs", "show"],
+            vec!["--profile (banana)"],
+        ),
+        (
+            vec!["prefs", "show", "--ext", "banana"],
+            vec!["--ext (banana)"],
+        ),
+        (
+            vec!["--ext-dir", "no-such-ext-root", "prefs", "show"],
+            vec!["--ext-dir (no-such-ext-root)"],
+        ),
+        (
+            vec!["--profile", "banana", "prefs", "show", "--ext", "banana"],
+            vec!["--profile (banana)", "--ext (banana)"],
+        ),
+    ] {
+        let out = run_env(&dir, &args, &[("HOME", &home)]);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for flag in flags {
+            assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        }
+        assert!(
+            err.contains("prefs"),
+            "{args:?} stderr names the command: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // A refused `prefs set` must not write preferences.json.
+    let out = run_env(
+        &dir,
+        &["--ext", "banana", "prefs", "set", "units", "imperial"],
+        &[("HOME", &home)],
+    );
+    assert!(
+        !out.status.success(),
+        "refused prefs set should fail\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("--ext (banana)"),
+        "refused prefs set stderr names the flag: {}",
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).is_empty(),
+        "refused prefs set stdout: {}",
+        stdout(&out)
+    );
+    assert!(
+        !dir.join(".config/blackbird/preferences.json").exists()
+            && !dir.join(".blackbird/preferences.json").exists(),
+        "refused prefs set must not write preferences.json under {dir:?}"
+    );
+    // Controls: plain prefs show/set still work under the temp HOME.
+    let shown = assert_ok(
+        &run_env(&dir, &["prefs", "show"], &[("HOME", &home)]),
+        "prefs show (control)",
+    );
+    assert!(
+        shown["path"].as_str().unwrap().contains("preferences.json"),
+        "{shown}"
+    );
+    let set = assert_ok(
+        &run_env(
+            &dir,
+            &["prefs", "set", "units", "imperial"],
+            &[("HOME", &home)],
+        ),
+        "prefs set units (control)",
+    );
+    assert_eq!(set["units"], "imperial", "{set}");
+}
+
+#[test]
 fn unsteady_refuses_extension_flags_by_name() {
     let dir = temp_dir("unsteady-ext-flags");
     // --profile/--ext/--ext-dir are global flags, but `unsteady`

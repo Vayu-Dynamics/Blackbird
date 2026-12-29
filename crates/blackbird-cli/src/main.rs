@@ -2974,10 +2974,51 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Project {
             action: ProjectCommands::Load { project_file },
         } => cmd_project_load(&project_file),
-        Commands::Prefs { action } => match action {
-            PrefsCommands::Show => cmd_prefs_show(),
-            PrefsCommands::Set { key, value } => cmd_prefs_set(&key, &value),
-        },
+        Commands::Prefs { action } => {
+            // --profile/--ext/--ext-dir only select the extension
+            // host a command boots; prefs only reads/writes the
+            // persisted preferences file and never boots one, so
+            // each would be silently dropped (`--ext banana` ran
+            // core-only, an invalid --profile was never validated, a
+            // missing --ext-dir never checked). Refuse by name
+            // before the subcommand dispatch, mirroring propwash,
+            // so a refused `prefs set` writes nothing. A
+            // launcher-derived profile is not an explicit --profile
+            // and is exempt, matching propwash.
+            if ext_flags.profile_explicit || !ext_flags.ext.is_empty() || !ext_flags.dirs.is_empty()
+            {
+                let mut named: Vec<String> = Vec::new();
+                if ext_flags.profile_explicit {
+                    named.push(format!(
+                        "--profile ({})",
+                        ext_flags.profile.as_deref().unwrap_or("")
+                    ));
+                }
+                if !ext_flags.ext.is_empty() {
+                    named.push(format!("--ext ({})", ext_flags.ext.join(", ")));
+                }
+                if !ext_flags.dirs.is_empty() {
+                    let dirs = ext_flags
+                        .dirs
+                        .iter()
+                        .map(|d| d.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    named.push(format!("--ext-dir ({dirs})"));
+                }
+                anyhow::bail!(
+                    "{} cannot be used with prefs: prefs never boots an \
+                     extension host, so the selection would be silently dropped; extension \
+                     gates run under `verify --ext <ids>` (drop the flag(s) for a core-only \
+                     prefs)",
+                    named.join(", ")
+                );
+            }
+            match action {
+                PrefsCommands::Show => cmd_prefs_show(),
+                PrefsCommands::Set { key, value } => cmd_prefs_set(&key, &value),
+            }
+        }
         Commands::Materials { action } => match action {
             MaterialsCommands::List { dir } => cmd_materials_list(dir.as_deref()),
             MaterialsCommands::Show { name, dir } => cmd_materials_show(&name, dir.as_deref()),
