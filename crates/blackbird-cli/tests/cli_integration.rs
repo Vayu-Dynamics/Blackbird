@@ -4518,6 +4518,126 @@ fn remote_refuses_extension_flags_by_name() {
 }
 
 #[test]
+fn mesh_refuses_extension_flags_by_name() {
+    let dir = temp_dir("mesh-ext-flags");
+    // --profile/--ext/--ext-dir are global flags, but `mesh`
+    // generate/info/validate/quality/study-summary never boot an
+    // extension host, so each would be silently dropped: an
+    // invalid --profile was never validated, `--ext banana`
+    // generated core-only, and a nonexistent --ext-dir was never
+    // checked. Refuse each by name, mirroring remote, before the
+    // subcommand dispatch: the precedence cases generate from a
+    // nonexistent scene, so a refusal naming that file would
+    // prove the flag check ran too late, and a refused generate
+    // must create no output directory.
+    for (args, flags) in [
+        (
+            vec![
+                "--profile",
+                "banana",
+                "mesh",
+                "generate",
+                "--scene",
+                "no-such-scene.json",
+                "--out",
+                "out",
+            ],
+            vec!["--profile (banana)"],
+        ),
+        (
+            vec![
+                "mesh",
+                "generate",
+                "--scene",
+                "no-such-scene.json",
+                "--out",
+                "out",
+                "--ext",
+                "banana",
+            ],
+            vec!["--ext (banana)"],
+        ),
+        (
+            vec![
+                "mesh",
+                "generate",
+                "--scene",
+                "no-such-scene.json",
+                "--out",
+                "out",
+                "--ext-dir",
+                "no-such-ext-root",
+            ],
+            vec!["--ext-dir (no-such-ext-root)"],
+        ),
+        (
+            vec![
+                "--profile",
+                "banana",
+                "mesh",
+                "generate",
+                "--scene",
+                "no-such-scene.json",
+                "--out",
+                "out",
+                "--ext",
+                "banana",
+                "--ext-dir",
+                "no-such-ext-root",
+            ],
+            vec![
+                "--profile (banana)",
+                "--ext (banana)",
+                "--ext-dir (no-such-ext-root)",
+            ],
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for flag in flags {
+            assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        }
+        assert!(
+            err.contains("mesh"),
+            "{args:?} stderr names the command: {err}"
+        );
+        assert!(
+            !err.contains("no-such-scene.json"),
+            "{args:?} refusal must precede the scene read: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+        assert!(
+            !dir.join("out").exists(),
+            "{args:?} refused generate must create no output"
+        );
+    }
+    // Control: plain mesh generate still reaches the scene read.
+    let out = run(
+        &dir,
+        &[
+            "mesh",
+            "generate",
+            "--scene",
+            "no-such-scene.json",
+            "--out",
+            "out",
+        ],
+    );
+    assert!(!out.status.success(), "control should fail on the file");
+    let err = stderr(&out);
+    assert!(
+        err.contains("no-such-scene.json"),
+        "control reaches the scene read: {err}"
+    );
+}
+
+#[test]
 fn lbm_bench_and_cheap_proof_reports_tell_the_truth() {
     let dir = temp_dir("lbm-surfaces");
 

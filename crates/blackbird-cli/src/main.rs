@@ -3519,17 +3519,59 @@ fn dispatch(cli: Cli) -> Result<()> {
             AircraftCommands::List { input } => cmd_aircraft_list(&input, &ext_flags),
             AircraftCommands::Test { scene_file } => cmd_aircraft_test(&scene_file, &ext_flags),
         },
-        Commands::Mesh { action } => match action {
-            MeshCommands::Generate { scene, out } => cmd_mesh_generate(&scene, &out),
-            MeshCommands::Info { file } => cmd_mesh_info(&file),
-            MeshCommands::Validate { file } => cmd_mesh_validate(&file),
-            MeshCommands::Quality { file, worst, max_elements, all_elements } => {
-                cmd_mesh_quality(&file, worst, max_elements, all_elements)
+        Commands::Mesh { action } => {
+            // --profile/--ext/--ext-dir only select the extension
+            // host a command boots; mesh
+            // generate/info/validate/quality/study-summary never
+            // boot one, so each would be silently dropped
+            // (`--ext banana` generated core-only, an invalid
+            // --profile was never validated, a missing --ext-dir
+            // never checked). Refuse by name before the
+            // subcommand dispatch, mirroring remote, so the guard
+            // runs before any scene/mesh read or output write. A
+            // launcher-derived profile is not an explicit
+            // --profile and is exempt, matching remote.
+            if ext_flags.profile_explicit || !ext_flags.ext.is_empty() || !ext_flags.dirs.is_empty()
+            {
+                let mut named: Vec<String> = Vec::new();
+                if ext_flags.profile_explicit {
+                    named.push(format!(
+                        "--profile ({})",
+                        ext_flags.profile.as_deref().unwrap_or("")
+                    ));
+                }
+                if !ext_flags.ext.is_empty() {
+                    named.push(format!("--ext ({})", ext_flags.ext.join(", ")));
+                }
+                if !ext_flags.dirs.is_empty() {
+                    let dirs = ext_flags
+                        .dirs
+                        .iter()
+                        .map(|d| d.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    named.push(format!("--ext-dir ({dirs})"));
+                }
+                anyhow::bail!(
+                    "{} cannot be used with mesh: mesh never boots an                      extension host, so the selection would be silently dropped; extension                      gates run under `verify --ext <ids>` (drop the flag(s) for a core-only                      mesh command)",
+                    named.join(", ")
+                );
             }
-            MeshCommands::StudySummary { file, document } => {
-                cmd_mesh_study_summary(&file, document.as_deref())
+            match action {
+                MeshCommands::Generate { scene, out } => cmd_mesh_generate(&scene, &out),
+                MeshCommands::Info { file } => cmd_mesh_info(&file),
+                MeshCommands::Validate { file } => cmd_mesh_validate(&file),
+                MeshCommands::Quality {
+                    file,
+                    worst,
+                    max_elements,
+                    all_elements,
+                } => cmd_mesh_quality(&file, worst, max_elements, all_elements),
+                MeshCommands::StudySummary { file, document } => {
+                    cmd_mesh_study_summary(&file, document.as_deref())
+                }
             }
-        },
+        }
         Commands::Selection { action } => match action {
             SelectionCommands::List { scene_file } => {
                 let out = cmd_selection_list(&scene_file)?;
