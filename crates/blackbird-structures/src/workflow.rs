@@ -2442,6 +2442,51 @@ impl WorkflowResults {
                     )));
                 }
             }
+            // Era pin: the producer integrates each load spec
+            // over its resolved bound surface group, emitting at
+            // most one point load per group node per spec
+            // (integrate_surface_load collects through a BTreeMap
+            // in every branch), and records one load_face_names
+            // entry per spec, duplicates preserved, so beside
+            // mesh_provenance point_loads.len() cannot exceed
+            // load_face_names.len() times the largest
+            // face_bindings node_count (each spec's group is one
+            // of the bound groups, so its node count is at most
+            // that maximum); excess point loads (e.g. a padded
+            // zero-force load with point_load_count and the
+            // hashes re-synced) are a hand edit, not a legacy
+            // shape. Without mesh_provenance the same count is
+            // the pre-era shape and still loads (known residual).
+            // Residual: this is necessary, not sufficient —
+            // padding at or under the bound can still be
+            // invented, and a duplicated load_face_names entry
+            // (producer-legal when a face carries two specs)
+            // raises the bound, so an added duplicate name can
+            // mask padded point loads; the matching lower bound
+            // is a separate slice.
+            if self.mesh_provenance.is_some() {
+                let max_binding_nodes = self
+                    .face_bindings
+                    .iter()
+                    .map(|binding| binding.node_count)
+                    .max()
+                    .unwrap_or(0);
+                let point_load_bound = p.load_face_names.len().saturating_mul(max_binding_nodes);
+                if self.scene.point_loads.len() > point_load_bound {
+                    return Err(invalid(format!(
+                        "scene point_loads hold {} point load(s), more than the \
+                         {point_load_bound} that the {} load_face_names recorded \
+                         beside mesh_provenance can integrate over bound surface \
+                         groups of at most {max_binding_nodes} node(s); \
+                         mesh_provenance marks a producer era whose per-spec load \
+                         integration already emitted at most one point load per \
+                         bound-group node per load face, so excess point_loads \
+                         are a hand edit, not a legacy shape",
+                        self.scene.point_loads.len(),
+                        p.load_face_names.len()
+                    )));
+                }
+            }
             let receipt = &self.run.receipt;
             for (field, recorded, actual) in [
                 ("run_id", p.run_id.as_str(), receipt.run_id.as_str()),
@@ -5369,6 +5414,65 @@ mod tests {
         partial_overlap.save(&partial_overlap_path).unwrap();
         WorkflowResults::load(&partial_overlap_path)
             .expect("partial load/fixed overlap in genuine shape must still load");
+
+        // Point-loads excess-count era binding: the producer
+        // integrates each load spec over its resolved bound
+        // surface group, emitting at most one point load per
+        // group node per spec, and records one load_face_names
+        // entry per spec, so beside mesh_provenance
+        // point_loads.len() cannot exceed load_face_names.len()
+        // times the largest face_bindings node_count. Boundary:
+        // the genuine fixture sits exactly at the bound (3 specs
+        // x largest group 4 = 12 loads) and loads. Inserting one
+        // zero-force point load at node 0 (13 loads, sums and
+        // ascending runs unchanged) with point_load_count and
+        // the scene/input hashes re-synced refuses. Without
+        // mesh_provenance the same file still loads (pre-era
+        // residual).
+        let max_binding_nodes = saved
+            .face_bindings
+            .iter()
+            .map(|binding| binding.node_count)
+            .max()
+            .unwrap();
+        assert_eq!(max_binding_nodes, 4);
+        assert_eq!(saved.scene.point_loads.len(), 12);
+        assert_eq!(
+            saved.provenance.as_ref().unwrap().load_face_names.len() * max_binding_nodes,
+            12
+        );
+        WorkflowResults::load(&results_path)
+            .expect("genuine results at the point-loads count bound must load");
+        let mut excess_loads = saved.clone();
+        excess_loads.scene.point_loads.insert(
+            0,
+            PointLoad {
+                node: 0,
+                force: [0.0, 0.0, 0.0],
+                moment: [0.0, 0.0, 0.0],
+            },
+        );
+        assert_eq!(excess_loads.scene.point_loads.len(), 13);
+        excess_loads.provenance.as_mut().unwrap().point_load_count = 13;
+        resync_hashes(&mut excess_loads);
+        let excess_loads_path = out_dir.join("point-loads-excess-count-results.json");
+        excess_loads.save(&excess_loads_path).unwrap();
+        let err = WorkflowResults::load(&excess_loads_path)
+            .expect_err("excess point loads beside mesh_provenance must refuse");
+        assert!(matches!(err, WorkflowError::InvalidResults { .. }), "{err}");
+        let err = err.to_string();
+        assert!(
+            err.contains("point_loads")
+                && err.contains("load_face_names")
+                && err.contains("mesh_provenance"),
+            "{err}"
+        );
+        let mut excess_loads_legacy = excess_loads.clone();
+        excess_loads_legacy.mesh_provenance = None;
+        let excess_loads_legacy_path = out_dir.join("point-loads-excess-count-legacy-results.json");
+        excess_loads_legacy.save(&excess_loads_legacy_path).unwrap();
+        WorkflowResults::load(&excess_loads_legacy_path)
+            .expect("excess point loads without mesh_provenance must still load");
 
         // Analysis record persisted in the engineering model.
         let eng = doc.engineering.as_ref().expect("engineering persisted");
