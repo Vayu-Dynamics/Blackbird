@@ -3974,6 +3974,118 @@ fn reference_refuses_extension_flags_by_name() {
 }
 
 #[test]
+fn materials_refuses_extension_flags_by_name() {
+    let dir = temp_dir("materials-ext-flags");
+    let materials = repo_path(&["materials"]);
+    let materials_arg = materials.to_str().unwrap().to_string();
+    // --profile/--ext/--ext-dir are global flags, but `materials`
+    // only reads the materials directory and never boots an
+    // extension host, so each would be silently dropped: an
+    // invalid --profile was never validated, `--ext banana`
+    // listed core-only, and a nonexistent --ext-dir was never
+    // checked. Refuse each by name, mirroring reference, before
+    // the materials-dir read: the precedence case points --dir
+    // at a nonexistent directory, so a refusal naming that
+    // directory would prove the flag check ran too late.
+    for (args, flags) in [
+        (
+            vec![
+                "--profile",
+                "banana",
+                "materials",
+                "list",
+                "--dir",
+                &materials_arg,
+            ],
+            vec!["--profile (banana)"],
+        ),
+        (
+            vec![
+                "materials",
+                "show",
+                "al_7075_t6",
+                "--dir",
+                &materials_arg,
+                "--ext",
+                "banana",
+            ],
+            vec!["--ext (banana)"],
+        ),
+        (
+            vec![
+                "materials",
+                "curve",
+                "al_7075_t6",
+                "--dir",
+                &materials_arg,
+                "--ext-dir",
+                "no-such-ext-root",
+            ],
+            vec!["--ext-dir (no-such-ext-root)"],
+        ),
+        (
+            vec![
+                "--profile",
+                "banana",
+                "materials",
+                "list",
+                "--dir",
+                &materials_arg,
+                "--ext",
+                "banana",
+                "--ext-dir",
+                "no-such-ext-root",
+            ],
+            vec![
+                "--profile (banana)",
+                "--ext (banana)",
+                "--ext-dir (no-such-ext-root)",
+            ],
+        ),
+        (
+            vec![
+                "--profile",
+                "banana",
+                "materials",
+                "list",
+                "--dir",
+                "no-such-materials-dir",
+            ],
+            vec!["--profile (banana)"],
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for flag in flags {
+            assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        }
+        assert!(
+            err.contains("materials"),
+            "{args:?} stderr names the command: {err}"
+        );
+        assert!(
+            !err.contains("no-such-materials-dir"),
+            "{args:?} refusal must precede the materials-dir read: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Control: plain materials list against the repo materials
+    // directory still succeeds with a non-empty JSON array.
+    let list = assert_ok(
+        &run(&dir, &["materials", "list", "--dir", &materials_arg]),
+        "materials list",
+    );
+    let records = list.as_array().unwrap();
+    assert!(!records.is_empty(), "{list}");
+}
+
+#[test]
 fn lbm_bench_and_cheap_proof_reports_tell_the_truth() {
     let dir = temp_dir("lbm-surfaces");
 

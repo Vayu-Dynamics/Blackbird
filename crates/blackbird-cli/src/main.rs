@@ -3061,14 +3061,55 @@ fn dispatch(cli: Cli) -> Result<()> {
                 PrefsCommands::Set { key, value } => cmd_prefs_set(&key, &value),
             }
         }
-        Commands::Materials { action } => match action {
-            MaterialsCommands::List { dir } => cmd_materials_list(dir.as_deref()),
-            MaterialsCommands::Show { name, dir } => cmd_materials_show(&name, dir.as_deref()),
-            MaterialsCommands::Curve {
-                name,
-                samples,
-                dir,
-            } => cmd_materials_curve(&name, samples, dir.as_deref()),        },
+        Commands::Materials { action } => {
+            // --profile/--ext/--ext-dir only select the extension
+            // host a command boots; materials only reads the
+            // materials directory and never boots one, so each
+            // would be silently dropped (`--ext banana` listed
+            // core-only, an invalid --profile was never validated,
+            // a missing --ext-dir never checked). Refuse by name
+            // before the materials-dir read, mirroring reference.
+            // A launcher-derived profile is not an explicit
+            // --profile and is exempt, matching reference.
+            if ext_flags.profile_explicit || !ext_flags.ext.is_empty() || !ext_flags.dirs.is_empty()
+            {
+                let mut named: Vec<String> = Vec::new();
+                if ext_flags.profile_explicit {
+                    named.push(format!(
+                        "--profile ({})",
+                        ext_flags.profile.as_deref().unwrap_or("")
+                    ));
+                }
+                if !ext_flags.ext.is_empty() {
+                    named.push(format!("--ext ({})", ext_flags.ext.join(", ")));
+                }
+                if !ext_flags.dirs.is_empty() {
+                    let dirs = ext_flags
+                        .dirs
+                        .iter()
+                        .map(|d| d.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    named.push(format!("--ext-dir ({dirs})"));
+                }
+                anyhow::bail!(
+                    "{} cannot be used with materials: materials never boots an \
+                     extension host, so the selection would be silently dropped; extension \
+                     gates run under `verify --ext <ids>` (drop the flag(s) for a core-only \
+                     materials)",
+                    named.join(", ")
+                );
+            }
+            match action {
+                MaterialsCommands::List { dir } => cmd_materials_list(dir.as_deref()),
+                MaterialsCommands::Show { name, dir } => cmd_materials_show(&name, dir.as_deref()),
+                MaterialsCommands::Curve {
+                    name,
+                    samples,
+                    dir,
+                } => cmd_materials_curve(&name, samples, dir.as_deref()),
+            }
+        }
         Commands::Reference { action } => {
             // --profile/--ext/--ext-dir only select the extension
             // host a command boots; reference only reads the
