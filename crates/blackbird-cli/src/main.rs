@@ -3493,6 +3493,44 @@ fn dispatch(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Propwash { rpm, airspeed } => {
+            // --profile/--ext/--ext-dir only select the extension
+            // host a command boots; propwash solves through the core
+            // BEMT + VLM superposition and never boots one, so each
+            // would be silently dropped (`--ext banana` ran
+            // core-only, an invalid --profile was never validated, a
+            // missing --ext-dir never checked). Refuse by name before
+            // the airspeed check, mirroring vlm. A launcher-derived
+            // profile is not an explicit --profile and is exempt,
+            // matching vlm.
+            if ext_flags.profile_explicit || !ext_flags.ext.is_empty() || !ext_flags.dirs.is_empty()
+            {
+                let mut named: Vec<String> = Vec::new();
+                if ext_flags.profile_explicit {
+                    named.push(format!(
+                        "--profile ({})",
+                        ext_flags.profile.as_deref().unwrap_or("")
+                    ));
+                }
+                if !ext_flags.ext.is_empty() {
+                    named.push(format!("--ext ({})", ext_flags.ext.join(", ")));
+                }
+                if !ext_flags.dirs.is_empty() {
+                    let dirs = ext_flags
+                        .dirs
+                        .iter()
+                        .map(|d| d.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    named.push(format!("--ext-dir ({dirs})"));
+                }
+                anyhow::bail!(
+                    "{} cannot be used with propwash: propwash never boots an \
+                     extension host, so the selection would be silently dropped; extension \
+                     gates run under `verify --ext <ids>` (drop the flag(s) for a core-only \
+                     propwash)",
+                    named.join(", ")
+                );
+            }
             anyhow::ensure!(
                 airspeed.is_finite() && airspeed >= blackbird_solvers::MIN_FREESTREAM_M_S,
                 "--airspeed must be at least {} m/s: the axial-momentum BEMT is singular at zero inflow and the hover form is not built",
