@@ -3916,7 +3916,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Cfd { action } => cmd_cfd(action),
         Commands::Flight { action } => cmd_flight(action),
         Commands::Multiphysics { action } => cmd_multiphysics(action, &ext_flags),
-        Commands::Opt { action } => cmd_opt(action),
+        Commands::Opt { action } => cmd_opt(action, &ext_flags),
         Commands::Cluster { action } => cmd::cluster::run(action),
         Commands::Circuit { action } => cmd::circuit::run(action),
     }
@@ -4865,7 +4865,42 @@ fn cmd_multiphysics(action: MultiphysicsCommands, ext_flags: &ExtFlags) -> Resul
     }
 }
 
-fn cmd_opt(action: OptCommands) -> Result<()> {
+fn cmd_opt(action: OptCommands, ext_flags: &ExtFlags) -> Result<()> {
+    // --profile/--ext/--ext-dir only select the extension host a
+    // command boots; `opt doe-nsga2` never boots one — it runs the
+    // built-in demo objective through core models — so each would
+    // be silently dropped (`--ext banana` ran core-only, an invalid
+    // --profile was never validated, a missing --ext-dir never
+    // checked). Refuse by name before the resource caps, mirroring
+    // multiphysics. A launcher-derived profile is not an explicit
+    // --profile and is exempt, matching multiphysics.
+    if ext_flags.profile_explicit || !ext_flags.ext.is_empty() || !ext_flags.dirs.is_empty() {
+        let mut named: Vec<String> = Vec::new();
+        if ext_flags.profile_explicit {
+            named.push(format!(
+                "--profile ({})",
+                ext_flags.profile.as_deref().unwrap_or("")
+            ));
+        }
+        if !ext_flags.ext.is_empty() {
+            named.push(format!("--ext ({})", ext_flags.ext.join(", ")));
+        }
+        if !ext_flags.dirs.is_empty() {
+            let dirs = ext_flags
+                .dirs
+                .iter()
+                .map(|d| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            named.push(format!("--ext-dir ({dirs})"));
+        }
+        anyhow::bail!(
+            "{} cannot be used with opt: opt never boots an extension host, so \
+             the selection would be silently dropped; extension gates run under \
+             `verify --ext <ids>` (drop the flag(s) for a core-only opt run)",
+            named.join(", ")
+        );
+    }
     match action {
         OptCommands::DoeNsga2 { samples, generations } => {
             // Resource caps (adversarial cycle 8): --samples 100000000

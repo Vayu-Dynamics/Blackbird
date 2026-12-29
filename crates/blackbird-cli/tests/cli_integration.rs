@@ -2805,6 +2805,68 @@ fn multiphysics_refuses_extension_flags_by_name() {
 }
 
 #[test]
+fn opt_refuses_extension_flags_by_name() {
+    let dir = temp_dir("opt-ext-flags");
+    // --profile/--ext/--ext-dir are global flags, but `opt doe-nsga2`
+    // never boots an extension host, so each would be silently
+    // dropped: an invalid --profile was never validated, `--ext
+    // banana` ran core-only, and a nonexistent --ext-dir was never
+    // checked. Refuse each by name, mirroring multiphysics. The
+    // refusal runs before the resource caps, so an over-cap
+    // --samples still names the flag rather than the sample budget.
+    for (args, flag) in [
+        (
+            vec!["--profile", "banana", "opt", "doe-nsga2"],
+            "--profile (banana)",
+        ),
+        (
+            vec!["opt", "doe-nsga2", "--ext", "banana"],
+            "--ext (banana)",
+        ),
+        (
+            vec!["--ext-dir", "no-such-ext-root", "opt", "doe-nsga2"],
+            "--ext-dir (no-such-ext-root)",
+        ),
+        (
+            vec![
+                "--ext",
+                "banana",
+                "opt",
+                "doe-nsga2",
+                "--samples",
+                "100000000",
+            ],
+            "--ext (banana)",
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        assert!(err.contains("opt"), "{args:?} stderr names the command: {err}");
+        assert!(
+            !err.contains("--samples"),
+            "{args:?} refusal precedes the resource caps: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Control: plain opt doe-nsga2 still runs.
+    let out = assert_ok(
+        &run(
+            &dir,
+            &["opt", "doe-nsga2", "--samples", "8", "--generations", "3"],
+        ),
+        "opt doe-nsga2 (control)",
+    );
+    assert_eq!(out["lhs_samples"], 8, "{out}");
+}
+
+#[test]
 fn vlm_params_consumes_cad_wing_planform_and_refuses_invalid() {
     // F9: `vlm --params` reads the same WingParams JSON as
     // `cad build wing --params`, derives the planform/twist stations and
