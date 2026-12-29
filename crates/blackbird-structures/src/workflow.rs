@@ -1605,6 +1605,46 @@ impl WorkflowResults {
                 }
             }
         }
+        // Era pin: the producer resolves each load face through a
+        // bound surface group (run_structural_stages looks the
+        // face up in face_bindings, integrate_surface_load emits
+        // only that bound group's surface vertices, and the
+        // node_sets are built from the same surface elements;
+        // the full bindings are persisted), and that resolution
+        // predates mesh_provenance, so beside mesh_provenance
+        // every point_loads node must lie in the union of
+        // node_sets[binding.surface_group] over face_bindings; a
+        // point_loads node in no bound surface group (e.g. the
+        // bindings covering it dropped — face_bindings is covered
+        // by no hash, so no re-sync is needed) is a hand edit,
+        // not a legacy shape. Without mesh_provenance the same
+        // file is the pre-era shape and still loads (known
+        // residual). Residual: this is necessary, not sufficient
+        // — a load set covered by bound groups other than the
+        // resolved load face's own group still passes, so
+        // dropping only the load face's binding may still load
+        // if other bound groups cover every load node.
+        if self.mesh_provenance.is_some() {
+            for load in &self.scene.point_loads {
+                let node = load.node;
+                let bound = self.face_bindings.iter().any(|binding| {
+                    self.scene
+                        .mesh
+                        .node_sets
+                        .get(&binding.surface_group)
+                        .is_some_and(|group| group.contains(&node))
+                });
+                if !bound {
+                    return Err(invalid(format!(
+                        "scene point_loads node {node} lies in no bound \
+                         surface group beside mesh_provenance; mesh_provenance marks a \
+                         producer era whose load-face resolution already bound the \
+                         load face to a surface group holding every point_loads node, so \
+                         this point_loads node is a hand edit, not a legacy shape"
+                    )));
+                }
+            }
+        }
         // Bind the failure block to its inputs: it is covered by no
         // hash, and the sole producer assesses the element stresses
         // under FailurePolicy::default() (VonMisesYield, no required
@@ -8877,6 +8917,69 @@ mod tests {
             .unwrap();
         WorkflowResults::load(&drop_fixed_binding_only_path)
             .expect("dropping only the face_fixed binding beside mesh_provenance must still load");
+        WorkflowResults::load(&report.results_path).expect("genuine results must load");
+        // Point-loads bound-group era binding: the producer
+        // resolves each load face through a bound surface group
+        // and integrate_surface_load emits only that group's
+        // surface vertices, so beside mesh_provenance every
+        // point_loads node lies in the union of
+        // node_sets[binding.surface_group] over face_bindings.
+        // face_bindings is covered by no hash, so retaining only
+        // the face_fixed binding (no hash re-sync needed) leaves
+        // point_loads node 1 (loads on [1, 2, 5, 6], face_fixed
+        // [0, 3, 4, 7]) in no bound group and must refuse beside
+        // mesh_provenance. Without mesh_provenance the same file
+        // still loads (pre-era residual), dropping only the
+        // face_load binding still loads beside mesh_provenance
+        // (face_bottom/face_front/face_top/face_back still cover
+        // every load node), and the genuine file loads (above).
+        for group in ["face_fixed", "face_load"] {
+            assert!(
+                saved
+                    .face_bindings
+                    .iter()
+                    .any(|binding| binding.surface_group == group),
+                "genuine face_bindings bind {group}"
+            );
+        }
+        let mut unbound_loads = saved.clone();
+        unbound_loads
+            .face_bindings
+            .retain(|binding| binding.surface_group == "face_fixed");
+        let unbound_loads_path = out_dir.join("point-loads-unbound-group-results.json");
+        unbound_loads.save(&unbound_loads_path).unwrap();
+        let err = WorkflowResults::load(&unbound_loads_path).expect_err(
+            "point_loads node in no bound surface group beside mesh_provenance must refuse",
+        );
+        assert!(matches!(err, WorkflowError::InvalidResults { .. }), "{err}");
+        let err = err.to_string();
+        assert!(
+            err.contains("point_loads node 1")
+                && err.contains("bound surface group")
+                && err.contains("mesh_provenance"),
+            "{err}"
+        );
+        let mut unbound_loads_legacy = unbound_loads.clone();
+        unbound_loads_legacy.mesh_provenance = None;
+        let unbound_loads_legacy_path =
+            out_dir.join("point-loads-unbound-group-legacy-results.json");
+        unbound_loads_legacy
+            .save(&unbound_loads_legacy_path)
+            .unwrap();
+        WorkflowResults::load(&unbound_loads_legacy_path).expect(
+            "point_loads node in no bound surface group without mesh_provenance must still load",
+        );
+        let mut drop_load_binding_only = saved.clone();
+        drop_load_binding_only
+            .face_bindings
+            .retain(|binding| binding.surface_group != "face_load");
+        let drop_load_binding_only_path =
+            out_dir.join("point-loads-drop-load-binding-only-results.json");
+        drop_load_binding_only
+            .save(&drop_load_binding_only_path)
+            .unwrap();
+        WorkflowResults::load(&drop_load_binding_only_path)
+            .expect("dropping only the face_load binding beside mesh_provenance must still load");
         WorkflowResults::load(&report.results_path).expect("genuine results must load");
         // Tet4 stress/displacement binding: stored Voigt stresses are
         // recovered from the stored displacements with the provenance
