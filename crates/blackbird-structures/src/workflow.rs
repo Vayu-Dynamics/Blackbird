@@ -1393,6 +1393,45 @@ impl WorkflowResults {
                         tolerance.ambiguity_score_gap
                     )));
                 }
+                // Score-margin upper bound, era-gated beside
+                // mesh_provenance like the centroid_tol_m pin above:
+                // the producer scores only candidates already within
+                // tolerance as area_rel + centroid_dist /
+                // centroid_tol_m * 0.01, so no candidate score
+                // exceeds area_rel_tol + 0.01, and score_margin
+                // (second-best minus best, the recorded errors being
+                // the best candidate's) cannot exceed that bound
+                // minus the best score recomputed from the recorded
+                // errors. Exact f64 comparison, no invented
+                // tolerance: every operation is monotone, so a
+                // genuine margin never rounds past the bound. A
+                // larger margin beside mesh_provenance is invented,
+                // not a legacy shape. Residual: without
+                // mesh_provenance the same over-bound margin still
+                // loads — that pre-era shape cannot be distinguished
+                // from a genuine older file here.
+                if self.mesh_provenance.is_some() {
+                    if let Some(margin) = binding.score_margin {
+                        let best_score = binding.area_rel_error
+                            + binding.centroid_error_m / tolerance.centroid_tol_m * 0.01;
+                        let max_margin = (tolerance.area_rel_tol + 0.01) - best_score;
+                        if margin > max_margin {
+                            return Err(invalid(format!(
+                                "face_bindings surface_group '{}' (kernel face {}) \
+                                 records score_margin {margin} beside \
+                                 mesh_provenance but its recorded errors give a \
+                                 best candidate score of {best_score} and no \
+                                 candidate within tolerance scores above \
+                                 area_rel_tol {} + 0.01, so score_margin cannot \
+                                 exceed {max_margin}; the recorded margin is not \
+                                 producer output",
+                                binding.surface_group,
+                                binding.kernel_face_id,
+                                tolerance.area_rel_tol
+                            )));
+                        }
+                    }
+                }
             }
         }
         // Bind the failure block to its inputs: it is covered by no
@@ -6656,6 +6695,22 @@ mod tests {
                     v["face_bindings"][0]["score_margin"] = serde_json::json!(gap / 2.0);
                 }) as &dyn Fn(&mut serde_json::Value),
             ),
+            // Score-margin upper bound era binding: candidate scores
+            // are area_rel + centroid_dist/centroid_tol_m * 0.01 over
+            // candidates already within tolerance, so no score
+            // exceeds area_rel_tol + 0.01 and the margin
+            // (second-best minus best, best from the recorded
+            // errors) cannot either. A margin of 1.0 beside
+            // mesh_provenance is invented; the same margin without
+            // mesh_provenance still loads (legacy control below), as
+            // does the genuine file (loaded above).
+            (
+                "face-bindings-margin-over-producer-bound-beside-mesh-provenance",
+                &(|v: &mut serde_json::Value| {
+                    v["face_bindings"][0]["candidates_considered"] = serde_json::json!(2);
+                    v["face_bindings"][0]["score_margin"] = serde_json::json!(1.0);
+                }) as &dyn Fn(&mut serde_json::Value),
+            ),
             // Tolerance constants: the producer always records
             // area_rel_tol/ambiguity_score_gap at its DEFAULT_*
             // constants (0.05/0.05), so a widened/narrowed recorded
@@ -6859,6 +6914,31 @@ mod tests {
             widen_centroid_tol(v);
         })
         .expect("widened centroid_tol_m without mesh_provenance must load");
+        // The over-bound score_margin refuses naming the field and
+        // the era record it is pinned beside.
+        let err = tampered(
+            "face-bindings-margin-over-producer-bound-named",
+            &|v: &mut serde_json::Value| {
+                v["face_bindings"][0]["candidates_considered"] = serde_json::json!(2);
+                v["face_bindings"][0]["score_margin"] = serde_json::json!(1.0);
+            },
+        )
+        .expect_err("over-bound score_margin beside mesh_provenance must be refused");
+        assert!(
+            matches!(err, WorkflowError::InvalidResults { .. })
+                && format!("{err:?}").contains("score_margin")
+                && format!("{err:?}").contains("mesh_provenance"),
+            "{err:?}"
+        );
+        // Legacy control for the score-margin era pin: the same
+        // over-bound margin without mesh_provenance is the pre-era
+        // shape and still loads — no era record, no pin.
+        tampered("face-bindings-margin-over-producer-bound-legacy", &|v| {
+            v.as_object_mut().unwrap().remove("mesh_provenance");
+            v["face_bindings"][0]["candidates_considered"] = serde_json::json!(2);
+            v["face_bindings"][0]["score_margin"] = serde_json::json!(1.0);
+        })
+        .expect("over-bound score_margin without mesh_provenance must load");
         // CAD-face era binding: the sole producer never records a
         // CAD-face association in mesh provenance (it passes an empty
         // cad_face_by_physical_group; the real face bindings persist
