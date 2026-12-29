@@ -4217,6 +4217,97 @@ fn project_refuses_extension_flags_by_name() {
 }
 
 #[test]
+fn document_refuses_extension_flags_by_name() {
+    let dir = temp_dir("document-ext-flags");
+    let doc = write(&dir, "doc.bbdoc.json", DOC_WITH_RECORD);
+    let doc_arg = doc.to_str().unwrap().to_string();
+    // --profile/--ext/--ext-dir are global flags, but `document`
+    // validate/preflight/freshness/results only read the document
+    // and never boot an extension host, so each would be silently
+    // dropped: an invalid --profile was never validated,
+    // `--ext banana` ran core-only, and a nonexistent --ext-dir
+    // was never checked. Refuse each by name, mirroring project,
+    // before the document read: the precedence case validates a
+    // nonexistent document, so a refusal naming that file would
+    // prove the flag check ran too late.
+    for (args, flags) in [
+        (
+            vec!["--profile", "banana", "document", "validate", &doc_arg],
+            vec!["--profile (banana)"],
+        ),
+        (
+            vec!["document", "preflight", &doc_arg, "--ext", "banana"],
+            vec!["--ext (banana)"],
+        ),
+        (
+            vec![
+                "document",
+                "freshness",
+                &doc_arg,
+                "--ext-dir",
+                "no-such-ext-root",
+            ],
+            vec!["--ext-dir (no-such-ext-root)"],
+        ),
+        (
+            vec![
+                "--profile",
+                "banana",
+                "document",
+                "results",
+                &doc_arg,
+                "--ext",
+                "banana",
+                "--ext-dir",
+                "no-such-ext-root",
+            ],
+            vec![
+                "--profile (banana)",
+                "--ext (banana)",
+                "--ext-dir (no-such-ext-root)",
+            ],
+        ),
+        (
+            vec![
+                "--profile",
+                "banana",
+                "document",
+                "validate",
+                "no-such.bbdoc.json",
+            ],
+            vec!["--profile (banana)"],
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for flag in flags {
+            assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        }
+        assert!(
+            err.contains("document"),
+            "{args:?} stderr names the command: {err}"
+        );
+        assert!(
+            !err.contains("no-such.bbdoc.json"),
+            "{args:?} refusal must precede the document read: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Control: plain document validate still succeeds.
+    let v = assert_ok(
+        &run(&dir, &["document", "validate", &doc_arg]),
+        "document validate (control)",
+    );
+    assert_eq!(v["data"]["valid"], true, "{v}");
+}
+
+#[test]
 fn lbm_bench_and_cheap_proof_reports_tell_the_truth() {
     let dir = temp_dir("lbm-surfaces");
 

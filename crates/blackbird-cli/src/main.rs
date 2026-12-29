@@ -2978,20 +2978,62 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Scene {
             action: SceneCommands::Validate { case_file },
         } => cmd_scene_validate(&case_file, &ext_flags),
-        Commands::Document { action } => match action {
-            DocumentCommands::Validate { file, materials_dir } => {
-                cmd_document_validate(&file, materials_dir.as_deref())
+        Commands::Document { action } => {
+            // --profile/--ext/--ext-dir only select the extension
+            // host a command boots; document
+            // validate/preflight/freshness/results only read the
+            // document and never boot one, so each would be
+            // silently dropped (`--ext banana` ran core-only, an
+            // invalid --profile was never validated, a missing
+            // --ext-dir never checked). Refuse by name before the
+            // subcommand dispatch, mirroring project, so the
+            // guard runs before the document read. A
+            // launcher-derived profile is not an explicit
+            // --profile and is exempt, matching project.
+            if ext_flags.profile_explicit || !ext_flags.ext.is_empty() || !ext_flags.dirs.is_empty()
+            {
+                let mut named: Vec<String> = Vec::new();
+                if ext_flags.profile_explicit {
+                    named.push(format!(
+                        "--profile ({})",
+                        ext_flags.profile.as_deref().unwrap_or("")
+                    ));
+                }
+                if !ext_flags.ext.is_empty() {
+                    named.push(format!("--ext ({})", ext_flags.ext.join(", ")));
+                }
+                if !ext_flags.dirs.is_empty() {
+                    let dirs = ext_flags
+                        .dirs
+                        .iter()
+                        .map(|d| d.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    named.push(format!("--ext-dir ({dirs})"));
+                }
+                anyhow::bail!(
+                    "{} cannot be used with document: document never boots an \
+                     extension host, so the selection would be silently dropped; extension \
+                     gates run under `verify --ext <ids>` (drop the flag(s) for a core-only \
+                     document)",
+                    named.join(", ")
+                );
             }
-            DocumentCommands::Preflight { file, materials_dir } => {
-                cmd_document_preflight(&file, materials_dir.as_deref())
+            match action {
+                DocumentCommands::Validate { file, materials_dir } => {
+                    cmd_document_validate(&file, materials_dir.as_deref())
+                }
+                DocumentCommands::Preflight { file, materials_dir } => {
+                    cmd_document_preflight(&file, materials_dir.as_deref())
+                }
+                DocumentCommands::Freshness { file, results, require_fresh } => {
+                    cmd_document_freshness(&file, results.as_deref(), require_fresh)
+                }
+                DocumentCommands::Results { file, results } => {
+                    cmd_document_results(&file, results.as_deref())
+                }
             }
-            DocumentCommands::Freshness { file, results, require_fresh } => {
-                cmd_document_freshness(&file, results.as_deref(), require_fresh)
-            }
-            DocumentCommands::Results { file, results } => {
-                cmd_document_results(&file, results.as_deref())
-            }
-        },
+        }
         Commands::Results { action } => match action {
             ResultsCommands::Summary { file } => cmd_results_summary(&file),
             ResultsCommands::ExportCsv { file, out } => cmd_results_export_csv(&file, &out),
