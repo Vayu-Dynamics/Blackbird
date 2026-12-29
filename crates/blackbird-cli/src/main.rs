@@ -2900,7 +2900,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         ),
         Commands::Launcher { action } => cmd_launcher(action),
         Commands::Ext { action } => cmd_ext(action, &ext_flags),
-        Commands::Vcs { action } => cmd_vcs(action),
+        Commands::Vcs { action } => cmd_vcs(action, &ext_flags),
         Commands::Worker { action } => cmd_worker(action, &ext_flags),
         Commands::Remote { action } => cmd_remote(action),
         Commands::Script { action } => match action {
@@ -11118,7 +11118,44 @@ fn cmd_ext_run(flags: &ExtFlags, scene_file: &Path, load: &[String], keep: bool)
 /// when the library returns a typed `VcsError`. `--json` is accepted on
 /// every subcommand so a script can pass it uniformly; the output is the
 /// same JSON either way, matching the rest of the CLI.
-fn cmd_vcs(action: VcsCommands) -> Result<()> {
+fn cmd_vcs(action: VcsCommands, ext_flags: &ExtFlags) -> Result<()> {
+    // --profile/--ext/--ext-dir only select the extension
+    // host a command boots; vcs only operates on the version
+    // store and never boots one, so each would be silently
+    // dropped (`--ext banana` ran core-only, an invalid
+    // --profile was never validated, a missing --ext-dir never
+    // checked). Refuse by name before the subcommand dispatch,
+    // mirroring prefs, so a refused `vcs init` creates no
+    // .blackbird store. A launcher-derived profile is not an
+    // explicit --profile and is exempt, matching prefs.
+    if ext_flags.profile_explicit || !ext_flags.ext.is_empty() || !ext_flags.dirs.is_empty() {
+        let mut named: Vec<String> = Vec::new();
+        if ext_flags.profile_explicit {
+            named.push(format!(
+                "--profile ({})",
+                ext_flags.profile.as_deref().unwrap_or("")
+            ));
+        }
+        if !ext_flags.ext.is_empty() {
+            named.push(format!("--ext ({})", ext_flags.ext.join(", ")));
+        }
+        if !ext_flags.dirs.is_empty() {
+            let dirs = ext_flags
+                .dirs
+                .iter()
+                .map(|d| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            named.push(format!("--ext-dir ({dirs})"));
+        }
+        anyhow::bail!(
+            "{} cannot be used with vcs: vcs never boots an \
+             extension host, so the selection would be silently dropped; extension \
+             gates run under `verify --ext <ids>` (drop the flag(s) for a core-only \
+             vcs)",
+            named.join(", ")
+        );
+    }
     fn root(root: Option<PathBuf>) -> Result<PathBuf> {
         let r = root.unwrap_or_else(|| PathBuf::from("."));
         anyhow::ensure!(

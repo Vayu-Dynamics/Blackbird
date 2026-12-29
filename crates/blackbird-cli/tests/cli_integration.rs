@@ -760,6 +760,93 @@ fn vcs_branch_refuses_conflicting_modes_by_name() {
 }
 
 #[test]
+fn vcs_refuses_extension_flags_by_name() {
+    let dir = temp_dir("vcs-ext-flags");
+    // --profile/--ext/--ext-dir are global flags, but `vcs` only
+    // operates on the version store and never boots an extension
+    // host, so each would be silently dropped: an invalid
+    // --profile was never validated, `--ext banana` ran core-only,
+    // and a nonexistent --ext-dir was never checked. Refuse each
+    // by name, mirroring prefs. The refusal runs before the vcs
+    // subcommand dispatch, so a refused `vcs init` creates no
+    // .blackbird store.
+    for (args, flags) in [
+        (
+            vec!["--profile", "banana", "vcs", "status"],
+            vec!["--profile (banana)"],
+        ),
+        (
+            vec!["vcs", "status", "--ext", "banana"],
+            vec!["--ext (banana)"],
+        ),
+        (
+            vec!["--ext-dir", "no-such-ext-root", "vcs", "status"],
+            vec!["--ext-dir (no-such-ext-root)"],
+        ),
+        (
+            vec![
+                "--profile",
+                "banana",
+                "vcs",
+                "status",
+                "--ext",
+                "banana",
+                "--ext-dir",
+                "no-such-ext-root",
+            ],
+            vec![
+                "--profile (banana)",
+                "--ext (banana)",
+                "--ext-dir (no-such-ext-root)",
+            ],
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for flag in flags {
+            assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        }
+        assert!(
+            err.contains("vcs"),
+            "{args:?} stderr names the command: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // A refused `vcs init` must not create the version store.
+    let out = run(&dir, &["--ext", "banana", "vcs", "init"]);
+    assert!(
+        !out.status.success(),
+        "refused vcs init should fail\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("--ext (banana)"),
+        "refused vcs init stderr names the flag: {}",
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).is_empty(),
+        "refused vcs init stdout: {}",
+        stdout(&out)
+    );
+    assert!(
+        !dir.join(".blackbird").exists(),
+        "refused vcs init must not create .blackbird under {dir:?}"
+    );
+    // Controls: plain vcs init/status/log still work.
+    assert_ok(&run(&dir, &["vcs", "init"]), "vcs init (control)");
+    assert_ok(&run(&dir, &["vcs", "status"]), "vcs status (control)");
+    assert_ok(&run(&dir, &["vcs", "log"]), "vcs log (control)");
+}
+
+#[test]
 fn scene_errors_name_the_blocker_and_keep_stdout_parseable() {
     let dir = temp_dir("scene-errors");
 
