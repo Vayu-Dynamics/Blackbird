@@ -627,6 +627,26 @@ impl ExtensionManifest {
         }
         for (i, cap) in self.capabilities.iter().enumerate() {
             cap.validate(&self.id, i)?;
+            // A capability address (`kind:id`) must be unique
+            // within one manifest, whatever the modes: two
+            // declarations answering at the same address make
+            // lookup/invoke by declaration id ambiguous (two
+            // overrides of different targets under one id both
+            // passed validate and install). The same id under a
+            // different kind is a different address and stays
+            // legal.
+            if let Some(j) = self.capabilities[..i]
+                .iter()
+                .position(|earlier| earlier.address() == cap.address())
+            {
+                return Err(bad(format!(
+                    "capabilities[{i}] duplicates capability address `{}` already \
+                     declared at capabilities[{j}]: capability addresses must be \
+                     unique within one manifest — rename one declaration (the \
+                     same id under a different kind is a different address)",
+                    cap.address()
+                )));
+            }
             if let Some(t) = &cap.target {
                 if t == &cap.address() {
                     return Err(bad(format!(
@@ -1071,6 +1091,56 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("solver"), "the message lists the kinds: {err}");
+    }
+
+    /// A capability address (`kind:id`) must be unique within one
+    /// manifest, whatever the modes: two declarations answering at
+    /// the same address make lookup/invoke by declaration id
+    /// ambiguous (two overrides of different targets under one id
+    /// both passed validate and install). The same id under a
+    /// different kind is a different address and stays legal.
+    #[test]
+    fn duplicate_capability_addresses_in_one_manifest_are_refused() {
+        // add + add at the same address.
+        let m = manifest_with(vec![cap_add("user.dup"), cap_add("user.dup")]);
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("solver:user.dup"), "{err}");
+        assert!(err.contains("capabilities[0]"), "{err}");
+        assert!(err.contains("capabilities[1]"), "{err}");
+
+        // override + override: same declaration id, different
+        // targets — still one address, still ambiguous.
+        let m = manifest_with(vec![
+            cap_edit("user.dup", CapabilityMode::Override, "solver:builtin.vlm"),
+            cap_edit("user.dup", CapabilityMode::Override, "solver:builtin.panel"),
+        ]);
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("solver:user.dup"), "{err}");
+        assert!(err.contains("capabilities[0]"), "{err}");
+        assert!(err.contains("capabilities[1]"), "{err}");
+
+        // add + override at the same address.
+        let m = manifest_with(vec![
+            cap_add("user.dup"),
+            cap_edit("user.dup", CapabilityMode::Override, "solver:builtin.vlm"),
+        ]);
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("solver:user.dup"), "{err}");
+
+        // Same id under a different kind is a different address.
+        let mut other_kind = cap_add("user.dup");
+        other_kind.kind = CapabilityKind::AssetPack;
+        let m = manifest_with(vec![cap_add("user.dup"), other_kind]);
+        m.validate()
+            .expect("same id under different kinds must validate");
+
+        // The JSON path (a hand-written extension.json) refuses too.
+        let m = manifest_with(vec![cap_add("user.dup"), cap_add("user.dup")]);
+        let text = m.to_json_string().unwrap();
+        let err = ExtensionManifest::from_json_str(&text, "extension.json")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("solver:user.dup"), "{err}");
     }
 
     #[test]
