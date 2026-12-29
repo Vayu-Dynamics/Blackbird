@@ -2276,7 +2276,8 @@ impl WorkflowResults {
             // excess is the pre-era shape and still loads (known
             // residual). Residual: this is necessary, not
             // sufficient — invented or renamed names at or under
-            // the bound still load, since the names appear nowhere
+            // the bound can still load (the contained-groups pins
+            // below refuse some), since the names appear nowhere
             // else in the file to check against.
             if self.mesh_provenance.is_some() {
                 let distinct_face_names = p
@@ -2345,6 +2346,61 @@ impl WorkflowResults {
                          fixed-face resolution already contributed each distinct fixed \
                          face's entire bound surface group to the Fixed preset, so \
                          fewer contained groups than distinct fixed_face_names is a \
+                         hand edit, not a legacy shape"
+                    )));
+                }
+            }
+            // Era pin: the producer integrates each distinct load
+            // face over its entire bound surface group
+            // (integrate_surface_load emits a point load for every
+            // group node in every branch; duplicates in
+            // load_face_names re-integrate the same group), and
+            // that resolution predates mesh_provenance, so beside
+            // mesh_provenance at least as many bound surface
+            // groups must lie wholly contained in the point_loads
+            // node set as there are distinct load_face_names;
+            // fewer contained groups (e.g. an invented load name,
+            // or a point load dropped with point_load_count and
+            // the hashes re-synced) is a hand edit, not a legacy
+            // shape. Without mesh_provenance the same file is the
+            // pre-era shape and still loads (known residual).
+            // Residual: this is necessary, not sufficient —
+            // contained groups other than the resolved load
+            // faces' own groups count toward the bound, and extra
+            // point loads inside bound groups still pass, so a
+            // renamed load face or a padded load set can load.
+            if self.mesh_provenance.is_some() {
+                let distinct_load_face_names = p
+                    .load_face_names
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len();
+                let load_nodes = self
+                    .scene
+                    .point_loads
+                    .iter()
+                    .map(|load| load.node)
+                    .collect::<std::collections::BTreeSet<_>>();
+                let contained_load_groups = self
+                    .face_bindings
+                    .iter()
+                    .filter(|binding| {
+                        self.scene
+                            .mesh
+                            .node_sets
+                            .get(&binding.surface_group)
+                            .is_some_and(|group| group.iter().all(|node| load_nodes.contains(node)))
+                    })
+                    .count();
+                if contained_load_groups < distinct_load_face_names {
+                    return Err(invalid(format!(
+                        "provenance load_face_names hold {distinct_load_face_names} \
+                         distinct load face name(s) but only {contained_load_groups} bound \
+                         surface group(s) are contained in the point_loads nodes beside \
+                         mesh_provenance; mesh_provenance marks a producer era whose \
+                         load-face integration already emitted a point load for every \
+                         node of each distinct load face's bound surface group, so \
+                         fewer contained groups than distinct load_face_names is a \
                          hand edit, not a legacy shape"
                     )));
                 }
@@ -5041,9 +5097,13 @@ mod tests {
         // bindings, fixed [FixedSupport_01], 3 load entries
         // (LoadFace_01 twice + TopFace), distinct union 3.
         // Appending 3 invented distinct load names sits exactly
-        // at the bound (6 == 6) and loads; a 4th (7 > 6) refuses.
-        // (Invented fixed names would now refuse earlier under
-        // the fixed-groups contained pin below: only 1 bound
+        // at the count bound (6 == 6), so the count pin admits
+        // it, but it now refuses under the load-groups contained
+        // pin below (5 distinct load names, only 2 bound groups
+        // contained in the point_loads nodes); a 4th invented
+        // name (7 > 6) refuses here at the count pin first.
+        // (Invented fixed names likewise refuse under the
+        // fixed-groups contained pin below: only 1 bound
         // group is contained in the Fixed nodes.)
         // Without mesh_provenance the same excess still loads
         // (pre-era residual), and duplicates stay legal: only
@@ -5079,8 +5139,21 @@ mod tests {
         assert_eq!(distinct_face_names(&at_bound), 6);
         let at_bound_path = out_dir.join("provenance-face-names-at-bound-results.json");
         at_bound.save(&at_bound_path).unwrap();
-        WorkflowResults::load(&at_bound_path)
-            .expect("distinct provenance face names at the binding bound must load");
+        // At the count bound the count pin admits this file; the
+        // load-groups contained pin refuses it (see below), so
+        // invented load names no longer load at the bound.
+        let err = WorkflowResults::load(&at_bound_path).expect_err(
+            "invented load face names at the binding count bound must refuse \
+             under the load-groups contained pin",
+        );
+        assert!(matches!(err, WorkflowError::InvalidResults { .. }), "{err}");
+        let err = err.to_string();
+        assert!(
+            err.contains("load_face_names")
+                && err.contains("contained")
+                && err.contains("mesh_provenance"),
+            "{err}"
+        );
         let mut excess_names = at_bound.clone();
         excess_names
             .provenance
@@ -5203,6 +5276,99 @@ mod tests {
             .unwrap();
         WorkflowResults::load(&duplicate_fixed_contained_path)
             .expect("duplicate fixed face names at the contained bound must still load");
+
+        // Load-groups contained era binding: the producer
+        // integrates each distinct load face over its entire
+        // bound surface group, emitting a point load for every
+        // group node, so beside mesh_provenance the bound
+        // groups wholly contained in the point_loads node set
+        // must number at least the distinct load_face_names.
+        // Boundary: the genuine fixture sits exactly at the
+        // bound (2 contained groups == 2 distinct load names:
+        // LoadFace_01 twice + TopFace) and loads. One invented
+        // distinct load name (3 > 2, distinct union 4 <= 6 so
+        // the count pin admits it) refuses. Without
+        // mesh_provenance the same file still loads (pre-era
+        // residual), and duplicates stay legal: only distinct
+        // names count. Residual: contained groups other than
+        // the resolved load faces' own groups count toward the
+        // bound, so a renamed load face can still load while
+        // the genuine groups remain contained.
+        let contained_load_groups = |results: &WorkflowResults| {
+            let load_nodes: BTreeSet<usize> =
+                results.scene.point_loads.iter().map(|l| l.node).collect();
+            results
+                .face_bindings
+                .iter()
+                .filter(|binding| {
+                    results
+                        .scene
+                        .mesh
+                        .node_sets
+                        .get(&binding.surface_group)
+                        .is_some_and(|group| group.iter().all(|node| load_nodes.contains(node)))
+                })
+                .count()
+        };
+        let genuine_load_names = saved.provenance.as_ref().unwrap().load_face_names.clone();
+        assert_eq!(genuine_load_names.iter().collect::<BTreeSet<_>>().len(), 2);
+        assert_eq!(contained_load_groups(&saved), 2);
+        WorkflowResults::load(&results_path)
+            .expect("genuine results at the load contained-groups bound must load");
+        let mut invented_load = saved.clone();
+        invented_load
+            .provenance
+            .as_mut()
+            .unwrap()
+            .load_face_names
+            .push("InventedLoad_01".to_string());
+        assert_eq!(distinct_face_names(&invented_load), 4);
+        let invented_load_path = out_dir.join("load-groups-invented-results.json");
+        invented_load.save(&invented_load_path).unwrap();
+        let err = WorkflowResults::load(&invented_load_path)
+            .expect_err("invented load face name beside mesh_provenance must refuse");
+        assert!(matches!(err, WorkflowError::InvalidResults { .. }), "{err}");
+        let err = err.to_string();
+        assert!(
+            err.contains("load_face_names")
+                && err.contains("contained")
+                && err.contains("mesh_provenance"),
+            "{err}"
+        );
+        let mut invented_load_legacy = invented_load.clone();
+        invented_load_legacy.mesh_provenance = None;
+        let invented_load_legacy_path = out_dir.join("load-groups-invented-legacy-results.json");
+        invented_load_legacy
+            .save(&invented_load_legacy_path)
+            .unwrap();
+        WorkflowResults::load(&invented_load_legacy_path)
+            .expect("invented load face name without mesh_provenance must still load");
+        let mut duplicate_load = saved.clone();
+        duplicate_load
+            .provenance
+            .as_mut()
+            .unwrap()
+            .load_face_names
+            .extend(genuine_load_names);
+        let duplicate_load_path = out_dir.join("load-groups-duplicate-results.json");
+        duplicate_load.save(&duplicate_load_path).unwrap();
+        WorkflowResults::load(&duplicate_load_path)
+            .expect("duplicate load face names at the contained bound must still load");
+        // Partial-overlap control in genuine shape: renaming
+        // TopFace to the fixed face leaves one load face fixed
+        // and one free, with both resolved groups contained in
+        // the point_loads nodes, so it still loads beside
+        // mesh_provenance.
+        let mut partial_overlap = saved.clone();
+        partial_overlap.provenance.as_mut().unwrap().load_face_names = vec![
+            "LoadFace_01".to_string(),
+            "LoadFace_01".to_string(),
+            "FixedSupport_01".to_string(),
+        ];
+        let partial_overlap_path = out_dir.join("load-groups-partial-overlap-results.json");
+        partial_overlap.save(&partial_overlap_path).unwrap();
+        WorkflowResults::load(&partial_overlap_path)
+            .expect("partial load/fixed overlap in genuine shape must still load");
 
         // Analysis record persisted in the engineering model.
         let eng = doc.engineering.as_ref().expect("engineering persisted");
@@ -7547,16 +7713,28 @@ mod tests {
             v["provenance"]["load_face_names"] = serde_json::json!(["FixedSupport_01"]);
         })
         .expect("load faces all fixed without mesh_provenance must load");
-        // Partial-overlap control: one load face fixed and one free
-        // is producer-legal beside mesh_provenance and still loads.
-        tampered(
+        // Partial overlap itself is producer-legal beside
+        // mesh_provenance (the subset pin above admits it; the
+        // genuine-shape control lives with the load-groups
+        // contained segment in the in-process fixture), but this
+        // tamper only renames a load face without the fixed
+        // group's point loads, so the load-groups contained pin
+        // refuses it: 2 distinct load names, 1 contained group.
+        let err = tampered(
             "provenance-load-faces-partial-overlap",
             &|v: &mut serde_json::Value| {
                 v["provenance"]["load_face_names"] =
                     serde_json::json!(["FixedSupport_01", "LoadFace_01"]);
             },
         )
-        .expect("partial load/fixed overlap beside mesh_provenance must load");
+        .expect_err("renamed partial-overlap load faces must refuse");
+        assert!(
+            matches!(err, WorkflowError::InvalidResults { .. })
+                && format!("{err:?}").contains("load_face_names")
+                && format!("{err:?}").contains("contained")
+                && format!("{err:?}").contains("mesh_provenance"),
+            "{err:?}"
+        );
         // Legacy control for the era-gated tolerance pin: tolerance
         // absent without mesh_provenance is the pre-era binding shape
         // and still loads on the unconditional quality checks.
@@ -9321,10 +9499,14 @@ mod tests {
         // point_loads node 1 (loads on [1, 2, 5, 6], face_fixed
         // [0, 3, 4, 7]) in no bound group and must refuse beside
         // mesh_provenance. Without mesh_provenance the same file
-        // still loads (pre-era residual), dropping only the
-        // face_load binding still loads beside mesh_provenance
-        // (face_bottom/face_front/face_top/face_back still cover
-        // every load node), and the genuine file loads (above).
+        // still loads (pre-era residual), and the genuine file
+        // loads (above). Dropping only the face_load binding
+        // leaves every load node covered by another bound group
+        // (face_bottom/face_front/face_top/face_back), so this
+        // union pin admits it, but the load-groups contained pin
+        // now refuses it: no remaining bound group lies wholly
+        // inside the point_loads nodes, so contained groups (0)
+        // fall below the distinct load_face_names (1).
         for group in ["face_fixed", "face_load"] {
             assert!(
                 saved
@@ -9370,8 +9552,16 @@ mod tests {
         drop_load_binding_only
             .save(&drop_load_binding_only_path)
             .unwrap();
-        WorkflowResults::load(&drop_load_binding_only_path)
-            .expect("dropping only the face_load binding beside mesh_provenance must still load");
+        let err = WorkflowResults::load(&drop_load_binding_only_path)
+            .expect_err("dropping only the face_load binding beside mesh_provenance must refuse");
+        assert!(matches!(err, WorkflowError::InvalidResults { .. }), "{err}");
+        let err = err.to_string();
+        assert!(
+            err.contains("load_face_names")
+                && err.contains("contained")
+                && err.contains("mesh_provenance"),
+            "{err}"
+        );
         WorkflowResults::load(&report.results_path).expect("genuine results must load");
         // Tet4 stress/displacement binding: stored Voigt stresses are
         // recovered from the stored displacements with the provenance
