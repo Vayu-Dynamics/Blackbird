@@ -1142,6 +1142,30 @@ impl WorkflowResults {
                 )));
             }
         }
+        // Era pin: the producer's pre-solve rigid-body gate
+        // (check_rigid_body_constraint, §9.5) refuses a fixed set
+        // spanning fewer than 3 non-collinear positions, and that
+        // gate predates mesh_provenance, so beside mesh_provenance
+        // a Fixed preset that fails it is a hand edit (e.g.
+        // truncated to one node with fixed_node_count and the
+        // hashes re-synced), not a legacy shape. Without
+        // mesh_provenance the same set is the pre-era shape and
+        // still loads (known residual).
+        if self.mesh_provenance.is_some() {
+            let fixed_positions: Vec<[f64; 3]> = fixed_nodes
+                .iter()
+                .map(|&node| self.scene.mesh.nodes[node])
+                .collect();
+            check_rigid_body_constraint(&fixed_positions).map_err(|e| {
+                invalid(format!(
+                    "scene constraint_presets Fixed nodes fail the rigid-body \
+                     constraint beside mesh_provenance: {e}; mesh_provenance \
+                     marks a producer era whose pre-solve gate already required \
+                     at least 3 non-collinear fixed positions, so this fixed \
+                     set is a hand edit, not a legacy shape"
+                ))
+            })?;
+        }
         let mesh_element_ids: Vec<usize> = self.scene.mesh.elements.iter().map(|e| e.id).collect();
         let stress_element_ids: Vec<usize> = results
             .element_stresses
@@ -8350,6 +8374,60 @@ mod tests {
                 "blank allowable material without mesh_provenance must still load",
             );
         }
+        // Fixed-nodes rigid-body era binding: the producer's
+        // pre-solve rigid-body gate (check_rigid_body_constraint)
+        // refuses a fixed set spanning fewer than 3 non-collinear
+        // positions, and that gate predates mesh_provenance, so a
+        // Fixed preset truncated to one node beside mesh_provenance
+        // — with provenance fixed_node_count and the scene/input
+        // hashes and run_id recomputed to match, so only the era
+        // pin can refuse — is a hand edit, not a legacy shape.
+        // Without mesh_provenance the same file still loads
+        // (pre-era residual), and the genuine file loads.
+        let mut truncated_fixed = saved.clone();
+        let ConstraintPreset::Fixed { nodes } = &mut truncated_fixed.scene.constraint_presets[0]
+        else {
+            panic!("genuine scene holds a Fixed preset");
+        };
+        assert!(nodes.len() > 1, "genuine fixed face has several nodes");
+        nodes.truncate(1);
+        truncated_fixed
+            .provenance
+            .as_mut()
+            .unwrap()
+            .fixed_node_count = 1;
+        let scene_hash = truncated_fixed.scene.canonical_hash().unwrap();
+        truncated_fixed.run.receipt.scene_hash = scene_hash.clone();
+        let input_hash = sha256_hex(
+            format!(
+                "{}{}",
+                scene_hash, truncated_fixed.run.receipt.material_hash
+            )
+            .as_bytes(),
+        );
+        truncated_fixed.run.receipt.run_id = format!("struct-{}", &input_hash[..12]);
+        truncated_fixed.run.receipt.input_hash = input_hash;
+        let provenance = truncated_fixed.provenance.as_mut().unwrap();
+        provenance.solver_scene_hash = scene_hash;
+        provenance.run_id = truncated_fixed.run.receipt.run_id.clone();
+        let truncated_fixed_path = out_dir.join("fixed-nodes-truncated-results.json");
+        truncated_fixed.save(&truncated_fixed_path).unwrap();
+        let err = WorkflowResults::load(&truncated_fixed_path)
+            .expect_err("one fixed node beside mesh_provenance must refuse")
+            .to_string();
+        assert!(
+            err.contains("constraint_presets") && err.contains("mesh_provenance"),
+            "{err}"
+        );
+        let mut truncated_fixed_legacy = truncated_fixed.clone();
+        truncated_fixed_legacy.mesh_provenance = None;
+        let truncated_fixed_legacy_path = out_dir.join("fixed-nodes-truncated-legacy-results.json");
+        truncated_fixed_legacy
+            .save(&truncated_fixed_legacy_path)
+            .unwrap();
+        WorkflowResults::load(&truncated_fixed_legacy_path)
+            .expect("one fixed node without mesh_provenance must still load");
+        WorkflowResults::load(&report.results_path).expect("genuine results must load");
         // Tet4 stress/displacement binding: stored Voigt stresses are
         // recovered from the stored displacements with the provenance
         // E/nu, so re-deriving them must reproduce every row exactly.
