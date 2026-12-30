@@ -159,6 +159,20 @@ impl UiSpec {
                             "ui_spec.widget `{id}`: min {min} is not below max {max}"
                         ));
                     }
+                    // The host seeds its state from the raw
+                    // declared value, then egui's DragValue
+                    // clamps it silently into min..=max, so
+                    // an out-of-range value loses the
+                    // declared default without a word. The
+                    // value is finite by the check above and
+                    // the bounds are inclusive: value == min
+                    // and value == max are legal.
+                    if value < min || value > max {
+                        return Err(format!(
+                            "ui_spec.widget `{id}`: value {value} is outside the \
+                             range {min}..={max}"
+                        ));
+                    }
                     // The host passes step as the egui
                     // DragValue speed, whose contract is
                     // finite and greater than zero: zero is
@@ -567,6 +581,45 @@ mod tests {
         }
         spec_with(Some(0.5), -10.0).validate().unwrap();
         spec_with(Some(0.5), 20.0).validate().unwrap();
+    }
+
+    #[test]
+    fn out_of_range_slider_value_is_refused_at_validate() {
+        // The host seeds its state from the declared value
+        // and hands it to an egui DragValue, which clamps
+        // silently into min..=max: a value outside the
+        // range loses the declared default without a word.
+        // validate checked finiteness and min < max but not
+        // where the value sits, so refuse it here by id.
+        let spec_with = |min: f64, max: f64, value: f64| UiSpec {
+            title: "t".to_string(),
+            widgets: vec![UiWidget::SliderF64 {
+                id: "alpha".to_string(),
+                label: "Alpha".to_string(),
+                min,
+                max,
+                step: Some(0.5),
+                value,
+            }],
+            actions: vec![],
+        };
+        for value in [-10.5, 20.5] {
+            let err = spec_with(-10.0, 20.0, value).validate().unwrap_err();
+            assert!(
+                err.contains("`alpha`") && err.contains("-10..=20"),
+                "value {value}: {err}"
+            );
+        }
+        // Controls: the inclusive bounds and an interior
+        // value all validate.
+        for value in [-10.0, 20.0, 4.0] {
+            spec_with(-10.0, 20.0, value).validate().unwrap();
+        }
+        // An inverted range still errors on the range
+        // itself first, even though the value is also
+        // outside it.
+        let err = spec_with(5.0, 1.0, 2.0).validate().unwrap_err();
+        assert!(err.contains("is not below max"), "{err}");
     }
 
     #[test]
