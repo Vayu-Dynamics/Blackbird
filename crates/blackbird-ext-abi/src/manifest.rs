@@ -963,6 +963,23 @@ impl ExtensionManifest {
         if self.version.trim().is_empty() {
             return Err(bad("version is empty".to_string()));
         }
+        // `authors` names who owns the extension for
+        // attribution; an empty list is the no-author form
+        // (the scaffold writes it when `--author` is unset and
+        // refuses a blank author before writing anything). A
+        // blank entry names nobody, so it would pass validate
+        // while claiming an author who is not there; refuse
+        // it by name here, mirroring the blank name/version
+        // refusals above. Named authors stay legal.
+        for (i, author) in self.authors.iter().enumerate() {
+            if author.trim().is_empty() {
+                return Err(bad(format!(
+                    "authors[{i}] is blank: name the author who owns this \
+                     extension, or drop the blank entry (an empty `authors` \
+                     list is the no-author form)"
+                )));
+            }
+        }
         let has_entry = self
             .entry
             .as_deref()
@@ -2703,6 +2720,63 @@ mod tests {
             let m = manifest_with(vec![cap]);
             m.validate()
                 .unwrap_or_else(|e| panic!("legal entry {entry:?} must validate: {e}"));
+        }
+    }
+
+    #[test]
+    fn blank_author_entry_is_refused_at_validate() {
+        // `authors` names who owns the extension for
+        // attribution; an empty list is the no-author form the
+        // scaffold writes when `--author` is unset, and the
+        // scaffold itself refuses a blank author before writing
+        // anything. A blank entry in a hand-written manifest
+        // names nobody, so it passed validate while claiming
+        // an author who is not there, mirroring the blank
+        // manifest name/version refusals.
+        for author in ["", "   ", "\t"] {
+            let mut m = manifest_with(vec![cap_add("user.x")]);
+            m.authors = vec![author.to_string()];
+            let err = m.validate().unwrap_err();
+            assert!(
+                matches!(err, ExtError::BadManifest { .. }),
+                "{author:?}: {err}"
+            );
+            let err = err.to_string();
+            assert!(err.contains("authors[0]"), "{author:?}: {err}");
+            assert!(err.contains("blank"), "{author:?}: {err}");
+        }
+
+        // The blank entry is named at its own index, after a
+        // named author.
+        let mut m = manifest_with(vec![cap_add("user.x")]);
+        m.authors = vec!["Ada Lovelace".to_string(), "  ".to_string()];
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("authors[1]"), "{err}");
+        assert!(err.contains("blank"), "{err}");
+
+        // The refusal also fires through a JSON round-trip:
+        // serialising and re-reading the manifest does not
+        // launder a blank author into a legal one.
+        let mut m = manifest_with(vec![cap_add("user.x")]);
+        m.authors = vec![" ".to_string()];
+        let text = m.to_json_string().unwrap();
+        let err = ExtensionManifest::from_json_str(&text, "extension.json")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("authors[0]"), "{err}");
+        assert!(err.contains("blank"), "{err}");
+
+        // Legal: no authors (the scaffold's no-author form),
+        // one named author, and several named authors.
+        for authors in [
+            Vec::new(),
+            vec!["Ada Lovelace".to_string()],
+            vec!["Ada Lovelace".to_string(), "Grace Hopper".to_string()],
+        ] {
+            let mut m = manifest_with(vec![cap_add("user.x")]);
+            m.authors = authors.clone();
+            m.validate()
+                .unwrap_or_else(|e| panic!("legal authors {authors:?} must validate: {e}"));
         }
     }
 
