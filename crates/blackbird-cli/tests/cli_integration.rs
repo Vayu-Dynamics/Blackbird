@@ -8922,3 +8922,177 @@ fn gpu_info_refuses_extension_flags_by_name() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn weather_refuses_extension_flags_by_name() {
+    let dir = temp_dir("weather-ext-flags");
+    // --profile/--ext/--ext-dir are global flags, but `weather`
+    // only imports/freezes weather and never boots an extension
+    // host, so each would be silently dropped: an invalid
+    // --profile was never validated, `--ext banana` froze
+    // core-only, and a nonexistent --ext-dir was never checked.
+    // Refuse each by name, mirroring gpu-info, as the first
+    // statement of the Weather arm — before coordinate
+    // validation, before reading --from-file, before any network
+    // fetch and before freezing — so a refused `weather` creates
+    // no out_dir. The ghost --from-file keeps every case offline
+    // even before the guard existed.
+    let ghost = dir.join("ghost-weather.json");
+    for (idx, (prefix, suffix, flags)) in [
+        (
+            vec!["--profile", "banana"],
+            vec![],
+            vec!["--profile (banana)"],
+        ),
+        (vec![], vec!["--ext", "banana"], vec!["--ext (banana)"]),
+        (
+            vec!["--ext-dir", "no-such-ext-root"],
+            vec![],
+            vec!["--ext-dir (no-such-ext-root)"],
+        ),
+        (
+            vec!["--profile", "banana"],
+            vec!["--ext", "banana", "--ext-dir", "no-such-ext-root"],
+            vec![
+                "--profile (banana)",
+                "--ext (banana)",
+                "--ext-dir (no-such-ext-root)",
+            ],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out_dir = dir.join(format!("frozen-{idx}"));
+        let mut args: Vec<String> = prefix.iter().map(|s| s.to_string()).collect();
+        args.extend(
+            [
+                "weather",
+                "--lat",
+                "22.57",
+                "--lon",
+                "88.36",
+                "--from-file",
+                ghost.to_str().unwrap(),
+                "--out-dir",
+                out_dir.to_str().unwrap(),
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+        args.extend(suffix.iter().map(|s| s.to_string()));
+        let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let out = run(&dir, &arg_refs);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for flag in flags {
+            assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        }
+        assert!(
+            err.contains("weather"),
+            "{args:?} stderr names the command: {err}"
+        );
+        assert!(
+            !err.contains("ghost-weather.json"),
+            "{args:?} refusal must precede reading --from-file: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+        assert!(
+            !out_dir.exists(),
+            "{args:?} must not create out_dir {out_dir:?}"
+        );
+    }
+    // Precedence: the extension-flag refusal is the first
+    // statement of the Weather arm, so it wins over the
+    // coordinate refusal and over a missing --from-file.
+    let bad_lat_out = dir.join("frozen-bad-lat");
+    let out = run(
+        &dir,
+        &[
+            "--profile",
+            "banana",
+            "weather",
+            "--lat",
+            "91",
+            "--lon",
+            "0",
+            "--out-dir",
+            bad_lat_out.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "weather bad-lat precedence case should fail\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains("--profile (banana)"),
+        "bad-lat precedence stderr names --profile: {err}"
+    );
+    assert!(
+        err.contains("weather"),
+        "bad-lat precedence stderr names the command: {err}"
+    );
+    assert!(
+        !err.contains("--lat must"),
+        "extension-flag refusal must precede coordinate validation: {err}"
+    );
+    assert!(
+        stdout(&out).is_empty(),
+        "bad-lat precedence stdout: {}",
+        stdout(&out)
+    );
+    assert!(
+        !bad_lat_out.exists(),
+        "bad-lat precedence must not create out_dir {bad_lat_out:?}"
+    );
+    let ghost_out = dir.join("frozen-ghost");
+    let out = run(
+        &dir,
+        &[
+            "weather",
+            "--lat",
+            "22.57",
+            "--lon",
+            "88.36",
+            "--from-file",
+            ghost.to_str().unwrap(),
+            "--out-dir",
+            ghost_out.to_str().unwrap(),
+            "--ext",
+            "banana",
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "weather ghost-file precedence case should fail\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains("--ext (banana)"),
+        "ghost-file precedence stderr names --ext: {err}"
+    );
+    assert!(
+        !err.contains("ghost-weather.json"),
+        "extension-flag refusal must precede reading --from-file: {err}"
+    );
+    assert!(
+        stdout(&out).is_empty(),
+        "ghost-file precedence stdout: {}",
+        stdout(&out)
+    );
+    assert!(
+        !ghost_out.exists(),
+        "ghost-file precedence must not create out_dir {ghost_out:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
