@@ -110,11 +110,16 @@ impl BootProfile {
                 });
             }
         }
-        let named: Vec<String> = ext
-            .iter()
-            .flat_map(|s| s.split(','))
-            .map(|s| s.trim().to_string())
-            .collect();
+        // A selection is a set: `--ext a,a` (or a repeated flag) names `a`
+        // once. Keeping the duplicate echoed `selective(a,a)` and reported
+        // a refused extension twice; dedupe order-preserving, first wins,
+        // as `--group` parsing already does.
+        let mut named: Vec<String> = Vec::new();
+        for id in ext.iter().flat_map(|s| s.split(',')).map(|s| s.trim()) {
+            if !named.iter().any(|n| n == id) {
+                named.push(id.to_string());
+            }
+        }
         let chosen = match profile {
             None => None,
             Some(p) => Some(match p.trim() {
@@ -2183,5 +2188,33 @@ mod tests {
         assert_eq!(flags(Some("standard"), &["a"]).unwrap(), selective(&["a"]));
         // The pre-existing core + --ext conflict still refuses.
         assert!(flags(Some("core"), &["a"]).is_err());
+    }
+
+    #[test]
+    fn duplicate_ext_selection_is_deduped_not_reported_twice() {
+        fn flags(profile: Option<&str>, ext: &[&str]) -> Result<BootProfile, ExtHostError> {
+            let ext: Vec<String> = ext.iter().map(|s| s.to_string()).collect();
+            BootProfile::from_flags(profile, &ext)
+        }
+        let selective =
+            |ids: &[&str]| BootProfile::Selective(ids.iter().map(|s| s.to_string()).collect());
+        // A selection is a set: repeats collapse, first occurrence wins,
+        // order is preserved.
+        assert_eq!(flags(None, &["a,a"]).unwrap(), selective(&["a"]));
+        assert_eq!(flags(None, &["a", "a"]).unwrap(), selective(&["a"]));
+        assert_eq!(flags(None, &[" a ,a"]).unwrap(), selective(&["a"]));
+        assert_eq!(flags(None, &["b,a,b"]).unwrap(), selective(&["b", "a"]));
+        assert_eq!(
+            flags(Some("standard"), &["a,a"]).unwrap(),
+            selective(&["a"])
+        );
+        assert_eq!(flags(Some("auto"), &["a,a"]).unwrap(), selective(&["a"]));
+        // The core conflict names the id once.
+        let err = flags(Some("core"), &["a,a"]).unwrap_err().to_string();
+        assert!(!err.contains("a,a"), "{err}");
+        // Controls unchanged: distinct ids, core alone, blank refused.
+        assert_eq!(flags(None, &["a,b"]).unwrap(), selective(&["a", "b"]));
+        assert_eq!(flags(Some("core"), &[]).unwrap(), BootProfile::CoreOnly);
+        assert!(flags(None, &["a,,a"]).is_err());
     }
 }
