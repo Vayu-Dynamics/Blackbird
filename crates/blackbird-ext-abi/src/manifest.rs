@@ -559,6 +559,14 @@ impl CapabilityDecl {
         // `{"type": "string"}` would silently claim the
         // arguments are not an object while object validation
         // ran anyway. An absent root `type` stays legal.
+        //
+        // With `additionalProperties: false` the schema is
+        // closed, so a `required` argument missing from
+        // `properties` can never be supplied: `required`
+        // demands it and the closed schema refuses it as
+        // undeclared, so every call fails contradictorily.
+        // Refuse that combination by name; an undeclared
+        // required argument under an open schema stays legal.
         if let Some(schema) = &self.params_schema {
             let kind_of = |value: &serde_json::Value| match value {
                 serde_json::Value::Null => "null",
@@ -604,6 +612,7 @@ impl CapabilityDecl {
                     });
                 }
             }
+            let mut required_names: Vec<&str> = Vec::new();
             if let Some(required) = schema.get("required") {
                 let Some(entries) = required.as_array() else {
                     return Err(ExtError::BadManifest {
@@ -622,6 +631,9 @@ impl CapabilityDecl {
                     });
                 };
                 for entry in entries {
+                    if let Some(name) = entry.as_str() {
+                        required_names.push(name);
+                    }
                     if !entry.is_string() {
                         return Err(ExtError::BadManifest {
                             path: "<manifest>".to_string(),
@@ -641,6 +653,7 @@ impl CapabilityDecl {
                     }
                 }
             }
+            let mut property_names: Vec<&str> = Vec::new();
             if let Some(properties) = schema.get("properties") {
                 let Some(properties) = properties.as_object() else {
                     return Err(ExtError::BadManifest {
@@ -660,6 +673,7 @@ impl CapabilityDecl {
                     });
                 };
                 for (name, property) in properties {
+                    property_names.push(name.as_str());
                     let Some(property) = property.as_object() else {
                         return Err(ExtError::BadManifest {
                             path: "<manifest>".to_string(),
@@ -717,6 +731,26 @@ impl CapabilityDecl {
                 }
             }
             if let Some(additional) = schema.get("additionalProperties") {
+                if additional.as_bool() == Some(false) {
+                    if let Some(name) = required_names
+                        .iter()
+                        .find(|name| !property_names.contains(name))
+                    {
+                        return Err(ExtError::BadManifest {
+                            path: "<manifest>".to_string(),
+                            reason: format!(
+                                "{at}.params_schema requires `{name}` but does \
+                                 not declare it in `properties` while \
+                                 `additionalProperties` is `false`: the closed \
+                                 schema refuses `{name}` as undeclared while \
+                                 `required` demands it, so no call can ever \
+                                 supply it — declare `{name}` under \
+                                 `properties`, drop it from `required`, or \
+                                 omit `additionalProperties`"
+                            ),
+                        });
+                    }
+                }
                 if !additional.is_boolean() {
                     return Err(ExtError::BadManifest {
                         path: "<manifest>".to_string(),
@@ -2235,6 +2269,105 @@ mod tests {
         )]);
         m.validate()
             .unwrap_or_else(|e| panic!("object schema on solver must validate: {e}"));
+    }
+
+    /// With `additionalProperties: false` the schema is closed:
+    /// a `required` argument that is not declared in
+    /// `properties` can never be supplied (required demands it,
+    /// closed refuses it as undeclared), so every call fails
+    /// contradictorily. Refuse it at validate naming
+    /// `capabilities[i].params_schema` and the argument; a
+    /// declared required argument, and an undeclared one under
+    /// an open schema, stay legal.
+    #[test]
+    fn required_argument_missing_from_closed_params_schema_is_refused_at_validate() {
+        let cap_with_schema = |kind: CapabilityKind, schema: Option<serde_json::Value>| {
+            let mut cap = cap_add("user.x");
+            cap.kind = kind;
+            cap.params_schema = schema;
+            cap
+        };
+
+        for schema in [
+            serde_json::json!({
+                "required": ["span_m"],
+                "properties": {"chord_m": {"type": "number"}},
+                "additionalProperties": false
+            }),
+            serde_json::json!({
+                "required": ["span_m"],
+                "additionalProperties": false
+            }),
+        ] {
+            let m = manifest_with(vec![cap_with_schema(
+                CapabilityKind::McpTool,
+                Some(schema.clone()),
+            )]);
+            let err = m.validate().unwrap_err();
+            assert!(
+                matches!(err, ExtError::BadManifest { .. }),
+                "{schema}: {err}"
+            );
+            let err = err.to_string();
+            assert!(
+                err.contains("capabilities[0].params_schema"),
+                "{schema}: {err}"
+            );
+            assert!(err.contains("span_m"), "{schema}: {err}");
+        }
+
+        // The first undeclared required argument is named, at
+        // the offending capability's index.
+        let mut second = cap_add("user.y");
+        second.params_schema = Some(serde_json::json!({
+            "required": ["chord_m", "span_m"],
+            "properties": {"chord_m": {"type": "number"}},
+            "additionalProperties": false
+        }));
+        let m = manifest_with(vec![cap_add("user.x"), second]);
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("capabilities[1].params_schema"), "{err}");
+        assert!(err.contains("span_m"), "{err}");
+
+        // The check applies on every kind, like the refusals
+        // above, not only `mcp_tool`.
+        let m = manifest_with(vec![cap_with_schema(
+            CapabilityKind::Solver,
+            Some(serde_json::json!({
+                "required": ["span_m"],
+                "additionalProperties": false
+            })),
+        )]);
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("capabilities[0].params_schema"), "{err}");
+        assert!(err.contains("span_m"), "{err}");
+
+        // Legal: declared + closed, undeclared + open (absent
+        // or `true`), and empty `required` + closed.
+        for schema in [
+            serde_json::json!({
+                "required": ["span_m"],
+                "properties": {"span_m": {"type": "number"}},
+                "additionalProperties": false
+            }),
+            serde_json::json!({"required": ["span_m"]}),
+            serde_json::json!({
+                "required": ["span_m"],
+                "properties": {"chord_m": {"type": "number"}}
+            }),
+            serde_json::json!({
+                "required": ["span_m"],
+                "additionalProperties": true
+            }),
+            serde_json::json!({
+                "required": [],
+                "additionalProperties": false
+            }),
+        ] {
+            let m = manifest_with(vec![cap_with_schema(CapabilityKind::McpTool, Some(schema))]);
+            m.validate()
+                .unwrap_or_else(|e| panic!("legal params_schema must validate: {e}"));
+        }
     }
 
     #[test]
