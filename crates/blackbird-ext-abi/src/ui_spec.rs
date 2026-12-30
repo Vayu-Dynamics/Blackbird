@@ -205,6 +205,19 @@ impl UiSpec {
                             options.len()
                         ));
                     }
+                    // The host renders each option as a
+                    // selectable label and reads the value
+                    // back as the option string, defaulting
+                    // to "" when nothing is stored, so a
+                    // blank option is an empty row whose
+                    // readback matches no selection.
+                    // Refuse it by id and index, mirroring
+                    // the blank widget-id refusal.
+                    for (o, option) in options.iter().enumerate() {
+                        if option.trim().is_empty() {
+                            return Err(format!("ui_spec.widget `{id}`: options[{o}] is blank"));
+                        }
+                    }
                     // The host reads the value back as the
                     // option string itself and highlights
                     // every entry equal to the current
@@ -272,10 +285,7 @@ impl UiSpec {
                     }
                 }
                 UiWidget::Table {
-                    id,
-                    columns,
-                    rows,
-                    ..
+                    id, columns, rows, ..
                 } => {
                     // The host renders the label over a
                     // grid of `columns.len().max(1)`; with
@@ -812,7 +822,6 @@ mod tests {
         for (options, selected, dup) in [
             (vec!["fast", "fast"], 0, "fast"),
             (vec!["fast", "slow", "fast"], 1, "fast"),
-            (vec!["", ""], 0, ""),
         ] {
             let err = spec_with(options, selected).validate().unwrap_err();
             assert!(
@@ -822,14 +831,14 @@ mod tests {
         }
         // Controls: distinct options validate, including
         // case-differing and whitespace-differing entries
-        // (exact-string identity, as the host compares),
-        // a single option, and one blank among distinct.
+        // (exact-string identity, as the host compares)
+        // and a single option. A blank option is refused
+        // by its own check below, not this one.
         for (options, selected) in [
             (vec!["fast", "slow"], 1),
             (vec!["Fast", "fast"], 0),
             (vec!["fast", "fast "], 0),
             (vec!["only"], 0),
-            (vec!["", "fast"], 1),
         ] {
             spec_with(options, selected).validate().unwrap();
         }
@@ -839,6 +848,56 @@ mod tests {
         assert!(err.contains("a select needs options"), "{err}");
         let err = spec_with(vec!["fast", "fast"], 2).validate().unwrap_err();
         assert!(err.contains("is past the 2 options"), "{err}");
+    }
+
+    #[test]
+    fn blank_select_option_is_refused_at_validate() {
+        // The host renders each option as a selectable
+        // label and reads the value back as the option
+        // string, defaulting to "" when nothing is
+        // stored, so a blank option renders as an empty
+        // row whose readback is indistinguishable from
+        // no selection. validate checked options are
+        // non-empty, in range and distinct but not that
+        // each option says anything, mirroring the
+        // blank widget/action id refusals.
+        let spec_with = |options: Vec<&str>, selected: usize| UiSpec {
+            title: "t".to_string(),
+            widgets: vec![UiWidget::Select {
+                id: "mode".to_string(),
+                label: "Mode".to_string(),
+                options: options.iter().map(|o| o.to_string()).collect(),
+                selected,
+            }],
+            actions: vec![],
+        };
+        for (options, selected, index) in [
+            (vec![""], 0, 0),
+            (vec!["fast", ""], 0, 1),
+            (vec!["fast", "  "], 1, 1),
+            (vec!["", ""], 0, 0),
+        ] {
+            let err = spec_with(options, selected).validate().unwrap_err();
+            assert!(
+                err.contains("`mode`") && err.contains(&format!("options[{index}] is blank")),
+                "index {index}: {err}"
+            );
+        }
+        // Controls: ordinary, padded-but-nonblank and
+        // single options validate.
+        for (options, selected) in [
+            (vec!["fast", "slow"], 1),
+            (vec![" fast "], 0),
+            (vec!["only"], 0),
+        ] {
+            spec_with(options, selected).validate().unwrap();
+        }
+        // Empty options and an out-of-range selection
+        // still error on those checks first.
+        let err = spec_with(vec![], 0).validate().unwrap_err();
+        assert!(err.contains("a select needs options"), "{err}");
+        let err = spec_with(vec![""], 1).validate().unwrap_err();
+        assert!(err.contains("is past the 1 options"), "{err}");
     }
 
     #[test]
@@ -876,7 +935,10 @@ mod tests {
         // the wrong width still errors on that check.
         for (columns, rows) in [
             (vec!["cl"], vec![]),
-            (vec!["alpha", "cl"], vec![vec!["0", "0.2"], vec!["4", "0.44"]]),
+            (
+                vec!["alpha", "cl"],
+                vec![vec!["0", "0.2"], vec!["4", "0.44"]],
+            ),
             (vec!["alpha", "cl"], vec![vec!["", ""]]),
         ] {
             spec_with(columns, rows).validate().unwrap();
