@@ -9959,3 +9959,128 @@ fn scenario_refuses_extension_flags_by_name() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn launcher_refuses_extension_flags_by_name() {
+    let dir = temp_dir("launcher-ext-flags");
+    // --profile/--ext/--ext-dir are global flags, but launcher
+    // never boots an extension host: it only lists/writes/
+    // validates launcher profiles, so each flag would be
+    // silently dropped (an invalid --profile was never
+    // validated, `--ext banana` ran core-only, and a
+    // nonexistent --ext-dir was never checked). Refuse each
+    // by name before anything is written, mirroring scenario.
+    // The global flags go BEFORE the `launcher` token: after
+    // `launcher write`, `--profile` is that subcommand's own
+    // local profile argument, not the global selection flag.
+    let combined_out = dir.join("combined-launcher.json");
+    for (args, flags) in [
+        (
+            vec!["--profile", "banana", "launcher", "profiles"],
+            vec!["--profile (banana)"],
+        ),
+        (
+            vec!["--ext", "banana", "launcher", "profiles"],
+            vec!["--ext (banana)"],
+        ),
+        (
+            vec!["--ext-dir", "no-such-ext-root", "launcher", "profiles"],
+            vec!["--ext-dir (no-such-ext-root)"],
+        ),
+        (
+            vec![
+                "--profile",
+                "banana",
+                "--ext",
+                "banana",
+                "--ext-dir",
+                "no-such-ext-root",
+                "launcher",
+                "write",
+                "--out",
+                combined_out.to_str().unwrap(),
+            ],
+            vec![
+                "--profile (banana)",
+                "--ext (banana)",
+                "--ext-dir (no-such-ext-root)",
+            ],
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for flag in flags {
+            assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        }
+        assert!(
+            err.contains("launcher"),
+            "{args:?} stderr names launcher: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    assert!(
+        !combined_out.exists(),
+        "refused launcher write created {}",
+        combined_out.display()
+    );
+    // Controls: plain launcher profiles still lists all seven
+    // profiles, the local `launcher write --profile` argument
+    // still writes its file, and a launcher-derived profile
+    // (`--launcher <file>`, no explicit --profile) is not
+    // refused.
+    let out = run(&dir, &["launcher", "profiles"]);
+    assert!(out.status.success(), "launcher profiles: {}", stderr(&out));
+    let profiles: Value = serde_json::from_slice(&out.stdout).expect("profiles JSON");
+    assert_eq!(profiles.as_array().expect("array").len(), 7);
+    let written = dir.join("launcher.json");
+    let out = run(
+        &dir,
+        &[
+            "launcher",
+            "write",
+            "--profile",
+            "drones",
+            "--out",
+            written.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "launcher write --profile drones: {}",
+        stderr(&out)
+    );
+    assert!(written.exists(), "launcher write created its file");
+    // Plain write (local --profile left at its default) too.
+    let plain = dir.join("plain-launcher.json");
+    let out = run(
+        &dir,
+        &["launcher", "write", "--out", plain.to_str().unwrap()],
+    );
+    assert!(
+        out.status.success(),
+        "plain launcher write: {}",
+        stderr(&out)
+    );
+    assert!(plain.exists(), "plain launcher write created its file");
+    let out = run(
+        &dir,
+        &[
+            "--launcher",
+            written.to_str().unwrap(),
+            "launcher",
+            "profiles",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "--launcher <file> launcher profiles: {}",
+        stderr(&out)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

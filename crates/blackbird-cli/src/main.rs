@@ -3171,6 +3171,64 @@ fn dispatch(cli: Cli) -> Result<()> {
             named.join(", ")
         );
     }
+    // --profile/--ext/--ext-dir only select the extension host
+    // a command boots; launcher never boots one (it only lists,
+    // shows, writes and validates launcher profiles), so each
+    // would be silently dropped (`--ext banana` ran core-only,
+    // an invalid --profile was never validated, a missing
+    // --ext-dir never checked). Refuse by name before the
+    // subcommand dispatch, mirroring scenario, so the guard
+    // runs before `launcher write` touches disk. A
+    // launcher-derived profile (`--launcher`/
+    // `$BLACKBIRD_LAUNCHER`, validated above) is not an
+    // explicit --profile and is exempt, matching scenario.
+    // The local `--profile` on `launcher show`/`write` shares
+    // the global flag's clap id, so it (and its `fixed-wing`
+    // default) also populates the global value and the two
+    // cannot be told apart by position after parsing; but a
+    // value naming a launcher profile takes effect as that
+    // local argument instead of being dropped, so only a
+    // --profile that names no launcher profile is refused on
+    // show/write. On profiles/validate there is no local
+    // --profile, so any explicit one is refused.
+    let launcher_local_profile = match &cli.command {
+        Commands::Launcher {
+            action: LauncherCommands::Show { profile } | LauncherCommands::Write { profile, .. },
+        } => Some(profile.as_str()),
+        _ => None,
+    };
+    let profile_refused = ext_flags.profile_explicit
+        && !launcher_local_profile
+            .is_some_and(|profile| LauncherProfile::from_name(profile).is_some());
+    if matches!(cli.command, Commands::Launcher { .. })
+        && (profile_refused || !ext_flags.ext.is_empty() || !ext_flags.dirs.is_empty())
+    {
+        let mut named: Vec<String> = Vec::new();
+        if profile_refused {
+            named.push(format!(
+                "--profile ({})",
+                ext_flags.profile.as_deref().unwrap_or("")
+            ));
+        }
+        if !ext_flags.ext.is_empty() {
+            named.push(format!("--ext ({})", ext_flags.ext.join(", ")));
+        }
+        if !ext_flags.dirs.is_empty() {
+            let dirs = ext_flags
+                .dirs
+                .iter()
+                .map(|d| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            named.push(format!("--ext-dir ({dirs})"));
+        }
+        anyhow::bail!(
+            "{} cannot be used with launcher: launcher never boots an extension host, so the \
+             selection would be silently dropped; extension gates run under \
+             `verify --ext <ids>` (drop the flag(s) for a core-only launcher command)",
+            named.join(", ")
+        );
+    }
     match cli.command {
         Commands::Run {
             case_file,
