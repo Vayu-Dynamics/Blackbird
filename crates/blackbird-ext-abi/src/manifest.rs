@@ -984,6 +984,21 @@ impl ExtensionManifest {
         if self.version.trim().is_empty() {
             return Err(bad("version is empty".to_string()));
         }
+        // The manifest `description` is the human-facing text
+        // shown for the extension; an absent description is
+        // the no-description form. A blank description names
+        // nothing yet claims one is there, so it would pass
+        // validate only to surface as an empty description
+        // downstream; refuse it by name here, mirroring the
+        // blank name/version refusals above. A named
+        // description stays legal.
+        if let Some(description) = &self.description {
+            if description.trim().is_empty() {
+                return Err(bad("description is blank: name what this extension does, \
+                     or omit `description`"
+                    .to_string()));
+            }
+        }
         // `authors` names who owns the extension for
         // attribution; an empty list is the no-author form
         // (the scaffold writes it when `--author` is unset and
@@ -2860,6 +2875,50 @@ mod tests {
             cap.kind = CapabilityKind::McpTool;
             cap.description = description.map(|d| d.to_string());
             let m = manifest_with(vec![cap]);
+            m.validate()
+                .unwrap_or_else(|e| panic!("legal description {description:?} must validate: {e}"));
+        }
+    }
+
+    #[test]
+    fn blank_manifest_description_is_refused_at_validate() {
+        // The manifest `description` is the human-facing text
+        // shown for the extension; an absent description is
+        // the no-description form. A blank description names
+        // nothing yet claims one is there, so it passed
+        // validate only to surface as an empty description
+        // downstream instead of being refused by name here,
+        // mirroring the blank name/version refusals.
+        for description in ["", "   ", "\t"] {
+            let mut m = manifest_with(Vec::new());
+            m.description = Some(description.to_string());
+            let err = m.validate().unwrap_err();
+            assert!(
+                matches!(err, ExtError::BadManifest { .. }),
+                "{description:?}: {err}"
+            );
+            let err = err.to_string();
+            assert!(err.contains("description"), "{description:?}: {err}");
+            assert!(err.contains("blank"), "{description:?}: {err}");
+        }
+
+        // The refusal also fires through a JSON round-trip:
+        // serialising and re-reading the manifest does not
+        // launder a blank description into a legal one.
+        let mut m = manifest_with(Vec::new());
+        m.description = Some(" ".to_string());
+        let text = m.to_json_string().unwrap();
+        let err = ExtensionManifest::from_json_str(&text, "extension.json")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("description"), "{err}");
+        assert!(err.contains("blank"), "{err}");
+
+        // Legal: no description, a named description, and one
+        // with an internal space.
+        for description in [None, Some("Wing span solver"), Some("my tool")] {
+            let mut m = manifest_with(Vec::new());
+            m.description = description.map(|d| d.to_string());
             m.validate()
                 .unwrap_or_else(|e| panic!("legal description {description:?} must validate: {e}"));
         }
