@@ -458,6 +458,26 @@ impl CapabilityDecl {
                 reason: format!("{at}.id `{}` {reason}", self.id),
             });
         }
+        // An `entry` names the exported symbol (native),
+        // function (wasm/rune) or asset key (declarative) the
+        // declaration answers through, and an absent entry
+        // means a whole-crate backend. A blank entry names
+        // none of those, so it would pass validate only to
+        // fail later at load/invoke lookup; refuse it by name
+        // here, mirroring the blank manifest name/version
+        // refusals. A named entry stays legal.
+        if let Some(entry) = &self.entry {
+            if entry.trim().is_empty() {
+                return Err(ExtError::BadManifest {
+                    path: "<manifest>".to_string(),
+                    reason: format!(
+                        "{at}.entry is blank: name the exported symbol, \
+                         function or asset key this capability answers \
+                         through, or omit `entry` for a whole-crate backend"
+                    ),
+                });
+            }
+        }
         match (self.mode, &self.target) {
             (CapabilityMode::Add, Some(t)) => {
                 return Err(ExtError::BadManifest {
@@ -2619,6 +2639,70 @@ mod tests {
             let m = manifest_with(vec![cap_with_schema(CapabilityKind::McpTool, Some(schema))]);
             m.validate()
                 .unwrap_or_else(|e| panic!("legal params_schema must validate: {e}"));
+        }
+    }
+
+    #[test]
+    fn blank_capability_entry_is_refused_at_validate() {
+        // A capability `entry` names the exported symbol
+        // (native), function (wasm/rune) or asset key
+        // (declarative) the declaration answers through; an
+        // absent entry means a whole-crate backend. A blank
+        // entry names none of those, so it passed validate
+        // only to fail later at load/invoke lookup instead of
+        // being refused by name here, mirroring the blank
+        // manifest name/version refusals.
+        for entry in ["", "   ", "\t"] {
+            let mut cap = cap_add("user.x");
+            cap.entry = Some(entry.to_string());
+            let m = manifest_with(vec![cap]);
+            let err = m.validate().unwrap_err();
+            assert!(
+                matches!(err, ExtError::BadManifest { .. }),
+                "{entry:?}: {err}"
+            );
+            let err = err.to_string();
+            assert!(err.contains("capabilities[0].entry"), "{entry:?}: {err}");
+            assert!(err.contains("blank"), "{entry:?}: {err}");
+        }
+
+        // The blank entry is named at the offending
+        // capability's index, and the check applies on an
+        // edit declaration too, not only `add`.
+        let mut second = cap_edit("user.y", CapabilityMode::Override, "solver:builtin.vlm");
+        second.entry = Some("  ".to_string());
+        let m = manifest_with(vec![cap_add("user.x"), second]);
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("capabilities[1].entry"), "{err}");
+        assert!(err.contains("blank"), "{err}");
+
+        // The refusal also fires through a JSON round-trip:
+        // serialising and re-reading the manifest does not
+        // launder a blank entry into a legal one.
+        let mut cap = cap_add("user.x");
+        cap.entry = Some(" ".to_string());
+        let m = manifest_with(vec![cap]);
+        let text = m.to_json_string().unwrap();
+        let err = ExtensionManifest::from_json_str(&text, "extension.json")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("capabilities[0].entry"), "{err}");
+        assert!(err.contains("blank"), "{err}");
+
+        // Legal: no entry (whole-crate backend), a named
+        // symbol/function/asset key, and a name with an
+        // internal space.
+        for entry in [
+            None,
+            Some("solve"),
+            Some("user_pack.json"),
+            Some("my asset"),
+        ] {
+            let mut cap = cap_add("user.x");
+            cap.entry = entry.map(|e| e.to_string());
+            let m = manifest_with(vec![cap]);
+            m.validate()
+                .unwrap_or_else(|e| panic!("legal entry {entry:?} must validate: {e}"));
         }
     }
 
