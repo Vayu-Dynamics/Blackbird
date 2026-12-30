@@ -3986,7 +3986,13 @@ fn resultant_text(v: [f64; 3], unit: &str) -> (String, RowTone) {
 /// that disagrees is named INVALID and every figure derived from
 /// it (its headline maximum, the load path and summary for von
 /// Mises, the safety factor for either peak) is withheld instead
-/// of rendering as fact.
+/// of rendering as fact. Element identity is bound the same way:
+/// producers emit one stress row per mesh element in mesh order
+/// carrying that element's id (the workflow loader refuses any
+/// other sequence), so a same-length field with duplicated,
+/// foreign or reordered ids is INVALID and every row that names
+/// or ranks elements — both stress maxima, the load path and
+/// summary, the safety factor — is withheld.
 pub fn result_field_rows(
     results: Option<&StructResults>,
     mesh: Option<&StructMesh>,
@@ -4001,6 +4007,22 @@ pub fn result_field_rows(
     };
     let mut rows = Vec::new();
 
+    // Element identity against the embedded mesh. Producers emit
+    // one stress row per mesh element, in mesh order, carrying that
+    // element's id, and the workflow loader refuses a saved result
+    // whose stress ids differ from the mesh ids in order. A
+    // same-length field with duplicated, foreign or reordered ids
+    // therefore does not belong to this mesh, however internally
+    // consistent it is. A different length is the size mismatch
+    // below, not identity.
+    let element_identity_mismatch = mesh.is_some_and(|m| {
+        r.element_stresses.len() == m.elements.len()
+            && r.element_stresses
+                .iter()
+                .map(|e| e.element_id)
+                .ne(m.elements.iter().map(|e| e.id))
+    });
+
     // Field sizes against the embedded mesh.
     let sizes = format!(
         "{} nodal displacement entries, {} element stress entries",
@@ -4010,7 +4032,8 @@ pub fn result_field_rows(
     match mesh {
         Some(m)
             if r.nodal_displacements_m.len() == m.nodes.len()
-                && r.element_stresses.len() == m.elements.len() =>
+                && r.element_stresses.len() == m.elements.len()
+                && !element_identity_mismatch =>
         {
             rows.push(row(
                 "Field sizes",
@@ -4020,6 +4043,22 @@ pub fn result_field_rows(
                     m.elements.len()
                 ),
                 RowTone::Ok,
+            ));
+        }
+        Some(m)
+            if r.nodal_displacements_m.len() == m.nodes.len()
+                && r.element_stresses.len() == m.elements.len() =>
+        {
+            rows.push(row(
+                "Field sizes",
+                format!(
+                    "{sizes}; mesh has {} nodes, {} elements — counts \
+                     match but element identity does not (see below), so \
+                     the fields do not belong to this mesh",
+                    m.nodes.len(),
+                    m.elements.len()
+                ),
+                RowTone::Warning,
             ));
         }
         Some(m) => rows.push(row(
@@ -4040,6 +4079,17 @@ pub fn result_field_rows(
             ),
             RowTone::Warning,
         )),
+    }
+
+    if element_identity_mismatch {
+        rows.push(row(
+            "Element identity",
+            "INVALID — element stress ids do not match the mesh \
+             element ids in order (duplicated, foreign or reordered), \
+             so the stresses were edited or grafted from another run; \
+             figures that name or rank elements are not shown as fact",
+            RowTone::Warning,
+        ));
     }
 
     // Non-finite entries, counted across every stored field value.
@@ -4224,7 +4274,15 @@ pub fn result_field_rows(
                 }
             })
     };
-    if von_mises_inconsistent {
+    if element_identity_mismatch {
+        rows.push(row(
+            "Max von Mises (field)",
+            "INVALID — element stress ids do not match the mesh \
+             elements in order, so the peak cannot be attributed to \
+             an element of this mesh and is not shown as fact",
+            RowTone::Warning,
+        ));
+    } else if von_mises_inconsistent {
         rows.push(row(
             "Max von Mises (field)",
             "INVALID — a stored element von Mises disagrees with its \
@@ -4243,7 +4301,15 @@ pub fn result_field_rows(
             "Pa",
         ));
     }
-    if axial_inconsistent {
+    if element_identity_mismatch {
+        rows.push(row(
+            "Max abs axial stress (field)",
+            "INVALID — element stress ids do not match the mesh \
+             elements in order, so the peak cannot be attributed to \
+             an element of this mesh and is not shown as fact",
+            RowTone::Warning,
+        ));
+    } else if axial_inconsistent {
         rows.push(row(
             "Max abs axial stress (field)",
             "INVALID — a stored element axial stress disagrees with \
@@ -4297,6 +4363,16 @@ pub fn result_field_rows(
                 "UNAVAILABLE — a factor is recorded but a stored peak \
                  maximum is non-finite, so its derivation is unverifiable \
                  from the stored maxima; not shown as fact",
+                RowTone::Warning,
+            ))
+        }
+        Some(fos) if fos.is_finite() && fos > 0.0 && element_identity_mismatch => {
+            rows.push(row(
+                "Min safety factor (yield)",
+                "UNAVAILABLE — element stress ids do not match the mesh \
+                 elements in order, so the factor's peak-stress \
+                 derivation is unverifiable for this mesh; not shown \
+                 as fact",
                 RowTone::Warning,
             ))
         }
@@ -4356,7 +4432,16 @@ pub fn result_field_rows(
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
     let expected_top: Vec<usize> = ranked.iter().take(5).map(|x| x.0).collect();
     let (peak_text, _) = receipt_maximum_text(r.load_path.peak_von_mises_pa, 1e-6, 3, "MPa", "Pa");
-    if von_mises_inconsistent {
+    if element_identity_mismatch {
+        rows.push(row(
+            "Load path",
+            "INVALID — element stress ids do not match the mesh \
+             elements in order, so the recorded ranking names \
+             elements this mesh does not carry in that order and is \
+             not shown as fact",
+            RowTone::Warning,
+        ));
+    } else if von_mises_inconsistent {
         rows.push(row(
             "Load path",
             "INVALID — a stored element von Mises disagrees with its \
@@ -4399,7 +4484,8 @@ pub fn result_field_rows(
         .element_stresses
         .iter()
         .fold(0.0_f64, |acc, e| acc.max(e.von_mises_pa));
-    let summary_matches = !von_mises_inconsistent
+    let summary_matches = !element_identity_mismatch
+        && !von_mises_inconsistent
         && derived_peak.is_finite()
         && (r.load_path.summary
             == format!(
@@ -10767,9 +10853,18 @@ mod tests {
 
     fn field_mesh(nodes: usize, elements: usize) -> StructMesh {
         use blackbird_structures::{ElementKind, ElementRecord};
+        // The two-element fixture carries field_results' element
+        // ids [7, 3] in order, as a producer-emitted result would;
+        // other counts use plain sequential ids.
+        let ids: Vec<usize> = if elements == 2 {
+            vec![7, 3]
+        } else {
+            (0..elements).collect()
+        };
         StructMesh {
             nodes: vec![[0.0; 3]; nodes],
-            elements: (0..elements)
+            elements: ids
+                .into_iter()
                 .map(|id| ElementRecord {
                     id,
                     kind: ElementKind::Tet4,
@@ -11202,5 +11297,83 @@ mod tests {
             receipt_row(&rows, "Load path"),
             receipt_row(&baseline, "Load path")
         );
+    }
+
+    #[test]
+    fn result_field_element_identity_must_match_mesh_in_order() {
+        // Producers emit one stress row per mesh element, in mesh
+        // order, carrying that element's id — the workflow loader
+        // refuses a saved result whose stress ids differ from the
+        // embedded mesh ids in order. A same-length field whose ids
+        // are duplicated, foreign or reordered therefore does not
+        // belong to this mesh, however internally consistent its
+        // maxima, load path and summary are: none of them may render
+        // as this mesh's fact.
+        let baseline = result_field_rows(Some(&field_results()), Some(&field_mesh(2, 2)));
+        assert!(
+            baseline.iter().all(|r| r.label != "Element identity"),
+            "matching identity gains no identity row: {baseline:?}"
+        );
+
+        // Duplicated id, with load path and summary edited to agree
+        // with the duplicate.
+        let mut duplicated = field_results();
+        duplicated.element_stresses[1].element_id = 7;
+        duplicated.load_path.top_element_ids = vec![7, 7];
+        duplicated.load_path.summary =
+            "peak von Mises 25.000 MPa; primary load path carried by elements [7, 7]".into();
+        // Foreign id: the mesh element the second row claims is not
+        // in the mesh at all.
+        let mut foreign_mesh = field_mesh(2, 2);
+        foreign_mesh.elements[1].id = 99;
+        // Reordered rows: same ids, same values, wrong order.
+        let mut reordered = field_results();
+        reordered.element_stresses.swap(0, 1);
+
+        for (results, mesh) in [
+            (duplicated, field_mesh(2, 2)),
+            (field_results(), foreign_mesh),
+            (reordered, field_mesh(2, 2)),
+        ] {
+            let rows = result_field_rows(Some(&results), Some(&mesh));
+            let sizes = receipt_row(&rows, "Field sizes");
+            assert_eq!(sizes.tone, RowTone::Warning, "{rows:?}");
+            let identity = receipt_row(&rows, "Element identity");
+            assert!(identity.value.contains("INVALID"), "{rows:?}");
+            assert_eq!(identity.tone, RowTone::Warning);
+            for label in ["Max von Mises (field)", "Max abs axial stress (field)"] {
+                let r = receipt_row(&rows, label);
+                assert!(r.value.contains("INVALID"), "{label}: {rows:?}");
+                assert!(!r.value.contains("25.000"), "{label}: {rows:?}");
+                assert!(!r.value.contains("12.500"), "{label}: {rows:?}");
+                assert_eq!(r.tone, RowTone::Warning, "{label}");
+            }
+            let load_path = receipt_row(&rows, "Load path");
+            assert!(load_path.value.contains("INVALID"), "{rows:?}");
+            assert_eq!(load_path.tone, RowTone::Warning);
+            let summary = receipt_row(&rows, "Load path summary");
+            assert!(summary.value.contains("UNAVAILABLE"), "{rows:?}");
+            assert!(!summary.value.contains("25.000"), "{rows:?}");
+            assert_eq!(summary.tone, RowTone::Warning);
+            // The safety factor derives from the same peak stress.
+            let fos = receipt_row(&rows, "Min safety factor (yield)");
+            assert!(fos.value.contains("UNAVAILABLE"), "{rows:?}");
+            assert!(!fos.value.contains("2.0000"), "{rows:?}");
+            assert_eq!(fos.tone, RowTone::Warning);
+            // Rows that do not depend on element identity are
+            // byte-identical to the matching baseline.
+            for label in [
+                "Field finiteness",
+                "Max displacement (field)",
+                "Reaction sum",
+                "Applied load sum",
+            ] {
+                assert_eq!(
+                    receipt_row(&rows, label),
+                    receipt_row(&baseline, label),
+                    "{label}"
+                );
+            }
+        }
     }
 }
