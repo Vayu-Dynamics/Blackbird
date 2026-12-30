@@ -3979,6 +3979,14 @@ fn resultant_text(v: [f64; 3], unit: &str) -> (String, RowTone) {
 /// derivation they leave unverifiable, is refused), and
 /// the load-path summary renders verbatim only when it still
 /// matches the summary producers derive from the stored stresses.
+/// Each element row is likewise bound to its stored Voigt stress:
+/// producers write axial as `voigt[0]` and von Mises, principals
+/// and Tresca as `stress_invariants(voigt)` exactly (thermal's
+/// uniaxial row is the same identity), so a finite derived value
+/// that disagrees is named INVALID and every figure derived from
+/// it (its headline maximum, the load path and summary for von
+/// Mises, the safety factor for either peak) is withheld instead
+/// of rendering as fact.
 pub fn result_field_rows(
     results: Option<&StructResults>,
     mesh: Option<&StructMesh>,
@@ -4071,6 +4079,52 @@ pub fn result_field_rows(
                  component(s), {nonfinite_stress} non-finite stress \
                  value(s); maxima below exclude them and must not be \
                  read as complete"
+            ),
+            RowTone::Warning,
+        ));
+    }
+
+    // Element rows against their stored Voigt stress, exact
+    // agreement. A non-finite stored value is already counted by
+    // the finiteness row and skipped here; a row whose Voigt
+    // stress is non-finite cannot be recomputed and is likewise
+    // left to that row. Consistent rows add nothing, so their
+    // display is byte-identical to before this guard.
+    let mut stress_issues: Vec<String> = Vec::new();
+    let mut von_mises_inconsistent = false;
+    let mut axial_inconsistent = false;
+    for e in &r.element_stresses {
+        if e.voigt_stress_pa.iter().any(|c| !c.is_finite()) {
+            continue;
+        }
+        let (von_mises, principal, tresca) =
+            blackbird_structures::element::stress_invariants(e.voigt_stress_pa);
+        for (field, stored, recomputed) in [
+            ("axial_stress_pa", e.axial_stress_pa, e.voigt_stress_pa[0]),
+            ("von_mises_pa", e.von_mises_pa, von_mises),
+            ("tresca_pa", e.tresca_pa, tresca),
+        ] {
+            if stored.is_finite() && stored != recomputed {
+                stress_issues.push(format!("element {} {field}", e.element_id));
+                von_mises_inconsistent |= field == "von_mises_pa";
+                axial_inconsistent |= field == "axial_stress_pa";
+            }
+        }
+        if e.principal_stresses_pa.iter().all(|c| c.is_finite())
+            && e.principal_stresses_pa != principal
+        {
+            stress_issues.push(format!("element {} principal_stresses_pa", e.element_id));
+        }
+    }
+    if !stress_issues.is_empty() {
+        rows.push(row(
+            "Element stress consistency",
+            format!(
+                "INVALID — {} disagree(s) with the stored Voigt stress \
+                 producers derive them from exactly, so the row(s) were \
+                 edited or grafted from another run; figures derived \
+                 from them are not shown as fact",
+                stress_issues.join(", ")
             ),
             RowTone::Warning,
         ));
@@ -4170,24 +4224,44 @@ pub fn result_field_rows(
                 }
             })
     };
-    rows.push(maximum_row(
-        "Max von Mises (field)",
-        r.max_von_mises_pa,
-        field_peak(|e| e.von_mises_pa),
-        1e-6,
-        3,
-        "MPa",
-        "Pa",
-    ));
-    rows.push(maximum_row(
-        "Max abs axial stress (field)",
-        r.max_abs_axial_stress_pa,
-        field_peak(|e| e.axial_stress_pa.abs()),
-        1e-6,
-        3,
-        "MPa",
-        "Pa",
-    ));
+    if von_mises_inconsistent {
+        rows.push(row(
+            "Max von Mises (field)",
+            "INVALID — a stored element von Mises disagrees with its \
+             Voigt stress, so neither it nor the stored maximum is \
+             shown as fact",
+            RowTone::Warning,
+        ));
+    } else {
+        rows.push(maximum_row(
+            "Max von Mises (field)",
+            r.max_von_mises_pa,
+            field_peak(|e| e.von_mises_pa),
+            1e-6,
+            3,
+            "MPa",
+            "Pa",
+        ));
+    }
+    if axial_inconsistent {
+        rows.push(row(
+            "Max abs axial stress (field)",
+            "INVALID — a stored element axial stress disagrees with \
+             its Voigt stress, so neither it nor the stored maximum \
+             is shown as fact",
+            RowTone::Warning,
+        ));
+    } else {
+        rows.push(maximum_row(
+            "Max abs axial stress (field)",
+            r.max_abs_axial_stress_pa,
+            field_peak(|e| e.axial_stress_pa.abs()),
+            1e-6,
+            3,
+            "MPa",
+            "Pa",
+        ));
+    }
 
     // Yield safety factor: absent stays absent. Producers record a
     // factor only when the peak stress — the larger of the two
@@ -4223,6 +4297,17 @@ pub fn result_field_rows(
                 "UNAVAILABLE — a factor is recorded but a stored peak \
                  maximum is non-finite, so its derivation is unverifiable \
                  from the stored maxima; not shown as fact",
+                RowTone::Warning,
+            ))
+        }
+        Some(fos)
+            if fos.is_finite() && fos > 0.0 && (von_mises_inconsistent || axial_inconsistent) =>
+        {
+            rows.push(row(
+                "Min safety factor (yield)",
+                "UNAVAILABLE — a stored element peak stress disagrees \
+                 with its Voigt stress, so the factor's derivation is \
+                 unverifiable; not shown as fact",
                 RowTone::Warning,
             ))
         }
@@ -4271,7 +4356,15 @@ pub fn result_field_rows(
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
     let expected_top: Vec<usize> = ranked.iter().take(5).map(|x| x.0).collect();
     let (peak_text, _) = receipt_maximum_text(r.load_path.peak_von_mises_pa, 1e-6, 3, "MPa", "Pa");
-    if r.load_path.top_element_ids == expected_top
+    if von_mises_inconsistent {
+        rows.push(row(
+            "Load path",
+            "INVALID — a stored element von Mises disagrees with its \
+             Voigt stress, so the recorded ranking and peak are not \
+             shown as fact",
+            RowTone::Warning,
+        ));
+    } else if r.load_path.top_element_ids == expected_top
         && r.load_path.peak_von_mises_pa == r.max_von_mises_pa
     {
         rows.push(row(
@@ -4306,7 +4399,8 @@ pub fn result_field_rows(
         .element_stresses
         .iter()
         .fold(0.0_f64, |acc, e| acc.max(e.von_mises_pa));
-    let summary_matches = derived_peak.is_finite()
+    let summary_matches = !von_mises_inconsistent
+        && derived_peak.is_finite()
         && (r.load_path.summary
             == format!(
                 "peak von Mises {:.3} MPa; primary load path carried by elements {:?}",
@@ -10635,14 +10729,25 @@ mod tests {
 
     fn field_results() -> StructResults {
         use blackbird_structures::recover::ElementStressResult;
-        let stress = |element_id: usize, axial: f64, von_mises: f64| ElementStressResult {
-            element_id,
-            axial_strain: 0.0,
-            axial_stress_pa: axial,
-            von_mises_pa: von_mises,
-            principal_stresses_pa: [0.0; 3],
-            tresca_pa: von_mises,
-            voigt_stress_pa: [axial, 0.0, 0.0, 0.0, 0.0, 0.0],
+        // Producer-consistent rows: shear `|axial|` beside the axial
+        // component gives von Mises `sqrt(axial^2 + 3*axial^2) =
+        // 2*|axial|` (the `von_mises` argument), and the principal /
+        // Tresca values are the producers' own `stress_invariants`
+        // of the stored Voigt row, exactly as recover/thermal write
+        // them.
+        let stress = |element_id: usize, axial: f64, von_mises: f64| {
+            let voigt_stress_pa = [axial, 0.0, 0.0, axial.abs(), 0.0, 0.0];
+            let (_, principal_stresses_pa, tresca_pa) =
+                blackbird_structures::element::stress_invariants(voigt_stress_pa);
+            ElementStressResult {
+                element_id,
+                axial_strain: 0.0,
+                axial_stress_pa: axial,
+                von_mises_pa: von_mises,
+                principal_stresses_pa,
+                tresca_pa,
+                voigt_stress_pa,
+            }
         };
         StructResults {
             nodal_displacements_m: vec![[0.00125, 0.0, 0.0], [0.0, 0.0005, 0.0]],
@@ -10994,5 +11099,108 @@ mod tests {
         assert!(summary.value.starts_with("UNAVAILABLE"), "{rows:?}");
         assert!(!summary.value.contains("-5.000"), "{rows:?}");
         assert_eq!(summary.tone, RowTone::Warning);
+    }
+
+    #[test]
+    fn result_field_element_stress_inconsistent_with_voigt_not_rendered_as_fact() {
+        // Producers derive every element row from its Voigt stress
+        // exactly (axial is voigt[0]; von Mises / principals / Tresca
+        // are stress_invariants(voigt)), so a stored derived value
+        // that disagrees was edited or grafted — even when the
+        // headline maximum, load path and summary were edited to
+        // agree with it.
+        let baseline = result_field_rows(Some(&field_results()), Some(&field_mesh(2, 2)));
+        assert!(
+            baseline
+                .iter()
+                .all(|r| r.label != "Element stress consistency"),
+            "consistent rows gain no consistency row: {baseline:?}"
+        );
+
+        let mut edited = field_results();
+        edited.element_stresses[0].von_mises_pa = 999.0e6;
+        edited.max_von_mises_pa = 999.0e6;
+        edited.load_path.peak_von_mises_pa = 999.0e6;
+        edited.load_path.summary =
+            "peak von Mises 999.000 MPa; primary load path carried by elements [7, 3]".into();
+        let rows = result_field_rows(Some(&edited), Some(&field_mesh(2, 2)));
+        let consistency = receipt_row(&rows, "Element stress consistency");
+        assert!(consistency.value.contains("INVALID"), "{rows:?}");
+        assert!(consistency.value.contains("element 7"), "{rows:?}");
+        assert!(consistency.value.contains("von_mises_pa"), "{rows:?}");
+        assert_eq!(consistency.tone, RowTone::Warning);
+        for label in ["Max von Mises (field)", "Load path"] {
+            let r = receipt_row(&rows, label);
+            assert!(r.value.contains("INVALID"), "{label}: {rows:?}");
+            assert!(!r.value.contains("999"), "{label}: {rows:?}");
+            assert_eq!(r.tone, RowTone::Warning, "{label}");
+        }
+        let summary = receipt_row(&rows, "Load path summary");
+        assert!(summary.value.contains("UNAVAILABLE"), "{rows:?}");
+        assert!(!summary.value.contains("999"), "{rows:?}");
+        // The safety factor's peak derivation is unverifiable too.
+        let fos = receipt_row(&rows, "Min safety factor (yield)");
+        assert!(fos.value.contains("UNAVAILABLE"), "{rows:?}");
+        assert!(!fos.value.contains("2.0000"), "{rows:?}");
+        assert_eq!(fos.tone, RowTone::Warning);
+        // Siblings that do not derive from the edited value are
+        // byte-identical to the consistent baseline.
+        for label in [
+            "Field sizes",
+            "Field finiteness",
+            "Max displacement (field)",
+            "Max abs axial stress (field)",
+            "Reaction sum",
+        ] {
+            assert_eq!(
+                receipt_row(&rows, label),
+                receipt_row(&baseline, label),
+                "{label}"
+            );
+        }
+
+        // Tresca / principal edits render nowhere else, but must
+        // still be named, with every sibling row byte-identical.
+        let mut edited = field_results();
+        edited.element_stresses[1].tresca_pa = 777.0e6;
+        edited.element_stresses[1].principal_stresses_pa = [777.0e6, 0.0, 0.0];
+        let rows = result_field_rows(Some(&edited), Some(&field_mesh(2, 2)));
+        let consistency = receipt_row(&rows, "Element stress consistency");
+        assert!(consistency.value.contains("INVALID"), "{rows:?}");
+        assert!(consistency.value.contains("element 3"), "{rows:?}");
+        assert!(consistency.value.contains("tresca_pa"), "{rows:?}");
+        assert!(
+            consistency.value.contains("principal_stresses_pa"),
+            "{rows:?}"
+        );
+        assert!(!consistency.value.contains("777"), "{rows:?}");
+        assert_eq!(consistency.tone, RowTone::Warning);
+        let siblings: Vec<&DisplayRow> = rows
+            .iter()
+            .filter(|r| r.label != "Element stress consistency")
+            .collect();
+        assert_eq!(siblings, baseline.iter().collect::<Vec<_>>());
+
+        // Axial stress edited away from voigt[0], headline maximum
+        // edited to agree: the axial maximum is withheld, the von
+        // Mises sibling is byte-identical.
+        let mut edited = field_results();
+        edited.element_stresses[0].axial_stress_pa = -999.0e6;
+        edited.max_abs_axial_stress_pa = 999.0e6;
+        let rows = result_field_rows(Some(&edited), Some(&field_mesh(2, 2)));
+        let consistency = receipt_row(&rows, "Element stress consistency");
+        assert!(consistency.value.contains("axial_stress_pa"), "{rows:?}");
+        let axial = receipt_row(&rows, "Max abs axial stress (field)");
+        assert!(axial.value.contains("INVALID"), "{rows:?}");
+        assert!(!axial.value.contains("999"), "{rows:?}");
+        assert_eq!(axial.tone, RowTone::Warning);
+        assert_eq!(
+            receipt_row(&rows, "Max von Mises (field)"),
+            receipt_row(&baseline, "Max von Mises (field)")
+        );
+        assert_eq!(
+            receipt_row(&rows, "Load path"),
+            receipt_row(&baseline, "Load path")
+        );
     }
 }
