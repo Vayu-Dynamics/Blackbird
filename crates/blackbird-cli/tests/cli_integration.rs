@@ -6168,6 +6168,59 @@ fn ext_run_loads_solves_and_unloads_with_the_counts_that_prove_it() {
     );
     assert_eq!(life["unloaded"], serde_json::json!([]));
     assert_eq!(life["loaded_at_end"], 1);
+
+    // `--load` naming an extension the boot profile already loaded
+    // must not unload it at the end: this command did not load it, so
+    // the boot baseline is restored by leaving it loaded.
+    for (label, args, profile) in [
+        (
+            "ext run --ext boot-loaded --load",
+            vec![
+                "--ext",
+                "user.probe",
+                "--ext-dir",
+                "ext-root",
+                "ext",
+                "run",
+                "scene.json",
+                "--load",
+                "user.probe",
+            ],
+            "selective(user.probe)",
+        ),
+        (
+            "ext run standard boot-loaded --load",
+            vec![
+                "--ext-dir",
+                "ext-root",
+                "ext",
+                "run",
+                "scene.json",
+                "--load",
+                "user.probe",
+            ],
+            "standard",
+        ),
+    ] {
+        let out = run(&dir, &args);
+        let report = assert_ok(&out, label);
+        let life = &report["lifecycle"];
+        assert_eq!(life["profile"], profile, "{label}");
+        assert_eq!(life["loaded_at_boot"], 1, "{label}");
+        assert_eq!(
+            life["loaded_by_this_command"],
+            serde_json::json!([]),
+            "{label}"
+        );
+        assert_eq!(life["loaded_after_load"], 1, "{label}");
+        assert_eq!(life["unloaded"], serde_json::json!([]), "{label}");
+        assert_eq!(life["loaded_at_end"], 1, "{label}");
+        assert_eq!(
+            report["receipt"]["solver"], "extension:user.probe",
+            "{label}"
+        );
+        assert_eq!(report["results"]["extension_solver"]["cl"], 0.42, "{label}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

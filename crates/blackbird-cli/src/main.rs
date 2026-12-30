@@ -12167,8 +12167,18 @@ fn cmd_ext_run(flags: &ExtFlags, scene_file: &Path, load: &[String], keep: bool)
         if loaded_now.contains(id) {
             continue;
         }
+        // Only unload what this command loaded: an id the boot
+        // profile already loaded stays loaded, or the end state
+        // drops below the boot baseline it claims to restore.
+        let already_loaded = host
+            .registry
+            .entry(id)
+            .map(|e| e.is_loaded())
+            .unwrap_or(false);
         host.registry.load(id).map_err(|e| anyhow::anyhow!("{e}"))?;
-        loaded_now.push(id.clone());
+        if !already_loaded {
+            loaded_now.push(id.clone());
+        }
     }
     let loaded_after_load = host.registry.loaded_count();
 
