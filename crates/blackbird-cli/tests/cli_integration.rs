@@ -10084,3 +10084,77 @@ fn launcher_refuses_extension_flags_by_name() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn demo_refuses_extension_flags_by_name() {
+    let dir = temp_dir("demo-ext-flags");
+    // --profile/--ext/--ext-dir are global flags, but demo
+    // never boots an extension host: it runs the demo solvers
+    // directly, so each flag would be silently dropped (an
+    // invalid --profile was never validated, `--ext banana`
+    // ran core-only, and a nonexistent --ext-dir was never
+    // checked). Refuse each by name, mirroring scenario. All
+    // cases carry the bounded `--solvers panel_2d,vlm` subset
+    // so a pre-fix run stays small.
+    for (args, flags) in [
+        (
+            vec!["--profile", "banana", "demo", "--solvers", "panel_2d,vlm"],
+            vec!["--profile (banana)"],
+        ),
+        (
+            vec!["demo", "--solvers", "panel_2d,vlm", "--ext", "banana"],
+            vec!["--ext (banana)"],
+        ),
+        (
+            vec![
+                "--ext-dir",
+                "no-such-ext-root",
+                "demo",
+                "--solvers",
+                "panel_2d,vlm",
+            ],
+            vec!["--ext-dir (no-such-ext-root)"],
+        ),
+        (
+            vec![
+                "--profile",
+                "banana",
+                "--ext-dir",
+                "no-such-ext-root",
+                "demo",
+                "--solvers",
+                "panel_2d,vlm",
+                "--ext",
+                "banana",
+            ],
+            vec![
+                "--profile (banana)",
+                "--ext (banana)",
+                "--ext-dir (no-such-ext-root)",
+            ],
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for flag in flags {
+            assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        }
+        assert!(err.contains("demo"), "{args:?} stderr names demo: {err}");
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Control: a plain bounded demo still runs.
+    let demo = assert_ok(
+        &run(&dir, &["demo", "--solvers", "panel_2d,vlm"]),
+        "demo --solvers panel_2d,vlm",
+    );
+    assert_eq!(demo["mode"], "subset", "{demo}");
+    assert_eq!(demo["all_passed"], true, "{demo}");
+    assert_eq!(demo["solvers"].as_array().unwrap().len(), 2, "{demo}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
