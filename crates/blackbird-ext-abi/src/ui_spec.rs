@@ -142,6 +142,7 @@ impl UiSpec {
                     id,
                     min,
                     max,
+                    step,
                     value,
                     ..
                 } => {
@@ -157,6 +158,22 @@ impl UiSpec {
                         return Err(format!(
                             "ui_spec.widget `{id}`: min {min} is not below max {max}"
                         ));
+                    }
+                    // The host passes step as the egui
+                    // DragValue speed, whose contract is
+                    // finite and greater than zero: zero is
+                    // a dead drag, negative inverts it, NaN
+                    // slams the value to max, and infinity
+                    // loses it. No upper bound: a step
+                    // larger than the range is coarse, not
+                    // invalid.
+                    if let Some(step) = step {
+                        if !(step.is_finite() && *step > 0.0) {
+                            return Err(format!(
+                                "ui_spec.widget `{id}`: step must be finite and greater \
+                                 than zero (got {step})"
+                            ));
+                        }
                     }
                 }
                 UiWidget::Select {
@@ -505,6 +522,51 @@ mod tests {
             actions: vec![run("run")],
         };
         paired.validate().unwrap();
+    }
+
+    #[test]
+    fn non_positive_or_non_finite_slider_step_is_refused_at_validate() {
+        // The host passes step as the egui DragValue speed,
+        // whose contract is finite and greater than zero:
+        // zero is a dead drag, negative inverts it, NaN
+        // slams the value to max, and infinity loses it.
+        // validate checked min/max/value but destructured
+        // step away unchecked, so refuse it here by id.
+        let spec_with = |step: Option<f64>, value: f64| UiSpec {
+            title: "t".to_string(),
+            widgets: vec![UiWidget::SliderF64 {
+                id: "alpha".to_string(),
+                label: "Alpha".to_string(),
+                min: -10.0,
+                max: 20.0,
+                step,
+                value,
+            }],
+            actions: vec![],
+        };
+        for step in [
+            Some(0.0),
+            Some(-0.0),
+            Some(-0.5),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+        ] {
+            let err = spec_with(step, 4.0).validate().unwrap_err();
+            assert!(
+                err.contains("`alpha`")
+                    && err.contains("step must be finite and greater than zero"),
+                "step {step:?}: {err}"
+            );
+        }
+        // Controls: no step, ordinary, tiny, and larger than
+        // the range (no upper bound) all validate, as do
+        // values at either end of the range.
+        for step in [None, Some(0.5), Some(1e-12), Some(100.0)] {
+            spec_with(step, 4.0).validate().unwrap();
+        }
+        spec_with(Some(0.5), -10.0).validate().unwrap();
+        spec_with(Some(0.5), 20.0).validate().unwrap();
     }
 
     #[test]
