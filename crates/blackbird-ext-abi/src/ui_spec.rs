@@ -202,6 +202,11 @@ impl UiSpec {
                 _ => {}
             }
         }
+        // Actions get their own seen set, not the widget one
+        // above: a Button widget whose id equals an action id
+        // is the intended pairing, so only action-vs-action
+        // reuse is a duplicate.
+        let mut seen_actions: Vec<&str> = Vec::new();
         for (i, action) in self.actions.iter().enumerate() {
             // The action id is the key a Button widget matches
             // on, and widget ids are refused blank above, so a
@@ -211,6 +216,19 @@ impl UiSpec {
             if action.id.trim().is_empty() {
                 return Err(format!("ui_spec.actions[{i}] has an empty id"));
             }
+            // The host resolves a Button-to-action match
+            // first-match by id, so a second action reusing an
+            // id is shadowed by the first and the pairing is
+            // ambiguous as declared: refuse the duplicate by
+            // index, mirroring the widget wording.
+            if seen_actions.contains(&action.id.as_str()) {
+                return Err(format!(
+                    "ui_spec.actions[{i}] id `{}` is used twice: a Button widget matches \
+                     an action by id, so action ids must be unique inside a panel",
+                    action.id
+                ));
+            }
+            seen_actions.push(&action.id);
             if action.capability.trim().is_empty() {
                 return Err(format!(
                     "ui_spec.actions `{}` has no `capability` to invoke",
@@ -415,6 +433,78 @@ mod tests {
         );
         spec_with(vec![action("run")]).validate().unwrap();
         spec_with(vec![]).validate().unwrap();
+    }
+
+    #[test]
+    fn duplicate_ui_action_id_is_refused_at_validate() {
+        // A Button widget matches an action by id, and the host
+        // resolves that match first-match, so a second action
+        // reusing an id is shadowed and the pairing ambiguous:
+        // refuse the duplicate by index, mirroring the widget
+        // refusal. The seen set is actions-only — a Button
+        // widget whose id equals an action id is the intended
+        // pairing and stays legal.
+        let action = |id: &str, label: &str, capability: &str| UiAction {
+            id: id.to_string(),
+            label: label.to_string(),
+            capability: capability.to_string(),
+            args: serde_json::Value::Null,
+        };
+        let run = |id: &str| action(id, "Run", "mcp_tool:user.m.polar");
+        let spec_with = |actions: Vec<UiAction>| UiSpec {
+            title: "t".to_string(),
+            widgets: vec![],
+            actions,
+        };
+        // Adjacent duplicate.
+        let err = spec_with(vec![run("run"), run("run")])
+            .validate()
+            .unwrap_err();
+        assert!(
+            err.contains("ui_spec.actions[1]")
+                && err.contains("`run`")
+                && err.contains("used twice"),
+            "{err}"
+        );
+        // Non-adjacent duplicate names the later index.
+        let err = spec_with(vec![run("run"), run("stop"), run("run")])
+            .validate()
+            .unwrap_err();
+        assert!(
+            err.contains("ui_spec.actions[2]")
+                && err.contains("`run`")
+                && err.contains("used twice"),
+            "{err}"
+        );
+        // A duplicate is refused even when label and capability
+        // differ — the id alone is the match key.
+        let err = spec_with(vec![
+            run("run"),
+            action("run", "Sweep", "mcp_tool:user.m.sweep"),
+        ])
+        .validate()
+        .unwrap_err();
+        assert!(
+            err.contains("ui_spec.actions[1]") && err.contains("used twice"),
+            "{err}"
+        );
+        // Controls: distinct ids, empty, and single validate.
+        spec_with(vec![run("run"), run("stop")]).validate().unwrap();
+        spec_with(vec![]).validate().unwrap();
+        spec_with(vec![run("run")]).validate().unwrap();
+        // Case-differing ids are distinct match keys.
+        spec_with(vec![run("run"), run("Run")]).validate().unwrap();
+        // A Button widget id matching an action id is the
+        // intended pairing, not a duplicate.
+        let paired = UiSpec {
+            title: "t".to_string(),
+            widgets: vec![UiWidget::Button {
+                id: "run".to_string(),
+                label: "Run".to_string(),
+            }],
+            actions: vec![run("run")],
+        };
+        paired.validate().unwrap();
     }
 
     #[test]
