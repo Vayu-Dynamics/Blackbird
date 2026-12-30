@@ -573,6 +573,14 @@ impl CapabilityDecl {
         // supply, so every call would fail demanding a blank
         // key instead of the intended argument. Refuse it by
         // name; named arguments stay legal.
+        //
+        // A `properties` key that is empty or whitespace-only
+        // likewise declares no argument a caller can
+        // meaningfully supply, so the declared property can
+        // never be the intended argument and, under a closed
+        // schema, every real argument is refused as
+        // undeclared. Refuse it by name; named properties
+        // stay legal.
         if let Some(schema) = &self.params_schema {
             let kind_of = |value: &serde_json::Value| match value {
                 serde_json::Value::Null => "null",
@@ -698,6 +706,28 @@ impl CapabilityDecl {
                     });
                 };
                 for (name, property) in properties {
+                    if name.trim().is_empty() {
+                        return Err(ExtError::BadManifest {
+                            path: "<manifest>".to_string(),
+                            reason: format!(
+                                "{at}.params_schema.properties keys must \
+                                 name an argument (found a blank name): \
+                                 the host enforces only a JSON Schema \
+                                 subset (`required` keys, property \
+                                 `type`s, \
+                                 `additionalProperties: false`), so a \
+                                 blank property name declares no \
+                                 argument a caller can meaningfully \
+                                 supply and, under a closed schema, \
+                                 every real argument would be refused \
+                                 as undeclared — name the intended \
+                                 argument, for example \
+                                 {{\"properties\": {{\"span_m\": \
+                                 {{\"type\": \"number\"}}}}}}, or drop \
+                                 the blank property"
+                            ),
+                        });
+                    }
                     property_names.push(name.as_str());
                     let Some(property) = property.as_object() else {
                         return Err(ExtError::BadManifest {
@@ -2458,6 +2488,133 @@ mod tests {
             serde_json::json!({"required": ["span_m", "chord_m"]}),
             serde_json::json!({"required": ["span_m", "span_m"]}),
             serde_json::json!({"required": []}),
+        ] {
+            let m = manifest_with(vec![cap_with_schema(CapabilityKind::McpTool, Some(schema))]);
+            m.validate()
+                .unwrap_or_else(|e| panic!("legal params_schema must validate: {e}"));
+        }
+    }
+
+    /// A `properties` key that is empty or whitespace-only
+    /// declares no argument a caller can meaningfully supply,
+    /// so the declared property can never be the intended
+    /// argument and, under a closed schema, every real
+    /// argument is refused as undeclared. Refuse it at
+    /// validate naming `capabilities[i].params_schema.properties`;
+    /// named properties (including a name with internal
+    /// spaces) stay legal.
+    #[test]
+    fn blank_property_name_in_params_schema_is_refused_at_validate() {
+        let cap_with_schema = |kind: CapabilityKind, schema: Option<serde_json::Value>| {
+            let mut cap = cap_add("user.x");
+            cap.kind = kind;
+            cap.params_schema = schema;
+            cap
+        };
+
+        for schema in [
+            serde_json::json!({"properties": {"": {"type": "number"}}}),
+            serde_json::json!({"properties": {"   ": {"type": "number"}}}),
+            serde_json::json!({
+                "required": ["span_m"],
+                "properties": {
+                    "span_m": {"type": "number"},
+                    "\t": {"type": "string"}
+                },
+                "additionalProperties": false
+            }),
+        ] {
+            let m = manifest_with(vec![cap_with_schema(
+                CapabilityKind::McpTool,
+                Some(schema.clone()),
+            )]);
+            let err = m.validate().unwrap_err();
+            assert!(
+                matches!(err, ExtError::BadManifest { .. }),
+                "{schema}: {err}"
+            );
+            let err = err.to_string();
+            assert!(
+                err.contains("capabilities[0].params_schema.properties"),
+                "{schema}: {err}"
+            );
+            assert!(err.contains("blank"), "{schema}: {err}");
+        }
+
+        // The blank property is named at the offending
+        // capability's index, and the check applies on every
+        // kind, not only `mcp_tool`.
+        let mut second = cap_add("user.y");
+        second.kind = CapabilityKind::Solver;
+        second.params_schema = Some(serde_json::json!({"properties": {" ": {"type": "number"}}}));
+        let m = manifest_with(vec![cap_add("user.x"), second]);
+        let err = m.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("capabilities[1].params_schema.properties"),
+            "{err}"
+        );
+        assert!(err.contains("blank"), "{err}");
+
+        // The refusal also fires through a JSON round-trip:
+        // serialising and re-reading the manifest does not
+        // launder a blank property name into a legal one.
+        let m = manifest_with(vec![cap_with_schema(
+            CapabilityKind::McpTool,
+            Some(serde_json::json!({"properties": {"  ": {"type": "number"}}})),
+        )]);
+        let text = m.to_json_string().unwrap();
+        let err = ExtensionManifest::from_json_str(&text, "extension.json")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("capabilities[0].params_schema.properties"),
+            "{err}"
+        );
+        assert!(err.contains("blank"), "{err}");
+
+        // Legal: a named property in a full closed schema,
+        // empty `properties`, a property with no `type`, every
+        // known property `type`, `additionalProperties: false`
+        // alone, empty `required` with a closed schema,
+        // duplicate `required` entries, descriptive keywords,
+        // and a name with an internal space.
+        for schema in [
+            serde_json::json!({
+                "type": "object",
+                "required": ["span_m"],
+                "properties": {"span_m": {"type": "number"}},
+                "additionalProperties": false
+            }),
+            serde_json::json!({"properties": {}}),
+            serde_json::json!({"properties": {"span_m": {}}}),
+            serde_json::json!({"properties": {
+                "a_number": {"type": "number"},
+                "an_integer": {"type": "integer"},
+                "a_string": {"type": "string"},
+                "a_boolean": {"type": "boolean"},
+                "an_object": {"type": "object"},
+                "an_array": {"type": "array"},
+                "a_null": {"type": "null"}
+            }}),
+            serde_json::json!({"additionalProperties": false}),
+            serde_json::json!({
+                "required": [],
+                "properties": {"span_m": {"type": "number"}},
+                "additionalProperties": false
+            }),
+            serde_json::json!({
+                "required": ["span_m", "span_m"],
+                "properties": {"span_m": {"type": "number"}},
+                "additionalProperties": false
+            }),
+            serde_json::json!({
+                "title": "Span arguments",
+                "description": "Arguments for the span solver",
+                "properties": {
+                    "span_m": {"type": "number", "description": "Wing span"}
+                }
+            }),
+            serde_json::json!({"properties": {"span m": {"type": "number"}}}),
         ] {
             let m = manifest_with(vec![cap_with_schema(CapabilityKind::McpTool, Some(schema))]);
             m.validate()
