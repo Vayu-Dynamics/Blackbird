@@ -10244,3 +10244,36 @@ fn live_refuses_extension_flags_by_name() {
     assert!(frame["sim_time_s"].as_f64().unwrap() > 0.0, "{frame}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn verify_and_report_group_empty_entry_is_named() {
+    let dir = temp_dir("group-empty-entry");
+    // An empty segment in --group (leading, trailing, or doubled comma)
+    // must be named as an empty entry, mirroring --cases, instead of the
+    // core parser's "unknown verify group ''".
+    for args in [
+        vec!["verify", "--group", ","],
+        vec!["verify", "--group", "tier,"],
+        vec!["verify", "--group", "tier,,demo"],
+        vec!["report", "--group", ",tier"],
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        assert!(
+            err.contains("empty entry"),
+            "{args:?} stderr names the empty entry: {err}"
+        );
+        assert!(
+            !err.contains("unknown verify group ''"),
+            "{args:?} stderr must not blame an unknown group: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

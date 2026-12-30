@@ -8859,13 +8859,24 @@ fn tier_verification() -> serde_json::Value {
 
 /// Parse a `--group` list. An explicitly empty list is refused: the core
 /// parser reads "" as "all groups", so `--group ""` would silently run
-/// the full gate the caller asked to bound.
+/// the full gate the caller asked to bound. An empty entry (leading,
+/// trailing, or doubled comma) is named as such, mirroring `--cases`,
+/// instead of reaching the core parser as an unknown group `''`.
 fn parse_verify_groups(group: Option<&str>) -> Result<Vec<VerifyGroup>> {
     match group {
         Some(csv) if csv.trim().is_empty() => anyhow::bail!(
             "--group is empty; name at least one verify group (see --list-groups) or omit --group for all groups"
         ),
-        Some(csv) => VerifyGroup::parse_list(csv).map_err(anyhow::Error::msg),
+        Some(csv) => {
+            if csv.split(',').any(|entry| entry.trim().is_empty()) {
+                anyhow::bail!(
+                    "--group '{csv}' contains an empty entry; name each group once, \
+                     comma-separated (see --list-groups), with no leading, trailing, \
+                     or doubled comma"
+                );
+            }
+            VerifyGroup::parse_list(csv).map_err(anyhow::Error::msg)
+        }
         None => Ok(VerifyGroup::all().to_vec()),
     }
 }
