@@ -1016,6 +1016,21 @@ impl ExtensionManifest {
                 )));
             }
         }
+        // The manifest `license` names the terms the extension
+        // ships under; an absent license is the no-license
+        // form. A blank license names no terms yet claims some
+        // are stated, so it would pass validate only to surface
+        // as an empty license downstream; refuse it by name
+        // here, mirroring the blank description refusal above.
+        // Any non-blank license stays legal: validate does not
+        // parse SPDX expressions.
+        if let Some(license) = &self.license {
+            if license.trim().is_empty() {
+                return Err(bad("license is blank: name the license this extension \
+                     ships under, or omit `license`"
+                    .to_string()));
+            }
+        }
         let has_entry = self
             .entry
             .as_deref()
@@ -2921,6 +2936,51 @@ mod tests {
             m.description = description.map(|d| d.to_string());
             m.validate()
                 .unwrap_or_else(|e| panic!("legal description {description:?} must validate: {e}"));
+        }
+    }
+
+    #[test]
+    fn blank_manifest_license_is_refused_at_validate() {
+        // The manifest `license` names the terms the extension
+        // ships under; an absent license is the no-license
+        // form. A blank license names no terms yet claims some
+        // are stated, so it passed validate only to surface as
+        // an empty license downstream instead of being refused
+        // by name here, mirroring the blank description
+        // refusal. Any non-blank license stays legal: validate
+        // does not parse SPDX expressions.
+        for license in ["", "   ", "\t"] {
+            let mut m = manifest_with(Vec::new());
+            m.license = Some(license.to_string());
+            let err = m.validate().unwrap_err();
+            assert!(
+                matches!(err, ExtError::BadManifest { .. }),
+                "{license:?}: {err}"
+            );
+            let err = err.to_string();
+            assert!(err.contains("license"), "{license:?}: {err}");
+            assert!(err.contains("blank"), "{license:?}: {err}");
+        }
+
+        // The refusal also fires through a JSON round-trip:
+        // serialising and re-reading the manifest does not
+        // launder a blank license into a legal one.
+        let mut m = manifest_with(Vec::new());
+        m.license = Some(" ".to_string());
+        let text = m.to_json_string().unwrap();
+        let err = ExtensionManifest::from_json_str(&text, "extension.json")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("license"), "{err}");
+        assert!(err.contains("blank"), "{err}");
+
+        // Legal: no license, a single SPDX id, and an SPDX
+        // expression.
+        for license in [None, Some("Apache-2.0"), Some("MIT OR Apache-2.0")] {
+            let mut m = manifest_with(Vec::new());
+            m.license = license.map(|l| l.to_string());
+            m.validate()
+                .unwrap_or_else(|e| panic!("legal license {license:?} must validate: {e}"));
         }
     }
 
