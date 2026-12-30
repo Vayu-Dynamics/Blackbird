@@ -3003,6 +3003,60 @@ fn dispatch(cli: Cli) -> Result<()> {
             named.join(", ")
         );
     }
+    // --profile/--ext/--ext-dir only select the extension host
+    // a command boots; none of lbm-job4..lbm-job9 (the core
+    // Job 4-9 proof reports) ever boots one, so each would be
+    // silently dropped (`--ext banana` ran core-only, an
+    // invalid --profile was never validated, a missing
+    // --ext-dir never checked). Refuse by name before the
+    // subcommand dispatch, mirroring lbm-bench/lbm-cases, so
+    // the guard runs before any GPU probe, kernel or proof
+    // report. A launcher-derived profile is not an explicit
+    // --profile and is exempt, matching lbm-bench/lbm-cases.
+    if matches!(
+        cli.command,
+        Commands::LbmJob4 { .. }
+            | Commands::LbmJob5 { .. }
+            | Commands::LbmJob6 {}
+            | Commands::LbmJob7 { .. }
+            | Commands::LbmJob8 { .. }
+            | Commands::LbmJob9 {}
+    ) && (ext_flags.profile_explicit || !ext_flags.ext.is_empty() || !ext_flags.dirs.is_empty())
+    {
+        let command = match cli.command {
+            Commands::LbmJob4 { .. } => "lbm-job4",
+            Commands::LbmJob5 { .. } => "lbm-job5",
+            Commands::LbmJob6 {} => "lbm-job6",
+            Commands::LbmJob7 { .. } => "lbm-job7",
+            Commands::LbmJob8 { .. } => "lbm-job8",
+            _ => "lbm-job9",
+        };
+        let mut named: Vec<String> = Vec::new();
+        if ext_flags.profile_explicit {
+            named.push(format!(
+                "--profile ({})",
+                ext_flags.profile.as_deref().unwrap_or("")
+            ));
+        }
+        if !ext_flags.ext.is_empty() {
+            named.push(format!("--ext ({})", ext_flags.ext.join(", ")));
+        }
+        if !ext_flags.dirs.is_empty() {
+            let dirs = ext_flags
+                .dirs
+                .iter()
+                .map(|d| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            named.push(format!("--ext-dir ({dirs})"));
+        }
+        anyhow::bail!(
+            "{} cannot be used with {command}: {command} never boots an extension host, so the \
+             selection would be silently dropped; extension gates run under \
+             `verify --ext <ids>` (drop the flag(s) for a core-only {command} command)",
+            named.join(", ")
+        );
+    }
     match cli.command {
         Commands::Run {
             case_file,

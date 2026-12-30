@@ -9592,3 +9592,86 @@ fn lbm_bench_and_cases_refuse_extension_flags_by_name() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn lbm_job4_to_job9_refuse_extension_flags_by_name() {
+    let dir = temp_dir("lbm-job4-9-ext-flags");
+    // --profile/--ext/--ext-dir are global flags, but none of
+    // lbm-job4..lbm-job9 boots an extension host: each runs a
+    // core proof report (GPU/CPU proofs, governor arithmetic,
+    // slab exchange) directly, so each flag would be silently
+    // dropped (an invalid --profile was never validated,
+    // `--ext banana` ran core-only, and a nonexistent
+    // --ext-dir was never checked). Refuse each by name before
+    // any proof runs, mirroring lbm-bench/lbm-cases. Every
+    // command in the family is covered at least once.
+    for (prefix, command, suffix, flags) in [
+        (
+            vec!["--profile", "banana"],
+            vec!["lbm-job6"],
+            vec![],
+            vec!["--profile (banana)"],
+        ),
+        (
+            vec![],
+            vec!["lbm-job4", "--quick"],
+            vec!["--ext", "banana"],
+            vec!["--ext (banana)"],
+        ),
+        (
+            vec!["--ext-dir", "no-such-ext-root"],
+            vec!["lbm-job5", "--quick"],
+            vec![],
+            vec!["--ext-dir (no-such-ext-root)"],
+        ),
+        (
+            vec!["--profile", "banana"],
+            vec!["lbm-job7", "--quick"],
+            vec![],
+            vec!["--profile (banana)"],
+        ),
+        (
+            vec![],
+            vec!["lbm-job8", "--quick"],
+            vec!["--ext", "banana"],
+            vec!["--ext (banana)"],
+        ),
+        (
+            vec!["--profile", "banana"],
+            vec!["lbm-job9"],
+            vec!["--ext", "banana", "--ext-dir", "no-such-ext-root"],
+            vec![
+                "--profile (banana)",
+                "--ext (banana)",
+                "--ext-dir (no-such-ext-root)",
+            ],
+        ),
+    ] {
+        let mut args: Vec<String> = prefix.iter().map(|s| s.to_string()).collect();
+        args.extend(command.iter().map(|s| s.to_string()));
+        args.extend(suffix.iter().map(|s| s.to_string()));
+        let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let out = run(&dir, &arg_refs);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for flag in flags {
+            assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        }
+        assert!(
+            err.contains(command[0]),
+            "{args:?} stderr names the command: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Control: a plain lbm-job6 (governor arithmetic, no
+    // kernel) still runs and reports its refusals.
+    let job6 = stdout_json(&run(&dir, &["lbm-job6"]));
+    assert_eq!(job6["refusals"]["fp16_512cubed"]["refused"], true, "{job6}");
+    assert_eq!(job6["refusals"]["fp32_512cubed"]["refused"], true, "{job6}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
