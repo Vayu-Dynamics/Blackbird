@@ -535,6 +535,36 @@ impl CapabilityDecl {
                 }
             }
         }
+        // A params_schema is a JSON Schema object: argument
+        // validation reads its `required`/`properties` keywords,
+        // so a non-object schema (a boolean, string, number,
+        // array or null) carries none of them and would
+        // silently disable argument validation instead of
+        // refusing. Refuse it by name; an absent schema and any
+        // object schema stay legal on every kind.
+        if let Some(schema) = &self.params_schema {
+            if !schema.is_object() {
+                let found = match schema {
+                    serde_json::Value::Null => "null",
+                    serde_json::Value::Bool(_) => "boolean",
+                    serde_json::Value::Number(_) => "number",
+                    serde_json::Value::String(_) => "string",
+                    serde_json::Value::Array(_) => "array",
+                    serde_json::Value::Object(_) => "object",
+                };
+                return Err(ExtError::BadManifest {
+                    path: "<manifest>".to_string(),
+                    reason: format!(
+                        "{at}.params_schema must be a JSON object (found {found}): \
+                         a non-object schema carries no `required`/`properties` \
+                         keywords, so it would silently disable argument \
+                         validation — write it as an object, for example \
+                         {{\"type\": \"object\", \"properties\": {{...}}}}, or omit \
+                         params_schema"
+                    ),
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -1674,6 +1704,95 @@ mod tests {
             .to_string();
         assert!(err.contains("capabilities[0].target"), "{err}");
         assert!(err.contains("solver:vlm"), "{err}");
+    }
+
+    /// A non-object `params_schema` can never carry the
+    /// `required`/`properties` keywords argument validation
+    /// reads, so it would silently disable that validation
+    /// instead of refusing: it must refuse at validate naming
+    /// `capabilities[i].params_schema`. An absent schema, an
+    /// empty/full object schema, and a JSON `null` (which
+    /// deserializes to absent) stay legal.
+    #[test]
+    fn non_object_capability_params_schemas_are_refused_at_validate() {
+        let cap_with_schema = |kind: CapabilityKind, schema: Option<serde_json::Value>| {
+            let mut cap = cap_add("user.x");
+            cap.kind = kind;
+            cap.params_schema = schema;
+            cap
+        };
+
+        for (schema, kind_name) in [
+            (serde_json::json!(false), "boolean"),
+            (serde_json::json!(true), "boolean"),
+            (serde_json::json!("strict"), "string"),
+            (serde_json::json!(42), "number"),
+            (serde_json::json!([]), "array"),
+            (serde_json::Value::Null, "null"),
+        ] {
+            let m = manifest_with(vec![cap_with_schema(
+                CapabilityKind::McpTool,
+                Some(schema.clone()),
+            )]);
+            let err = m.validate().unwrap_err();
+            assert!(
+                matches!(err, ExtError::BadManifest { .. }),
+                "{schema}: {err}"
+            );
+            let err = err.to_string();
+            assert!(
+                err.contains("capabilities[0].params_schema"),
+                "{schema}: {err}"
+            );
+            assert!(err.contains("must be a JSON object"), "{schema}: {err}");
+            assert!(err.contains(kind_name), "{schema}: {err}");
+        }
+
+        // The JSON path (a hand-written extension.json) refuses too.
+        let m = manifest_with(vec![cap_with_schema(
+            CapabilityKind::McpTool,
+            Some(serde_json::json!(false)),
+        )]);
+        let text = m.to_json_string().unwrap();
+        let err = ExtensionManifest::from_json_str(&text, "extension.json")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("capabilities[0].params_schema"), "{err}");
+
+        // Legal: no schema, an empty object schema, and a full
+        // object schema on an `mcp_tool` capability.
+        for schema in [
+            None,
+            Some(serde_json::json!({})),
+            Some(serde_json::json!({
+                "type": "object",
+                "required": ["span_m"],
+                "properties": {"span_m": {"type": "number"}},
+                "additionalProperties": false
+            })),
+        ] {
+            let m = manifest_with(vec![cap_with_schema(CapabilityKind::McpTool, schema)]);
+            m.validate()
+                .unwrap_or_else(|e| panic!("legal params_schema must validate: {e}"));
+        }
+
+        // Legal: an object schema on a non-`mcp_tool` kind.
+        let m = manifest_with(vec![cap_with_schema(
+            CapabilityKind::Solver,
+            Some(serde_json::json!({"type": "object"})),
+        )]);
+        m.validate()
+            .unwrap_or_else(|e| panic!("object schema on solver must validate: {e}"));
+
+        // Legal: a JSON `null` params_schema deserializes to
+        // absent, unlike a struct-level `Some(Value::Null)`.
+        let m = manifest_with(vec![cap_with_schema(CapabilityKind::McpTool, None)]);
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&m.to_json_string().unwrap()).unwrap();
+        raw["capabilities"][0]["params_schema"] = serde_json::Value::Null;
+        let back = ExtensionManifest::from_json_str(&raw.to_string(), "extension.json")
+            .unwrap_or_else(|e| panic!("JSON null params_schema must validate: {e}"));
+        assert_eq!(back.capabilities[0].params_schema, None);
     }
 
     #[test]
