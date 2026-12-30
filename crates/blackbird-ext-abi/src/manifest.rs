@@ -552,6 +552,13 @@ impl CapabilityDecl {
         // disable the very check it declares. Refuse each
         // malformed keyword by name; descriptive keywords the
         // host does not enforce stay legal.
+        //
+        // The schema describes the argument object, so a root
+        // `type` present and not exactly `object` is likewise
+        // refused: the host never reads the root `type`, so
+        // `{"type": "string"}` would silently claim the
+        // arguments are not an object while object validation
+        // ran anyway. An absent root `type` stays legal.
         if let Some(schema) = &self.params_schema {
             let kind_of = |value: &serde_json::Value| match value {
                 serde_json::Value::Null => "null",
@@ -575,6 +582,28 @@ impl CapabilityDecl {
                     ),
                 });
             };
+            if let Some(ty) = schema.get("type") {
+                if ty.as_str() != Some("object") {
+                    let found = match ty.as_str() {
+                        Some(name) => format!("`{name}`"),
+                        None => kind_of(ty).to_string(),
+                    };
+                    return Err(ExtError::BadManifest {
+                        path: "<manifest>".to_string(),
+                        reason: format!(
+                            "{at}.params_schema.type must be `object` \
+                             (found {found}): params_schema describes the \
+                             argument object and the host enforces only a \
+                             JSON Schema subset (`required` keys, property \
+                             `type`s, `additionalProperties: false`), so a \
+                             non-object root `type` would be silently \
+                             ignored while object validation ran anyway — \
+                             write it as {{\"type\": \"object\", \
+                             \"properties\": {{...}}}}, or omit `type`"
+                        ),
+                    });
+                }
+            }
             if let Some(required) = schema.get("required") {
                 let Some(entries) = required.as_array() else {
                     return Err(ExtError::BadManifest {
@@ -2034,6 +2063,136 @@ mod tests {
         let mut legal = vec![
             None,
             Some(serde_json::json!({})),
+            Some(serde_json::json!({"required": []})),
+            Some(serde_json::json!({"properties": {}})),
+            Some(serde_json::json!({"properties": {"span_m": {}}})),
+            Some(serde_json::json!({"additionalProperties": true})),
+            Some(serde_json::json!({"additionalProperties": false})),
+            Some(serde_json::json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "title": "Span arguments",
+                "description": "Descriptive keywords are not enforced",
+                "type": "object",
+                "required": ["span_m"],
+                "properties": {"span_m": {"type": "number", "description": "metres"}},
+                "additionalProperties": false
+            })),
+            Some(serde_json::json!({"required": ["span_m"], "properties": {}})),
+            Some(serde_json::json!({"required": ["span_m", "span_m"]})),
+        ];
+        for ty in [
+            "number", "integer", "string", "boolean", "object", "array", "null",
+        ] {
+            legal.push(Some(
+                serde_json::json!({"properties": {"span_m": {"type": ty}}}),
+            ));
+        }
+        for schema in legal {
+            let m = manifest_with(vec![cap_with_schema(CapabilityKind::McpTool, schema)]);
+            m.validate()
+                .unwrap_or_else(|e| panic!("legal params_schema must validate: {e}"));
+        }
+
+        // Legal: a full object schema on a non-`mcp_tool` kind.
+        let m = manifest_with(vec![cap_with_schema(
+            CapabilityKind::Solver,
+            Some(serde_json::json!({
+                "type": "object",
+                "required": ["span_m"],
+                "properties": {"span_m": {"type": "number"}},
+                "additionalProperties": false
+            })),
+        )]);
+        m.validate()
+            .unwrap_or_else(|e| panic!("object schema on solver must validate: {e}"));
+    }
+
+    /// `params_schema` describes the argument object, so its
+    /// root `type`, when present, must be exactly `object`: the
+    /// host enforces only a JSON Schema subset (`required` keys,
+    /// property `type`s, `additionalProperties: false`) and
+    /// never reads the root `type`, so `{"type": "string"}`
+    /// would silently claim the arguments are not an object
+    /// while object validation ran anyway. Refuse it at
+    /// validate naming `capabilities[i].params_schema.type`; an
+    /// absent root `type` stays legal.
+    #[test]
+    fn non_object_capability_params_schema_root_type_is_refused_at_validate() {
+        let cap_with_schema = |kind: CapabilityKind, schema: Option<serde_json::Value>| {
+            let mut cap = cap_add("user.x");
+            cap.kind = kind;
+            cap.params_schema = schema;
+            cap
+        };
+
+        for ty in [
+            serde_json::json!("string"),
+            serde_json::json!("array"),
+            serde_json::json!("objct"),
+            serde_json::json!(42),
+            serde_json::json!(true),
+            serde_json::json!(["object"]),
+        ] {
+            let schema = serde_json::json!({"type": ty});
+            let m = manifest_with(vec![cap_with_schema(
+                CapabilityKind::McpTool,
+                Some(schema.clone()),
+            )]);
+            let err = m.validate().unwrap_err();
+            assert!(
+                matches!(err, ExtError::BadManifest { .. }),
+                "{schema}: {err}"
+            );
+            let err = err.to_string();
+            assert!(
+                err.contains("capabilities[0].params_schema.type"),
+                "{schema}: {err}"
+            );
+            assert!(err.contains("object"), "{schema}: {err}");
+        }
+
+        // The index in the refusal is the offending capability's.
+        let mut second = cap_add("user.y");
+        second.params_schema = Some(serde_json::json!({"type": "string"}));
+        let m = manifest_with(vec![cap_add("user.x"), second]);
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("capabilities[1].params_schema.type"), "{err}");
+
+        // The check applies on every kind, like the non-object
+        // and malformed-keyword refusals above, not only
+        // `mcp_tool`.
+        let m = manifest_with(vec![cap_with_schema(
+            CapabilityKind::Solver,
+            Some(serde_json::json!({"type": "string"})),
+        )]);
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("capabilities[0].params_schema.type"), "{err}");
+
+        // The JSON path (a hand-written extension.json) refuses too.
+        let m = manifest_with(vec![cap_with_schema(
+            CapabilityKind::McpTool,
+            Some(serde_json::json!({"type": ["object"]})),
+        )]);
+        let text = m.to_json_string().unwrap();
+        let err = ExtensionManifest::from_json_str(&text, "extension.json")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("capabilities[0].params_schema.type"), "{err}");
+
+        // Legal: absent schema, `{}`, root `type: "object"`, a
+        // full object schema, and every legal shape from the
+        // malformed-keyword refusal above (none of which carries
+        // a non-object root `type`).
+        let mut legal = vec![
+            None,
+            Some(serde_json::json!({})),
+            Some(serde_json::json!({"type": "object"})),
+            Some(serde_json::json!({
+                "type": "object",
+                "required": ["span_m"],
+                "properties": {"span_m": {"type": "number"}},
+                "additionalProperties": false
+            })),
             Some(serde_json::json!({"required": []})),
             Some(serde_json::json!({"properties": {}})),
             Some(serde_json::json!({"properties": {"span_m": {}}})),
