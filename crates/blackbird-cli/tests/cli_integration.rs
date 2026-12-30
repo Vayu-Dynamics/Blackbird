@@ -9675,3 +9675,61 @@ fn lbm_job4_to_job9_refuse_extension_flags_by_name() {
     assert_eq!(job6["refusals"]["fp32_512cubed"]["refused"], true, "{job6}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn truth_refuses_extension_flags_by_name() {
+    let dir = temp_dir("truth-ext-flags");
+    // --profile/--ext/--ext-dir are global flags, but truth
+    // never boots an extension host: it runs the core truth
+    // sweep directly, so each flag would be silently dropped
+    // (an invalid --profile was never validated, `--ext banana`
+    // ran core-only, and a nonexistent --ext-dir was never
+    // checked). Refuse each by name before the sweep runs,
+    // mirroring lbm-job4..lbm-job9.
+    for (args, flags) in [
+        (
+            vec!["--profile", "banana", "truth"],
+            vec!["--profile (banana)"],
+        ),
+        (vec!["truth", "--ext", "banana"], vec!["--ext (banana)"]),
+        (
+            vec!["--ext-dir", "no-such-ext-root", "truth"],
+            vec!["--ext-dir (no-such-ext-root)"],
+        ),
+        (
+            vec![
+                "--profile",
+                "banana",
+                "truth",
+                "--ext",
+                "banana",
+                "--ext-dir",
+                "no-such-ext-root",
+            ],
+            vec![
+                "--profile (banana)",
+                "--ext (banana)",
+                "--ext-dir (no-such-ext-root)",
+            ],
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for flag in flags {
+            assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        }
+        assert!(err.contains("truth"), "{args:?} stderr names truth: {err}");
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Control: a plain truth still runs the sweep.
+    let truth = stdout_json(&run(&dir, &["truth"]));
+    assert_eq!(truth["rows"].as_array().unwrap().len(), 39, "{truth}");
+    assert_eq!(truth["gpu_gates_rerun_here"], false, "{truth}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
