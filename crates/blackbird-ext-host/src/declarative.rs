@@ -175,6 +175,18 @@ impl DeclarativePack {
                 backend: "declarative".to_string(),
                 reason: format!("{}: {e}", entry.display()),
             })?;
+        if let Some((key, line, column)) = blackbird_ext_abi::manifest::duplicate_json_key(&text) {
+            return Err(ExtHostError::Backend {
+                id: manifest.id.clone(),
+                backend: "declarative".to_string(),
+                reason: format!(
+                    "{}: duplicate JSON key `{key}` at line {line}, column {column}: \
+                     serde keeps only the last occurrence, so the earlier `{key}` \
+                     would be silently dropped; keep exactly one `{key}` per object",
+                    entry.display()
+                ),
+            });
+        }
         let dir = entry
             .parent()
             .map(Path::to_path_buf)
@@ -1359,6 +1371,60 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
             serde_json::json!({"k": 2})
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn duplicate_json_keys_in_pack_json_are_refused() {
+        // serde keeps the last duplicate silently: the first `data`
+        // entry would vanish with no error, so the raw text is refused.
+        let dir = std::env::temp_dir().join(format!("bb-pack-dupkey-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pack.json");
+        let manifest = manifest_with(&[
+            ("user.pack.table", CapabilityKind::AssetPack),
+            ("user.pack.answer", CapabilityKind::McpTool),
+        ]);
+        for (label, text, key) in [
+            (
+                "conflicting",
+                r#"{"data": {"user.pack.table": {"k": 1}, "user.pack.table": {"k": 2}}}"#,
+                "user.pack.table",
+            ),
+            (
+                "identical",
+                r#"{"data": {"user.pack.table": {"k": 1}, "user.pack.table": {"k": 1}}}"#,
+                "user.pack.table",
+            ),
+            (
+                "nested payload",
+                r#"{"data": {"user.pack.table": {"k": 1, "k": 2}}}"#,
+                "k",
+            ),
+            (
+                "escaped spelling",
+                r#"{"data": {"user.pack.table": {"k": 1, "\u006b": 2}}}"#,
+                "k",
+            ),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let err = DeclarativePack::load(&manifest, &path)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("duplicate"), "{label}: {err}");
+            assert!(err.contains(&format!("`{key}`")), "{label}: {err}");
+            assert!(err.contains("line 1"), "{label}: {err}");
+        }
+        // Controls: the same key in different objects/sections loads, and
+        // duplicate-looking text inside a string value is just a string.
+        for text in [
+            r#"{"data": {"user.pack.table": {"k": 1}}, "capabilities": {"user.pack.answer": {"k": 2}}}"#,
+            r#"{"data": {"user.pack.table": "{\"k\":1,\"k\":2}"}, "capabilities": {"user.pack.answer": {"k": 2}}}"#,
+        ] {
+            std::fs::write(&path, text).unwrap();
+            DeclarativePack::load(&manifest, &path)
+                .unwrap_or_else(|e| panic!("control must load: {e}"));
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -926,6 +926,110 @@ fn default_abi_version() -> u32 {
     EXT_ABI_VERSION
 }
 
+/// First duplicate object key in raw JSON text, as
+/// `(key, line, column)` of the second occurrence (1-based, column of
+/// the opening quote), or `None`.
+///
+/// `serde_json` keeps the last duplicate silently, so a hand-written
+/// `extension.json`/`pack.json` can lose an entry with no error. This
+/// scans the raw text — call it only after a successful parse, so the
+/// input is known-valid JSON; anything unexpected bails to `None`
+/// rather than guessing. Keys are compared decoded, so an escaped
+/// spelling (`"k"` vs `"\u006b"`) still collides, while the same key
+/// in different objects, and duplicate-looking text inside a string
+/// value, do not.
+pub fn duplicate_json_key(text: &str) -> Option<(String, usize, usize)> {
+    enum Frame {
+        Object(std::collections::HashSet<String>),
+        Array,
+    }
+    let bytes = text.as_bytes();
+    let mut stack: Vec<Frame> = Vec::new();
+    let (mut line, mut col) = (1usize, 1usize);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => {
+                line += 1;
+                col = 1;
+                i += 1;
+            }
+            b'{' => {
+                stack.push(Frame::Object(std::collections::HashSet::new()));
+                col += 1;
+                i += 1;
+            }
+            b'[' => {
+                stack.push(Frame::Array);
+                col += 1;
+                i += 1;
+            }
+            b'}' => {
+                if !matches!(stack.pop(), Some(Frame::Object(_))) {
+                    return None;
+                }
+                col += 1;
+                i += 1;
+            }
+            b']' => {
+                if !matches!(stack.pop(), Some(Frame::Array)) {
+                    return None;
+                }
+                col += 1;
+                i += 1;
+            }
+            b'"' => {
+                let (key_line, key_col, start) = (line, col, i);
+                i += 1;
+                col += 1;
+                loop {
+                    match bytes.get(i) {
+                        None => return None,
+                        Some(b'\\') => {
+                            i += 2;
+                            col += 2;
+                        }
+                        Some(b'"') => {
+                            i += 1;
+                            col += 1;
+                            break;
+                        }
+                        Some(_) => {
+                            // Advance one UTF-8 character.
+                            let ch_len = text[i..].chars().next()?.len_utf8();
+                            i += ch_len;
+                            col += 1;
+                        }
+                    }
+                }
+                // A string followed by `:` is an object key; any other
+                // string is a value and cannot collide.
+                let mut j = i;
+                while matches!(bytes.get(j), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b':') {
+                    let key: String = serde_json::from_str(&text[start..i]).ok()?;
+                    match stack.last_mut() {
+                        Some(Frame::Object(keys)) => {
+                            if !keys.insert(key.clone()) {
+                                return Some((key, key_line, key_col));
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            _ => {
+                let ch_len = text[i..].chars().next()?.len_utf8();
+                i += ch_len;
+                col += 1;
+            }
+        }
+    }
+    None
+}
+
 impl ExtensionManifest {
     /// Refuses anything the host could not load, naming the field and the
     /// fix. Never repairs.
@@ -1227,6 +1331,16 @@ impl ExtensionManifest {
                 path: path.to_string(),
                 reason: e.to_string(),
             })?;
+        if let Some((key, line, column)) = duplicate_json_key(text) {
+            return Err(ExtError::BadManifest {
+                path: path.to_string(),
+                reason: format!(
+                    "duplicate JSON key `{key}` at line {line}, column {column}: \
+                     serde keeps only the last occurrence, so the earlier `{key}` \
+                     would be silently dropped; keep exactly one `{key}` per object"
+                ),
+            });
+        }
         manifest
             .validate()
             .map_err(|e| e.with_path(path))?;
@@ -3004,5 +3118,37 @@ mod tests {
         assert!(edit.is_modding());
         let line = edit.capabilities[0].gate_note_line("user.a");
         assert!(line.starts_with(crate::MODDED_MARKER), "{line}");
+    }
+
+    #[test]
+    fn duplicate_json_keys_in_extension_json_are_refused() {
+        // serde keeps the last duplicate silently: a second `required`
+        // would quietly drop the first, so the raw text is refused.
+        let dup = r#"{
+            "id": "user.test", "name": "Test", "version": "0.1.0",
+            "backend": "declarative", "entry": "pack.json",
+            "capabilities": [{"kind": "solver", "id": "user.test.main",
+                "mode": "add",
+                "params_schema": {"type": "object", "required": ["a"],
+                    "required": [],
+                    "properties": {"a": {"type": "number"}}}}]
+        }"#;
+        let err = ExtensionManifest::from_json_str(dup, "extension.json")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate"), "{err}");
+        assert!(err.contains("`required`"), "{err}");
+        assert!(err.contains("line 7, column 21"), "{err}");
+
+        let clean = r#"{
+            "id": "user.test", "name": "Test", "version": "0.1.0",
+            "backend": "declarative", "entry": "pack.json",
+            "capabilities": [{"kind": "solver", "id": "user.test.main",
+                "mode": "add",
+                "params_schema": {"type": "object", "required": ["a"],
+                    "properties": {"a": {"type": "number"}}}}]
+        }"#;
+        ExtensionManifest::from_json_str(clean, "extension.json")
+            .expect("a clean params_schema must parse");
     }
 }
