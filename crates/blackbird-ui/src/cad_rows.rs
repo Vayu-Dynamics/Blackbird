@@ -3992,7 +3992,12 @@ fn resultant_text(v: [f64; 3], unit: &str) -> (String, RowTone) {
 /// other sequence), so a same-length field with duplicated,
 /// foreign or reordered ids is INVALID and every row that names
 /// or ranks elements — both stress maxima, the load path and
-/// summary, the safety factor — is withheld.
+/// summary, the safety factor — is withheld. The resultants are
+/// bound the same way: producers gate every persisted result on
+/// `EquilibriumReport::passed`, so finite reaction/applied sums
+/// that do not cancel within that scale-aware tolerance are
+/// INVALID and render only as recorded, never as a balanced
+/// result (a non-finite sum keeps its unavailable row instead).
 pub fn result_field_rows(
     results: Option<&StructResults>,
     mesh: Option<&StructMesh>,
@@ -4407,19 +4412,88 @@ pub fn result_field_rows(
     }
 
     // Resultants as recorded (equilibrium rows show only the
-    // normalised residuals).
-    for (label, v, unit) in [
-        ("Reaction sum", r.reaction_sum_n, "N"),
-        ("Applied load sum", r.applied_load_sum_n, "N"),
-        ("Reaction moment sum", r.reaction_moment_sum_nm, "N·m"),
+    // normalised residuals), bound to the equilibrium gate every
+    // producer applies before persisting: finite sums that do not
+    // cancel within the scale-aware tolerance are INVALID. Each
+    // pair is judged on its own, so an unbalanced force pair does
+    // not taint balanced moments or vice versa. A pair carrying a
+    // non-finite component keeps the unavailable row
+    // `resultant_text` gives it; the residual of a non-finite sum
+    // proves nothing beyond that.
+    let equilibrium = EquilibriumReport::new(
+        r.applied_load_sum_n,
+        r.reaction_sum_n,
+        r.applied_load_moment_sum_nm,
+        r.reaction_moment_sum_nm,
+    );
+    let pair_balanced = |a: [f64; 3], b: [f64; 3], passed: bool| {
+        passed || a.iter().chain(b.iter()).any(|c| !c.is_finite())
+    };
+    let force_balanced = pair_balanced(
+        r.applied_load_sum_n,
+        r.reaction_sum_n,
+        equilibrium.force_passed,
+    );
+    let moment_balanced = pair_balanced(
+        r.applied_load_moment_sum_nm,
+        r.reaction_moment_sum_nm,
+        equilibrium.moment_passed,
+    );
+    let residual_text = |normalised: f64| {
+        if normalised.is_finite() {
+            format!("normalised residual {normalised:.3e}")
+        } else {
+            "non-finite normalised residual".to_string()
+        }
+    };
+    for (label, v, unit, balanced, normalised) in [
+        (
+            "Reaction sum",
+            r.reaction_sum_n,
+            "N",
+            force_balanced,
+            equilibrium.normalised_force_residual,
+        ),
+        (
+            "Applied load sum",
+            r.applied_load_sum_n,
+            "N",
+            force_balanced,
+            equilibrium.normalised_force_residual,
+        ),
+        (
+            "Reaction moment sum",
+            r.reaction_moment_sum_nm,
+            "N·m",
+            moment_balanced,
+            equilibrium.normalised_moment_residual,
+        ),
         (
             "Applied load moment sum",
             r.applied_load_moment_sum_nm,
             "N·m",
+            moment_balanced,
+            equilibrium.normalised_moment_residual,
         ),
     ] {
         let (text, tone) = resultant_text(v, unit);
-        rows.push(row(label, text, tone));
+        if balanced {
+            rows.push(row(label, text, tone));
+        } else {
+            rows.push(row(
+                label,
+                format!(
+                    "INVALID — recorded {text}; the reaction and applied \
+                     sums do not cancel within the equilibrium tolerance \
+                     ({}, tol {:.1e}) producers gate on, so they were \
+                     edited or grafted from another run and are not a \
+                     balanced result",
+                    residual_text(normalised),
+                    blackbird_structures::workflow::EQUILIBRIUM_REL_TOL
+                ),
+                RowTone::Warning,
+            ));
+        }
     }
 
     // Load path as recorded, cross-checked against the ranking the
@@ -11375,5 +11449,80 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn result_field_unbalanced_resultants_not_rendered_as_fact() {
+        // Producers gate every persisted result on
+        // `EquilibriumReport::passed`: reaction resultants cancel
+        // the applied resultants within the scale-aware tolerance
+        // (`validate_struct_results`, and the workflow loader
+        // refuses a stored report that did not pass). Finite sums
+        // that do not cancel were therefore edited or grafted from
+        // another run, however consistent the rest of the record
+        // is, and must not render as a balanced result.
+        let baseline = result_field_rows(Some(&field_results()), Some(&field_mesh(2, 2)));
+        for label in [
+            "Reaction sum",
+            "Applied load sum",
+            "Reaction moment sum",
+            "Applied load moment sum",
+        ] {
+            assert_eq!(receipt_row(&baseline, label).tone, RowTone::Neutral);
+        }
+
+        // Force pair unbalanced (reaction 90 N against -100 N
+        // applied), moment pair still balanced: only the force
+        // rows are refused.
+        let mut force = field_results();
+        force.reaction_sum_n = [0.0, 90.0, 0.0];
+        let rows = result_field_rows(Some(&force), Some(&field_mesh(2, 2)));
+        for label in ["Reaction sum", "Applied load sum"] {
+            let r = receipt_row(&rows, label);
+            assert!(r.value.contains("INVALID"), "{label}: {rows:?}");
+            assert!(r.value.contains("do not cancel"), "{label}: {rows:?}");
+            assert_eq!(r.tone, RowTone::Warning, "{label}");
+        }
+        for label in ["Reaction moment sum", "Applied load moment sum"] {
+            assert_eq!(
+                receipt_row(&rows, label),
+                receipt_row(&baseline, label),
+                "{label} stays byte-identical when only forces are off"
+            );
+        }
+        // Rows that do not depend on the resultants are unchanged.
+        assert_eq!(
+            receipt_row(&rows, "Max von Mises (field)"),
+            receipt_row(&baseline, "Max von Mises (field)")
+        );
+
+        // Moment pair unbalanced, force pair balanced: only the
+        // moment rows are refused.
+        let mut moment = field_results();
+        moment.reaction_moment_sum_nm = [0.0, 0.0, 50.0];
+        let rows = result_field_rows(Some(&moment), Some(&field_mesh(2, 2)));
+        for label in ["Reaction moment sum", "Applied load moment sum"] {
+            let r = receipt_row(&rows, label);
+            assert!(r.value.contains("INVALID"), "{label}: {rows:?}");
+            assert!(r.value.contains("do not cancel"), "{label}: {rows:?}");
+            assert_eq!(r.tone, RowTone::Warning, "{label}");
+        }
+        for label in ["Reaction sum", "Applied load sum"] {
+            assert_eq!(
+                receipt_row(&rows, label),
+                receipt_row(&baseline, label),
+                "{label} stays byte-identical when only moments are off"
+            );
+        }
+
+        // A residual inside the tolerance still renders verbatim:
+        // 100 N applied, reaction off by 5e-5 N is a normalised
+        // residual of 5e-7, within the 1e-6 gate.
+        let mut within = field_results();
+        within.reaction_sum_n = [0.0, 100.0 - 5.0e-5, 0.0];
+        let rows = result_field_rows(Some(&within), Some(&field_mesh(2, 2)));
+        let reaction = receipt_row(&rows, "Reaction sum");
+        assert!(!reaction.value.contains("INVALID"), "{rows:?}");
+        assert_eq!(reaction.tone, RowTone::Neutral);
     }
 }
