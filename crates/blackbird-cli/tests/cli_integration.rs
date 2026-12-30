@@ -9096,3 +9096,153 @@ fn weather_refuses_extension_flags_by_name() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn aircraft_build_refuses_extension_flags_by_name() {
+    let dir = temp_dir("aircraft-build-ext-flags");
+    let assembly = write(
+        &dir,
+        "assembly.json",
+        r#"{"name":"cli-it-trainer","components":[
+             {"kind":"wing","material":"Al 7075-T6","name":"main_wing",
+              "params":{"kind":"wing","span_m":4.0,"root_chord_m":1.0,
+                        "tip_chord_m":0.8,"thickness_ratio":0.12,
+                        "span_stations":5,"chord_points":12}}]}"#,
+    );
+    let assembly = assembly.to_str().unwrap();
+    let materials = repo_path(&["materials"]);
+    let materials = materials.to_str().unwrap();
+    // --profile/--ext/--ext-dir are global flags, but `aircraft
+    // build` only builds component meshes and never boots an
+    // extension host, so each would be silently dropped: an
+    // invalid --profile was never validated, `--ext banana`
+    // built core-only, and a nonexistent --ext-dir was never
+    // checked. Refuse each by name, mirroring aircraft list.
+    // The refusal runs before the assembly file is read, so a
+    // missing assembly still names the flag rather than the
+    // file, and no out_dir is created.
+    for (idx, (prefix, suffix, flags)) in [
+        (
+            vec!["--profile", "banana"],
+            vec![],
+            vec!["--profile (banana)"],
+        ),
+        (vec![], vec!["--ext", "banana"], vec!["--ext (banana)"]),
+        (
+            vec!["--ext-dir", "no-such-ext-root"],
+            vec![],
+            vec!["--ext-dir (no-such-ext-root)"],
+        ),
+        (
+            vec!["--profile", "banana"],
+            vec!["--ext", "banana", "--ext-dir", "no-such-ext-root"],
+            vec![
+                "--profile (banana)",
+                "--ext (banana)",
+                "--ext-dir (no-such-ext-root)",
+            ],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out_dir = dir.join(format!("built-{idx}"));
+        let mut args: Vec<String> = prefix.iter().map(|s| s.to_string()).collect();
+        args.extend(
+            [
+                "aircraft",
+                "build",
+                assembly,
+                out_dir.to_str().unwrap(),
+                "--materials-dir",
+                materials,
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+        args.extend(suffix.iter().map(|s| s.to_string()));
+        let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let out = run(&dir, &arg_refs);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for flag in flags {
+            assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        }
+        assert!(
+            err.contains("aircraft build"),
+            "{args:?} stderr names the command: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+        assert!(
+            !out_dir.exists(),
+            "{args:?} must not create out_dir {out_dir:?}"
+        );
+    }
+    // Precedence: a ghost input still names the flag, not the
+    // file, and creates no out_dir.
+    let ghost_out = dir.join("built-ghost");
+    let out = run(
+        &dir,
+        &[
+            "--ext",
+            "banana",
+            "aircraft",
+            "build",
+            "ghost.json",
+            ghost_out.to_str().unwrap(),
+            "--materials-dir",
+            materials,
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "aircraft build ghost-input case should fail\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains("--ext (banana)"),
+        "ghost-input stderr names --ext: {err}"
+    );
+    assert!(
+        err.contains("aircraft build"),
+        "ghost-input stderr names the command: {err}"
+    );
+    assert!(
+        !err.contains("ghost.json"),
+        "extension-flag refusal must precede reading the input: {err}"
+    );
+    assert!(
+        stdout(&out).is_empty(),
+        "ghost-input stdout: {}",
+        stdout(&out)
+    );
+    assert!(
+        !ghost_out.exists(),
+        "ghost-input must not create out_dir {ghost_out:?}"
+    );
+    // Control: plain aircraft build still builds the assembly.
+    let out_dir = dir.join("built-control");
+    let report = assert_ok(
+        &run(
+            &dir,
+            &[
+                "aircraft",
+                "build",
+                assembly,
+                out_dir.to_str().unwrap(),
+                "--materials-dir",
+                materials,
+            ],
+        ),
+        "aircraft build (control)",
+    );
+    assert!(report["total_mass_kg"].as_f64().unwrap() > 0.0, "{report}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -3511,6 +3511,48 @@ fn dispatch(cli: Cli) -> Result<()> {
                 out_dir,
                 materials_dir,
             } => {
+                // --profile/--ext/--ext-dir only select the
+                // extension host a command boots; aircraft build
+                // only builds component meshes and never boots
+                // one, so each would be silently dropped
+                // (`--ext banana` built core-only, an invalid
+                // --profile was never validated, a missing
+                // --ext-dir never checked). Refuse by name before
+                // the input is read or out_dir created, mirroring
+                // aircraft list. A launcher-derived profile is
+                // not an explicit --profile and is exempt,
+                // matching aircraft list.
+                if ext_flags.profile_explicit
+                    || !ext_flags.ext.is_empty()
+                    || !ext_flags.dirs.is_empty()
+                {
+                    let mut named: Vec<String> = Vec::new();
+                    if ext_flags.profile_explicit {
+                        named.push(format!(
+                            "--profile ({})",
+                            ext_flags.profile.as_deref().unwrap_or("")
+                        ));
+                    }
+                    if !ext_flags.ext.is_empty() {
+                        named.push(format!("--ext ({})", ext_flags.ext.join(", ")));
+                    }
+                    if !ext_flags.dirs.is_empty() {
+                        let dirs = ext_flags
+                            .dirs
+                            .iter()
+                            .map(|d| d.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        named.push(format!("--ext-dir ({dirs})"));
+                    }
+                    anyhow::bail!(
+                        "{} cannot be used with aircraft build: aircraft build never \
+                         boots an extension host, so the selection would be silently \
+                         dropped; extension gates run under `verify --ext <ids>` (drop \
+                         the flag(s) for a core-only aircraft build)",
+                        named.join(", ")
+                    );
+                }
                 let report =
                     cmd_aircraft_build(&input, &out_dir, materials_dir.as_deref())?;
                 println!("{}", serde_json::to_string_pretty(&report)?);
