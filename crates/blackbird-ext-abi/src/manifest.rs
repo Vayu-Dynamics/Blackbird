@@ -567,6 +567,12 @@ impl CapabilityDecl {
         // undeclared, so every call fails contradictorily.
         // Refuse that combination by name; an undeclared
         // required argument under an open schema stays legal.
+        //
+        // A `required` entry that is empty or whitespace-only
+        // likewise names no argument a caller can meaningfully
+        // supply, so every call would fail demanding a blank
+        // key instead of the intended argument. Refuse it by
+        // name; named arguments stay legal.
         if let Some(schema) = &self.params_schema {
             let kind_of = |value: &serde_json::Value| match value {
                 serde_json::Value::Null => "null",
@@ -632,6 +638,25 @@ impl CapabilityDecl {
                 };
                 for entry in entries {
                     if let Some(name) = entry.as_str() {
+                        if name.trim().is_empty() {
+                            return Err(ExtError::BadManifest {
+                                path: "<manifest>".to_string(),
+                                reason: format!(
+                                    "{at}.params_schema.required entries must \
+                                     name an argument (found a blank name): \
+                                     the host enforces only a JSON Schema \
+                                     subset (`required` keys, property \
+                                     `type`s, \
+                                     `additionalProperties: false`), so a \
+                                     blank entry would demand a blank \
+                                     argument key no caller can \
+                                     meaningfully supply — name the \
+                                     intended argument, for example \
+                                     {{\"required\": [\"span_m\"]}}, or drop \
+                                     the blank entry"
+                                ),
+                            });
+                        }
                         required_names.push(name);
                     }
                     if !entry.is_string() {
@@ -2363,6 +2388,76 @@ mod tests {
                 "required": [],
                 "additionalProperties": false
             }),
+        ] {
+            let m = manifest_with(vec![cap_with_schema(CapabilityKind::McpTool, Some(schema))]);
+            m.validate()
+                .unwrap_or_else(|e| panic!("legal params_schema must validate: {e}"));
+        }
+    }
+
+    /// A `required` entry that is empty or whitespace-only
+    /// names no argument a caller can meaningfully supply, so
+    /// every call would fail demanding a blank key instead of
+    /// the intended argument. Refuse it at validate naming
+    /// `capabilities[i].params_schema.required`; named
+    /// arguments (including duplicate entries, legal above)
+    /// stay legal.
+    #[test]
+    fn blank_required_argument_in_params_schema_is_refused_at_validate() {
+        let cap_with_schema = |kind: CapabilityKind, schema: Option<serde_json::Value>| {
+            let mut cap = cap_add("user.x");
+            cap.kind = kind;
+            cap.params_schema = schema;
+            cap
+        };
+
+        for schema in [
+            serde_json::json!({"required": [""]}),
+            serde_json::json!({"required": ["   "]}),
+            serde_json::json!({
+                "required": ["span_m", "\t"],
+                "properties": {"span_m": {"type": "number"}},
+                "additionalProperties": false
+            }),
+        ] {
+            let m = manifest_with(vec![cap_with_schema(
+                CapabilityKind::McpTool,
+                Some(schema.clone()),
+            )]);
+            let err = m.validate().unwrap_err();
+            assert!(
+                matches!(err, ExtError::BadManifest { .. }),
+                "{schema}: {err}"
+            );
+            let err = err.to_string();
+            assert!(
+                err.contains("capabilities[0].params_schema.required"),
+                "{schema}: {err}"
+            );
+            assert!(err.contains("blank"), "{schema}: {err}");
+        }
+
+        // The blank entry is named at the offending
+        // capability's index, and the check applies on every
+        // kind, not only `mcp_tool`.
+        let mut second = cap_add("user.y");
+        second.kind = CapabilityKind::Solver;
+        second.params_schema = Some(serde_json::json!({"required": [" "]}));
+        let m = manifest_with(vec![cap_add("user.x"), second]);
+        let err = m.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("capabilities[1].params_schema.required"),
+            "{err}"
+        );
+        assert!(err.contains("blank"), "{err}");
+
+        // Legal: named arguments, duplicate entries (legal in
+        // the malformed-keyword refusal above), and empty
+        // `required`.
+        for schema in [
+            serde_json::json!({"required": ["span_m", "chord_m"]}),
+            serde_json::json!({"required": ["span_m", "span_m"]}),
+            serde_json::json!({"required": []}),
         ] {
             let m = manifest_with(vec![cap_with_schema(CapabilityKind::McpTool, Some(schema))]);
             m.validate()
