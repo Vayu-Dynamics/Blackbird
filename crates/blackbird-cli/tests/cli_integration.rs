@@ -9841,3 +9841,121 @@ fn vehicle_refuses_extension_flags_by_name() {
     assert!(out_dir.join("model.glb").exists(), "GLB written");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn scenario_refuses_extension_flags_by_name() {
+    let dir = temp_dir("scenario-ext-flags");
+    // --profile/--ext/--ext-dir are global flags, but scenario
+    // never boots an extension host: it runs the starter
+    // scenario directly, so each flag would be silently dropped
+    // (an invalid --profile was never validated, `--ext banana`
+    // ran core-only, and a nonexistent --ext-dir was never
+    // checked). Refuse each by name before anything is
+    // written, mirroring vehicle.
+    let out1 = dir.join("out-profile");
+    let out2 = dir.join("out-ext");
+    let out3 = dir.join("out-ext-dir");
+    let out4 = dir.join("out-combined");
+    for (args, flags, out_dir) in [
+        (
+            vec![
+                "--profile",
+                "banana",
+                "scenario",
+                "quarter-car-bump",
+                out1.to_str().unwrap(),
+                "--steps",
+                "1200",
+            ],
+            vec!["--profile (banana)"],
+            &out1,
+        ),
+        (
+            vec![
+                "scenario",
+                "quarter-car-bump",
+                out2.to_str().unwrap(),
+                "--steps",
+                "1200",
+                "--ext",
+                "banana",
+            ],
+            vec!["--ext (banana)"],
+            &out2,
+        ),
+        (
+            vec![
+                "--ext-dir",
+                "no-such-ext-root",
+                "scenario",
+                "quarter-car-bump",
+                out3.to_str().unwrap(),
+                "--steps",
+                "1200",
+            ],
+            vec!["--ext-dir (no-such-ext-root)"],
+            &out3,
+        ),
+        (
+            vec![
+                "--profile",
+                "banana",
+                "scenario",
+                "quarter-car-bump",
+                out4.to_str().unwrap(),
+                "--steps",
+                "1200",
+                "--ext",
+                "banana",
+                "--ext-dir",
+                "no-such-ext-root",
+            ],
+            vec![
+                "--profile (banana)",
+                "--ext (banana)",
+                "--ext-dir (no-such-ext-root)",
+            ],
+            &out4,
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for flag in flags {
+            assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        }
+        assert!(
+            err.contains("scenario"),
+            "{args:?} stderr names scenario: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+        assert!(!out_dir.exists(), "{args:?} created {}", out_dir.display());
+    }
+    // Control: a plain scenario still runs end to end.
+    let out_dir = dir.join("quarter");
+    let report = assert_ok(
+        &run(
+            &dir,
+            &[
+                "scenario",
+                "quarter-car-bump",
+                out_dir.to_str().unwrap(),
+                "--steps",
+                "1200",
+            ],
+        ),
+        "scenario quarter-car-bump",
+    );
+    assert_eq!(report["scenario"], "quarter-car-bump", "{report}");
+    assert_eq!(report["gates_all_ok"], true, "{report}");
+    assert_eq!(report["rows"].as_u64().unwrap(), 1201, "{report}");
+    for file in ["timeseries.csv", "timeseries.json", "summary.txt"] {
+        assert!(out_dir.join(file).exists(), "{file} written");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
