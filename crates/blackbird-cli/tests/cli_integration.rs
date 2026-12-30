@@ -6111,6 +6111,63 @@ fn ext_run_loads_solves_and_unloads_with_the_counts_that_prove_it() {
         .as_array()
         .expect("unloaded")
         .is_empty());
+
+    // A duplicate `--load` is one load, not two: `registry.load` is
+    // idempotent but `unload` is not, so recording the id twice made the
+    // second unload fail after the solve and discard the receipt.
+    let dup = run(
+        &dir,
+        &[
+            "--profile",
+            "core",
+            "--ext-dir",
+            "ext-root",
+            "ext",
+            "run",
+            "scene.json",
+            "--load",
+            "user.probe",
+            "--load",
+            "user.probe",
+        ],
+    );
+    let report = assert_ok(&dup, "ext run duplicate --load");
+    let life = &report["lifecycle"];
+    assert_eq!(
+        life["loaded_by_this_command"],
+        serde_json::json!(["user.probe"])
+    );
+    assert_eq!(life["unloaded"], serde_json::json!(["user.probe"]));
+    assert_eq!(life["loaded_after_load"], 1);
+    assert_eq!(life["loaded_at_end"], 0);
+    assert_eq!(report["receipt"]["solver"], "extension:user.probe");
+    assert_eq!(report["results"]["extension_solver"]["cl"], 0.42);
+
+    let dup_kept = run(
+        &dir,
+        &[
+            "--profile",
+            "core",
+            "--ext-dir",
+            "ext-root",
+            "ext",
+            "run",
+            "scene.json",
+            "--load",
+            "user.probe",
+            "--load",
+            "user.probe",
+            "--keep",
+        ],
+    );
+    let report = assert_ok(&dup_kept, "ext run duplicate --load --keep");
+    let life = &report["lifecycle"];
+    assert_eq!(
+        life["loaded_by_this_command"],
+        serde_json::json!(["user.probe"])
+    );
+    assert_eq!(life["unloaded"], serde_json::json!([]));
+    assert_eq!(life["loaded_at_end"], 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

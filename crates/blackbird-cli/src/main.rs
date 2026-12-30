@@ -12161,6 +12161,12 @@ fn cmd_ext_run(flags: &ExtFlags, scene_file: &Path, load: &[String], keep: bool)
     let loaded_at_boot = host.registry.loaded_count();
     let mut loaded_now = Vec::new();
     for id in load {
+        // Dedupe a repeated `--load`: `registry.load` is idempotent, but
+        // `unload` is not, so recording the id twice would make the second
+        // unload fail after the solve and discard the receipt.
+        if loaded_now.contains(id) {
+            continue;
+        }
         host.registry.load(id).map_err(|e| anyhow::anyhow!("{e}"))?;
         loaded_now.push(id.clone());
     }
