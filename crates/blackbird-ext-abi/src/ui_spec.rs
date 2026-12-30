@@ -207,11 +207,28 @@ impl UiSpec {
                     }
                 }
                 UiWidget::IntDrag {
-                    id, min, max, ..
+                    id,
+                    min,
+                    max,
+                    value,
+                    ..
                 } => {
                     if !(min < max) {
                         return Err(format!(
                             "ui_spec.widget `{id}`: min {min} is not below max {max}"
+                        ));
+                    }
+                    // The host seeds its state from the raw
+                    // declared value, then egui's DragValue
+                    // clamps it silently into min..=max, so
+                    // an out-of-range value loses the
+                    // declared default without a word. The
+                    // bounds are inclusive: value == min and
+                    // value == max are legal.
+                    if value < min || value > max {
+                        return Err(format!(
+                            "ui_spec.widget `{id}`: value {value} is outside the \
+                             range {min}..={max}"
                         ));
                     }
                 }
@@ -619,6 +636,59 @@ mod tests {
         // itself first, even though the value is also
         // outside it.
         let err = spec_with(5.0, 1.0, 2.0).validate().unwrap_err();
+        assert!(err.contains("is not below max"), "{err}");
+    }
+
+    #[test]
+    fn int_drag_value_outside_its_range_is_refused_at_validate() {
+        // The host seeds its state from the declared value
+        // and hands it to an egui DragValue, which clamps
+        // silently into min..=max: a value outside the
+        // range loses the declared default without a word.
+        // validate checked min < max but destructured the
+        // value away unchecked, so refuse it here by id.
+        let spec_with = |min: i64, max: i64, value: i64| UiSpec {
+            title: "t".to_string(),
+            widgets: vec![UiWidget::IntDrag {
+                id: "count".to_string(),
+                label: "Count".to_string(),
+                min,
+                max,
+                value,
+            }],
+            actions: vec![],
+        };
+        for (min, max, value) in [
+            (-10, 20, -11),
+            (-10, 20, 21),
+            (-10, 20, i64::MIN),
+            (-10, 20, i64::MAX),
+        ] {
+            let err = spec_with(min, max, value).validate().unwrap_err();
+            assert!(
+                err.contains("`count`")
+                    && err.contains(&format!("value {value} is outside the range {min}..={max}")),
+                "min {min} max {max} value {value}: {err}"
+            );
+        }
+        // Controls: the inclusive bounds and an interior
+        // value validate, as do an all-negative range and
+        // the full i64 span at either end.
+        for (min, max, value) in [
+            (-10, 20, -10),
+            (-10, 20, 20),
+            (-10, 20, 4),
+            (-20, -10, -20),
+            (-20, -10, -10),
+            (-20, -10, -15),
+            (i64::MIN, i64::MAX, i64::MIN),
+            (i64::MIN, i64::MAX, i64::MAX),
+        ] {
+            spec_with(min, max, value).validate().unwrap();
+        }
+        // A degenerate range still errors on the range
+        // itself first.
+        let err = spec_with(5, 5, 5).validate().unwrap_err();
         assert!(err.contains("is not below max"), "{err}");
     }
 
