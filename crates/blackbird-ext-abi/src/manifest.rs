@@ -542,27 +542,169 @@ impl CapabilityDecl {
         // silently disable argument validation instead of
         // refusing. Refuse it by name; an absent schema and any
         // object schema stay legal on every kind.
+        //
+        // The host enforces only a JSON Schema subset of an
+        // object schema — `required` keys must be present, a
+        // property `type` must match, and
+        // `additionalProperties: false` refuses undeclared keys —
+        // and silently ignores a malformed keyword, so a typo'd
+        // `required`/`properties`/`additionalProperties` would
+        // disable the very check it declares. Refuse each
+        // malformed keyword by name; descriptive keywords the
+        // host does not enforce stay legal.
         if let Some(schema) = &self.params_schema {
-            if !schema.is_object() {
-                let found = match schema {
-                    serde_json::Value::Null => "null",
-                    serde_json::Value::Bool(_) => "boolean",
-                    serde_json::Value::Number(_) => "number",
-                    serde_json::Value::String(_) => "string",
-                    serde_json::Value::Array(_) => "array",
-                    serde_json::Value::Object(_) => "object",
-                };
+            let kind_of = |value: &serde_json::Value| match value {
+                serde_json::Value::Null => "null",
+                serde_json::Value::Bool(_) => "boolean",
+                serde_json::Value::Number(_) => "number",
+                serde_json::Value::String(_) => "string",
+                serde_json::Value::Array(_) => "array",
+                serde_json::Value::Object(_) => "object",
+            };
+            let Some(schema) = schema.as_object() else {
                 return Err(ExtError::BadManifest {
                     path: "<manifest>".to_string(),
                     reason: format!(
-                        "{at}.params_schema must be a JSON object (found {found}): \
+                        "{at}.params_schema must be a JSON object (found {}): \
                          a non-object schema carries no `required`/`properties` \
                          keywords, so it would silently disable argument \
                          validation — write it as an object, for example \
                          {{\"type\": \"object\", \"properties\": {{...}}}}, or omit \
-                         params_schema"
+                         params_schema",
+                        kind_of(schema)
                     ),
                 });
+            };
+            if let Some(required) = schema.get("required") {
+                let Some(entries) = required.as_array() else {
+                    return Err(ExtError::BadManifest {
+                        path: "<manifest>".to_string(),
+                        reason: format!(
+                            "{at}.params_schema.required must be an array of \
+                             argument names (found {}): the host enforces only \
+                             a JSON Schema subset (`required` keys, property \
+                             `type`s, `additionalProperties: false`), so a \
+                             non-array `required` would be silently ignored \
+                             and disable required-argument validation — write \
+                             it as an array, for example \
+                             {{\"required\": [\"span_m\"]}}, or omit `required`",
+                            kind_of(required)
+                        ),
+                    });
+                };
+                for entry in entries {
+                    if !entry.is_string() {
+                        return Err(ExtError::BadManifest {
+                            path: "<manifest>".to_string(),
+                            reason: format!(
+                                "{at}.params_schema.required entries must be \
+                                 argument names (found {}): the host enforces \
+                                 only a JSON Schema subset (`required` keys, \
+                                 property `type`s, \
+                                 `additionalProperties: false`), so a \
+                                 non-string entry would be silently ignored \
+                                 and disable required-argument validation — \
+                                 name each required argument as a string, \
+                                 for example {{\"required\": [\"span_m\"]}}",
+                                kind_of(entry)
+                            ),
+                        });
+                    }
+                }
+            }
+            if let Some(properties) = schema.get("properties") {
+                let Some(properties) = properties.as_object() else {
+                    return Err(ExtError::BadManifest {
+                        path: "<manifest>".to_string(),
+                        reason: format!(
+                            "{at}.params_schema.properties must be a JSON \
+                             object mapping argument names to schemas (found \
+                             {}): the host enforces only a JSON Schema subset \
+                             (`required` keys, property `type`s, \
+                             `additionalProperties: false`), so a non-object \
+                             `properties` would be silently ignored and \
+                             disable property validation — write it as an \
+                             object, for example {{\"properties\": \
+                             {{\"span_m\": {{\"type\": \"number\"}}}}}}",
+                            kind_of(properties)
+                        ),
+                    });
+                };
+                for (name, property) in properties {
+                    let Some(property) = property.as_object() else {
+                        return Err(ExtError::BadManifest {
+                            path: "<manifest>".to_string(),
+                            reason: format!(
+                                "{at}.params_schema.properties `{name}` must \
+                                 be a JSON object schema (found {}): the host \
+                                 enforces only a JSON Schema subset \
+                                 (`required` keys, property `type`s, \
+                                 `additionalProperties: false`), so a \
+                                 non-object property schema would be \
+                                 silently ignored and disable validation of \
+                                 `{name}` — write it as an object, for \
+                                 example {{\"properties\": {{\"{name}\": \
+                                 {{\"type\": \"number\"}}}}}}",
+                                kind_of(property)
+                            ),
+                        });
+                    };
+                    if let Some(ty) = property.get("type") {
+                        let known = matches!(
+                            ty.as_str(),
+                            Some(
+                                "number"
+                                    | "integer"
+                                    | "string"
+                                    | "boolean"
+                                    | "object"
+                                    | "array"
+                                    | "null"
+                            )
+                        );
+                        if !known {
+                            let found = match ty.as_str() {
+                                Some(name) => format!("`{name}`"),
+                                None => kind_of(ty).to_string(),
+                            };
+                            return Err(ExtError::BadManifest {
+                                path: "<manifest>".to_string(),
+                                reason: format!(
+                                    "{at}.params_schema.properties `{name}` \
+                                     `type` must be one of `number`, \
+                                     `integer`, `string`, `boolean`, \
+                                     `object`, `array` or `null` (found \
+                                     {found}): the host enforces only a \
+                                     JSON Schema subset (`required` keys, \
+                                     property `type`s, \
+                                     `additionalProperties: false`), so an \
+                                     unknown `type` would be silently \
+                                     ignored and disable validation of \
+                                     `{name}`"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(additional) = schema.get("additionalProperties") {
+                if !additional.is_boolean() {
+                    return Err(ExtError::BadManifest {
+                        path: "<manifest>".to_string(),
+                        reason: format!(
+                            "{at}.params_schema.additionalProperties must \
+                             be a boolean (found {}): the host enforces \
+                             only a JSON Schema subset (`required` keys, \
+                             property `type`s, \
+                             `additionalProperties: false`), so a \
+                             non-boolean `additionalProperties` would be \
+                             silently ignored and leave the schema open — \
+                             write `false` to refuse undeclared \
+                             arguments, or omit `additionalProperties`",
+                            kind_of(additional)
+                        ),
+                    });
+                }
             }
         }
         Ok(())
@@ -1793,6 +1935,147 @@ mod tests {
         let back = ExtensionManifest::from_json_str(&raw.to_string(), "extension.json")
             .unwrap_or_else(|e| panic!("JSON null params_schema must validate: {e}"));
         assert_eq!(back.capabilities[0].params_schema, None);
+    }
+
+    /// The host enforces only a JSON Schema subset of
+    /// `params_schema` (`required` keys, property `type`s,
+    /// `additionalProperties: false`) and silently ignores a
+    /// malformed keyword, so a typo'd schema would disable
+    /// argument validation instead of refusing: malformed
+    /// `required`/`properties`/`additionalProperties` keywords
+    /// must refuse at validate naming
+    /// `capabilities[i].params_schema.<keyword>`. Legal shapes
+    /// (including descriptive keywords the host does not
+    /// enforce) stay legal.
+    #[test]
+    fn malformed_capability_params_schema_keywords_are_refused_at_validate() {
+        let cap_with_schema = |kind: CapabilityKind, schema: Option<serde_json::Value>| {
+            let mut cap = cap_add("user.x");
+            cap.kind = kind;
+            cap.params_schema = schema;
+            cap
+        };
+
+        for (schema, keyword) in [
+            (
+                serde_json::json!({"required": "span_m"}),
+                "capabilities[0].params_schema.required",
+            ),
+            (
+                serde_json::json!({"required": [42]}),
+                "capabilities[0].params_schema.required",
+            ),
+            (
+                serde_json::json!({"properties": {"span_m": "number"}}),
+                "capabilities[0].params_schema.properties",
+            ),
+            (
+                serde_json::json!({"properties": {"span_m": {"type": "numbr"}}}),
+                "capabilities[0].params_schema.properties",
+            ),
+            (
+                serde_json::json!({"properties": {"span_m": {"type": 42}}}),
+                "capabilities[0].params_schema.properties",
+            ),
+            (
+                serde_json::json!({"properties": [], "additionalProperties": false}),
+                "capabilities[0].params_schema.properties",
+            ),
+            (
+                serde_json::json!({"additionalProperties": "false"}),
+                "capabilities[0].params_schema.additionalProperties",
+            ),
+        ] {
+            let m = manifest_with(vec![cap_with_schema(
+                CapabilityKind::McpTool,
+                Some(schema.clone()),
+            )]);
+            let err = m.validate().unwrap_err();
+            assert!(
+                matches!(err, ExtError::BadManifest { .. }),
+                "{schema}: {err}"
+            );
+            let err = err.to_string();
+            assert!(err.contains(keyword), "{schema}: {err}");
+            assert!(err.contains("subset"), "{schema}: {err}");
+        }
+
+        // The check applies on every kind, like the non-object
+        // refusal above, not only `mcp_tool`.
+        let m = manifest_with(vec![cap_with_schema(
+            CapabilityKind::Solver,
+            Some(serde_json::json!({"required": "span_m"})),
+        )]);
+        let err = m.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("capabilities[0].params_schema.required"),
+            "{err}"
+        );
+
+        // The JSON path (a hand-written extension.json) refuses too.
+        let m = manifest_with(vec![cap_with_schema(
+            CapabilityKind::McpTool,
+            Some(serde_json::json!({"additionalProperties": "false"})),
+        )]);
+        let text = m.to_json_string().unwrap();
+        let err = ExtensionManifest::from_json_str(&text, "extension.json")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("capabilities[0].params_schema.additionalProperties"),
+            "{err}"
+        );
+
+        // Legal: absent/empty schema, empty `required`/`properties`,
+        // a property with no `type`, every known property type,
+        // boolean `additionalProperties`, descriptive keywords the
+        // host does not enforce, a `required` key absent from
+        // `properties`, and duplicate `required` entries.
+        let mut legal = vec![
+            None,
+            Some(serde_json::json!({})),
+            Some(serde_json::json!({"required": []})),
+            Some(serde_json::json!({"properties": {}})),
+            Some(serde_json::json!({"properties": {"span_m": {}}})),
+            Some(serde_json::json!({"additionalProperties": true})),
+            Some(serde_json::json!({"additionalProperties": false})),
+            Some(serde_json::json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "title": "Span arguments",
+                "description": "Descriptive keywords are not enforced",
+                "type": "object",
+                "required": ["span_m"],
+                "properties": {"span_m": {"type": "number", "description": "metres"}},
+                "additionalProperties": false
+            })),
+            Some(serde_json::json!({"required": ["span_m"], "properties": {}})),
+            Some(serde_json::json!({"required": ["span_m", "span_m"]})),
+        ];
+        for ty in [
+            "number", "integer", "string", "boolean", "object", "array", "null",
+        ] {
+            legal.push(Some(
+                serde_json::json!({"properties": {"span_m": {"type": ty}}}),
+            ));
+        }
+        for schema in legal {
+            let m = manifest_with(vec![cap_with_schema(CapabilityKind::McpTool, schema)]);
+            m.validate()
+                .unwrap_or_else(|e| panic!("legal params_schema must validate: {e}"));
+        }
+
+        // Legal: a full object schema on a non-`mcp_tool` kind.
+        let m = manifest_with(vec![cap_with_schema(
+            CapabilityKind::Solver,
+            Some(serde_json::json!({
+                "type": "object",
+                "required": ["span_m"],
+                "properties": {"span_m": {"type": "number"}},
+                "additionalProperties": false
+            })),
+        )]);
+        m.validate()
+            .unwrap_or_else(|e| panic!("object schema on solver must validate: {e}"));
     }
 
     #[test]
