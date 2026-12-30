@@ -45,14 +45,14 @@ PowerShell (Windows):
 
 ```powershell
 .\blackbird.exe --version
-.\blackbird.exe run examples\first_flight_naca0012.json
+.\blackbird.exe run crates\blackbird-core\templates\first_flight_naca0012.json
 ```
 
 Linux:
 
 ```bash
 ./blackbird --version
-./blackbird run examples/first_flight_naca0012.json
+./blackbird run crates/blackbird-core/templates/first_flight_naca0012.json
 ```
 
 You should see `blackbird 0.1.0`, then a JSON object with `receipt` and
@@ -64,7 +64,7 @@ You should see `blackbird 0.1.0`, then a JSON object with `receipt` and
 Run the 3D wing example and an airfoil polar next:
 
 ```powershell
-.\blackbird.exe run examples\wing_vlm_re1e6.json
+.\blackbird.exe run cases/wing_vlm_re1e6/scene.json
 .\blackbird.exe polar --airfoil 0012 --alpha-start 0 --alpha-end 8 --alpha-step 2
 ```
 
@@ -91,13 +91,13 @@ machine use the CLI.
 
 ```powershell
 .\blackbird-ui.exe --version
-.\blackbird-ui.exe --scene examples\first_flight_naca0012.json
+.\blackbird-ui.exe --scene crates/blackbird-core/templates/first_flight_naca0012.json
 # or: .\launch-gui.cmd
 ```
 
 ```bash
 ./blackbird-ui --version
-./blackbird-ui --scene examples/first_flight_naca0012.json
+./blackbird-ui --scene crates/blackbird-core/templates/first_flight_naca0012.json
 # or: ./launch-gui.sh
 ```
 
@@ -133,11 +133,11 @@ If a command fails or crashes, capture stderr to a file and send it back:
 
 ```powershell
 $env:RUST_BACKTRACE=1
-.\blackbird.exe run examples\wing_vlm_re1e6.json 2> blackbird-crash.log
+.\blackbird.exe run cases/wing_vlm_re1e6/scene.json 2> blackbird-crash.log
 ```
 
 ```bash
-RUST_BACKTRACE=1 ./blackbird run examples/wing_vlm_re1e6.json 2> blackbird-crash.log
+RUST_BACKTRACE=1 ./blackbird run cases/wing_vlm_re1e6/scene.json 2> blackbird-crash.log
 ```
 
 Send back: `blackbird-crash.log`, the scene `.json` you ran,

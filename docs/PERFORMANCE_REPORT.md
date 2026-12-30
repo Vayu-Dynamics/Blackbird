@@ -27,7 +27,7 @@ is a cold-start CLI measurement, not an in-process solver benchmark.
 |---|---|---:|---:|---:|---|
 | `cli_version` | `blackbird --version` | 75.7 | 72.9 | 83.1 | 0 ×5 |
 | `ui_version` | `blackbird-ui --version` (headless) | 74.3 | 73.8 | 88.8 | 0 ×5 |
-| `panel_first_flight` | `blackbird run examples/first_flight_naca0012.json` | 783.9 | 766.3 | 827.9 | 0 ×5 |
+| `panel_first_flight` | `blackbird run crates/blackbird-core/templates/first_flight_naca0012.json` | 783.9 | 766.3 | 827.9 | 0 ×5 |
 | `vlm_wing_re1e6` | `blackbird run cases/wing_vlm_re1e6/scene.json` | 794.2 | 759.0 | 839.3 | 0 ×5 |
 | `polar_naca0012_0_8_step2` | `blackbird polar --airfoil 0012 --alpha-start 0 --alpha-end 8 --alpha-step 2` | 87.1 | 78.4 | 91.2 | 0 ×5 |
 | `verify_list_groups` | `blackbird verify --list-groups` | 74.9 | 72.0 | 76.1 | 0 ×5 |
@@ -75,7 +75,7 @@ separate, in-process measurements covered in `Mods.md` and `AGENTS.md` §9.
 | Release build of CLI + GUI from a warm dependency graph | 4 m 17 s | one run, `-j 2`, this host; not a controlled build benchmark |
 | Windows alpha zip (`blackbird-alpha-0.1.0-win-x64.zip`) | 32,313,320 bytes (30.8 MiB) | includes CLI, GUI, launcher, docs, examples, licences |
 | Staged `blackbird-ui.exe --version` | `blackbird-ui 0.1.0` | exit 0 |
-| Staged `blackbird.exe run examples/first_flight_naca0012.json` | completed, `panel_2d`, `cl = 0.4355250131252795` | exit 0 |
+| Staged `blackbird.exe run crates/blackbird-core/templates/first_flight_naca0012.json` | completed, `panel_2d`, `cl = 0.4355250131252795` | exit 0 |
 
 These are single observations recorded during the alpha packaging work; see
 `docs/ALPHA_QUICKSTART.md` for the bundle contents.
