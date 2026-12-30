@@ -10158,3 +10158,89 @@ fn demo_refuses_extension_flags_by_name() {
     assert_eq!(demo["solvers"].as_array().unwrap().len(), 2, "{demo}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn live_refuses_extension_flags_by_name() {
+    let dir = temp_dir("live-ext-flags");
+    // --profile/--ext/--ext-dir are global flags, but live
+    // never boots an extension host: it steps the cylinder
+    // stepper directly, so each flag would be silently
+    // dropped (an invalid --profile was never validated,
+    // `--ext banana` ran core-only, and a nonexistent
+    // --ext-dir was never checked). Refuse each by name,
+    // mirroring demo. All cases carry the bounded
+    // `--frames 1` so a pre-fix run stays small.
+    for (args, flags) in [
+        (
+            vec!["--profile", "banana", "live", "cylinder", "--frames", "1"],
+            vec!["--profile (banana)"],
+        ),
+        (
+            vec!["live", "cylinder", "--frames", "1", "--ext", "banana"],
+            vec!["--ext (banana)"],
+        ),
+        (
+            vec![
+                "--ext-dir",
+                "no-such-ext-root",
+                "live",
+                "cylinder",
+                "--frames",
+                "1",
+            ],
+            vec!["--ext-dir (no-such-ext-root)"],
+        ),
+        (
+            vec![
+                "--profile",
+                "banana",
+                "--ext-dir",
+                "no-such-ext-root",
+                "live",
+                "cylinder",
+                "--frames",
+                "1",
+                "--ext",
+                "banana",
+            ],
+            vec![
+                "--profile (banana)",
+                "--ext (banana)",
+                "--ext-dir (no-such-ext-root)",
+            ],
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for flag in flags {
+            assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        }
+        assert!(err.contains("live"), "{args:?} stderr names live: {err}");
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Control: a plain bounded live run still steps. Stdout
+    // is JSON Lines (one row per frame), so parse the line
+    // manually rather than assert_ok's whole-stdout parse.
+    let out = run(&dir, &["live", "cylinder", "--frames", "1"]);
+    assert!(
+        out.status.success(),
+        "live cylinder --frames 1: {}",
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 1, "one JSON row per frame:\n{text}");
+    let frame: Value = serde_json::from_str(lines[0]).expect("frame row is JSON");
+    assert!(
+        !frame["particles"].as_array().unwrap().is_empty(),
+        "{frame}"
+    );
+    assert!(frame["sim_time_s"].as_f64().unwrap() > 0.0, "{frame}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
