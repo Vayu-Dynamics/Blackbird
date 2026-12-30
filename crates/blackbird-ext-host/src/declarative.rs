@@ -275,6 +275,19 @@ impl DeclarativePack {
                 )));
             }
         }
+        // One id, one section: invoke serves `capabilities` before `data`,
+        // so an id in both would silently answer from `capabilities` and
+        // the `data` entry would never be reached. Refuse even identical
+        // values — the duplication itself is the defect.
+        for id in self.file.data.keys() {
+            if self.file.capabilities.contains_key(id) {
+                return Err(self.bad(format!(
+                    "`{id}` is in both `data` and `capabilities`: invoke serves \
+                     `capabilities` first, so the `data` entry would never be reached; \
+                     keep only one of the two entries"
+                )));
+            }
+        }
         for (id, kind) in &self.kinds {
             let answered = match kind {
                 CapabilityKind::UiPanel => self.file.ui.contains_key(id),
@@ -1051,6 +1064,68 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let pack = DeclarativePack::load(&manifest, &path).unwrap();
         assert_eq!(pack.kernel_ids(), vec!["user.pack.k"]);
         assert_eq!(pack.kernel("user.pack.k").unwrap().entry_point, "main");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Gate: an id in both `data` and `capabilities` is refused at load:
+    /// invoke serves `capabilities` first, so the `data` entry would never
+    /// be reached and the pack would silently answer with one of two
+    /// values. Identical values refuse too — the duplication is the defect.
+    #[test]
+    fn a_duplicate_data_and_capabilities_id_is_refused_at_load() {
+        let dir = std::env::temp_dir().join(format!("bb-pack-dup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pack.json");
+        let manifest = manifest_with(&[("user.pack.table", CapabilityKind::AssetPack)]);
+
+        for pack_json in [
+            // Conflicting values.
+            r#"{"data": {"user.pack.table": {"k": 1}},
+                "capabilities": {"user.pack.table": {"k": 2}}}"#,
+            // Identical values still refuse.
+            r#"{"data": {"user.pack.table": {"k": 1}},
+                "capabilities": {"user.pack.table": {"k": 1}}}"#,
+        ] {
+            std::fs::write(&path, pack_json).unwrap();
+            let err = DeclarativePack::load(&manifest, &path)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("user.pack.table"), "{err}");
+            assert!(err.contains("`data`"), "{err}");
+            assert!(err.contains("`capabilities`"), "{err}");
+        }
+
+        // Distinct ids in the two sections load and both answer.
+        std::fs::write(
+            &path,
+            r#"{"data": {"user.pack.table": {"k": 1}},
+                "capabilities": {"user.pack.answer": {"k": 2}}}"#,
+        )
+        .unwrap();
+        let manifest = manifest_with(&[
+            ("user.pack.table", CapabilityKind::AssetPack),
+            ("user.pack.answer", CapabilityKind::McpTool),
+        ]);
+        let mut pack = DeclarativePack::load(&manifest, &path).unwrap();
+        for (id, want) in [
+            ("user.pack.table", serde_json::json!({"k": 1})),
+            ("user.pack.answer", serde_json::json!({"k": 2})),
+        ] {
+            let mut ctx = InvokeContext {
+                extension_id: "user.pack",
+                capability: id,
+                cancel: &blackbird_core::CancelToken::never(),
+                vram_limit_bytes: crate::DEFAULT_VRAM_BUDGET_BYTES,
+                logs: Vec::new(),
+            };
+            let out = pack
+                .invoke(id, b"{}", &mut ctx)
+                .expect("declared id answers");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+                want
+            );
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }
