@@ -275,17 +275,31 @@ impl DeclarativePack {
                 )));
             }
         }
-        // One id, one section: invoke serves `capabilities` before `data`,
-        // so an id in both would silently answer from `capabilities` and
-        // the `data` entry would never be reached. Refuse even identical
-        // values — the duplication itself is the defect.
-        for id in self.file.data.keys() {
-            if self.file.capabilities.contains_key(id) {
-                return Err(self.bad(format!(
-                    "`{id}` is in both `data` and `capabilities`: invoke serves \
-                     `capabilities` first, so the `data` entry would never be reached; \
-                     keep only one of the two entries"
-                )));
+        // One id, one section: invoke answers an id from a single section
+        // (the dedicated one for ui/overlays/kernels, `color_maps` before
+        // `capabilities` before `data` otherwise), so an id in two sections
+        // would silently answer from one and the other entry would never be
+        // reached. Refuse even identical values — the duplication itself is
+        // the defect. Scanned in a fixed order so the refusal names the
+        // sections deterministically.
+        let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
+        for (section, ids) in [
+            ("ui", self.file.ui.keys().collect::<Vec<_>>()),
+            ("overlays", self.file.overlays.keys().collect()),
+            ("kernels", self.file.kernels.keys().collect()),
+            ("color_maps", self.file.color_maps.keys().collect()),
+            ("data", self.file.data.keys().collect()),
+            ("capabilities", self.file.capabilities.keys().collect()),
+        ] {
+            for id in ids {
+                if let Some(first) = seen.get(id.as_str()) {
+                    return Err(self.bad(format!(
+                        "`{id}` is in both `{first}` and `{section}`: invoke answers \
+                         from only one section, so the other entry would never be \
+                         reached; keep only one of the two entries"
+                    )));
+                }
+                seen.insert(id.as_str(), section);
             }
         }
         for (id, kind) in &self.kinds {
@@ -1121,6 +1135,101 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             let out = pack
                 .invoke(id, b"{}", &mut ctx)
                 .expect("declared id answers");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+                want
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Gate: one id in any two of the six pack sections is refused at
+    /// load. `data`/`capabilities` accept any kind, so beside a dedicated
+    /// section (or `color_maps`) the second entry is dead: invoke answers
+    /// from one section only.
+    #[test]
+    fn an_id_in_two_pack_sections_is_refused_at_load() {
+        let dir = std::env::temp_dir().join(format!("bb-pack-two-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pack.json");
+        let lut = serde_json::json!(vec![[0, 0, 0, 255]; 256]);
+        let cases: Vec<(CapabilityKind, serde_json::Value, [&str; 2])> = vec![
+            (
+                CapabilityKind::AssetPack,
+                serde_json::json!({"color_maps": {"user.pack.x": lut},
+                                   "data": {"user.pack.x": {"k": 1}}}),
+                ["color_maps", "data"],
+            ),
+            (
+                CapabilityKind::AssetPack,
+                serde_json::json!({"color_maps": {"user.pack.x": lut},
+                                   "capabilities": {"user.pack.x": {"k": 1}}}),
+                ["color_maps", "capabilities"],
+            ),
+            (
+                CapabilityKind::UiPanel,
+                serde_json::json!({"ui": {"user.pack.x": {"title": "X",
+                    "widgets": [{"kind": "label", "text": "x"}]}},
+                    "data": {"user.pack.x": {"k": 1}}}),
+                ["ui", "data"],
+            ),
+            (
+                CapabilityKind::GpuKernel,
+                serde_json::json!({"kernels": {"user.pack.x": {"wgsl": GOOD_KERNEL}},
+                                   "capabilities": {"user.pack.x": {"k": 1}}}),
+                ["kernels", "capabilities"],
+            ),
+        ];
+        for (kind, pack_json, sections) in cases {
+            std::fs::write(&path, pack_json.to_string()).unwrap();
+            let manifest = manifest_with(&[("user.pack.x", kind)]);
+            let err = DeclarativePack::load(&manifest, &path)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("user.pack.x"), "{err}");
+            for section in sections {
+                assert!(err.contains(&format!("`{section}`")), "{err}");
+            }
+        }
+
+        // Distinct ids across all six sections load and answer their own
+        // entry.
+        let pack_json = serde_json::json!({
+            "ui": {"user.pack.panel": {"title": "P",
+                "widgets": [{"kind": "label", "text": "p"}]}},
+            "overlays": {"user.pack.overlay": {
+                "positions": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                "triangles": [[0, 1, 2]]}},
+            "kernels": {"user.pack.k": {"wgsl": GOOD_KERNEL}},
+            "color_maps": {"user.pack.ramp": lut},
+            "data": {"user.pack.table": {"k": 1}},
+            "capabilities": {"user.pack.answer": {"k": 2}},
+        });
+        std::fs::write(&path, pack_json.to_string()).unwrap();
+        let manifest = manifest_with(&[
+            ("user.pack.panel", CapabilityKind::UiPanel),
+            ("user.pack.overlay", CapabilityKind::ViewportOverlay),
+            ("user.pack.k", CapabilityKind::GpuKernel),
+            ("user.pack.ramp", CapabilityKind::AssetPack),
+            ("user.pack.table", CapabilityKind::AssetPack),
+            ("user.pack.answer", CapabilityKind::McpTool),
+        ]);
+        let mut pack = DeclarativePack::load(&manifest, &path)
+            .expect("distinct ids across all six sections must load");
+        for (id, want) in [
+            ("user.pack.ramp", lut.clone()),
+            ("user.pack.table", serde_json::json!({"k": 1})),
+        ] {
+            let mut ctx = InvokeContext {
+                extension_id: "user.pack",
+                capability: id,
+                cancel: &blackbird_core::CancelToken::never(),
+                vram_limit_bytes: crate::DEFAULT_VRAM_BUDGET_BYTES,
+                logs: Vec::new(),
+            };
+            let out = pack
+                .invoke(id, b"{}", &mut ctx)
+                .expect("declared id answers its own entry");
             assert_eq!(
                 serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
                 want
