@@ -181,7 +181,25 @@ impl DeclarativePack {
             .unwrap_or_else(|| PathBuf::from("."));
         let mut kinds = BTreeMap::new();
         for cap in &manifest.capabilities {
-            kinds.insert(cap.id.clone(), cap.kind);
+            // One id, one kind: the registry routes `kind:id`, but this
+            // backend is invoked by bare id and `kinds` is keyed by bare
+            // id, so a second declaration would overwrite the first and
+            // one address would answer with the wrong kind's content.
+            if let Some(prev) = kinds.insert(cap.id.clone(), cap.kind) {
+                return Err(ExtHostError::Backend {
+                    id: manifest.id.clone(),
+                    backend: "declarative".to_string(),
+                    reason: format!(
+                        "capability `{}` is declared as both `{}` and `{}`: a declarative \
+                         pack answers by bare id, so one of the two addresses would return \
+                         the other kind's content; rename one declaration so each id has \
+                         exactly one kind",
+                        cap.id,
+                        prev.as_str(),
+                        cap.kind.as_str()
+                    ),
+                });
+            }
         }
         let mut pack = Self {
             ext_id: manifest.id.clone(),
@@ -1235,6 +1253,112 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 want
             );
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    /// Gate: one id declared under two kinds is refused at load. The
+    /// registry routes `kind:id`, but this backend is invoked by bare id
+    /// and `kinds` is keyed by bare id, so the second declaration used to
+    /// overwrite the first and one address answered with the wrong
+    /// kind's content (or whichever kind was declared last).
+    #[test]
+    fn an_id_declared_under_two_kinds_is_refused_at_load() {
+        let dir = std::env::temp_dir().join(format!("bb-pack-kinds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pack.json");
+        let lut = serde_json::json!(vec![[0, 0, 0, 255]; 256]);
+
+        // Both orders refuse, naming the id and both kinds.
+        std::fs::write(
+            &path,
+            serde_json::json!({"color_maps": {"x": lut}}).to_string(),
+        )
+        .unwrap();
+        for caps in [
+            [
+                ("x", CapabilityKind::McpTool),
+                ("x", CapabilityKind::AssetPack),
+            ],
+            [
+                ("x", CapabilityKind::AssetPack),
+                ("x", CapabilityKind::McpTool),
+            ],
+        ] {
+            let err = DeclarativePack::load(&manifest_with(&caps), &path)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("`x`"), "{err}");
+            assert!(err.contains("mcp_tool"), "{err}");
+            assert!(err.contains("asset_pack"), "{err}");
+        }
+
+        // A dedicated-section kind beside a generic one refuses too.
+        std::fs::write(
+            &path,
+            r#"{"ui": {"x": {"title": "X",
+                "widgets": [{"kind": "label", "text": "x"}]}}}"#,
+        )
+        .unwrap();
+        let err = DeclarativePack::load(
+            &manifest_with(&[
+                ("x", CapabilityKind::AssetPack),
+                ("x", CapabilityKind::UiPanel),
+            ]),
+            &path,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("`x`"), "{err}");
+        assert!(err.contains("asset_pack"), "{err}");
+        assert!(err.contains("ui_panel"), "{err}");
+
+        // Even two generic kinds sharing one `data` entry refuse: the
+        // alias is the defect, not a feature.
+        std::fs::write(&path, r#"{"data": {"x": {"k": 1}}}"#).unwrap();
+        let err = DeclarativePack::load(
+            &manifest_with(&[
+                ("x", CapabilityKind::DataConnector),
+                ("x", CapabilityKind::McpTool),
+            ]),
+            &path,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("`x`"), "{err}");
+        assert!(err.contains("data_connector"), "{err}");
+        assert!(err.contains("mcp_tool"), "{err}");
+
+        // Distinct ids under different kinds load and answer.
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "color_maps": {"user.pack.ramp": lut},
+                "data": {"user.pack.answer": {"k": 2}},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut pack = DeclarativePack::load(
+            &manifest_with(&[
+                ("user.pack.ramp", CapabilityKind::AssetPack),
+                ("user.pack.answer", CapabilityKind::McpTool),
+            ]),
+            &path,
+        )
+        .expect("distinct ids under different kinds must load");
+        let mut ctx = InvokeContext {
+            extension_id: "user.pack",
+            capability: "user.pack.answer",
+            cancel: &blackbird_core::CancelToken::never(),
+            vram_limit_bytes: crate::DEFAULT_VRAM_BUDGET_BYTES,
+            logs: Vec::new(),
+        };
+        let out = pack
+            .invoke("user.pack.answer", b"{}", &mut ctx)
+            .expect("declared id answers");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+            serde_json::json!({"k": 2})
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }
