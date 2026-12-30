@@ -271,11 +271,26 @@ impl UiSpec {
                         }
                     }
                 }
-                UiWidget::Table { id, rows, .. } => {
-                    let cols = match w {
-                        UiWidget::Table { columns, .. } => columns.len(),
-                        _ => 0,
-                    };
+                UiWidget::Table {
+                    id,
+                    columns,
+                    rows,
+                    ..
+                } => {
+                    // The host renders the label over a
+                    // grid of `columns.len().max(1)`; with
+                    // no columns every row must be empty
+                    // to pass the width check below, so
+                    // the table carries no data and
+                    // renders an empty grid silently.
+                    // Refuse it by id, mirroring the
+                    // select needs-options refusal. Empty
+                    // rows with columns stay legal: the
+                    // host labels them.
+                    if columns.is_empty() {
+                        return Err(format!("ui_spec.widget `{id}`: a table needs columns"));
+                    }
+                    let cols = columns.len();
                     for (r, row) in rows.iter().enumerate() {
                         if row.len() != cols {
                             return Err(format!(
@@ -824,6 +839,52 @@ mod tests {
         assert!(err.contains("a select needs options"), "{err}");
         let err = spec_with(vec!["fast", "fast"], 2).validate().unwrap_err();
         assert!(err.contains("is past the 2 options"), "{err}");
+    }
+
+    #[test]
+    fn table_with_no_columns_is_refused_at_validate() {
+        // The host renders a table as its label over a
+        // grid of `columns.len().max(1)`; with no columns
+        // every row must be empty to pass the row-width
+        // check, so the widget renders a label over an
+        // empty grid and carries no data, silently.
+        // validate checked row widths against the column
+        // count but not that there are columns, mirroring
+        // the select needs-options refusal.
+        let spec_with = |columns: Vec<&str>, rows: Vec<Vec<&str>>| UiSpec {
+            title: "t".to_string(),
+            widgets: vec![UiWidget::Table {
+                id: "loads".to_string(),
+                label: "Loads".to_string(),
+                columns: columns.iter().map(|c| c.to_string()).collect(),
+                rows: rows
+                    .iter()
+                    .map(|r| r.iter().map(|c| c.to_string()).collect())
+                    .collect(),
+            }],
+            actions: vec![],
+        };
+        for rows in [vec![], vec![vec![]], vec![vec![], vec![]]] {
+            let err = spec_with(vec![], rows).validate().unwrap_err();
+            assert!(
+                err.contains("`loads`") && err.contains("a table needs columns"),
+                "{err}"
+            );
+        }
+        // Controls: one column with no rows, ordinary
+        // tables, and blank cells all validate; a row of
+        // the wrong width still errors on that check.
+        for (columns, rows) in [
+            (vec!["cl"], vec![]),
+            (vec!["alpha", "cl"], vec![vec!["0", "0.2"], vec!["4", "0.44"]]),
+            (vec!["alpha", "cl"], vec![vec!["", ""]]),
+        ] {
+            spec_with(columns, rows).validate().unwrap();
+        }
+        let err = spec_with(vec!["alpha", "cl"], vec![vec!["0"]])
+            .validate()
+            .unwrap_err();
+        assert!(err.contains("row 0 has 1 cells"), "{err}");
     }
 
     #[test]
