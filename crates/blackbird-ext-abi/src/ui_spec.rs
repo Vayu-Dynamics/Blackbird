@@ -202,7 +202,15 @@ impl UiSpec {
                 _ => {}
             }
         }
-        for action in &self.actions {
+        for (i, action) in self.actions.iter().enumerate() {
+            // The action id is the key a Button widget matches
+            // on, and widget ids are refused blank above, so a
+            // blank action id can never match a button: the
+            // action is dead as declared, refused by index
+            // mirroring the widget refusal.
+            if action.id.trim().is_empty() {
+                return Err(format!("ui_spec.actions[{i}] has an empty id"));
+            }
             if action.capability.trim().is_empty() {
                 return Err(format!(
                     "ui_spec.actions `{}` has no `capability` to invoke",
@@ -372,6 +380,41 @@ mod tests {
         assert!(spec.validate().unwrap_err().contains("past the 1 options"));
         spec.title = String::new();
         assert!(spec.validate().unwrap_err().contains("title is empty"));
+    }
+
+    #[test]
+    fn blank_ui_action_id_is_refused_at_validate() {
+        // An action id is the key a Button widget matches on, and
+        // widget ids are already refused blank, so a blank action
+        // id can never be invoked: it is dead as declared and
+        // must be refused by index, mirroring the widget refusal.
+        let action = |id: &str| UiAction {
+            id: id.to_string(),
+            label: "Run".to_string(),
+            capability: "mcp_tool:user.m.polar".to_string(),
+            args: serde_json::Value::Null,
+        };
+        let spec_with = |actions: Vec<UiAction>| UiSpec {
+            title: "t".to_string(),
+            widgets: vec![],
+            actions,
+        };
+        for blank in ["", "   ", "\t"] {
+            let err = spec_with(vec![action(blank)]).validate().unwrap_err();
+            assert!(
+                err.contains("ui_spec.actions[0]") && err.contains("empty id"),
+                "blank {blank:?}: {err}"
+            );
+        }
+        let err = spec_with(vec![action("run"), action("  ")])
+            .validate()
+            .unwrap_err();
+        assert!(
+            err.contains("ui_spec.actions[1]") && err.contains("empty id"),
+            "{err}"
+        );
+        spec_with(vec![action("run")]).validate().unwrap();
+        spec_with(vec![]).validate().unwrap();
     }
 
     #[test]
