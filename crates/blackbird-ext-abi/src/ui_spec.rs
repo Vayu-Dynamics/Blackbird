@@ -232,6 +232,27 @@ impl UiSpec {
                         ));
                     }
                 }
+                UiWidget::PlotXY { id, points, .. } => {
+                    // The host derives the plot range from
+                    // the points with f64::min/max, which
+                    // skip NaN, and hands the series to the
+                    // styled plot: a NaN point vanishes
+                    // silently and an infinite one
+                    // stretches the axes past every real
+                    // point. Refuse by id and index,
+                    // mirroring the overlay position
+                    // refusal. Empty and single-point plots
+                    // stay legal: the host labels them.
+                    for (p, point) in points.iter().enumerate() {
+                        if !point.iter().all(|c| c.is_finite()) {
+                            return Err(format!(
+                                "ui_spec.widget `{id}`: points[{p}] is not finite \
+                                 ({}, {})",
+                                point[0], point[1]
+                            ));
+                        }
+                    }
+                }
                 UiWidget::Table { id, rows, .. } => {
                     let cols = match w {
                         UiWidget::Table { columns, .. } => columns.len(),
@@ -690,6 +711,48 @@ mod tests {
         // itself first.
         let err = spec_with(5, 5, 5).validate().unwrap_err();
         assert!(err.contains("is not below max"), "{err}");
+    }
+
+    #[test]
+    fn non_finite_plot_xy_point_is_refused_at_validate() {
+        // The host derives the plot range from the points
+        // with f64::min/max, which skip NaN, and hands the
+        // series to the styled plot: a NaN point vanishes
+        // silently and an infinite one stretches the axes
+        // past every real point. validate had no PlotXY
+        // arm at all, so refuse it here by id and index,
+        // mirroring the overlay position refusal.
+        let spec_with = |points: Vec<[f64; 2]>| UiSpec {
+            title: "t".to_string(),
+            widgets: vec![UiWidget::PlotXY {
+                id: "polar".to_string(),
+                label: "Cl vs alpha".to_string(),
+                points,
+            }],
+            actions: vec![],
+        };
+        for (points, index) in [
+            (vec![[f64::NAN, 0.0]], 0),
+            (vec![[0.0, f64::NAN]], 0),
+            (vec![[0.0, 0.0], [f64::INFINITY, 1.0]], 1),
+            (vec![[0.0, 0.0], [1.0, f64::NEG_INFINITY]], 1),
+        ] {
+            let err = spec_with(points).validate().unwrap_err();
+            assert!(
+                err.contains("`polar`") && err.contains(&format!("points[{index}] is not finite")),
+                "index {index}: {err}"
+            );
+        }
+        // Controls: empty, single, ordinary, negative and
+        // extreme-but-finite points all validate.
+        for points in [
+            vec![],
+            vec![[0.0, 0.0]],
+            vec![[0.0, 0.0], [4.0, 0.44], [-2.0, -0.2]],
+            vec![[f64::MIN, f64::MAX]],
+        ] {
+            spec_with(points).validate().unwrap();
+        }
     }
 
     #[test]
