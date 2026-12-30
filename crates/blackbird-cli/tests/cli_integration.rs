@@ -9370,3 +9370,112 @@ fn cad_refuses_extension_flags_by_name() {
     assert!(report["points"].is_array(), "{report}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn struct_refuses_extension_flags_by_name() {
+    let dir = temp_dir("struct-ext-flags");
+    // --profile/--ext/--ext-dir are global flags, but no
+    // `struct` subcommand (run/validate/modal/thermal/
+    // buckling/fatigue/fracture/optimize/nonlinear/explicit/
+    // composite) boots an extension host, so each would be
+    // silently dropped: an invalid --profile was never
+    // validated, `--ext banana` ran core-only, and a
+    // nonexistent --ext-dir was never checked. Refuse each by
+    // name before any struct file is read or written,
+    // mirroring cad.
+    for (prefix, suffix, flags) in [
+        (
+            vec!["--profile", "banana"],
+            vec![],
+            vec!["--profile (banana)"],
+        ),
+        (vec![], vec!["--ext", "banana"], vec!["--ext (banana)"]),
+        (
+            vec!["--ext-dir", "no-such-ext-root"],
+            vec![],
+            vec!["--ext-dir (no-such-ext-root)"],
+        ),
+        (
+            vec!["--profile", "banana"],
+            vec!["--ext", "banana", "--ext-dir", "no-such-ext-root"],
+            vec![
+                "--profile (banana)",
+                "--ext (banana)",
+                "--ext-dir (no-such-ext-root)",
+            ],
+        ),
+    ] {
+        let mut args: Vec<String> = prefix.iter().map(|s| s.to_string()).collect();
+        args.extend(
+            ["struct", "optimize", "--nx", "8", "--ny", "4"]
+                .iter()
+                .map(|s| s.to_string()),
+        );
+        args.extend(suffix.iter().map(|s| s.to_string()));
+        let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let out = run(&dir, &arg_refs);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for flag in flags {
+            assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        }
+        assert!(
+            err.contains("struct"),
+            "{args:?} stderr names the command: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Precedence: a ghost scene on another subcommand still
+    // names the flag, not the file.
+    let out = run(
+        &dir,
+        &["--ext", "banana", "struct", "run", "ghost_struct.json"],
+    );
+    assert!(
+        !out.status.success(),
+        "struct run ghost-input case should fail\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains("--ext (banana)"),
+        "ghost-input stderr names --ext: {err}"
+    );
+    assert!(
+        !err.contains("ghost_struct.json"),
+        "extension-flag refusal must precede reading the scene: {err}"
+    );
+    assert!(
+        stdout(&out).is_empty(),
+        "ghost-input stdout: {}",
+        stdout(&out)
+    );
+    // Control: plain struct optimize still solves.
+    let opt = assert_ok(
+        &run(
+            &dir,
+            &[
+                "struct",
+                "optimize",
+                "--nx",
+                "8",
+                "--ny",
+                "4",
+                "--vol-frac",
+                "0.5",
+            ],
+        ),
+        "struct optimize (control)",
+    );
+    assert!(
+        opt["final_compliance_j"].as_f64().unwrap() < opt["initial_compliance_j"].as_f64().unwrap(),
+        "{opt}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
