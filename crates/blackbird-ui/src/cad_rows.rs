@@ -3974,7 +3974,9 @@ fn resultant_text(v: [f64; 3], unit: &str) -> (String, RowTone) {
 /// field-derived maximum UNAVAILABLE (the stored value is then
 /// unverified, never back-filled), field sizes that disagree with
 /// the mesh warn, non-finite field entries are counted and never
-/// rendered, an absent yield safety factor stays UNAVAILABLE, and
+/// rendered, an absent yield safety factor stays UNAVAILABLE (and a
+/// recorded factor the stored peak maxima cannot produce, or whose
+/// derivation they leave unverifiable, is refused), and
 /// the load-path summary renders verbatim only when it still
 /// matches the summary producers derive from the stored stresses.
 pub fn result_field_rows(
@@ -4187,8 +4189,43 @@ pub fn result_field_rows(
         "Pa",
     ));
 
-    // Yield safety factor: absent stays absent.
+    // Yield safety factor: absent stays absent. Producers record a
+    // factor only when the peak stress — the larger of the two
+    // stored maxima — is positive, so a recorded factor beside two
+    // finite non-positive maxima was edited or grafted; beside a
+    // non-finite maximum its derivation is unverifiable from the
+    // stored maxima. Either way the number is not shown as fact.
     match r.min_safety_factor_yield {
+        Some(fos)
+            if fos.is_finite()
+                && fos > 0.0
+                && r.max_von_mises_pa.is_finite()
+                && r.max_abs_axial_stress_pa.is_finite()
+                && r.max_von_mises_pa <= 0.0
+                && r.max_abs_axial_stress_pa <= 0.0 =>
+        {
+            rows.push(row(
+                "Min safety factor (yield)",
+                "INVALID — a factor is recorded but both stored peak \
+                 maxima are non-positive; producers record none at zero \
+                 peak stress, so it was edited or grafted and is not \
+                 shown",
+                RowTone::Warning,
+            ))
+        }
+        Some(fos)
+            if fos.is_finite()
+                && fos > 0.0
+                && (!r.max_von_mises_pa.is_finite() || !r.max_abs_axial_stress_pa.is_finite()) =>
+        {
+            rows.push(row(
+                "Min safety factor (yield)",
+                "UNAVAILABLE — a factor is recorded but a stored peak \
+                 maximum is non-finite, so its derivation is unverifiable \
+                 from the stored maxima; not shown as fact",
+                RowTone::Warning,
+            ))
+        }
         Some(fos) if fos.is_finite() && fos > 0.0 => rows.push(row(
             "Min safety factor (yield)",
             format!("{fos:.4}"),
@@ -4247,16 +4284,15 @@ pub fn result_field_rows(
             RowTone::Neutral,
         ));
     } else {
+        let (stored_max_text, _) = receipt_maximum_text(r.max_von_mises_pa, 1e-6, 3, "MPa", "Pa");
         rows.push(row(
             "Load path",
             format!(
                 "MISMATCH — recorded top elements {:?}, peak {peak_text}; \
                  the stored element stresses rank {:?} with stored max von \
-                 Mises {:.3} MPa, so the load path was edited or grafted \
-                 from another run",
-                r.load_path.top_element_ids,
-                expected_top,
-                r.max_von_mises_pa * 1e-6
+                 Mises {stored_max_text}, so the load path was edited or \
+                 grafted from another run",
+                r.load_path.top_element_ids, expected_top
             ),
             RowTone::Warning,
         ));
@@ -10796,6 +10832,78 @@ mod tests {
         assert!(load_path.value.starts_with("MISMATCH"), "{rows:?}");
         assert!(load_path.value.contains("[3, 7]"), "{rows:?}");
         assert!(load_path.value.contains("[7, 3]"), "{rows:?}");
+        // A valid finite stored maximum still shows in the MISMATCH
+        // row, in receipt format.
+        assert!(
+            load_path
+                .value
+                .contains("stored max von Mises 25.000 MPa (2.500e7 Pa)"),
+            "{rows:?}"
+        );
+        assert_eq!(load_path.tone, RowTone::Warning);
+    }
+
+    #[test]
+    fn result_field_safety_factor_refused_when_stored_peak_cannot_produce_it() {
+        // Valid fixture (peak 25 MPa) renders verbatim, Neutral.
+        let rows = result_field_rows(Some(&field_results()), Some(&field_mesh(2, 2)));
+        let fos = receipt_row(&rows, "Min safety factor (yield)");
+        assert_eq!(fos.value, "2.0000");
+        assert_eq!(fos.tone, RowTone::Neutral);
+
+        // Producers record no factor at zero peak stress (peak is the
+        // larger of the two stored maxima), so a recorded factor
+        // beside two zero maxima was edited or grafted: refuse it
+        // without showing the number.
+        let mut zero_peak = field_results();
+        zero_peak.max_von_mises_pa = 0.0;
+        zero_peak.max_abs_axial_stress_pa = 0.0;
+        assert_eq!(zero_peak.min_safety_factor_yield, Some(2.0));
+        let rows = result_field_rows(Some(&zero_peak), Some(&field_mesh(2, 2)));
+        let fos = receipt_row(&rows, "Min safety factor (yield)");
+        assert!(fos.value.contains("INVALID"), "{rows:?}");
+        assert!(!fos.value.contains("2.0000"), "{rows:?}");
+        assert_eq!(fos.tone, RowTone::Warning);
+
+        // A non-finite stored maximum makes the factor's derivation
+        // unverifiable from the stored maxima: refuse it likewise.
+        let mut nonfinite_peak = field_results();
+        nonfinite_peak.max_von_mises_pa = f64::NAN;
+        assert_eq!(nonfinite_peak.min_safety_factor_yield, Some(2.0));
+        let rows = result_field_rows(Some(&nonfinite_peak), Some(&field_mesh(2, 2)));
+        let fos = receipt_row(&rows, "Min safety factor (yield)");
+        assert!(
+            fos.value.contains("INVALID") || fos.value.contains("UNAVAILABLE"),
+            "{rows:?}"
+        );
+        assert!(!fos.value.contains("2.0000"), "{rows:?}");
+        assert_eq!(fos.tone, RowTone::Warning);
+    }
+
+    #[test]
+    fn result_field_load_path_mismatch_stored_max_not_rendered_as_fact() {
+        // The recorded load-path peak (25 MPa) differs from a
+        // non-finite stored maximum, so the MISMATCH branch is taken;
+        // the stored figure must not render as NaN/inf MPa.
+        for stored in [f64::NAN, f64::INFINITY] {
+            let mut results = field_results();
+            results.max_von_mises_pa = stored;
+            let rows = result_field_rows(Some(&results), Some(&field_mesh(2, 2)));
+            let load_path = receipt_row(&rows, "Load path");
+            assert!(load_path.value.contains("MISMATCH"), "{rows:?}");
+            assert!(!load_path.value.contains("NaN"), "{rows:?}");
+            assert!(!load_path.value.contains("inf"), "{rows:?}");
+            assert_eq!(load_path.tone, RowTone::Warning);
+        }
+
+        // A negative stored maximum is flagged INVALID in the
+        // MISMATCH row, not stated as a plain negative MPa figure.
+        let mut negative = field_results();
+        negative.max_von_mises_pa = -5.0e6;
+        let rows = result_field_rows(Some(&negative), Some(&field_mesh(2, 2)));
+        let load_path = receipt_row(&rows, "Load path");
+        assert!(load_path.value.contains("MISMATCH"), "{rows:?}");
+        assert!(load_path.value.contains("INVALID"), "{rows:?}");
         assert_eq!(load_path.tone, RowTone::Warning);
     }
 
