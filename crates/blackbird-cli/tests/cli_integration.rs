@@ -9479,3 +9479,116 @@ fn struct_refuses_extension_flags_by_name() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn lbm_bench_and_cases_refuse_extension_flags_by_name() {
+    let dir = temp_dir("lbm-bench-cases-ext-flags");
+    // --profile/--ext/--ext-dir are global flags, but neither
+    // `lbm-bench` nor `lbm-cases` boots an extension host: the
+    // bench runs the core GPU LBM kernel directly and the cases
+    // run the core Job 3 proofs, so each flag would be silently
+    // dropped (an invalid --profile was never validated,
+    // `--ext banana` ran core-only, and a nonexistent
+    // --ext-dir was never checked). Refuse each by name before
+    // any GPU probe or kernel runs, mirroring struct.
+    for (prefix, command, suffix, flags) in [
+        (
+            vec!["--profile", "banana"],
+            vec!["lbm-bench", "--dim", "16", "--steps", "2"],
+            vec![],
+            vec!["--profile (banana)"],
+        ),
+        (
+            vec![],
+            vec!["lbm-bench", "--dim", "16", "--steps", "2"],
+            vec!["--ext", "banana"],
+            vec!["--ext (banana)"],
+        ),
+        (
+            vec!["--ext-dir", "no-such-ext-root"],
+            vec!["lbm-cases", "--quick"],
+            vec![],
+            vec!["--ext-dir (no-such-ext-root)"],
+        ),
+        (
+            vec!["--profile", "banana"],
+            vec!["lbm-cases", "--quick"],
+            vec!["--ext", "banana", "--ext-dir", "no-such-ext-root"],
+            vec![
+                "--profile (banana)",
+                "--ext (banana)",
+                "--ext-dir (no-such-ext-root)",
+            ],
+        ),
+    ] {
+        let mut args: Vec<String> = prefix.iter().map(|s| s.to_string()).collect();
+        args.extend(command.iter().map(|s| s.to_string()));
+        args.extend(suffix.iter().map(|s| s.to_string()));
+        let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let out = run(&dir, &arg_refs);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for flag in flags {
+            assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        }
+        assert!(
+            err.contains(command[0]),
+            "{args:?} stderr names the command: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Precedence: an invalid bench argument still names the
+    // flag, not the argument error, so the refusal precedes
+    // dispatch (and any GPU probe).
+    let out = run(
+        &dir,
+        &[
+            "--ext",
+            "banana",
+            "lbm-bench",
+            "--dim",
+            "16",
+            "--steps",
+            "0",
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "lbm-bench zero-steps case should fail\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains("--ext (banana)"),
+        "zero-steps stderr names --ext: {err}"
+    );
+    assert!(
+        !err.contains("--steps must be at least 1"),
+        "extension-flag refusal must precede bench dispatch: {err}"
+    );
+    assert!(
+        stdout(&out).is_empty(),
+        "zero-steps stdout: {}",
+        stdout(&out)
+    );
+    // Control: a plain tiny bench still runs (measured MLUPS
+    // on whatever adapter exists, or a named no-adapter
+    // refusal — never a fabricated number).
+    let out = run(&dir, &["lbm-bench", "--dim", "16", "--steps", "2"]);
+    if out.status.success() {
+        let bench = stdout_json(&out);
+        assert_eq!(bench["nx"], 16, "{bench}");
+        assert_eq!(bench["steps"], 2, "{bench}");
+        assert!(bench["mlups"].as_f64().unwrap() > 0.0, "{bench}");
+    } else {
+        let err = stderr(&out);
+        assert!(err.to_lowercase().contains("adapter"), "stderr: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
