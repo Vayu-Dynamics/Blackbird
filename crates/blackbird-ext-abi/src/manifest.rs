@@ -478,6 +478,27 @@ impl CapabilityDecl {
                 });
             }
         }
+        // A `description` is the human-facing text shown for
+        // the capability (for an MCP tool it becomes the tool
+        // description); an absent description lets the host
+        // fall back to a generated one. A blank description
+        // names nothing yet suppresses that fallback, so it
+        // would pass validate only to surface as an empty
+        // description downstream; refuse it by name here,
+        // mirroring the blank entry refusal above. Applies to
+        // every kind. A named description stays legal.
+        if let Some(description) = &self.description {
+            if description.trim().is_empty() {
+                return Err(ExtError::BadManifest {
+                    path: "<manifest>".to_string(),
+                    reason: format!(
+                        "{at}.description is blank: name what this capability \
+                         does, or omit `description` to use the generated \
+                         fallback"
+                    ),
+                });
+            }
+        }
         match (self.mode, &self.target) {
             (CapabilityMode::Add, Some(t)) => {
                 return Err(ExtError::BadManifest {
@@ -2777,6 +2798,70 @@ mod tests {
             m.authors = authors.clone();
             m.validate()
                 .unwrap_or_else(|e| panic!("legal authors {authors:?} must validate: {e}"));
+        }
+    }
+
+    #[test]
+    fn blank_capability_description_is_refused_at_validate() {
+        // A capability `description` is the human-facing text
+        // shown for the capability (for an MCP tool it becomes
+        // the tool description); an absent description lets the
+        // host fall back to a generated one. A blank description
+        // names nothing yet suppresses that fallback, so it
+        // passed validate only to surface as an empty
+        // description downstream instead of being refused by
+        // name here, mirroring the blank entry refusal.
+        for description in ["", "   ", "\t"] {
+            let mut cap = cap_add("user.x");
+            cap.kind = CapabilityKind::McpTool;
+            cap.description = Some(description.to_string());
+            let m = manifest_with(vec![cap]);
+            let err = m.validate().unwrap_err();
+            assert!(
+                matches!(err, ExtError::BadManifest { .. }),
+                "{description:?}: {err}"
+            );
+            let err = err.to_string();
+            assert!(
+                err.contains("capabilities[0].description"),
+                "{description:?}: {err}"
+            );
+            assert!(err.contains("blank"), "{description:?}: {err}");
+        }
+
+        // The blank description is named at the offending
+        // capability's index, and the check applies to every
+        // kind, not only MCP tools.
+        let mut second = cap_add("user.y");
+        second.description = Some("  ".to_string());
+        let m = manifest_with(vec![cap_add("user.x"), second]);
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("capabilities[1].description"), "{err}");
+        assert!(err.contains("blank"), "{err}");
+
+        // The refusal also fires through a JSON round-trip:
+        // serialising and re-reading the manifest does not
+        // launder a blank description into a legal one.
+        let mut cap = cap_add("user.x");
+        cap.kind = CapabilityKind::McpTool;
+        cap.description = Some(" ".to_string());
+        let m = manifest_with(vec![cap]);
+        let text = m.to_json_string().unwrap();
+        let err = ExtensionManifest::from_json_str(&text, "extension.json")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("capabilities[0].description"), "{err}");
+        assert!(err.contains("blank"), "{err}");
+
+        // Legal: no description (host fallback), a named
+        // description, and one with an internal space.
+        for description in [None, Some("Wing span solver"), Some("my tool")] {
+            let mut cap = cap_add("user.x");
+            cap.kind = CapabilityKind::McpTool;
+            cap.description = description.map(|d| d.to_string());
+            let m = manifest_with(vec![cap]);
+            m.validate()
+                .unwrap_or_else(|e| panic!("legal description {description:?} must validate: {e}"));
         }
     }
 
