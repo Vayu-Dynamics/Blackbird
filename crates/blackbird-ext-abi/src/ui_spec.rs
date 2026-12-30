@@ -205,6 +205,24 @@ impl UiSpec {
                             options.len()
                         ));
                     }
+                    // The host reads the value back as the
+                    // option string itself and highlights
+                    // every entry equal to the current
+                    // value, so identical options are
+                    // indistinguishable in the readback and
+                    // both render selected. Exact-string
+                    // identity, as the host compares.
+                    let mut seen_options: Vec<&str> = Vec::new();
+                    for option in options {
+                        if seen_options.contains(&option.as_str()) {
+                            return Err(format!(
+                                "ui_spec.widget `{id}`: option `{option}` is used twice: \
+                                 the value is read back as the option string, so options \
+                                 must be distinct"
+                            ));
+                        }
+                        seen_options.push(option);
+                    }
                 }
                 UiWidget::IntDrag {
                     id,
@@ -753,6 +771,59 @@ mod tests {
         ] {
             spec_with(points).validate().unwrap();
         }
+    }
+
+    #[test]
+    fn duplicate_select_option_is_refused_at_validate() {
+        // The host reads a select's value back as the
+        // option string itself and highlights every entry
+        // equal to the current value, so two identical
+        // options are indistinguishable in the readback
+        // and both render selected. validate checked the
+        // options are non-empty and `selected` is in range
+        // but not that the options differ, so refuse the
+        // duplicate here by id, mirroring the widget-id
+        // refusal.
+        let spec_with = |options: Vec<&str>, selected: usize| UiSpec {
+            title: "t".to_string(),
+            widgets: vec![UiWidget::Select {
+                id: "mode".to_string(),
+                label: "Mode".to_string(),
+                options: options.iter().map(|o| o.to_string()).collect(),
+                selected,
+            }],
+            actions: vec![],
+        };
+        for (options, selected, dup) in [
+            (vec!["fast", "fast"], 0, "fast"),
+            (vec!["fast", "slow", "fast"], 1, "fast"),
+            (vec!["", ""], 0, ""),
+        ] {
+            let err = spec_with(options, selected).validate().unwrap_err();
+            assert!(
+                err.contains("`mode`") && err.contains(&format!("option `{dup}` is used twice")),
+                "dup `{dup}`: {err}"
+            );
+        }
+        // Controls: distinct options validate, including
+        // case-differing and whitespace-differing entries
+        // (exact-string identity, as the host compares),
+        // a single option, and one blank among distinct.
+        for (options, selected) in [
+            (vec!["fast", "slow"], 1),
+            (vec!["Fast", "fast"], 0),
+            (vec!["fast", "fast "], 0),
+            (vec!["only"], 0),
+            (vec!["", "fast"], 1),
+        ] {
+            spec_with(options, selected).validate().unwrap();
+        }
+        // Empty options and an out-of-range selection
+        // still error on those checks first.
+        let err = spec_with(vec![], 0).validate().unwrap_err();
+        assert!(err.contains("a select needs options"), "{err}");
+        let err = spec_with(vec!["fast", "fast"], 2).validate().unwrap_err();
+        assert!(err.contains("is past the 2 options"), "{err}");
     }
 
     #[test]
