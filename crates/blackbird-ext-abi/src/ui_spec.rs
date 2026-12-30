@@ -347,6 +347,49 @@ impl UiSpec {
                     action.id
                 ));
             }
+            // The capability is documented as a capability
+            // address and the host passes it verbatim to the
+            // registry, whose slots are keyed by
+            // `capability_address(kind, id)` for a known kind
+            // and a namespaced, charset-restricted id — so a
+            // colon form that is not a well-formed address
+            // (unknown kind, empty or unnamespaced id, bad
+            // characters, whitespace padding) can never
+            // resolve and the action is dead as declared. A
+            // bare id (no colon) resolves by declaration id
+            // or last segment, so it needs no kind prefix,
+            // only the id character rules.
+            let capability = action.capability.as_str();
+            let malformed = |reason: String| {
+                format!(
+                    "ui_spec.actions `{}` capability `{capability}` is not a \
+                     well-formed capability address: {reason}",
+                    action.id
+                )
+            };
+            if capability.chars().any(|c| c.is_whitespace()) {
+                return Err(malformed(
+                    "contains whitespace: name the capability exactly as declared, \
+                     for example `mcp_tool:user.my_mod.sweep`"
+                        .to_string(),
+                ));
+            }
+            if capability.contains(':') {
+                let (_, target_id) = crate::manifest::parse_capability_address(capability)
+                    .map_err(|e| malformed(e.to_string()))?;
+                if !target_id.contains('.') {
+                    return Err(malformed(format!(
+                        "the id `{target_id}` is not namespaced: build it as \
+                         `<kind>:<namespace>.<name>`, for example \
+                         `mcp_tool:user.my_mod.sweep`"
+                    )));
+                }
+                if let Some(reason) = crate::manifest::id_chars_error(&target_id) {
+                    return Err(malformed(format!("the id `{target_id}` {reason}")));
+                }
+            } else if let Some(reason) = crate::manifest::id_chars_error(capability) {
+                return Err(malformed(format!("the id `{capability}` {reason}")));
+            }
         }
         Ok(())
     }
@@ -617,6 +660,71 @@ mod tests {
             actions: vec![run("run")],
         };
         paired.validate().unwrap();
+    }
+
+    #[test]
+    fn malformed_ui_action_capability_is_refused_at_validate() {
+        // The capability is documented as a capability address
+        // and the host passes it verbatim to the registry,
+        // whose slots are keyed by `capability_address(kind,
+        // id)` for a known kind and a namespaced,
+        // charset-restricted id — so a colon form that is not
+        // a well-formed address can never resolve and the
+        // action is dead as declared. A bare id (no colon)
+        // resolves by declaration id or last segment, so it
+        // stays legal without a kind prefix.
+        let action = |capability: &str| UiAction {
+            id: "run".to_string(),
+            label: "Run".to_string(),
+            capability: capability.to_string(),
+            args: serde_json::Value::Null,
+        };
+        let spec_with = |capability: &str| UiSpec {
+            title: "t".to_string(),
+            widgets: vec![],
+            actions: vec![action(capability)],
+        };
+        for bad in [
+            "nonsense:user.m.polar",
+            "mcp_tool:",
+            ":user.m.polar",
+            "mcp_tool:polar",
+            "mcp_tool:user..polar",
+            "mcp_tool:user.m/polar",
+            " mcp_tool:user.m.polar",
+            "mcp_tool:user.m.polar ",
+            "user m.polar",
+        ] {
+            let err = spec_with(bad).validate().unwrap_err();
+            assert!(
+                err.contains("`run`")
+                    && err.contains(bad)
+                    && err.contains("not a well-formed capability"),
+                "capability {bad:?}: {err}"
+            );
+        }
+        // Controls: well-formed addresses and bare ids (full
+        // and last-segment) all validate.
+        for good in [
+            "mcp_tool:user.m.polar",
+            "solver:builtin.vlm",
+            "user.m.polar",
+            "polar",
+            "mcp_tool:user.my-mod_sweep.v2",
+        ] {
+            spec_with(good).validate().unwrap();
+        }
+        // Empty actions validate; a blank capability still
+        // refuses with the existing message first.
+        UiSpec {
+            title: "t".to_string(),
+            widgets: vec![],
+            actions: vec![],
+        }
+        .validate()
+        .unwrap();
+        let err = spec_with("   ").validate().unwrap_err();
+        assert!(err.contains("has no `capability` to invoke"), "{err}");
     }
 
     #[test]

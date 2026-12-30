@@ -331,7 +331,7 @@ pub fn sealed_target_check(
 /// also used as a directory name, an MCP tool suffix and a receipt key, so
 /// whitespace, path separators, non-ASCII characters and other punctuation
 /// are refused here rather than becoming a surprise in one of those places.
-fn id_chars_error(id: &str) -> Option<String> {
+pub(crate) fn id_chars_error(id: &str) -> Option<String> {
     if id.chars().any(|c| c.is_whitespace()) {
         return Some("contains whitespace".to_string());
     }
