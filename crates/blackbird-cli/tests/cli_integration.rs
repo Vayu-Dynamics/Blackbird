@@ -4638,6 +4638,137 @@ fn mesh_refuses_extension_flags_by_name() {
 }
 
 #[test]
+fn selection_refuses_extension_flags_by_name() {
+    let dir = temp_dir("selection-ext-flags");
+    // --profile/--ext/--ext-dir are global flags, but `selection`
+    // list/add/remove never boot an extension host, so each would
+    // be silently dropped: an invalid --profile was never
+    // validated, `--ext banana` listed/added/removed core-only,
+    // and a nonexistent --ext-dir was never checked. Refuse each
+    // by name, mirroring mesh, before the subcommand dispatch:
+    // the precedence cases list a nonexistent scene, so a refusal
+    // naming that file would prove the flag check ran too late.
+    for (args, flags) in [
+        (
+            vec![
+                "--profile",
+                "banana",
+                "selection",
+                "list",
+                "no-such-scene.json",
+            ],
+            vec!["--profile (banana)"],
+        ),
+        (
+            vec!["selection", "list", "no-such-scene.json", "--ext", "banana"],
+            vec!["--ext (banana)"],
+        ),
+        (
+            vec![
+                "selection",
+                "list",
+                "no-such-scene.json",
+                "--ext-dir",
+                "no-such-ext-root",
+            ],
+            vec!["--ext-dir (no-such-ext-root)"],
+        ),
+        (
+            vec![
+                "--profile",
+                "banana",
+                "selection",
+                "list",
+                "no-such-scene.json",
+                "--ext",
+                "banana",
+                "--ext-dir",
+                "no-such-ext-root",
+            ],
+            vec![
+                "--profile (banana)",
+                "--ext (banana)",
+                "--ext-dir (no-such-ext-root)",
+            ],
+        ),
+    ] {
+        let out = run(&dir, &args);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for flag in flags {
+            assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        }
+        assert!(
+            err.contains("selection"),
+            "{args:?} stderr names the command: {err}"
+        );
+        assert!(
+            !err.contains("no-such-scene.json"),
+            "{args:?} refusal must precede the scene read: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Mutation case: a refused `selection add` on a real scene
+    // must leave the scene bytes unchanged.
+    let scene = write(
+        &dir,
+        "scene.json",
+        r#"{"schema_version":"0.1.0","case_name":"cli_it_sel_ext_flags",
+            "operating_point":{"angle_of_attack_deg":5.0,"reynolds_number":1000000.0},
+            "solver":{"kind":"vlm"},
+            "aircraft":{"name":"trainer","components":[
+              {"name":"main_wing","kind":"wing",
+               "params":{"kind":"wing","span_m":10.0,"root_chord_m":1.5,
+                         "tip_chord_m":1.0,"thickness_ratio":0.12,
+                         "span_stations":9,"chord_points":24}}]}}"#,
+    );
+    let scene_arg = scene.to_str().unwrap().to_string();
+    let before = std::fs::read(&scene).expect("read scene fixture");
+    let out = run(
+        &dir,
+        &[
+            "--ext",
+            "banana",
+            "selection",
+            "add",
+            &scene_arg,
+            "--name",
+            "wing_sel",
+            "--target-component",
+            "main_wing",
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "refused selection add should fail\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let err = stderr(&out);
+    assert!(err.contains("--ext (banana)"), "stderr names --ext: {err}");
+    assert!(err.contains("selection"), "stderr names selection: {err}");
+    assert!(stdout(&out).is_empty(), "stdout: {}", stdout(&out));
+    let after = std::fs::read(&scene).expect("re-read scene fixture");
+    assert_eq!(
+        before, after,
+        "refused selection add must not rewrite the scene"
+    );
+    // Control: plain selection list still reaches the scene read.
+    let out = run(&dir, &["selection", "list", "no-such-scene.json"]);
+    assert!(!out.status.success(), "control should fail on the file");
+    let err = stderr(&out);
+    assert!(
+        err.contains("no-such-scene.json"),
+        "control reaches the scene read: {err}"
+    );
+}
+
+#[test]
 fn lbm_bench_and_cheap_proof_reports_tell_the_truth() {
     let dir = temp_dir("lbm-surfaces");
 
