@@ -9246,3 +9246,127 @@ fn aircraft_build_refuses_extension_flags_by_name() {
     assert!(report["total_mass_kg"].as_f64().unwrap() > 0.0, "{report}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cad_refuses_extension_flags_by_name() {
+    let dir = temp_dir("cad-ext-flags");
+    // --profile/--ext/--ext-dir are global flags, but no `cad`
+    // subcommand (validate/inspect/render/build/import-step/
+    // edit/sketch/feature-tree/mates) boots an extension host,
+    // so each would be silently dropped: an invalid --profile
+    // was never validated, `--ext banana` ran core-only, and a
+    // nonexistent --ext-dir was never checked. Refuse each by
+    // name before any cad file is read or written, mirroring
+    // aircraft build.
+    for (prefix, suffix, flags) in [
+        (
+            vec!["--profile", "banana"],
+            vec![],
+            vec!["--profile (banana)"],
+        ),
+        (vec![], vec!["--ext", "banana"], vec!["--ext (banana)"]),
+        (
+            vec!["--ext-dir", "no-such-ext-root"],
+            vec![],
+            vec!["--ext-dir (no-such-ext-root)"],
+        ),
+        (
+            vec!["--profile", "banana"],
+            vec!["--ext", "banana", "--ext-dir", "no-such-ext-root"],
+            vec![
+                "--profile (banana)",
+                "--ext (banana)",
+                "--ext-dir (no-such-ext-root)",
+            ],
+        ),
+    ] {
+        let mut args: Vec<String> = prefix.iter().map(|s| s.to_string()).collect();
+        args.extend(["cad", "sketch"].iter().map(|s| s.to_string()));
+        args.extend(suffix.iter().map(|s| s.to_string()));
+        let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let out = run(&dir, &arg_refs);
+        assert!(
+            !out.status.success(),
+            "{args:?} should fail\nstdout:\n{}\nstderr:\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        let err = stderr(&out);
+        for flag in flags {
+            assert!(err.contains(flag), "{args:?} stderr names {flag}: {err}");
+        }
+        assert!(
+            err.contains("cad"),
+            "{args:?} stderr names the command: {err}"
+        );
+        assert!(stdout(&out).is_empty(), "{args:?} stdout: {}", stdout(&out));
+    }
+    // Precedence: a ghost mesh on another subcommand still names
+    // the flag, not the file.
+    let out = run(
+        &dir,
+        &[
+            "--ext",
+            "banana",
+            "cad",
+            "inspect",
+            "ghost.stl",
+            "--units",
+            "m",
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "cad inspect ghost-input case should fail\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains("--ext (banana)"),
+        "ghost-input stderr names --ext: {err}"
+    );
+    assert!(
+        !err.contains("ghost.stl"),
+        "extension-flag refusal must precede reading the mesh: {err}"
+    );
+    assert!(
+        stdout(&out).is_empty(),
+        "ghost-input stdout: {}",
+        stdout(&out)
+    );
+    // No output file: a refused feature-tree must not write its
+    // --stl-out.
+    let stl_out = dir.join("refused.stl");
+    let out = run(
+        &dir,
+        &[
+            "--ext",
+            "banana",
+            "cad",
+            "feature-tree",
+            "--stl-out",
+            stl_out.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "cad feature-tree case should fail\nstdout:\n{}\nstderr:\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("--ext (banana)"),
+        "feature-tree stderr names --ext: {}",
+        stderr(&out)
+    );
+    assert!(
+        !stl_out.exists(),
+        "refused cad feature-tree must not create {stl_out:?}"
+    );
+    // Control: plain cad sketch still solves.
+    let report = assert_ok(&run(&dir, &["cad", "sketch"]), "cad sketch (control)");
+    assert!(report["report"].is_object(), "{report}");
+    assert!(report["points"].is_array(), "{report}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
