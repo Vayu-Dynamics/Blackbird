@@ -99,11 +99,21 @@ impl BootProfile {
     /// would make the host's boot different from what the command line
     /// said.
     pub fn from_flags(profile: Option<&str>, ext: &[String]) -> Result<Self, ExtHostError> {
+        // A blank segment (`--ext ' '`, `--ext a,,b`) names no extension.
+        // Dropping it would silently widen the selection — all the way to
+        // Standard, loading everything, when nothing else was named — so
+        // refuse it by name instead.
+        for given in ext {
+            if given.split(',').any(|s| s.trim().is_empty()) {
+                return Err(ExtHostError::BadExtSelection {
+                    given: given.clone(),
+                });
+            }
+        }
         let named: Vec<String> = ext
             .iter()
             .flat_map(|s| s.split(','))
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
             .collect();
         let chosen = match profile {
             None => None,
@@ -2043,7 +2053,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-
     /// A declarative extension that wraps `solver:builtin.vlm`.
     fn wrap_fixture(name: &str) -> (PathBuf, String) {
         let root = std::env::temp_dir().join(format!(
@@ -2136,5 +2145,43 @@ mod tests {
 
         registry.unload(&id).expect("unload after calls");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn blank_ext_selection_is_refused_instead_of_loading_everything() {
+        fn flags(profile: Option<&str>, ext: &[&str]) -> Result<BootProfile, ExtHostError> {
+            let ext: Vec<String> = ext.iter().map(|s| s.to_string()).collect();
+            BootProfile::from_flags(profile, &ext)
+        }
+        // A blank `--ext` names nothing, so it must not fall through to
+        // Standard (load everything) or swallow the core conflict.
+        for (profile, ext) in [
+            (None, vec![""]),
+            (None, vec![" "]),
+            (None, vec![","]),
+            (None, vec!["a,,b"]),
+            (None, vec!["a,"]),
+            (Some("core"), vec![""]),
+            (Some("standard"), vec![" "]),
+        ] {
+            let err = flags(profile, &ext).expect_err("blank --ext segment must be refused");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("--ext") && msg.contains("empty"),
+                "error must name --ext and the empty id, got: {msg}"
+            );
+        }
+        // Legal spellings keep working, including padded ids.
+        assert_eq!(flags(None, &[]).unwrap(), BootProfile::Standard);
+        assert_eq!(flags(Some("core"), &[]).unwrap(), BootProfile::CoreOnly);
+        let selective =
+            |ids: &[&str]| BootProfile::Selective(ids.iter().map(|s| s.to_string()).collect());
+        assert_eq!(flags(None, &["a"]).unwrap(), selective(&["a"]));
+        assert_eq!(flags(None, &["a,b"]).unwrap(), selective(&["a", "b"]));
+        assert_eq!(flags(None, &["a", "b"]).unwrap(), selective(&["a", "b"]));
+        assert_eq!(flags(None, &[" a , b "]).unwrap(), selective(&["a", "b"]));
+        assert_eq!(flags(Some("standard"), &["a"]).unwrap(), selective(&["a"]));
+        // The pre-existing core + --ext conflict still refuses.
+        assert!(flags(Some("core"), &["a"]).is_err());
     }
 }

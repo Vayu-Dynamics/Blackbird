@@ -202,6 +202,12 @@ pub enum ExtHostError {
     )]
     BadProfile { given: String, remedy: String },
 
+    #[error(
+        "`--ext {given:?}` contains an empty extension id: name at least one extension, \
+         or drop `--ext` to load everything / use `--profile core` to load nothing"
+    )]
+    BadExtSelection { given: String },
+
     #[error("extension `{id}` is not known to this host: {remedy}")]
     UnknownExtension { id: String, remedy: String },
 
