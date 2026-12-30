@@ -128,10 +128,16 @@ fn short_hash(hash: &str) -> String {
 /// as `EQUILIBRIUM_REL_TOL * scale` with `scale >= 1` (so positive),
 /// each `*_passed` flag as "residual finite and within tolerance"
 /// (equivalently normalised finite and `<= EQUILIBRIUM_REL_TOL`), and
-/// `passed` as `force_passed && moment_passed`. A recorded report
-/// whose flags contradict those invariants is inconsistent — e.g. a
-/// hand-edited or corrupted results file claiming PASS with a
-/// normalised residual of 1.0 — and renders UNAVAILABLE with a
+/// `passed` as `force_passed && moment_passed`. Every derived field
+/// (residual vectors, normalised residuals, tolerances, flags) is
+/// exactly what `EquilibriumReport::new` recomputes from the
+/// recorded applied/reaction vectors — the workflow loader refuses
+/// a stored report that does not recompute that way. A recorded
+/// report whose flags contradict those invariants, or whose derived
+/// fields do not match its own resultant vectors, is inconsistent
+/// — e.g. a hand-edited or corrupted results file claiming PASS
+/// with a normalised residual of 1.0, or with reactions that no
+/// longer cancel the applied load — and renders UNAVAILABLE with a
 /// warning tone and no numbers, never PASS and never NaN/Inf as a
 /// number. A consistent report renders as recorded: PASS, or FAIL
 /// with its numbers (a non-finite normalised residual, which the
@@ -161,15 +167,49 @@ pub fn equilibrium_rows(report: Option<&EquilibriumReport>) -> Vec<DisplayRow> {
                 !passed
             }
     };
-    let consistent = quantity_consistent(
-        eq.force_passed,
-        eq.normalised_force_residual,
-        eq.force_tolerance_n,
-    ) && quantity_consistent(
-        eq.moment_passed,
-        eq.normalised_moment_residual,
-        eq.moment_tolerance_nm,
-    ) && eq.passed == (eq.force_passed && eq.moment_passed);
+    // Every derived field must also recompute exactly from the
+    // recorded applied/reaction vectors, as the loader requires:
+    // flags/normalised/tolerances that agree with each other but
+    // not with the vectors (e.g. reactions edited after the run,
+    // stored PASS fields untouched) are not a balanced result.
+    // NaN matches NaN here — a producer report over non-finite
+    // vectors carries NaN derived fields beside failing flags and
+    // still renders FAIL below; `-0.0`/`0.0` are not distinguished.
+    let recomputed = EquilibriumReport::new(
+        eq.applied_force_n,
+        eq.reaction_force_n,
+        eq.applied_moment_nm,
+        eq.reaction_moment_nm,
+    );
+    let same = |a: f64, b: f64| a == b || (a.is_nan() && b.is_nan());
+    let same_vec = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(x, y)| same(*x, y));
+    let derived_matches = same_vec(eq.force_residual_n, recomputed.force_residual_n)
+        && same(
+            eq.normalised_force_residual,
+            recomputed.normalised_force_residual,
+        )
+        && same(eq.force_tolerance_n, recomputed.force_tolerance_n)
+        && eq.force_passed == recomputed.force_passed
+        && same_vec(eq.moment_residual_nm, recomputed.moment_residual_nm)
+        && same(
+            eq.normalised_moment_residual,
+            recomputed.normalised_moment_residual,
+        )
+        && same(eq.moment_tolerance_nm, recomputed.moment_tolerance_nm)
+        && eq.moment_passed == recomputed.moment_passed
+        && eq.passed == recomputed.passed;
+    let consistent = derived_matches
+        && quantity_consistent(
+            eq.force_passed,
+            eq.normalised_force_residual,
+            eq.force_tolerance_n,
+        )
+        && quantity_consistent(
+            eq.moment_passed,
+            eq.normalised_moment_residual,
+            eq.moment_tolerance_nm,
+        )
+        && eq.passed == (eq.force_passed && eq.moment_passed);
     if !consistent {
         let unavailable = |label: &str| {
             row(
@@ -179,7 +219,9 @@ pub fn equilibrium_rows(report: Option<&EquilibriumReport>) -> Vec<DisplayRow> {
                  negative or non-finite beside a passing flag, a flag \
                  disagrees with its normalised residual against the \
                  tolerance, a tolerance is non-finite or non-positive, \
-                 or the overall flag is not force-and-moment); \
+                 the overall flag is not force-and-moment, or a derived \
+                 field does not recompute from the recorded \
+                 applied/reaction vectors); \
                  inconsistent report, not assumed passing.",
                 RowTone::Warning,
             )
@@ -5200,6 +5242,53 @@ mod tests {
                 assert!(
                     !row.value.contains("PASS") && !row.value.contains("NaN"),
                     "{name}: no PASS/NaN in inconsistent rows: {rows:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn equilibrium_derived_fields_must_match_resultant_vectors() {
+        let good =
+            EquilibriumReport::new([0.0, -100.0, 0.0], [0.0, 100.0, 0.0], [0.0; 3], [0.0; 3]);
+        let mut cases: Vec<(&str, EquilibriumReport)> = Vec::new();
+        // Reaction edited so the recorded vectors no longer cancel
+        // (10 N imbalance), while the stored residual vector,
+        // normalised residual and passing flags still claim PASS.
+        let mut r = good.clone();
+        r.reaction_force_n[1] = 90.0;
+        cases.push(("reaction edited, stored derived fields claim PASS", r));
+        // Residual vector edited alone; normalised/flags untouched.
+        let mut r = good.clone();
+        r.force_residual_n[1] = 10.0;
+        cases.push(("residual vector edited alone", r));
+        // Moment reaction edited; stored moment derived fields claim PASS.
+        let mut r = good.clone();
+        r.reaction_moment_nm[2] = 5.0;
+        cases.push(("moment reaction edited, derived fields claim PASS", r));
+        // Tolerance the producer cannot record for these vectors
+        // (scale 100 N, so 1.000e-4 N exactly; also below the
+        // 1.0e-6 floor a unit scale gives).
+        let mut r = good.clone();
+        r.force_tolerance_n = 5.0e-5;
+        cases.push(("force tolerance not derived from vectors", r));
+        let mut r = good.clone();
+        r.moment_tolerance_nm = 1.0e-9;
+        cases.push(("moment tolerance below producer floor", r));
+
+        for (name, report) in &cases {
+            let rows = equilibrium_rows(Some(report));
+            assert_eq!(rows.len(), 3, "{name}: {rows:?}");
+            for row in &rows {
+                assert!(
+                    row.value.starts_with("UNAVAILABLE"),
+                    "{name}: derived fields disagreeing with the recorded \
+                     vectors must not render a verdict: {rows:?}"
+                );
+                assert_eq!(row.tone, RowTone::Warning, "{name}: {rows:?}");
+                assert!(
+                    !row.value.contains("PASS"),
+                    "{name}: no PASS in inconsistent rows: {rows:?}"
                 );
             }
         }
