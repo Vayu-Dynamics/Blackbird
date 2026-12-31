@@ -239,6 +239,207 @@ pub fn run_roadmap_canonical_suite() -> Vec<BenchmarkReport> {
     suite
 }
 
+/// Runs ALL **7/7** roadmap benchmark checks (structural + CFD + airfoil)
+/// using existing validated gate implementations so zero entries remain
+/// `NotRun` when inputs are available. Missing external files fail honestly
+/// to `Failed` with the error message recorded in `measured`.
+pub fn run_roadmap_benchmark_suite(
+    materials_dir: Option<&std::path::Path>,
+    project_root: &std::path::Path,
+) -> Vec<BenchmarkReport> {
+    let mut suite = run_roadmap_canonical_suite();
+
+    // 1. Cantilever beam (Euler-Bernoulli beam gate).
+    let t_cant = std::time::Instant::now();
+    let cant = blackbird_structures::verify::verify_cantilever_beam(materials_dir);
+    if let Some(slot) = suite.iter_mut().find(|r| r.benchmark_id == "cantilever_beam") {
+        slot.acceptance = if cant.passed {
+            AcceptanceStatus::Passed
+        } else {
+            AcceptanceStatus::Failed
+        };
+        slot.relative_error = Some(cant.measured_value);
+        slot.execution_time_ms = t_cant.elapsed().as_secs_f64() * 1000.0;
+        slot.measured_results = serde_json::to_value(&cant).unwrap_or(serde_json::Value::Null);
+    }
+
+    // 2. Uniaxial tension bar (sigma = F/A, delta = F*L/(E*A), R + F = 0).
+    if let Some(slot) = suite.iter_mut().find(|r| r.benchmark_id == "tension_bar") {
+        let t0 = std::time::Instant::now();
+        let mat = blackbird_structures::material::MaterialRecord {
+            schema_version: blackbird_structures::material::MATERIAL_SCHEMA_VERSION.into(),
+            name: "BenchSteel".into(),
+            category: "metal".into(),
+            source: "analytic".into(),
+            rho_kg_m3: 7850.0,
+            elastic: Some(blackbird_structures::material::IsotropicElastic {
+                e_pa: 210.0e9,
+                nu: 0.3,
+            }),
+            orthotropic_elastic: None,
+            strength: Some(blackbird_structures::material::IsotropicStrength {
+                yield_pa: 250.0e6,
+                ultimate_pa: 400.0e6,
+                elongation: None,
+                elongation_source: None,
+            }),
+            orthotropic_strength: None,
+            thermal: None,
+            references_k: None,
+            sn_curve: None,
+            weakness: None,
+            appearance: None,
+        };
+        let (length_m, area_m2, force_n) = (2.0_f64, 1.0e-4_f64, 10_000.0_f64);
+        let scene = blackbird_structures::StructScene {
+            schema_version: blackbird_core::scene::CURRENT_SCHEMA_VERSION.into(),
+            case_name: "roadmap_tension_bar".into(),
+            seed: 0,
+            analysis: blackbird_structures::StructAnalysisKind::LinearStatic,
+            material: mat.name.clone(),
+            bar_area_m2: area_m2,
+            sections: blackbird_structures::assemble::SectionConfig::default(),
+            mesh: blackbird_structures::StructMesh {
+                nodes: vec![[0.0, 0.0, 0.0], [length_m, 0.0, 0.0]],
+                elements: vec![blackbird_structures::ElementRecord {
+                    id: 0,
+                    kind: blackbird_structures::ElementKind::Bar2,
+                    nodes: vec![0, 1],
+                    physical_tag: None,
+                }],
+                node_sets: Default::default(),
+                element_sets: Default::default(),
+            },
+            // Hold lateral translations at the loaded end so the 3D Bar2's
+            // two transverse rotation rigid-body modes are restrained while ux stays free.
+            dirichlet_bcs: vec![
+                blackbird_structures::assemble::DirichletBc {
+                    node: 1,
+                    dof: 1,
+                    value: 0.0,
+                },
+                blackbird_structures::assemble::DirichletBc {
+                    node: 1,
+                    dof: 2,
+                    value: 0.0,
+                },
+            ],
+            constraint_presets: vec![blackbird_structures::assemble::ConstraintPreset::Fixed {
+                nodes: vec![0],
+            }],
+            point_loads: vec![blackbird_structures::assemble::PointLoad {
+                node: 1,
+                force: [force_n, 0.0, 0.0],
+                moment: [0.0, 0.0, 0.0],
+            }],
+            beam_loads: Vec::new(),
+            face_pressures: Vec::new(),
+            aero_field: None,
+            gravity_mps2: None,
+            centrifugal: None,
+        };
+        let exact_delta = force_n * length_m / (210.0e9 * area_m2);
+        let exact_sigma = force_n / area_m2;
+        match blackbird_structures::run_struct_scene_with_material(&scene, &mat) {
+            Ok(out) => {
+                let d_err = (out.results.max_displacement_m - exact_delta).abs() / exact_delta;
+                let s_err = (out.results.max_abs_axial_stress_pa - exact_sigma).abs() / exact_sigma;
+                let r_err = (out.results.reaction_sum_n[0] + force_n).abs() / force_n;
+                let worst = d_err.max(s_err).max(r_err);
+                slot.relative_error = Some(worst);
+                slot.acceptance = if worst < 1e-10 {
+                    AcceptanceStatus::Passed
+                } else {
+                    AcceptanceStatus::Failed
+                };
+                slot.execution_time_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                slot.measured_results = serde_json::json!({
+                    "displacement_rel_err": d_err,
+                    "stress_rel_err": s_err,
+                    "reaction_rel_err": r_err,
+                });
+            }
+            Err(e) => {
+                slot.acceptance = AcceptanceStatus::Failed;
+                slot.measured_results = serde_json::json!({ "error": e.to_string() });
+            }
+        }
+    }
+
+    // 3. Plate with hole (Kirsch SCF).
+    let t_hole = std::time::Instant::now();
+    let hole = blackbird_structures::verify::verify_plate_with_hole(materials_dir);
+    if let Some(slot) = suite.iter_mut().find(|r| r.benchmark_id == "plate_with_hole") {
+        slot.acceptance = if hole.passed {
+            AcceptanceStatus::Passed
+        } else {
+            AcceptanceStatus::Failed
+        };
+        slot.relative_error = Some(hole.measured_value);
+        slot.execution_time_ms = t_hole.elapsed().as_secs_f64() * 1000.0;
+        slot.measured_results = serde_json::to_value(&hole).unwrap_or(serde_json::Value::Null);
+    }
+
+    // 4. NACA 0012 / 2412 XFoil gates.
+    if let Some(slot) = suite.iter_mut().find(|r| r.benchmark_id == "naca_airfoil") {
+        let t_foil = std::time::Instant::now();
+        match crate::verify::run_airfoil_gates(project_root) {
+            Ok(gates) => {
+                let all_ok = !gates.is_empty() && gates.iter().all(|g| g.passed);
+                let worst_cd = gates
+                    .iter()
+                    .map(|g| g.max_cd_rel_err)
+                    .fold(0.0_f64, f64::max);
+                slot.acceptance = if all_ok {
+                    AcceptanceStatus::Passed
+                } else {
+                    AcceptanceStatus::Failed
+                };
+                slot.relative_error = Some(worst_cd);
+                slot.execution_time_ms = t_foil.elapsed().as_secs_f64() * 1000.0;
+                slot.measured_results = serde_json::to_value(&gates).unwrap_or(serde_json::Value::Null);
+            }
+            Err(e) => {
+                slot.acceptance = AcceptanceStatus::Failed;
+                slot.measured_results = serde_json::json!({ "error": e.to_string() });
+            }
+        }
+    }
+
+    // Populate relative_error from canonical CFD measured_value entries when absent.
+    for r in &mut suite {
+        if r.relative_error.is_none() {
+            r.relative_error = r.measured_results.get("measured_value").and_then(|v| v.as_f64());
+        }
+    }
+
+    suite
+}
+
+/// Renders a concise Markdown summary table for a benchmark suite run.
+pub fn format_benchmark_suite_markdown(reports: &[BenchmarkReport]) -> String {
+    let mut out = String::new();
+    out.push_str("# Blackbird Roadmap Benchmark Suite\n\n");
+    out.push_str("| Benchmark | Solver | Verdict | Rel Error | Runtime (ms) |\n");
+    out.push_str("|---|---|---|---:|---:|\n");
+    for r in reports {
+        let verdict = match r.acceptance {
+            AcceptanceStatus::Passed => "PASS",
+            AcceptanceStatus::Failed => "FAIL",
+            AcceptanceStatus::NotRun => "NOT RUN",
+        };
+        let err = r
+            .relative_error
+            .map(|e| format!("{e:.3e}"))
+            .unwrap_or_else(|| "n/a".into());
+        out.push_str(&format!(
+            "| `{}` | `{}` | {} | {} | {:.2} |\n",
+            r.benchmark_id, r.solver, verdict, err, r.execution_time_ms
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,6 +532,28 @@ mod tests {
                 serde_json::from_str(&serde_json::to_string(b).unwrap()).unwrap();
             assert_eq!(&round, b);
         }
+    }
+
+    #[test]
+    fn roadmap_benchmark_suite_runs_all_seven_cases_with_real_verdicts() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mats = root.join("materials");
+        let reports = run_roadmap_benchmark_suite(mats.is_dir().then_some(&mats), &root);
+        assert_eq!(reports.len(), 7);
+        for r in &reports {
+            assert_eq!(
+                r.acceptance,
+                AcceptanceStatus::Passed,
+                "benchmark {} did not pass: {:?}",
+                r.benchmark_id,
+                r.measured_results
+            );
+            assert!(!r.measured_results.is_null(), "benchmark {} missing measured data", r.benchmark_id);
+        }
+        let md = format_benchmark_suite_markdown(&reports);
+        assert!(md.contains("tension_bar"));
+        assert!(md.contains("plate_with_hole"));
+        assert!(md.contains("naca_airfoil"));
     }
 
     #[test]
