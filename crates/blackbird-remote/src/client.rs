@@ -234,13 +234,7 @@ impl WorkerClient {
                 .call(),
         )?;
         match status {
-            200 => {
-                let bundle: ResultBundle =
-                    serde_json::from_str(&body).map_err(|e| RemoteError::BadResultBundle(
-                        format!("result bundle is malformed: {e}"),
-                    ))?;
-                Ok((bundle, body))
-            }
+            200 => Ok((parse_result_bundle(&body)?, body)),
             202 => {
                 let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                 Err(RemoteError::JobPending {
@@ -282,6 +276,34 @@ impl WorkerClient {
             }),
         }
     }
+}
+
+/// Parses a result-bundle body. Split out of `result` so the parse
+/// contract is testable without a live worker.
+fn parse_result_bundle(body: &str) -> Result<ResultBundle, RemoteError> {
+    let bundle: ResultBundle = serde_json::from_str(body)
+        .map_err(|e| RemoteError::BadResultBundle(format!("result bundle is malformed: {e}")))?;
+    // `results` is a free-form `Value`: duplicate keys inside it have
+    // already last-won, and the receipt hash is recomputed over the
+    // survivor, so a crafted envelope with two values for one coefficient
+    // would verify against a hash of the second. Scan the raw body and
+    // refuse by name, as the other JSON ingresses do.
+    if let Some(err) = duplicate_key_error("result bundle", body) {
+        return Err(err);
+    }
+    Ok(bundle)
+}
+
+/// The duplicate-key refusal for one raw JSON document, if it has one.
+/// Call only after a successful parse (the scanner's contract).
+fn duplicate_key_error(context: &str, text: &str) -> Option<RemoteError> {
+    blackbird_ext_host::duplicate_json_key(text).map(|(key, line, column)| {
+        RemoteError::BadResultBundle(format!(
+            "{context} has duplicate JSON key `{key}` at line {line}, column {column}: \
+             serde keeps only the last occurrence, so the earlier `{key}` would be \
+             silently dropped; keep exactly one `{key}` per object"
+        ))
+    })
 }
 
 fn error_message(body: &str) -> String {
@@ -409,6 +431,14 @@ pub fn verify_result_bundle(
                 ))))
             }
         };
+        // Same hole one level down: duplicates inside a decoded artifact
+        // collapse before the envelope comparison below, so both sides
+        // would agree on the survivor. Refuse (and quarantine) by name.
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            if let Some(err) = duplicate_key_error(&format!("artifact `{path}`"), text) {
+                return Err(quarantine(err));
+            }
+        }
         if path == ARTIFACT_RESULTS && parsed != bundle.results {
             return Err(quarantine(RemoteError::BadResultBundle(format!(
                 "artifact `{path}` does not match the bundle's results object; {path} was not \
@@ -459,4 +489,77 @@ fn decode_artifact(artifact: &Artifact) -> Result<Vec<u8>, RemoteError> {
                 artifact.path
             ))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bundle_json(results: &str) -> String {
+        format!(
+            r#"{{"job_id":"job-1","receipt":{{"run_id":"r1","scene_hash":"s","solver_version":"0","seed":1,"host_gpu":"cpu","status":"completed","results_hash":"h","headline_coefficients":{{"cl":0.5,"cd":0.01,"cm":0.0,"attached_flow":true}}}},"results":{results},"artifacts":[]}}"#
+        )
+    }
+
+    #[test]
+    fn result_bundle_refuses_duplicate_json_keys() {
+        // Duplicate nested in `results` (a `Value`, so serde last-wins and
+        // the hash check would only ever see the survivor).
+        let err = parse_result_bundle(&bundle_json(r#"{"cl":0.1,"cl":0.5}"#)).unwrap_err();
+        assert!(err.to_string().contains("duplicate JSON key `cl`"), "{err}");
+        // Escaped spelling of the same key collides too.
+        let err = parse_result_bundle(&bundle_json(r#"{"cl":0.1,"\u0063l":0.5}"#)).unwrap_err();
+        assert!(err.to_string().contains("duplicate JSON key `cl`"), "{err}");
+        // Controls: same key in sibling objects, duplicate-looking text in
+        // a string value, and a clean bundle all parse.
+        parse_result_bundle(&bundle_json(
+            r#"{"a":{"cl":0.1},"b":{"cl":0.5},"note":"\"cl\":0.1,\"cl\":0.5"}"#,
+        ))
+        .unwrap();
+        parse_result_bundle(&bundle_json(r#"{"cl":0.5}"#)).unwrap();
+    }
+
+    #[test]
+    fn verify_refuses_duplicate_keys_inside_artifacts() {
+        let results = serde_json::json!({ "cl": 0.5 });
+        let hash = recompute_results_hash(&results).unwrap();
+        let receipt: blackbird_core::RunReceipt = serde_json::from_value(serde_json::json!({
+            "run_id": "r1", "scene_hash": "s", "solver_version": "0", "seed": 1,
+            "host_gpu": "cpu", "status": "completed", "results_hash": hash,
+            "headline_coefficients": { "cl": 0.5, "cd": 0.01, "cm": 0.0, "attached_flow": true }
+        }))
+        .unwrap();
+        let receipt_bytes = serde_json::to_vec(&receipt).unwrap();
+        let dir = std::env::temp_dir().join("blackbird_remote_dup_keys_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let quarantine = dir.join("quarantine.json");
+        // results.json carries a duplicate that collapses to exactly the
+        // envelope results, with a correct artifact SHA-256: only the
+        // duplicate-key scan can refuse it, and it must quarantine.
+        let bundle = ResultBundle {
+            job_id: "job-1".to_string(),
+            receipt: receipt.clone(),
+            results: results.clone(),
+            artifacts: vec![
+                Artifact::from_bytes(ARTIFACT_RECEIPT, &receipt_bytes),
+                Artifact::from_bytes(ARTIFACT_RESULTS, br#"{"cl":0.1,"cl":0.5}"#),
+            ],
+        };
+        let err = verify_result_bundle(&bundle, "raw", &quarantine).unwrap_err();
+        assert!(err.to_string().contains("duplicate JSON key `cl`"), "{err}");
+        assert!(err.to_string().contains(ARTIFACT_RESULTS), "{err}");
+        assert!(quarantine.exists());
+        // Valid bundle round-trips.
+        let bundle = ResultBundle {
+            artifacts: vec![
+                Artifact::from_bytes(ARTIFACT_RECEIPT, &receipt_bytes),
+                Artifact::from_bytes(ARTIFACT_RESULTS, br#"{"cl":0.5}"#),
+            ],
+            ..bundle
+        };
+        let report = verify_result_bundle(&bundle, "raw", &quarantine).unwrap();
+        assert!(report.verified);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
