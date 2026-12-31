@@ -1,12 +1,11 @@
 {
   "schema_version": "0.1.0",
   "case_name": "space_truss",
-  "description": "Deployable space truss structure — 3D beam FEA benchmark. 8 nodes at the corners of a 2 m cube, 12 beam elements along the edges, fixed at the spacecraft interface (bottom 4 nodes), downward point load at the top node. Real aerospace structures analysis.",
   "seed": 0,
   "analysis": "linear_static",
   "material": "Al 7075-T6",
   "sections": {
-    "truss_beam": {
+    "beam_section": {
       "area_m2": 0.001,
       "iy_m4": 8.33e-09,
       "iz_m4": 8.33e-09,
