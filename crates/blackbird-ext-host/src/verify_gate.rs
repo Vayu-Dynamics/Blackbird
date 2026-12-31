@@ -31,7 +31,9 @@
 //! carried into the report so a failure says more than "false". Anything else -
 //! a list, a number, a missing `passed`, a string `"true"` - is a **failure**
 //! with the shape named, never a silent pass: a gate that cannot say whether it
-//! passed has not passed.
+//! passed has not passed. A duplicate JSON key anywhere in the answer is
+//! likewise a failure: `{"passed": false, "passed": true}` states two
+//! verdicts, and keeping only the last would let the second erase the first.
 
 use blackbird_core::CancelToken;
 use blackbird_ext_abi::CapabilityKind;
@@ -231,48 +233,79 @@ fn run_one(
             return outcome;
         }
     };
-    let value: serde_json::Value = match serde_json::from_slice(&answer) {
+    let (passed, detail) = read_gate_answer(&answer);
+    outcome.passed = passed;
+    outcome.detail = detail;
+    outcome
+}
+
+/// Read one gate answer against the contract: `(passed, detail)`, where
+/// anything the contract does not define is `(false, why)`.
+fn read_gate_answer(answer: &[u8]) -> (bool, String) {
+    let value: serde_json::Value = match serde_json::from_slice(answer) {
         Ok(v) => v,
         Err(e) => {
-            outcome.detail = format!(
-                "the gate's answer is not JSON ({e}); expected `{{\"passed\": true, \
-                 \"detail\": \"...\"}}`"
+            return (
+                false,
+                format!(
+                    "the gate's answer is not JSON ({e}); expected `{{\"passed\": true, \
+                     \"detail\": \"...\"}}`"
+                ),
             );
-            return outcome;
         }
     };
+    // Duplicate keys: serde keeps only the last occurrence, so
+    // `{"passed":false,...,"passed":true}` would read as a pass and the
+    // first verdict would be silently dropped. Scan the raw answer (only
+    // now that it is known-valid JSON) and fail the gate naming the key:
+    // an answer that states its verdict twice has not stated it once.
+    if let Ok(text) = std::str::from_utf8(answer) {
+        if let Some((key, line, column)) = blackbird_ext_abi::manifest::duplicate_json_key(text) {
+            return (
+                false,
+                format!(
+                    "the gate's answer carries duplicate JSON key `{key}` at line {line}, \
+                     column {column}: serde keeps only the last occurrence, so the earlier \
+                     `{key}` would be silently dropped; keep exactly one `{key}` per object"
+                ),
+            );
+        }
+    }
     let Some(object) = value.as_object() else {
-        outcome.detail = format!(
-            "the gate answered a {}, not an object; expected `{{\"passed\": bool, \
-             \"detail\": \"...\"}}`",
-            shape_of(&value)
+        return (
+            false,
+            format!(
+                "the gate answered a {}, not an object; expected `{{\"passed\": bool, \
+                 \"detail\": \"...\"}}`",
+                shape_of(&value)
+            ),
         );
-        return outcome;
     };
     match object.get("passed") {
         Some(serde_json::Value::Bool(passed)) => {
-            outcome.passed = *passed;
-            outcome.detail = object
+            let detail = object
                 .get("detail")
                 .and_then(|d| d.as_str())
                 .unwrap_or(if *passed { "" } else { "the gate reported a failure" })
                 .to_string();
+            (*passed, detail)
         }
-        Some(other) => {
-            outcome.detail = format!(
+        Some(other) => (
+            false,
+            format!(
                 "`passed` is {}, not a boolean: a gate answers true or false, because a \
                  truthy string cannot be told apart from a typo",
                 shape_of(other)
-            );
-        }
-        None => {
-            outcome.detail = format!(
+            ),
+        ),
+        None => (
+            false,
+            format!(
                 "the answer has no `passed` field (keys: {}); a gate must state its verdict",
                 object.keys().cloned().collect::<Vec<_>>().join(", ")
-            );
-        }
+            ),
+        ),
     }
-    outcome
 }
 
 fn shape_of(value: &serde_json::Value) -> &'static str {
@@ -283,5 +316,92 @@ fn shape_of(value: &serde_json::Value) -> &'static str {
         serde_json::Value::String(_) => "string",
         serde_json::Value::Array(_) => "list",
         serde_json::Value::Object(_) => "object",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_gate_answer;
+
+    #[test]
+    fn a_duplicate_passed_key_is_a_failed_gate_not_a_pass() {
+        // serde keeps the last `passed`, so without a raw-text scan this
+        // answer reads as a pass even though it first said false: an
+        // ambiguous verdict is a failure, never a silent pass.
+        let (passed, detail) =
+            read_gate_answer(br#"{"passed":false,"detail":"residual too large","passed":true}"#);
+        assert!(!passed, "duplicate `passed` must not pass: {detail}");
+        assert!(
+            detail.contains("duplicate JSON key `passed`"),
+            "detail must name the duplicate key: {detail}"
+        );
+    }
+
+    #[test]
+    fn an_escaped_spelling_of_passed_still_collides() {
+        let (passed, detail) = read_gate_answer(br#"{"passed":false,"pass\u0065d":true}"#);
+        assert!(!passed, "escaped duplicate must not pass: {detail}");
+        assert!(
+            detail.contains("duplicate JSON key `passed`"),
+            "detail must name the decoded duplicate key: {detail}"
+        );
+    }
+
+    #[test]
+    fn a_duplicate_detail_key_is_a_failed_gate() {
+        let (passed, detail) =
+            read_gate_answer(br#"{"passed":true,"detail":"fine","detail":"also fine"}"#);
+        assert!(!passed, "duplicate `detail` must not pass: {detail}");
+        assert!(
+            detail.contains("duplicate JSON key `detail`"),
+            "detail must name the duplicate key: {detail}"
+        );
+    }
+
+    #[test]
+    fn ordinary_pass_and_fail_answers_are_read_as_before() {
+        let (passed, detail) = read_gate_answer(br#"{"passed":true,"detail":"20 nodes"}"#);
+        assert!(passed);
+        assert_eq!(detail, "20 nodes");
+        let (passed, detail) = read_gate_answer(br#"{"passed":false,"detail":"residual 1e-2"}"#);
+        assert!(!passed);
+        assert_eq!(detail, "residual 1e-2");
+        let (passed, detail) = read_gate_answer(br#"{"passed":false}"#);
+        assert!(!passed);
+        assert_eq!(detail, "the gate reported a failure");
+    }
+
+    #[test]
+    fn duplicate_looking_text_inside_a_string_is_legal() {
+        let (passed, detail) = read_gate_answer(
+            br##"{"passed":true,"detail":"saw {\"passed\":false,\"passed\":true} upstream"}"##,
+        );
+        assert!(passed, "string content is not a key: {detail}");
+        assert!(detail.contains("upstream"), "{detail}");
+    }
+
+    #[test]
+    fn the_same_key_in_a_nested_object_is_legal() {
+        let (passed, detail) = read_gate_answer(
+            br#"{"passed":true,"detail":"ok","meta":{"passed":false},"other":{"passed":false}}"#,
+        );
+        assert!(passed, "nested keys are their own object: {detail}");
+        assert_eq!(detail, "ok");
+    }
+
+    #[test]
+    fn malformed_answers_still_fail_with_the_shape_named() {
+        let (passed, detail) = read_gate_answer(b"not json");
+        assert!(!passed);
+        assert!(detail.contains("not JSON"), "{detail}");
+        let (passed, detail) = read_gate_answer(br#"[true]"#);
+        assert!(!passed);
+        assert!(detail.contains("answered a list"), "{detail}");
+        let (passed, detail) = read_gate_answer(br#"{"detail":"no verdict"}"#);
+        assert!(!passed);
+        assert!(detail.contains("no `passed` field"), "{detail}");
+        let (passed, detail) = read_gate_answer(br#"{"passed":"true"}"#);
+        assert!(!passed);
+        assert!(detail.contains("not a boolean"), "{detail}");
     }
 }
