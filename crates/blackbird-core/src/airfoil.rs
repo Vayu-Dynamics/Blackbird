@@ -318,26 +318,43 @@ impl Airfoil {
     }
 
     /// Parses a UIUC `.dat` airfoil file in either Selig or Lednicer format.
+    ///
+    /// The first non-blank line is the name; every later non-blank line
+    /// must start with two finite coordinates (extra trailing tokens are
+    /// ignored). A malformed or non-finite coordinate line is refused by
+    /// line number rather than silently dropped, so the parsed geometry is
+    /// always the file's geometry.
     pub fn from_uiuc_dat(content: &str) -> Result<Self, AirfoilError> {
-        let mut lines = content
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty());
-        let name = lines
-            .next()
-            .ok_or_else(|| AirfoilError::InvalidDatFormat("empty file".into()))?
-            .to_string();
-
+        let mut name: Option<String> = None;
         let mut coords = Vec::<[f64; 2]>::new();
-        for line in lines {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() < 2 {
+        for (index, raw) in content.lines().enumerate() {
+            let line = raw.trim();
+            if line.is_empty() {
                 continue;
             }
-            if let (Ok(x), Ok(y)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
-                coords.push([x, y]);
+            if name.is_none() {
+                name = Some(line.to_string());
+                continue;
+            }
+            let mut tokens = line.split_whitespace();
+            let parsed = match (tokens.next(), tokens.next()) {
+                (Some(x), Some(y)) => match (x.parse::<f64>(), y.parse::<f64>()) {
+                    (Ok(x), Ok(y)) if x.is_finite() && y.is_finite() => Some([x, y]),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match parsed {
+                Some(point) => coords.push(point),
+                None => {
+                    return Err(AirfoilError::InvalidDatFormat(format!(
+                        "line {} is not a finite coordinate pair: `{line}`",
+                        index + 1
+                    )));
+                }
             }
         }
+        let name = name.ok_or_else(|| AirfoilError::InvalidDatFormat("empty file".into()))?;
         if coords.len() < 6 {
             return Err(AirfoilError::InvalidDatFormat(
                 "fewer than 6 coordinate pairs".into(),
@@ -452,5 +469,46 @@ mod tests {
         let b = Airfoil::from_uiuc_dat(lednicer).unwrap();
         assert_eq!(b.points.len(), 5);
         assert!((b.points[0][0] - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn uiuc_dat_malformed_or_nonfinite_lines_are_refused() {
+        // A coordinate line that does not parse used to be dropped
+        // silently, and NaN/inf coordinates were accepted into the point
+        // list; either way the solved geometry was not the file's geometry.
+        let body = "Test Selig\n1.0 0.0\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n0.8 -0.02\n";
+        for poison in [
+            "0.5 NaN",
+            "inf 0.0",
+            "0.5 1e999",
+            "0.5 abc",
+            "0.5",
+            "garbage line here",
+        ] {
+            let content = format!("{body}{poison}\n");
+            let err = Airfoil::from_uiuc_dat(&content)
+                .expect_err("a malformed coordinate line is refused, not dropped");
+            assert!(
+                matches!(err, AirfoilError::InvalidDatFormat(_)),
+                "{poison}: {err}"
+            );
+            assert!(
+                err.to_string().contains("line 8"),
+                "must name the line: {err}"
+            );
+        }
+
+        // Regression: the Selig/Lednicer fixtures, a blank-line variant, and
+        // a trailing-token line all parse to the identical points.
+        let plain = Airfoil::from_uiuc_dat(body).unwrap();
+        let blanked = Airfoil::from_uiuc_dat(
+            "\nTest Selig\n\n1.0 0.0\n0.5 0.05\n\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n0.8 -0.02\n\n",
+        )
+        .unwrap();
+        assert_eq!(blanked.name, plain.name);
+        assert_eq!(blanked.points, plain.points);
+        let trailing = Airfoil::from_uiuc_dat(&format!("{body}0.9 -0.01 trailing\n")).unwrap();
+        assert_eq!(trailing.points.len(), plain.points.len() + 1);
+        assert_eq!(&trailing.points[..plain.points.len()], &plain.points[..]);
     }
 }
