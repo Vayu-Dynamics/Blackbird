@@ -16,6 +16,7 @@ In addition to general memory and parser safety, security-sensitive surfaces in 
 - **Extension & Scripting Sandboxes** (`blackbird-ext-host`, `blackbird-ext-abi`, `blackbird-script`): sealed-target protections, Rune/Wasm instruction & memory budgets, and native/process capability enforcement.
 - **MCP Server & Daemon Boundaries** (`blackbird-mcp`, `blackbird-daemon`): project-root path scoping (preventing `..` traversal) and job queue input validation.
 - **CAD / Mesh / STEP Parsers** (`blackbird-cad`, `blackbird-core`): untrusted STL, PLY, OBJ, 3MF, STEP, `.msh`, and scene JSON inputs.
+- **External Validators / Oracle Scripts** (`scripts/run_s2_su2_oracle.py`, `scripts/run_s4_cloud.sh`, Gmsh/CalculiX/OCP/Gmsh-Python bridges): GPL/LGPL or third-party tools (SU2, Gmsh, CalculiX, OCP, FreeCAD) are invoked only as separate external processes or interpreters on user-chosen files; no such code is linked, vendored, or copied into Blackbird. The scripts read no credentials, write only under `evidence/` or a caller-given output directory, and refuse to run when the external tool is absent (SU2 oracle exits with a named error; S4 cloud runner requires a Vulkan GPU).
 
 ## Reporting a Vulnerability
 

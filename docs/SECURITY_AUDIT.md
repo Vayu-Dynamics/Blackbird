@@ -158,13 +158,27 @@ run, and no CVE database scan is configured in CI.
 | SR-1 | No TLS on MCP HTTP / remote worker / daemon REST | Medium if exposed off-host | Documented; bind loopback by default; token required off-loopback; use a TLS terminator |
 | SR-2 | Native `.dll`/`.so` mods run in-process with user privileges; no OS sandbox | Medium (trusted mods assumed) | Mods are opt-in local artifacts; shadow copy; in-flight guard; cannot be unloaded mid-call; no sandbox claimed |
 | SR-3 | Process mod backend is less isolated than WASM/Rune; JSON-lines only; bounded by timeout/line cap | Low–Medium | Documented in `Mods.md`; child killed on cancel/timeout/unload/drop |
-| SR-4 | External Gmsh/FreeCAD/FreeCADCmd subprocesses run with user privileges on user-supplied files | Low | External tools are user-chosen, not linked; failures are named (`step_error`) |
+| SR-4 | External Gmsh/FreeCAD/FreeCADCmd/CalculiX/SU2/OCP subprocesses run with user privileges on user-supplied files | Low | External tools are user-chosen, not linked; failures are named (`step_error`); `scripts/run_s2_su2_oracle.py` and `scripts/run_s4_cloud.sh` invoke SU2 / the LBM cloud test as separate processes only and refuse cleanly when the tool/hardware is absent |
 | SR-5 | No automated RustSec/advisory scan in CI; dependency review is manual + pinned versions + banned-crate guard | Medium | Open item; `cargo audit`/`cargo-deny` not wired |
 | SR-6 | No coverage-guided fuzzing; refusal tests are hand-written unit gates | Low–Medium | Open item; P3 fixtures cover id/path/manifest/answer-null cases |
 | SR-7 | GUI has no pixel-level oracle; screenshots depend on adapter | Low (availability, not security) | Headless smoke via `--version`/`--help`; probes assert state transitions |
 | SR-8 | `wasmtime-jit` optional engine not default; `wasmi` default path tested | Low | CI has the `wasmtime-jit` step on gated schedule/manual runs |
 | SR-9 | Constant-time comparison assumes a well-behaved allocator/CPU; not verified side-channel resistance | Low | `tokens_equal` used; local tool threat model |
 | SR-10 | Windows ACL issue on the repo `.git` (agent workaround used temp index) is a host/workspace issue, not a product control | Informational | Not shipped |
+
+## 3.1 External oracle scripts added after this audit (2027-01-01)
+
+- `scripts/run_s2_su2_oracle.py` (added in `92852d8`): an external SU2 subprocess
+  oracle harness for Gate S2 (Ladson TM-4074 NACA 0012). SU2 is GPL-licensed
+  and is only spawned as a separate `SU2_CFD` process; the script refuses to
+  run (named error) when SU2 is not on `PATH`. It was **not executed** on the
+  Dell host (SU2 absent), so it provides no measured result and S2 remains RED.
+- `scripts/run_s4_cloud.sh` (added in `92852d8`): a Linux cloud runner invoking
+  the existing ignored `cylinder_drag_grid_study` test in a release build on a
+  Vulkan GPU host; **not executed** here (no cloud GPU), so S4 remains RED.
+- CalculiX (`ccx` 2.24) and the OCP/Gmsh Python bridge are external processes
+  used by the `#[ignore]`d Tet10 convergence tests; they are user-installed
+  tools on PATH, never linked.
 
 ## 4. Verdict
 
