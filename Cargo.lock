@@ -578,6 +578,7 @@ dependencies = [
  "blackbird-data",
  "blackbird-opt",
  "blackbird-solvers",
+ "rayon",
  "rune",
  "serde",
  "serde_json",

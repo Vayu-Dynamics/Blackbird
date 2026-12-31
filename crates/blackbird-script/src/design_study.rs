@@ -470,138 +470,219 @@ pub fn run_design_study_with_hook(
         if let Some(hook) = on_sample.as_deref_mut() {
             hook(index).map_err(StudyError::Interrupted)?;
         }
-        let mut scene = base_scene.clone();
-        if let Some(solver) = &study.solver {
-            scene.solver = solver.clone();
-        }
-        if let Some(op) = &study.operating_point {
-            scene.operating_point = op.clone();
-        }
-        let applied: Result<(), DesignIssue> = match scene.aircraft.as_mut() {
-            Some(assembly) => {
-                study
-                    .variables
-                    .iter()
-                    .zip(values.iter())
-                    .try_for_each(|(var, value)| {
-                        set_design_parameter(assembly, &var.component, &var.field, *value)
-                    })
-            }
-            None => Ok(()),
-        };
-        let parameters: BTreeMap<String, f64> = study
+        samples.push(evaluate_one_sample(
+            study,
+            base_scene,
+            project_root,
+            &effective_solver,
+            index,
+            label,
+            values,
+        ));
+    }
+
+    let solved_count = samples.iter().filter(|s| s.status == "solved").count();
+    let refused_count = samples.iter().filter(|s| s.status == "refused").count();
+    let failed_count = samples.iter().filter(|s| s.status == "failed").count();
+    let samples_hash =
+        sha256_hex(&serde_json::to_vec(&samples).map_err(|e| StudyError::Json(e.to_string()))?);
+    Ok(StudyReport {
+        schema_version: DESIGN_STUDY_SCHEMA_VERSION.to_string(),
+        study_name: study.name.clone(),
+        base_scene: study.base_scene.clone(),
+        base_scene_hash: base_scene.canonical_hash().unwrap_or_default(),
+        solver: effective_solver,
+        solver_version: env!("CARGO_PKG_VERSION").to_string(),
+        seed: study.seed,
+        sampling: study.sampling.clone(),
+        variables: study.variables.clone(),
+        requested_outputs: study.outputs.clone(),
+        sample_count: samples.len(),
+        solved_count,
+        refused_count,
+        failed_count,
+        samples,
+        samples_hash,
+    })
+}
+
+/// Evaluates a single design-study sample without mutating shared state, so
+/// both serial and parallel (`Task-P`) runners produce identical `StudySample`
+/// values and `samples_hash`.
+fn evaluate_one_sample(
+    study: &DesignStudy,
+    base_scene: &CaseScene,
+    project_root: &Path,
+    effective_solver: &str,
+    index: usize,
+    label: String,
+    values: Vec<f64>,
+) -> StudySample {
+    let mut scene = base_scene.clone();
+    if let Some(solver) = &study.solver {
+        scene.solver = solver.clone();
+    }
+    if let Some(op) = &study.operating_point {
+        scene.operating_point = op.clone();
+    }
+    let applied: Result<(), DesignIssue> = match scene.aircraft.as_mut() {
+        Some(assembly) => study
             .variables
             .iter()
             .zip(values.iter())
-            .map(|(v, x)| (v.name.clone(), *x))
-            .collect();
-        let derived_geometry = scene
-            .aircraft
-            .as_ref()
-            .and_then(|a| a.wing_derived_geometry());
-        let scene_hash = scene.canonical_hash().ok();
+            .try_for_each(|(var, value)| {
+                set_design_parameter(assembly, &var.component, &var.field, *value)
+            }),
+        None => Ok(()),
+    };
+    let parameters: BTreeMap<String, f64> = study
+        .variables
+        .iter()
+        .zip(values.iter())
+        .map(|(v, x)| (v.name.clone(), *x))
+        .collect();
+    let derived_geometry = scene
+        .aircraft
+        .as_ref()
+        .and_then(|a| a.wing_derived_geometry());
+    let scene_hash = scene.canonical_hash().ok();
 
-        let mut sample = StudySample {
-            index,
-            label,
-            parameters,
-            status: "refused".to_string(),
-            scene_hash,
-            derived_geometry,
-            component_geometry: Vec::new(),
-            outputs: None,
-            results_hash: None,
-            receipt: None,
-            blockers: Vec::new(),
-        };
+    let mut sample = StudySample {
+        index,
+        label,
+        parameters,
+        status: "refused".to_string(),
+        scene_hash,
+        derived_geometry,
+        component_geometry: Vec::new(),
+        outputs: None,
+        results_hash: None,
+        receipt: None,
+        blockers: Vec::new(),
+    };
 
-        if let Err(e) = applied {
-            sample.blockers.push(e);
-            samples.push(sample);
-            continue;
-        }
-        let geometry_issues = scene
-            .aircraft
-            .as_ref()
-            .map(validate_sample_geometry)
-            .unwrap_or_default();
-        if !geometry_issues.is_empty() {
-            sample.blockers = geometry_issues;
-            samples.push(sample);
-            continue;
-        }
-        // F4: build the varied non-wing components from this sample's
-        // parameters; a component that does not build refuses the
-        // sample by name instead of solving beside stale geometry.
-        match scene
-            .aircraft
-            .as_ref()
-            .map(|a| build_component_geometry(study, a))
-            .transpose()
-        {
-            Ok(Some(geometry)) => sample.component_geometry = geometry,
-            Ok(None) => {}
-            Err(issue) => {
-                sample.blockers.push(issue);
-                samples.push(sample);
-                continue;
-            }
-        }
-        let preflight = blackbird_core::preflight::preflight(&scene);
-        if !preflight.ok {
-            sample.blockers = preflight
-                .blockers
-                .iter()
-                .map(|b| DesignIssue {
-                    code: b.code.clone(),
-                    message: b.message.clone(),
-                })
-                .collect();
-            samples.push(sample);
-            continue;
-        }
-        match blackbird_solvers::run_scene(&scene, project_root) {
-            Ok(out) => {
-                let mut outputs = BTreeMap::new();
-                for key in &study.outputs {
-                    match read_output(&out.results, key) {
-                        Some(v) => {
-                            outputs.insert(key.clone(), v);
-                        }
-                        None => sample.blockers.push(DesignIssue {
-                            code: "design_output_missing".to_string(),
-                            message: format!(
-                                "solver '{}' produced no '{key}' in its results; \
-                                 the sample is labelled failed rather than given a null",
-                                effective_solver
-                            ),
-                        }),
-                    }
-                }
-                if sample.blockers.is_empty() {
-                    sample.status = "solved".to_string();
-                    sample.outputs = Some(outputs);
-                    sample.results_hash = Some(out.receipt.results_hash.clone());
-                    sample.receipt = serde_json::to_value(&out.receipt).ok();
-                } else {
-                    // A solve whose requested output the solver did not
-                    // produce is a failed sample, not a refused one: the
-                    // geometry reached the solver and the solver answered
-                    // without the requested number.
-                    sample.status = "failed".to_string();
-                }
-            }
-            Err(e) => {
-                sample.status = "failed".to_string();
-                sample.blockers.push(DesignIssue {
-                    code: "design_solve_failed".to_string(),
-                    message: e.to_string(),
-                });
-            }
-        }
-        samples.push(sample);
+    if let Err(e) = applied {
+        sample.blockers.push(e);
+        return sample;
     }
+    let geometry_issues = scene
+        .aircraft
+        .as_ref()
+        .map(validate_sample_geometry)
+        .unwrap_or_default();
+    if !geometry_issues.is_empty() {
+        sample.blockers = geometry_issues;
+        return sample;
+    }
+    match scene
+        .aircraft
+        .as_ref()
+        .map(|a| build_component_geometry(study, a))
+        .transpose()
+    {
+        Ok(Some(geometry)) => sample.component_geometry = geometry,
+        Ok(None) => {}
+        Err(issue) => {
+            sample.blockers.push(issue);
+            return sample;
+        }
+    }
+    let preflight = blackbird_core::preflight::preflight(&scene);
+    if !preflight.ok {
+        sample.blockers = preflight
+            .blockers
+            .iter()
+            .map(|b| DesignIssue {
+                code: b.code.clone(),
+                message: b.message.clone(),
+            })
+            .collect();
+        return sample;
+    }
+    match blackbird_solvers::run_scene(&scene, project_root) {
+        Ok(out) => {
+            let mut outputs = BTreeMap::new();
+            for key in &study.outputs {
+                match read_output(&out.results, key) {
+                    Some(v) => {
+                        outputs.insert(key.clone(), v);
+                    }
+                    None => sample.blockers.push(DesignIssue {
+                        code: "design_output_missing".to_string(),
+                        message: format!(
+                            "solver '{effective_solver}' produced no '{key}' in its results; \
+                             the sample is labelled failed rather than given a null"
+                        ),
+                    }),
+                }
+            }
+            if sample.blockers.is_empty() {
+                sample.status = "solved".to_string();
+                sample.outputs = Some(outputs);
+                sample.results_hash = Some(out.receipt.results_hash.clone());
+                sample.receipt = serde_json::to_value(&out.receipt).ok();
+            } else {
+                sample.status = "failed".to_string();
+            }
+        }
+        Err(e) => {
+            sample.status = "failed".to_string();
+            sample.blockers.push(DesignIssue {
+                code: "design_solve_failed".to_string(),
+                message: e.to_string(),
+            });
+        }
+    }
+    sample
+}
 
+/// Parallel `Task-P` design-study runner powered by a scoped `rayon` thread
+/// pool. Samples execute concurrently and are sorted strictly by `index`
+/// before hashing so the resulting `StudyReport` and `samples_hash` are
+/// byte-identical to [`run_design_study`].
+pub fn run_design_study_parallel(
+    study: &DesignStudy,
+    base_scene: &CaseScene,
+    project_root: &Path,
+    max_workers: usize,
+) -> Result<StudyReport, StudyError> {
+    use rayon::prelude::*;
+    if max_workers <= 1 {
+        return run_design_study(study, base_scene, project_root);
+    }
+    let issues = validate_study(study, base_scene);
+    if !issues.is_empty() {
+        return Err(StudyError::Invalid(joined_issues(&issues)));
+    }
+    let points = design_points(study)?;
+    let effective_solver = study
+        .solver
+        .as_ref()
+        .unwrap_or(&base_scene.solver)
+        .name()
+        .to_string();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(max_workers)
+        .build()
+        .map_err(|e| StudyError::Invalid(format!("failed to build rayon pool: {e}")))?;
+    let mut samples: Vec<StudySample> = pool.install(|| {
+        points
+            .into_par_iter()
+            .enumerate()
+            .map(|(index, (label, values))| {
+                evaluate_one_sample(
+                    study,
+                    base_scene,
+                    project_root,
+                    &effective_solver,
+                    index,
+                    label,
+                    values,
+                )
+            })
+            .collect()
+    });
+    samples.sort_by_key(|s| s.index);
     let solved_count = samples.iter().filter(|s| s.status == "solved").count();
     let refused_count = samples.iter().filter(|s| s.status == "refused").count();
     let failed_count = samples.iter().filter(|s| s.status == "failed").count();
@@ -1193,5 +1274,44 @@ mod tests {
         let issues = validate_study(&loaded_study, &loaded_scene);
         assert!(issues.is_empty(), "{issues:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn design_study_parallel_matches_serial_samples_hash() {
+        let base_scene: CaseScene = serde_json::from_str(
+            r#"{
+            "schema_version": "0.1.0",
+            "case_name": "parallel_study_fixture",
+            "operating_point": {"angle_of_attack_deg": 5.0, "reynolds_number": 1000000.0},
+            "solver": {"kind": "vlm"},
+            "aircraft": {
+                "name": "trainer",
+                "components": [
+                    {
+                        "name": "main_wing",
+                        "kind": "wing",
+                        "params": {
+                            "kind": "wing",
+                            "span_m": 10.0,
+                            "root_chord_m": 1.5,
+                            "tip_chord_m": 1.0,
+                            "thickness_ratio": 0.12,
+                            "span_stations": 9,
+                            "chord_points": 24
+                        }
+                    }
+                ]
+            }
+        }"#,
+        )
+        .unwrap();
+        let study = span_sweep(3);
+        let root = std::env::temp_dir();
+        let serial = run_design_study(&study, &base_scene, &root).expect("serial study");
+        let parallel =
+            run_design_study_parallel(&study, &base_scene, &root, 4).expect("parallel study");
+        assert_eq!(serial.samples_hash, parallel.samples_hash);
+        assert_eq!(serial.samples.len(), parallel.samples.len());
+        assert_eq!(serial.solved_count, parallel.solved_count);
     }
 }
