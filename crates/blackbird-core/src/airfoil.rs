@@ -335,7 +335,13 @@ impl Airfoil {
     /// value rather than solved as a section it is not. A point repeated
     /// consecutively is a zero-length segment and is likewise refused;
     /// the closed trailing edge (first point repeated as the last) is
-    /// not consecutive and stays valid.
+    /// not consecutive and stays valid. Points must also be in section
+    /// order (upper TE -> LE -> lower TE, which is what a Lednicer
+    /// file's two surfaces join into): x falls to the leading edge and
+    /// rises after it, allowing 0.1%-of-chord rounding jitter and
+    /// equal-x points such as a blunt trailing edge. A scrambled
+    /// surface or a single surface with no return side is refused
+    /// rather than solved as crossing panels.
     pub fn from_uiuc_dat(content: &str) -> Result<Self, AirfoilError> {
         let mut name: Option<String> = None;
         let mut coords = Vec::<[f64; 2]>::new();
@@ -449,6 +455,39 @@ impl Airfoil {
             }
         }
 
+        // Section order: upper TE -> LE -> lower TE, so x falls to the
+        // leading edge (the minimum-x point) and rises after it. Equal
+        // x is fine (a blunt trailing edge, a vertical leading-edge
+        // face) and a reversal of at most 0.1% of chord is coordinate
+        // rounding; anything larger is a scrambled surface that would
+        // reach the panel solver as crossing panels. The leading edge
+        // needs at least two points on each side (TE, one surface
+        // point, LE): a lone surface has no return side and is not a
+        // section, whichever direction it runs.
+        const X_ORDER_TOLERANCE: f64 = 0.001;
+        let le_idx = points
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1[0].total_cmp(&b.1[0]))
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+        let out_of_order = le_idx < 2
+            || points.len() - le_idx < 3
+            || points[..=le_idx]
+                .windows(2)
+                .any(|pair| pair[1][0] > pair[0][0] + X_ORDER_TOLERANCE)
+            || points[le_idx..]
+                .windows(2)
+                .any(|pair| pair[1][0] < pair[0][0] - X_ORDER_TOLERANCE);
+        if out_of_order {
+            return Err(AirfoilError::InvalidDatFormat(
+                "coordinate points are not in section order (upper trailing edge -> \
+                 leading edge -> lower trailing edge): x must fall to the leading \
+                 edge and rise after it"
+                    .to_string(),
+            ));
+        }
+
         let cst = CstAirfoil::fit_from_points(&points, 6).ok();
         Ok(Self { name, points, cst })
     }
@@ -526,7 +565,7 @@ mod tests {
 
     #[test]
     fn uiuc_selig_and_lednicer_parse() {
-        let selig = "Test Selig\n1.0 0.0\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n0.8 -0.02\n";
+        let selig = "Test Selig\n1.0 0.0\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n0.8 -0.02\n1.0 0.0\n";
         let a = Airfoil::from_uiuc_dat(selig).unwrap();
         assert_eq!(a.name, "Test Selig");
         assert_eq!(a.points.len(), 6);
@@ -542,7 +581,7 @@ mod tests {
         // A coordinate line that does not parse used to be dropped
         // silently, and NaN/inf coordinates were accepted into the point
         // list; either way the solved geometry was not the file's geometry.
-        let body = "Test Selig\n1.0 0.0\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n0.8 -0.02\n";
+        let body = "Test Selig\n1.0 0.0\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n0.8 -0.02\n1.0 0.0\n";
         for poison in [
             "0.5 NaN",
             "inf 0.0",
@@ -568,12 +607,12 @@ mod tests {
         // a trailing-token line all parse to the identical points.
         let plain = Airfoil::from_uiuc_dat(body).unwrap();
         let blanked = Airfoil::from_uiuc_dat(
-            "\nTest Selig\n\n1.0 0.0\n0.5 0.05\n\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n0.8 -0.02\n\n",
+            "\nTest Selig\n\n1.0 0.0\n0.5 0.05\n\n0.0 0.0\n0.5 -0.05\n0.8 -0.02\n1.0 0.0\n\n",
         )
         .unwrap();
         assert_eq!(blanked.name, plain.name);
         assert_eq!(blanked.points, plain.points);
-        let trailing = Airfoil::from_uiuc_dat(&format!("{body}0.9 -0.01 trailing\n")).unwrap();
+        let trailing = Airfoil::from_uiuc_dat(&format!("{body}1.0 -0.01 trailing\n")).unwrap();
         assert_eq!(trailing.points.len(), plain.points.len() + 1);
         assert_eq!(&trailing.points[..plain.points.len()], &plain.points[..]);
     }
@@ -615,7 +654,7 @@ mod tests {
         assert_eq!(exact.points.len(), 5);
         assert!(Airfoil::from_uiuc_dat(&format!("Test Lednicer\n4. 3.\n{body6}")).is_err());
         assert!(Airfoil::from_uiuc_dat(&format!("Test Lednicer\nNaN 3.\n{body6}")).is_err());
-        let selig = "Test Selig\n1.0 0.0\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n0.8 -0.02\n";
+        let selig = "Test Selig\n1.0 0.0\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n0.8 -0.02\n1.0 0.0\n";
         assert_eq!(Airfoil::from_uiuc_dat(selig).unwrap().points.len(), 6);
     }
 
@@ -624,7 +663,7 @@ mod tests {
         // Coordinates are normalized by chord, so a point far outside
         // x/c in [0, 1] (or |z/c| above 1) is a wrong-unit or corrupt
         // file, not a section; it used to parse and solve as-is.
-        let body = "Test Selig\n1.0 0.0\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n0.8 -0.02\n";
+        let body = "Test Selig\n1.0 0.0\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n0.8 -0.02\n1.0 0.0\n";
         for poison in ["1.5 -0.01", "-0.5 -0.01", "0.9 5.0", "0.9 -5.0"] {
             let content = format!("{body}{poison}\n");
             let err = Airfoil::from_uiuc_dat(&content)
@@ -647,8 +686,9 @@ mod tests {
         // Controls: the valid body parses, and the small leading-edge dip
         // below x = 0 that surface-offset generators emit stays accepted.
         assert_eq!(Airfoil::from_uiuc_dat(body).unwrap().points.len(), 6);
-        let dipped = format!("{body}-0.0001 0.001\n");
-        assert_eq!(Airfoil::from_uiuc_dat(&dipped).unwrap().points.len(), 7);
+        let dipped =
+            "Test Selig\n1.0 0.0\n0.5 0.05\n-0.0001 0.001\n0.5 -0.05\n0.8 -0.02\n1.0 0.0\n";
+        assert_eq!(Airfoil::from_uiuc_dat(dipped).unwrap().points.len(), 6);
     }
 
     #[test]
@@ -682,7 +722,7 @@ mod tests {
         // the last (not consecutive in the loop order) and stays valid,
         // and near-but-distinct points from dense leading-edge clustering
         // are not duplicates.
-        let closed_te = "Test Selig\n1.0 0.0\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n0.8 -0.02\n";
+        let closed_te = "Test Selig\n1.0 0.0\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n0.8 -0.02\n1.0 0.0\n";
         assert_eq!(Airfoil::from_uiuc_dat(closed_te).unwrap().points.len(), 6);
         let clustered =
             "Test Selig\n1.0 0.0\n0.001 0.01\n0.0 0.0\n0.001 -0.01\n0.5 -0.05\n1.0 0.0\n";
@@ -690,5 +730,50 @@ mod tests {
         let lednicer =
             "Test Lednicer\n3. 3.\n0.0 0.0\n0.5 0.05\n1.0 0.0\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n";
         assert_eq!(Airfoil::from_uiuc_dat(lednicer).unwrap().points.len(), 5);
+    }
+
+    #[test]
+    fn uiuc_dat_out_of_order_points_are_refused() {
+        // A section loop runs upper TE -> LE -> lower TE (Selig), and a
+        // Lednicer file's two LE -> TE surfaces join into the same loop,
+        // so x falls to the leading edge and rises after it. A scrambled
+        // surface, or a single surface with no return side, used to parse
+        // and reach the panel solver as crossing panels.
+        for content in [
+            // Upper surface reverses direction mid-chord.
+            "Test Selig\n1.0 0.0\n0.5 0.05\n0.8 0.04\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n",
+            // Lower surface reverses direction mid-chord.
+            "Test Selig\n1.0 0.0\n0.5 0.05\n0.0 0.0\n0.8 -0.02\n0.5 -0.05\n1.0 0.0\n",
+            // One surface only, TE -> LE, with no lower side.
+            "Test Selig\n1.0 0.0\n0.8 0.03\n0.6 0.05\n0.4 0.05\n0.2 0.03\n0.0 0.0\n",
+            // One surface only, LE -> TE, with no upper side before it.
+            "Test Selig\n0.0 0.0\n0.2 -0.03\n0.4 -0.05\n0.6 -0.05\n0.8 -0.03\n1.0 0.0\n",
+            // Lednicer upper surface out of order (scrambled before the
+            // surfaces are joined).
+            "Test Lednicer\n4. 3.\n0.0 0.0\n0.8 0.02\n0.5 0.05\n1.0 0.0\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n",
+        ] {
+            let err = Airfoil::from_uiuc_dat(content)
+                .expect_err("out-of-order .dat points are refused, not solved");
+            assert!(
+                matches!(err, AirfoilError::InvalidDatFormat(_)),
+                "{content}: {err}"
+            );
+            assert!(
+                err.to_string().contains("order"),
+                "must name the ordering: {err}"
+            );
+        }
+
+        // Controls: a proper Selig loop, a Lednicer file, equal-x points
+        // (a blunt trailing edge), and a sub-0.1%-chord x jitter from
+        // coordinate rounding all stay accepted.
+        let selig = "Test Selig\n1.0 0.01\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n0.8 -0.02\n1.0 -0.01\n";
+        assert_eq!(Airfoil::from_uiuc_dat(selig).unwrap().points.len(), 6);
+        let lednicer =
+            "Test Lednicer\n3. 3.\n0.0 0.0\n0.5 0.05\n1.0 0.0\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n";
+        assert_eq!(Airfoil::from_uiuc_dat(lednicer).unwrap().points.len(), 5);
+        let jittered =
+            "Test Selig\n1.0 0.0\n0.5 0.05\n0.5005 0.0501\n0.0 0.0\n0.5 -0.05\n0.4995 -0.0501\n1.0 0.0\n";
+        assert_eq!(Airfoil::from_uiuc_dat(jittered).unwrap().points.len(), 7);
     }
 }
