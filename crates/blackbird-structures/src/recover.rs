@@ -35,6 +35,16 @@ pub enum RecoverError {
     Json(#[from] serde_json::Error),
     #[error("unsupported scene schema_version '{0}' (max supported '{CURRENT_SCHEMA_VERSION}')")]
     UnsupportedSchemaVersion(String),
+    #[error(
+        "duplicate JSON key `{key}` at line {line}, column {column}: \
+         serde keeps only the last occurrence, so the earlier `{key}` \
+         would be silently dropped; keep exactly one `{key}` per object"
+    )]
+    DuplicateJsonKey {
+        key: String,
+        line: usize,
+        column: usize,
+    },
     #[error("preflight blocker {code}: {message}")]
     Preflight { code: String, message: String },
     #[error(transparent)]
@@ -110,6 +120,13 @@ fn default_bar_area() -> f64 {
 impl StructScene {
     pub fn from_json_str(raw: &str) -> Result<Self, RecoverError> {
         let scene: Self = serde_json::from_str(raw)?;
+        // That parse already dropped any earlier duplicate key
+        // silently (node_sets/element_sets are HashMaps, so a second
+        // set of the same name replaced the first); refuse the raw
+        // text instead of solving a scene the author did not write.
+        if let Some((key, line, column)) = blackbird_ext_abi::manifest::duplicate_json_key(raw) {
+            return Err(RecoverError::DuplicateJsonKey { key, line, column });
+        }
         if scene.schema_version != CURRENT_SCHEMA_VERSION {
             return Err(RecoverError::UnsupportedSchemaVersion(scene.schema_version));
         }
@@ -1222,5 +1239,70 @@ mod tests {
             single.canonical_hash().unwrap(),
             sha256_hex(&serde_json::to_vec(&single).unwrap())
         );
+    }
+
+    #[test]
+    fn duplicate_json_keys_in_a_struct_scene_are_refused() {
+        // node_sets/element_sets are HashMaps, so serde keeps the last
+        // duplicate silently: a second `fixed` set would quietly
+        // replace the first, so the raw text is refused naming the
+        // key and where it repeats.
+        let scene_json = |case_name: &str, node_sets: &str, element_sets: &str, tail: &str| {
+            format!(
+                "{{\"schema_version\":\"{CURRENT_SCHEMA_VERSION}\",\
+                 \"case_name\":{case_name},\"material\":\"Steel 4340\",\
+                 \"mesh\":{{\"nodes\":[[0.0,0.0,0.0],[1.0,0.0,0.0]],\
+                 \"elements\":[],\"node_sets\":{{{node_sets}}},\
+                 \"element_sets\":{{{element_sets}}}}}{tail}}}"
+            )
+        };
+
+        let dup_nodes = scene_json("\"dup\"", "\"fixed\":[0],\"fixed\":[1]", "", "");
+        let err = StructScene::from_json_str(&dup_nodes).unwrap_err();
+        assert!(
+            matches!(err, RecoverError::DuplicateJsonKey { .. }),
+            "{err}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("duplicate JSON key `fixed`"), "{msg}");
+        assert!(msg.contains("line 1, column "), "{msg}");
+
+        let dup_elements = scene_json("\"dup\"", "", "\"shell\":[0],\"shell\":[1]", "");
+        let err = StructScene::from_json_str(&dup_elements).unwrap_err();
+        assert!(
+            matches!(err, RecoverError::DuplicateJsonKey { .. }),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("duplicate JSON key `shell`"),
+            "{err}"
+        );
+
+        // An escaped spelling is the same key once decoded.
+        let dup_escaped = scene_json("\"dup\"", r#""fixed":[0],"fix\u0065d":[1]"#, "", "");
+        let err = StructScene::from_json_str(&dup_escaped).unwrap_err();
+        assert!(
+            matches!(err, RecoverError::DuplicateJsonKey { .. }),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("duplicate JSON key `fixed`"),
+            "{err}"
+        );
+
+        // Legal controls: the same set name in both maps, the same
+        // keys repeated across sibling/array objects, and
+        // duplicate-looking text inside a string value all parse.
+        let legal = scene_json(
+            r#""{\"fixed\":[0],\"fixed\":[1]}""#,
+            "\"fixed\":[0]",
+            "\"fixed\":[0]",
+            ",\"point_loads\":[{\"node\":0,\"force\":[0.0,0.0,-1.0]},\
+             {\"node\":1,\"force\":[0.0,0.0,-2.0]}]",
+        );
+        let scene = StructScene::from_json_str(&legal).expect("legal same-name keys parse");
+        assert_eq!(scene.mesh.node_sets["fixed"], vec![0]);
+        assert_eq!(scene.mesh.element_sets["fixed"], vec![0]);
+        assert_eq!(scene.point_loads.len(), 2);
     }
 }

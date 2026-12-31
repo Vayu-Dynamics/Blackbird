@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 blackbird-cad = { path = "../blackbird-cad" }
 blackbird-core = { path = "../blackbird-core" }
+blackbird-ext-abi = { path = "../blackbird-ext-abi" }
 faer.workspace = true
 glam.workspace = true
 nalgebra.workspace = true

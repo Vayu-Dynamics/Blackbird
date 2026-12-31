@@ -612,6 +612,7 @@ version = "0.1.0"
 dependencies = [
  "blackbird-cad",
  "blackbird-core",
+ "blackbird-ext-abi",
  "faer",
  "glam 0.34.3",
  "nalgebra",
