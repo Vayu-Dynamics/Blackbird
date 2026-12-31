@@ -1,8 +1,11 @@
 {
   "schema_version": "0.1.0",
   "case_name": "stacked_boxes",
-  "description": "Stacked rigid boxes — contact dynamics benchmark. Ground plane plus 5 boxes stacked vertically, settling under gravity. Validates rigid body contact, warm-started manifolds, and island sleep.",
   "seed": 0,
+  "operating_point": {
+    "angle_of_attack_deg": 0.0,
+    "reynolds_number": 1000.0
+  },
   "solver": {
     "kind": "rigid",
     "rigid": {
