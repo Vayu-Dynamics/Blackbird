@@ -12,6 +12,9 @@
 pub mod aircraft;
 pub mod cancel;
 pub mod design_study;
+pub mod execution;
+pub mod affinity;
+pub mod ooc;
 pub mod airfoil;
 pub mod atmosphere;
 pub mod flight;
@@ -31,6 +34,12 @@ pub mod verify_groups;
 pub mod wind;
 
 pub use cancel::CancelToken;
+pub use affinity::{detect_cpu_topology, pin_current_thread, resolve_affinity_cores, CpuTopology};
+pub use execution::{
+    AffinityMode, ExecutionError, ExecutionPolicy, GpuOffloadMode, HybridTopology, OocConfig,
+    PrecisionMode, SolverDescriptor, SolverSelection,
+};
+pub use ooc::{solve_ooc_pcg, OocError, OocJacobi, OocPreconditioner, OocSolveReport, PagedCsr};
 pub use aircraft::{
     AircraftAssembly, AircraftComponent, AircraftError, ComponentKind, ComponentParams,
     EngineKind, JetNumbers, NacelleNumbers, PropellerNumbers, RocketNoseShape,
