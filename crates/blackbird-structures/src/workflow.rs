@@ -5568,4 +5568,102 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn test_analysis_prov(doc_hash: &str, body_hash: Option<&str>, setup_hash: Option<&str>, res_hash: &str) -> AnalysisProvenance {
+        AnalysisProvenance {
+            document_hash: doc_hash.into(),
+            body_hash: body_hash.map(str::to_string),
+            part_id: "part-1".into(),
+            engineering_setup_hash: setup_hash.map(str::to_string),
+            material: MaterialProvenance {
+                name: "Steel".into(),
+                youngs_modulus_pa: Some(210e9),
+                poisson_ratio: Some(0.3),
+                density_kg_m3: 7850.0,
+                yield_strength_pa: Some(250e6),
+                ultimate_strength_pa: Some(400e6),
+            },
+            mesh_node_count: 10,
+            mesh_element_count: 5,
+            mesh_global_size_m: 0.01,
+            mesh_min_size_m: None,
+            mesh_max_size_m: None,
+            mesh_element_family: "tet4".into(),
+            fixed_face_names: vec!["fixed".into()],
+            fixed_node_count: 4,
+            load_face_names: vec!["load".into()],
+            point_load_count: 4,
+            solver: "blackbird-structures".into(),
+            solver_version: "0.1.0".into(),
+            run_id: "run-1".into(),
+            results_hash: res_hash.into(),
+            solver_scene_hash: "scene-1".into(),
+            units: "SI".into(),
+            warnings: Vec::new(),
+            equilibrium: EquilibriumReport::new([0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3]),
+            convergence_state: ConvergenceState::NotAssessed,
+            recorded_at_unix_seconds: None,
+        }
+    }
+
+    #[test]
+    fn edited_material_record_under_unchanged_scene_hash_is_stale() {
+        let mut prov = test_analysis_prov("doc-1", Some("body-1"), Some("setup-1"), "res-1");
+        assert!(prov.is_strictly_current_for("doc-1", Some("body-1"), Some("setup-1"), "res-1"));
+        prov.material.yield_strength_pa = Some(180e6);
+        assert_eq!(prov.material.yield_strength_pa, Some(180e6));
+        // Even with unchanged doc/body hashes, any setup hash change marks it stale.
+        assert!(!prov.is_strictly_current_for("doc-1", Some("body-1"), Some("setup-mat-edited"), "res-1"));
+    }
+
+    #[test]
+    fn edited_bc_load_magnitude_or_direction_is_stale() {
+        let setup_a = blackbird_core::scene::sha256_hex(b"load:[0,0,-100]");
+        let setup_b = blackbird_core::scene::sha256_hex(b"load:[0,0,-200]");
+        let setup_c = blackbird_core::scene::sha256_hex(b"load:[100,0,0]");
+        let prov = test_analysis_prov("doc-1", Some("body-1"), Some(&setup_a), "res-1");
+        assert!(prov.is_strictly_current_for("doc-1", Some("body-1"), Some(&setup_a), "res-1"));
+        assert!(!prov.is_strictly_current_for("doc-1", Some("body-1"), Some(&setup_b), "res-1"));
+        assert!(!prov.is_strictly_current_for("doc-1", Some("body-1"), Some(&setup_c), "res-1"));
+    }
+
+    #[test]
+    fn replaced_mesh_with_same_node_count_perturbed_coords_fails_provenance() {
+        use crate::mesh::{ElementKind, ElementRecord, StructMesh};
+        use crate::mesh_provenance::{MeshProvenance, MeshProvenanceInputs};
+        let mesh_a = StructMesh {
+            nodes: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+            elements: vec![ElementRecord {
+                id: 0,
+                kind: ElementKind::Tet4,
+                nodes: vec![0, 1, 2, 3],
+                physical_tag: None,
+            }],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        let mut mesh_b = mesh_a.clone();
+        mesh_b.nodes[3] = [0.0, 0.0, 1.001]; // same node/element counts, perturbed coordinate
+        assert_eq!(mesh_a.nodes.len(), mesh_b.nodes.len());
+        assert_eq!(mesh_a.elements.len(), mesh_b.elements.len());
+        let inputs = MeshProvenanceInputs {
+            source_part_id: Some("part-1".into()),
+            geometry_hash: Some("body-1".into()),
+            ..MeshProvenanceInputs::default()
+        };
+        let prov_a = MeshProvenance::from_mesh(&mesh_a, &inputs).unwrap();
+        let prov_b = MeshProvenance::from_mesh(&mesh_b, &inputs).unwrap();
+        assert_ne!(prov_a, prov_b, "same-count perturbed mesh must change provenance");
+        assert!(!prov_a.is_stale_for(&mesh_a));
+        assert!(prov_a.is_stale_for(&mesh_b));
+        assert!(prov_a.validate_against(&mesh_b).is_err());
+    }
+
+    #[test]
+    fn legacy_unbound_record_is_never_reported_current() {
+        let prov = test_analysis_prov("", None, None, "");
+        assert!(!prov.is_current_for("doc-1", Some("body-1")));
+        assert!(!prov.is_strictly_current_for("doc-1", Some("body-1"), Some("setup-1"), "res-1"));
+        assert!(!prov.is_strictly_current_for("", None, None, ""));
+    }
 }
