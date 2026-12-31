@@ -603,6 +603,53 @@ impl AnalysisProvenance {
     pub fn is_current_for(&self, document_hash: &str, body_hash: Option<&str>) -> bool {
         !self.is_stale_for(document_hash, body_hash)
     }
+
+    /// Deterministic JSON reproducibility bundle capturing inputs, solver
+    /// version, hashes, material snapshot, equilibrium, and warnings.
+    pub fn export_reproducibility_bundle(&self) -> serde_json::Value {
+        serde_json::json!({
+            "schema": "blackbird-repro-bundle/1",
+            "document_hash": self.document_hash,
+            "body_hash": self.body_hash,
+            "engineering_setup_hash": self.engineering_setup_hash,
+            "solver_scene_hash": self.solver_scene_hash,
+            "results_hash": self.results_hash,
+            "part_id": self.part_id,
+            "solver": self.solver,
+            "solver_version": self.solver_version,
+            "units": self.units,
+            "material": self.material,
+            "mesh": {
+                "element_family": self.mesh_element_family,
+                "node_count": self.mesh_node_count,
+                "element_count": self.mesh_element_count,
+                "global_size_m": self.mesh_global_size_m,
+                "min_size_m": self.mesh_min_size_m,
+                "max_size_m": self.mesh_max_size_m,
+            },
+            "equilibrium_passed": self.equilibrium.passed,
+            "convergence_state": self.convergence_state,
+            "warnings": self.warnings,
+        })
+    }
+
+    /// Strict end-to-end freshness and integrity check covering document hash,
+    /// exact body hash, engineering setup hash (material/mesh/BCs), and saved
+    /// `results_hash`. Rejects empty recorded hashes, `Some`/`None` mismatches,
+    /// out-of-band material edits, and tampered results JSON.
+    pub fn is_strictly_current_for(
+        &self,
+        document_hash: &str,
+        body_hash: Option<&str>,
+        engineering_setup_hash: Option<&str>,
+        results_hash: &str,
+    ) -> bool {
+        !self.is_stale_for(document_hash, body_hash)
+            && !self.results_hash.is_empty()
+            && self.results_hash == results_hash
+            && self.engineering_setup_hash.as_deref() == engineering_setup_hash
+            && self.engineering_setup_hash.is_some()
+    }
 }
 
 /// Whether a persisted record's binding is exactly this provenance's
@@ -5409,5 +5456,116 @@ mod tests {
             dir_entries(&dir),
             BTreeSet::from(["results.json".into(), "results.json.bak".into()])
         );
+    }
+
+    #[test]
+    fn strict_provenance_rejects_material_setup_or_results_tampering() {
+        let prov = AnalysisProvenance {
+            document_hash: "doc-abc".into(),
+            body_hash: Some("body-123".into()),
+            part_id: "part-1".into(),
+            engineering_setup_hash: Some("setup-xyz".into()),
+            material: MaterialProvenance {
+                name: "Al 7075-T6".into(),
+                youngs_modulus_pa: Some(71.7e9),
+                poisson_ratio: Some(0.33),
+                density_kg_m3: 2810.0,
+                yield_strength_pa: Some(503e6),
+                ultimate_strength_pa: None,
+            },
+            mesh_node_count: 100,
+            mesh_element_count: 50,
+            mesh_global_size_m: 0.01,
+            mesh_min_size_m: None,
+            mesh_max_size_m: None,
+            mesh_element_family: "tet4".into(),
+            fixed_face_names: vec!["fixed".into()],
+            fixed_node_count: 10,
+            load_face_names: vec!["load".into()],
+            point_load_count: 4,
+            solver: "blackbird-structures".into(),
+            solver_version: "0.1.0".into(),
+            run_id: "run-1".into(),
+            results_hash: "res-999".into(),
+            solver_scene_hash: "scene-1".into(),
+            units: "SI".into(),
+            warnings: Vec::new(),
+            equilibrium: EquilibriumReport::new([0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3]),
+            convergence_state: ConvergenceState::NotAssessed,
+            recorded_at_unix_seconds: None,
+        };
+        assert!(prov.is_strictly_current_for(
+            "doc-abc",
+            Some("body-123"),
+            Some("setup-xyz"),
+            "res-999"
+        ));
+        // Out-of-band material edit changes setup hash while doc/body hashes stay identical.
+        assert!(!prov.is_strictly_current_for(
+            "doc-abc",
+            Some("body-123"),
+            Some("setup-edited"),
+            "res-999"
+        ));
+        assert!(prov.is_current_for("doc-abc", Some("body-123")));
+        // Tampered results JSON changes results_hash.
+        assert!(!prov.is_strictly_current_for(
+            "doc-abc",
+            Some("body-123"),
+            Some("setup-xyz"),
+            "res-tampered"
+        ));
+        // Missing setup hash fails closed.
+        assert!(!prov.is_strictly_current_for("doc-abc", Some("body-123"), None, "res-999"));
+        // Body hash Some/None mismatch fails closed.
+        assert!(!prov.is_strictly_current_for("doc-abc", None, Some("setup-xyz"), "res-999"));
+        // Reproducibility bundle carries all required audit keys.
+        let bundle = prov.export_reproducibility_bundle();
+        assert_eq!(bundle["schema"], "blackbird-repro-bundle/1");
+        assert_eq!(bundle["results_hash"], "res-999");
+        assert_eq!(bundle["equilibrium_passed"], true);
+    }
+
+    #[test]
+    fn tampered_saved_results_json_fails_integrity_check() {
+        let dir = std::env::temp_dir().join(format!("bb-tamper-json-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("results.json");
+        minimal_results("orig").save(&path).unwrap();
+        let original = WorkflowResults::load(&path).unwrap();
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        raw["run"]["results"]["max_displacement_m"] = serde_json::json!(999.0);
+        std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+        let err = WorkflowResults::load(&path)
+            .expect_err("headline max_displacement_m tampering must be refused on load")
+            .to_string();
+        assert!(
+            err.contains("headline maxima"),
+            "expected headline-maxima integrity error, got: {err}"
+        );
+        // Self-consistent headline+row tamper is also caught by the receipt check.
+        raw["run"]["results"]["nodal_displacements_m"] = serde_json::json!([[999.0, 0.0, 0.0]]);
+        std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+        let err = WorkflowResults::load(&path)
+            .expect_err("receipt mismatch must also be refused on load")
+            .to_string();
+        assert!(
+            err.contains("receipt"),
+            "expected receipt mismatch error, got: {err}"
+        );
+        // Even if an attacker also rewrites the receipt headline, the SHA-256 hash diverges.
+        raw["run"]["receipt"]["max_displacement_m"] = serde_json::json!(999.0);
+        std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+        let loaded = WorkflowResults::load(&path).expect("forged receipt parses");
+        let recomputed_hash = blackbird_core::scene::sha256_hex(
+            &serde_json::to_vec(&loaded.run.results).unwrap(),
+        );
+        assert_ne!(
+            recomputed_hash, original.run.receipt.results_hash,
+            "tampering nodal displacement + headline + receipt must change content hash"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
