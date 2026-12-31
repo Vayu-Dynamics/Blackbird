@@ -8,6 +8,8 @@
 //! Lorentz `J x B` force density, and the Maxwell stress force and torque
 //! integrated over a closed contour (see [`maxwell_stress_force_torque_2d`]).
 
+pub mod motor;
+
 use faer::linalg::solvers::PartialPivLu;
 use faer::prelude::Solve;
 use faer::Mat;
