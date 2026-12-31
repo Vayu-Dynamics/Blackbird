@@ -205,4 +205,56 @@ GAMG:  Solving for p, Initial residual = 0.045, Final residual = 8.9e-5, No Iter
         let (_, tight_ok) = parse_openfoam_log_residuals(log, 1e-5).unwrap();
         assert!(!tight_ok);
     }
+
+    #[test]
+    fn openfoam_managed_runner_handles_mock_success_and_crash_log_preservation() {
+        use blackbird_core::job_runner::{JobState, JobWorkspace};
+        let ws = JobWorkspace::create("of-mock").unwrap();
+        let cancel = CancelToken::never();
+        #[cfg(windows)]
+        let (ok_bin, ok_args): (&Path, Vec<String>) = (
+            Path::new("cmd"),
+            vec![
+                "/C".into(),
+                "echo smoothSolver:  Solving for Ux, Initial residual = 0.01, Final residual = 1e-5, No Iterations 3".into(),
+            ],
+        );
+        #[cfg(unix)]
+        let (ok_bin, ok_args): (&Path, Vec<String>) = (
+            Path::new("echo"),
+            vec!["smoothSolver:  Solving for Ux, Initial residual = 0.01, Final residual = 1e-5, No Iterations 3".into()],
+        );
+        let ok = blackbird_core::job_runner::run_subprocess_managed(
+            "of-ok",
+            ok_bin,
+            &ok_args,
+            &ws.path,
+            &cancel,
+            Some(std::time::Duration::from_secs(5)),
+        )
+        .expect("mock OpenFOAM success");
+        assert_eq!(ok.state, JobState::Completed);
+        assert!(!ok.workdir_preserved);
+        let stdout = String::from_utf8_lossy(&ok.stdout);
+        let (rows, converged) = parse_openfoam_log_residuals(&stdout, 1e-4).expect("parse mock");
+        assert_eq!(rows.len(), 1);
+        assert!(converged);
+
+        #[cfg(windows)]
+        let (fail_bin, fail_args): (&Path, Vec<String>) =
+            (Path::new("cmd"), vec!["/C".into(), "exit 2".into()]);
+        #[cfg(unix)]
+        let (fail_bin, fail_args): (&Path, Vec<String>) = (Path::new("false"), vec![]);
+        let fail = blackbird_core::job_runner::run_subprocess_managed(
+            "of-fail",
+            fail_bin,
+            &fail_args,
+            &ws.path,
+            &cancel,
+            Some(std::time::Duration::from_secs(5)),
+        )
+        .expect("mock OpenFOAM crash outcome");
+        assert_eq!(fail.state, JobState::Failed);
+        assert!(fail.workdir_preserved);
+    }
 }
