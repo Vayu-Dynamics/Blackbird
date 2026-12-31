@@ -13,6 +13,7 @@ pub mod aircraft;
 pub mod cancel;
 pub mod design_study;
 pub mod execution;
+pub mod job_runner;
 pub mod affinity;
 pub mod ooc;
 pub mod airfoil;
@@ -34,6 +35,10 @@ pub mod verify_groups;
 pub mod wind;
 
 pub use cancel::CancelToken;
+pub use job_runner::{
+    configure_process_group, run_subprocess_managed, JobOutcome, JobRunnerError, JobState,
+    JobWorkspace, JOB_POLL_INTERVAL,
+};
 pub use affinity::{detect_cpu_topology, pin_current_thread, resolve_affinity_cores, CpuTopology};
 pub use execution::{
     AffinityMode, ExecutionError, ExecutionPolicy, GpuOffloadMode, HybridTopology, OocConfig,
