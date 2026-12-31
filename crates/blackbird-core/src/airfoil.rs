@@ -488,6 +488,25 @@ impl Airfoil {
             ));
         }
 
+        // The trailing edge must actually be at x/c = 1 (within the same
+        // 1%-of-chord tolerance as the range check): everything downstream
+        // assumes the first and last points are the TE there — the panel
+        // solver puts the Kutta condition and wake on them and takes
+        // moments about quarter-chord, the CST fit reads their z as the
+        // TE gap, and CAD lofts scale by the declared chord. A file
+        // truncated short of full chord (on either surface) used to parse
+        // and solve as a section it is not. No z-gap limit: a blunt or
+        // open trailing edge is a legal section.
+        let first = points.first().copied().unwrap_or([0.0, 0.0]);
+        let last = points.last().copied().unwrap_or([0.0, 0.0]);
+        if first[0] < 1.0 - X_TOLERANCE || last[0] < 1.0 - X_TOLERANCE {
+            return Err(AirfoilError::InvalidDatFormat(format!(
+                "trailing edge is not at x/c = 1: first point ({}, {}) and last \
+                 point ({}, {}) must both reach full chord",
+                first[0], first[1], last[0], last[1]
+            )));
+        }
+
         let cst = CstAirfoil::fit_from_points(&points, 6).ok();
         Ok(Self { name, points, cst })
     }
@@ -775,5 +794,49 @@ mod tests {
         let jittered =
             "Test Selig\n1.0 0.0\n0.5 0.05\n0.5005 0.0501\n0.0 0.0\n0.5 -0.05\n0.4995 -0.0501\n1.0 0.0\n";
         assert_eq!(Airfoil::from_uiuc_dat(jittered).unwrap().points.len(), 7);
+    }
+
+    #[test]
+    fn uiuc_dat_trailing_edge_short_of_full_chord_is_refused() {
+        // Everything downstream assumes the first and last points are the
+        // trailing edge at x/c = 1: the panel solver puts the Kutta
+        // condition and wake there and takes moments about quarter-chord,
+        // the CST fit reads the first/last z as the TE gap, and CAD lofts
+        // scale by the declared chord. A truncated file used to parse and
+        // solve as a shorter-chord section it is not.
+        for content in [
+            // Selig, both surfaces truncated at x/c = 0.5.
+            "Test Selig\n0.5 0.01\n0.25 0.05\n0.0 0.0\n0.25 -0.05\n0.4 -0.02\n0.5 -0.01\n",
+            // Selig, asymmetric: upper reaches 1.0, lower ends at 0.5.
+            "Test Selig\n1.0 0.01\n0.5 0.05\n0.0 0.0\n0.25 -0.05\n0.4 -0.02\n0.5 -0.01\n",
+            // Lednicer, both surfaces ending at x/c = 0.5.
+            "Test Lednicer\n3. 3.\n0.0 0.0\n0.25 0.05\n0.5 0.01\n0.0 0.0\n0.25 -0.05\n0.5 -0.01\n",
+        ] {
+            let err = Airfoil::from_uiuc_dat(content)
+                .expect_err("a trailing edge short of x/c = 1 is refused, not solved");
+            assert!(
+                matches!(err, AirfoilError::InvalidDatFormat(_)),
+                "{content}: {err}"
+            );
+            assert!(
+                err.to_string().contains("trailing edge"),
+                "must name the trailing edge: {err}"
+            );
+        }
+
+        // Controls: a closed TE, a blunt (open) TE at x/c = 1 with a z
+        // gap, a TE within the 1%-of-chord tolerance at 0.995, and an
+        // exact Lednicer file all stay accepted. There is no z-gap limit:
+        // blunt trailing edges are legal sections.
+        let closed_te = "Test Selig\n1.0 0.0\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n0.8 -0.02\n1.0 0.0\n";
+        assert_eq!(Airfoil::from_uiuc_dat(closed_te).unwrap().points.len(), 6);
+        let blunt_te = "Test Selig\n1.0 0.01\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n0.8 -0.02\n1.0 -0.01\n";
+        assert_eq!(Airfoil::from_uiuc_dat(blunt_te).unwrap().points.len(), 6);
+        let near_te =
+            "Test Selig\n0.995 0.01\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n0.8 -0.02\n0.995 -0.01\n";
+        assert_eq!(Airfoil::from_uiuc_dat(near_te).unwrap().points.len(), 6);
+        let lednicer =
+            "Test Lednicer\n3. 3.\n0.0 0.0\n0.5 0.05\n1.0 0.0\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n";
+        assert_eq!(Airfoil::from_uiuc_dat(lednicer).unwrap().points.len(), 5);
     }
 }
