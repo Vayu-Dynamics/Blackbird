@@ -1389,6 +1389,85 @@ pub fn format_quantity(kind: FieldKind, display_value: f64) -> String {
     }
 }
 
+/// Real mesh-quality readout derived directly from `StructMesh::quality_report()`
+/// (no synthetic or interpolated values).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeshQualityOverlaySummary {
+    pub element_count: usize,
+    pub inverted_count: usize,
+    pub degenerate_count: usize,
+    pub min_scaled_jacobian: Option<f64>,
+    pub max_condition_number: Option<f64>,
+    pub worst_element_id: Option<usize>,
+    pub scaled_jacobian_histogram: [usize; 5],
+    pub aspect_ratio_histogram: [usize; 5],
+}
+
+impl MeshQualityOverlaySummary {
+    pub fn format_banner(&self) -> String {
+        let sj = self
+            .min_scaled_jacobian
+            .map(|v| format!("{v:.3}"))
+            .unwrap_or_else(|| "n/a".into());
+        let cond = self
+            .max_condition_number
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_else(|| "n/a".into());
+        format!(
+            "Quality: {} elems | inv {} deg {} | min SJ {sj} | max cond {cond} | worst {:?}",
+            self.element_count,
+            self.inverted_count,
+            self.degenerate_count,
+            self.worst_element_id
+        )
+    }
+}
+
+/// Builds a [`MeshQualityOverlaySummary`] straight from the solved scene mesh.
+pub fn compute_mesh_quality_overlay(
+    mesh: &blackbird_structures::StructMesh,
+) -> MeshQualityOverlaySummary {
+    let q = mesh.quality_report();
+    let min_scaled_jacobian = [
+        q.hex8_scaled_jacobian_min,
+        q.tet10_scaled_jacobian_min,
+        q.quad4_scaled_jacobian_min,
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(f64::min);
+    let worst_element_id = q
+        .worst_condition_element_id
+        .or(q.worst_tet10_scaled_jacobian_element_id)
+        .or(q.worst_hex8_scaled_jacobian_element_id)
+        .or(q.worst_tet_id);
+    MeshQualityOverlaySummary {
+        element_count: q.element_count,
+        inverted_count: q.inverted_count,
+        degenerate_count: q.degenerate_count,
+        min_scaled_jacobian,
+        max_condition_number: q.jacobian_condition_max,
+        worst_element_id,
+        scaled_jacobian_histogram: q.scaled_jacobian_histogram,
+        aspect_ratio_histogram: q.aspect_ratio_histogram,
+    }
+}
+
+/// Formats a side-by-side comparison diff between two real `WorkflowResults`
+/// files using the shared `postprocess::compare_results_summary` helper.
+pub fn format_results_compare_summary(
+    baseline: &WorkflowResults,
+    candidate: &WorkflowResults,
+) -> String {
+    let diff = blackbird_structures::postprocess::compare_results_summary(
+        &baseline.run.receipt.run_id,
+        &baseline.run.results,
+        &candidate.run.receipt.run_id,
+        &candidate.run.results,
+    );
+    serde_json::to_string_pretty(&diff).unwrap_or_else(|e| format!("comparison error: {e}"))
+}
+
 fn resolve_results_path(doc_path: &Path, results_path: &str) -> PathBuf {
     let p = PathBuf::from(results_path);
     if p.is_absolute() {
@@ -3459,4 +3538,25 @@ mod tests {
         cache.ensure(inputs(&other, vm, 200.0, view2, &deformed, &projected));
         assert_eq!(cache.recomputes, 6, "clear forces a recompute");
         assert_eq!(cache.triangles_slice().len(), 3);
+    }
+
+    #[test]
+    fn mesh_quality_overlay_reports_real_histogram_and_banner() {
+        let mesh = blackbird_structures::StructMesh {
+            nodes: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+            elements: vec![blackbird_structures::ElementRecord {
+                id: 3,
+                kind: ElementKind::Tet4,
+                nodes: vec![0, 1, 2, 3],
+                physical_tag: None,
+            }],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        let summary = compute_mesh_quality_overlay(&mesh);
+        assert_eq!(summary.element_count, 1);
+        assert_eq!(summary.inverted_count, 0);
+        assert!(summary.max_condition_number.unwrap() >= 3.0 - 1e-12);
+        assert_eq!(summary.worst_element_id, Some(3));
+        assert!(summary.format_banner().contains("max cond 3.00"));
     }}
