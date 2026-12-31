@@ -469,7 +469,20 @@ pub fn resolve_bundle(bundle: &CaseBundle, max_bytes: usize) -> Result<ResolvedB
         scene_hash,
         solver,
         files,
-        extension_pins: bundle.extension_pins.clone(),
+        // Canonicalize pin hashes to lowercase: uppercase hex is a legal
+        // pin spelling elsewhere (the registry lowercases scene pins and
+        // manifest pins compare case-insensitively, and `from_scene_json`
+        // copies the scene pin verbatim), but the worker compares the
+        // resolved pin exactly against the registry's lowercase
+        // `sha256_hex`, so an uppercase pin could never match.
+        extension_pins: bundle
+            .extension_pins
+            .iter()
+            .map(|pin| BundleExtensionPin {
+                id: pin.id.clone(),
+                sha256: pin.sha256.to_ascii_lowercase(),
+            })
+            .collect(),
         resource: bundle.resource.clone(),
     })
 }
@@ -691,6 +704,51 @@ mod tests {
         let resolved =
             resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES).expect("valid pin ids resolve");
         assert_eq!(resolved.extension_pins.len(), 2);
+    }
+
+    #[test]
+    fn extension_pin_hashes_are_canonicalized_to_lowercase() {
+        // Uppercase hex is a legal pin spelling (the registry lowercases
+        // scene pins before comparing, and manifest pins compare
+        // case-insensitively), and `from_scene_json` copies the scene pin
+        // verbatim. The worker, however, compares the resolved pin exactly
+        // against the registry's lowercase `sha256_hex`, so an uppercase
+        // pin that resolves verbatim could never match and would 409.
+        // Resolving must canonicalize the pin to lowercase instead.
+        let mut bundle = bundle_with(Vec::new());
+        bundle.extension_pins = vec![BundleExtensionPin {
+            id: "user.demo".to_string(),
+            sha256: "Ab".repeat(32),
+        }];
+        let resolved =
+            resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES).expect("uppercase pin resolves");
+        assert_eq!(resolved.extension_pins[0].sha256, "ab".repeat(32));
+
+        // A lowercase pin is byte-identical after resolving.
+        let mut bundle = bundle_with(Vec::new());
+        bundle.extension_pins = vec![BundleExtensionPin {
+            id: "user.demo".to_string(),
+            sha256: "ab".repeat(32),
+        }];
+        let resolved =
+            resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES).expect("lowercase pin resolves");
+        assert_eq!(resolved.extension_pins[0].sha256, "ab".repeat(32));
+
+        // Canonicalization does not loosen validation: wrong length and
+        // non-hex hashes are still refused.
+        for sha256 in ["ab".repeat(31), "g".repeat(64)] {
+            let mut bundle = bundle_with(Vec::new());
+            bundle.extension_pins = vec![BundleExtensionPin {
+                id: "user.demo".to_string(),
+                sha256,
+            }];
+            let err = resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES)
+                .expect_err("a malformed pin hash is refused");
+            assert!(
+                err.to_string().contains("not 64 hex characters"),
+                "must name the shape: {err}"
+            );
+        }
     }
 
     #[test]
