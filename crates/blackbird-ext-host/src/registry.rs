@@ -1712,6 +1712,38 @@ impl ExtensionRegistry {
                 self.active_calls.remove(ext_id);
             }
         }
+        // Duplicate keys in the answer, refused here — the one choke point
+        // every backend's bytes pass through — after the lease above is
+        // released, so a refusal cannot strand the extension as busy.
+        // Native and WASM backends return raw bytes unscanned, and every
+        // consumer (CLI, MCP, UI) parses a `Value` and re-encodes it, so
+        // an answer like `{"cl":0.44,...,"cl":9.99}` would keep only the
+        // last occurrence and erase the contradicted first value with no
+        // error. Scan the raw text, but only once it is known-valid JSON:
+        // a non-JSON or binary answer keeps passing byte-identical, and an
+        // `Err` is untouched. The answer is not echoed. (The arguments
+        // were already scanned at `invoke`, a wrap's inner answer in
+        // `evaluate`.)
+        if let Ok(bytes) = &result {
+            if !bytes.is_empty() && serde_json::from_slice::<serde_json::Value>(bytes).is_ok() {
+                if let Ok(text) = std::str::from_utf8(bytes) {
+                    if let Some((key, line, column)) =
+                        blackbird_ext_abi::manifest::duplicate_json_key(text)
+                    {
+                        return Err(ExtHostError::Invoke {
+                            address: decl_id.to_string(),
+                            reason: format!(
+                                "the answer from extension `{ext_id}` carries duplicate \
+                                 JSON key `{key}` at line {line}, column {column}: serde \
+                                 keeps only the last occurrence, so the earlier `{key}` \
+                                 would be silently dropped when the answer is parsed; \
+                                 keep exactly one `{key}` per object"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
         result
     }
 
@@ -2269,5 +2301,90 @@ mod tests {
         assert_eq!(flags(None, &["a,b"]).unwrap(), selective(&["a", "b"]));
         assert_eq!(flags(Some("core"), &[]).unwrap(), BootProfile::CoreOnly);
         assert!(flags(None, &["a,,a"]).is_err());
+    }
+
+    #[test]
+    fn duplicate_json_keys_in_an_extension_answer_are_refused_at_call_layer() {
+        // A switchable raw-answer backend standing in for native/WASM,
+        // which return bytes unscanned: whatever it answers reaches the
+        // caller through `call_layer`, where consumers parse a `Value`
+        // and re-encode it last-win.
+        struct RawAnswer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl ExtensionBackend for RawAnswer {
+            fn backend_kind(&self) -> BackendKind {
+                BackendKind::Declarative
+            }
+            fn invoke(
+                &mut self,
+                _capability: &str,
+                _args_json: &[u8],
+                _ctx: &mut InvokeContext<'_>,
+            ) -> Result<Vec<u8>, ExtHostError> {
+                Ok(self.0.lock().expect("answer slot").clone())
+            }
+        }
+        let (root, id) = busy_fixture("dup-answer");
+        let mut registry = ExtensionRegistry::new(&root);
+        registry.set_profile(BootProfile::CoreOnly);
+        registry.discover();
+        registry.load(&id).expect("fixture loads");
+        let answer = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        registry.entries.get_mut(&id).expect("entry").backend =
+            Some(Box::new(RawAnswer(std::sync::Arc::clone(&answer))));
+        let cancel = CancelToken::never();
+        let call = |registry: &mut ExtensionRegistry, bytes: &[u8]| {
+            *answer.lock().expect("answer slot") = bytes.to_vec();
+            registry.invoke("data_connector:user.busy.answer", b"{}", &cancel)
+        };
+
+        let err = call(&mut registry, br#"{"cl":0.44,"cd":0.02,"cl":9.99}"#)
+            .expect_err("a duplicate answer key is refused, not last-won");
+        let text = err.to_string();
+        assert!(text.contains("duplicate JSON key `cl`"), "{text}");
+        assert!(text.contains(&id), "must name the extension: {text}");
+        assert!(text.contains("line 1"), "must name the line: {text}");
+        assert!(text.contains("column"), "must name the column: {text}");
+        assert!(!text.contains("9.99"), "must not echo the answer: {text}");
+        assert_eq!(registry.active_calls(&id), 0, "refusal releases the lease");
+
+        // A nested duplicate and an escaped spelling collide too.
+        for (bytes, key) in [
+            (&br#"{"data":{"span":1,"span":2}}"#[..], "span"),
+            (&br#"{"cl":0.44,"c\u006c":9.99}"#[..], "cl"),
+        ] {
+            let err = call(&mut registry, bytes)
+                .expect_err("a nested or escaped answer duplicate is refused");
+            let text = err.to_string();
+            assert!(
+                text.contains(&format!("duplicate JSON key `{key}`")),
+                "{text}"
+            );
+            assert!(!text.contains("9.99"), "must not echo the answer: {text}");
+            assert_eq!(registry.active_calls(&id), 0);
+        }
+
+        // Controls pass byte-identical: ordinary object, the same key in
+        // sibling objects, duplicate-looking text in a string value, a
+        // top-level array/scalar, empty, and non-JSON/binary bytes.
+        for bytes in [
+            &br#"{"cl":0.44,"cd":0.02}"#[..],
+            &br#"{"a":{"cl":1},"b":{"cl":2}}"#[..],
+            &br#"{"note":"\"cl\":1,\"cl\":2"}"#[..],
+            &br#"[{"cl":1},{"cl":2}]"#[..],
+            &b"0.44"[..],
+            &b""[..],
+            &b"not json"[..],
+            &b"\xff\xfe\x00binary"[..],
+        ] {
+            let out = call(&mut registry, bytes).expect("control answer passes");
+            assert_eq!(out, bytes, "control must pass byte-identical");
+            assert_eq!(registry.active_calls(&id), 0);
+        }
+
+        // After the refusals a clean answer still succeeds.
+        let out = call(&mut registry, br#"{"cl":0.44}"#).expect("clean answer after refusal");
+        assert_eq!(out, br#"{"cl":0.44}"#);
+        registry.unload(&id).expect("unload");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
