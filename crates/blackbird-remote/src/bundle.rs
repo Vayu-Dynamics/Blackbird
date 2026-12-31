@@ -377,6 +377,28 @@ pub fn resolve_bundle(bundle: &CaseBundle, max_bytes: usize) -> Result<ResolvedB
                 accepted, file.path
             )));
         }
+        // File versus directory: `a` and `a/b` cannot both land on disk,
+        // so extraction used to fail partway through (or leave a partial
+        // sandbox) instead of the bundle refusing up front. Compare under
+        // the same collision key, segment-wise: `A` blocks `a/b` on NTFS
+        // and an NFD directory blocks its NFC file on APFS, while a mere
+        // textual prefix (`ab` beside `a/b`) is fine.
+        if let Some((accepted, _)) = files.iter().find(|(p, _)| {
+            let accepted_folded = bundle_path_collision_key(p);
+            folded
+                .strip_prefix(&accepted_folded)
+                .is_some_and(|rest| rest.starts_with('/'))
+                || accepted_folded
+                    .strip_prefix(&folded)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }) {
+            return Err(RemoteError::InvalidBundle(format!(
+                "bundle carries `{}` and `{}`, where one path is a file and \
+                 the other needs it as a directory: both cannot be written \
+                 to the job sandbox",
+                accepted, file.path
+            )));
+        }
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(file.content_base64.as_bytes())
             .map_err(|e| {
@@ -668,5 +690,52 @@ mod tests {
         let resolved = resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES)
             .expect("accented and unaccented names are distinct");
         assert_eq!(resolved.files.len(), 2);
+    }
+
+    #[test]
+    fn file_versus_directory_bundle_paths_are_refused() {
+        // `a` as a file and `a/b` under it cannot both land on disk: the
+        // worker writes sequentially, so whichever comes second fails
+        // partway through extraction instead of the bundle refusing up
+        // front. The aliasing spellings (case, normalization) collide the
+        // same way on NTFS/APFS.
+        let refused: &[(&str, &str)] = &[
+            ("a", "a/b"),
+            ("a/b", "a"),
+            ("data", "data/mesh.dat"),
+            ("A", "a/b"),
+            ("caf\u{e9}", "cafe\u{301}/mesh.dat"),
+        ];
+        for (first, second) in refused {
+            let bundle = bundle_with(vec![(first, b"first"), (second, b"second")]);
+            let err = resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES)
+                .expect_err("a file/directory pair is refused, not half-extracted");
+            let text = err.to_string();
+            assert!(
+                text.contains(&format!("`{first}`")),
+                "must name both: {text}"
+            );
+            assert!(
+                text.contains(&format!("`{second}`")),
+                "must name both: {text}"
+            );
+            assert!(text.contains("directory"), "{text}");
+        }
+
+        // Controls: sibling files, a shared directory, and a name that
+        // merely shares a textual prefix all resolve.
+        for files in [
+            vec![("a/b", b"first".as_slice()), ("a/c", b"second".as_slice())],
+            vec![("ab", b"first".as_slice()), ("a/b", b"second".as_slice())],
+            vec![
+                ("data.dat", b"first".as_slice()),
+                ("data/mesh.dat", b"second".as_slice()),
+            ],
+        ] {
+            let bundle = bundle_with(files);
+            let resolved = resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES)
+                .expect("non-aliasing paths resolve");
+            assert_eq!(resolved.files.len(), 2);
+        }
     }
 }
