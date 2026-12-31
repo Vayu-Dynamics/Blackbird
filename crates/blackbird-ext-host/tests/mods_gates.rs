@@ -1210,6 +1210,103 @@ fn extension_request_duplicate_argument_keys_are_refused() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// Gate: a wrap's inner answer carrying a duplicate JSON key is refused
+/// naming the address, the wrapping extension and the key. The wrap path
+/// parses the inner answer into a `Value` and re-encodes it into
+/// `{args, inner}`, so without a raw scan serde's last-wins survivor
+/// (`cl: 9.99`) would be all the wrap ever saw and the contradicted first
+/// value would be erased with no error. The arguments were already guarded
+/// at `invoke`; the inner answer was not.
+#[test]
+fn wrap_inner_duplicate_json_keys_are_refused() {
+    let root = test_root("wrap-dup-inner");
+    let dir = root.join("extensions").join("user.wrapdup");
+    write(
+        &dir.join("extension.json"),
+        &manifest_json(
+            "user.wrapdup",
+            "declarative",
+            "pack.json",
+            r#"{"kind":"solver","id":"user.wrapdup.main","mode":"wrap",
+                 "target":"solver:builtin.vlm","priority":0,
+                 "description":"wrap gate fixture"}"#,
+        ),
+    );
+    write(
+        &dir.join("pack.json"),
+        r#"{"capabilities":{"user.wrapdup.main":{"echo":"$args"}}}"#,
+    );
+    let mut registry = discovered(&root);
+    registry.load("user.wrapdup").expect("load the wrap");
+    // Switchable inner answer: the builtin below the wrap returns whatever
+    // bytes the test last stored.
+    let inner = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let slot = std::sync::Arc::clone(&inner);
+    registry.set_builtin_invoker(Box::new(move |_address, _args| {
+        Ok(slot.lock().expect("inner slot").clone())
+    }));
+    let token = CancelToken::never();
+    let invoke_inner = |registry: &mut ExtensionRegistry, bytes: &[u8]| {
+        *inner.lock().expect("inner slot") = bytes.to_vec();
+        registry.invoke("solver:builtin.vlm", b"{}", &token)
+    };
+
+    let err = invoke_inner(&mut registry, br#"{"cl":0.44,"cd":0.02,"cl":9.99}"#)
+        .expect_err("a duplicate inner key is refused, not last-won");
+    let text = err.to_string();
+    assert!(text.contains("duplicate JSON key `cl`"), "{text}");
+    assert!(
+        text.contains("solver:builtin.vlm"),
+        "must name the address: {text}"
+    );
+    assert!(
+        text.contains("user.wrapdup"),
+        "must name the extension: {text}"
+    );
+    assert!(!text.contains("9.99"), "must not echo the answer: {text}");
+
+    // A nested duplicate and an escaped spelling of the same key collide too.
+    for (bytes, key) in [
+        (&br#"{"data":{"span":1,"span":2}}"#[..], "span"),
+        (&br#"{"cl":0.44,"c\u006c":9.99}"#[..], "cl"),
+    ] {
+        let err = invoke_inner(&mut registry, bytes)
+            .expect_err("a nested or escaped inner duplicate is refused");
+        let text = err.to_string();
+        assert!(
+            text.contains(&format!("duplicate JSON key `{key}`")),
+            "{text}"
+        );
+        assert!(!text.contains("9.99"), "must not echo the answer: {text}");
+    }
+
+    // Controls: an ordinary inner answer, the same key in sibling objects,
+    // and duplicate-looking text inside a string value all reach the wrap.
+    let out = invoke_inner(&mut registry, br#"{"cl":0.44,"cd":0.02}"#)
+        .expect("ordinary inner answer passes");
+    let out: serde_json::Value = serde_json::from_slice(&out).expect("json");
+    assert_eq!(out["echo"]["inner"]["cl"], 0.44);
+
+    let out = invoke_inner(&mut registry, br#"{"a":{"cl":1},"b":{"cl":2}}"#)
+        .expect("the same key in sibling objects is not a duplicate");
+    let out: serde_json::Value = serde_json::from_slice(&out).expect("json");
+    assert_eq!(out["echo"]["inner"]["b"]["cl"], 2);
+
+    invoke_inner(&mut registry, br#"{"note":"\"cl\":1,\"cl\":2"}"#)
+        .expect("duplicate-looking text in a string value is legal");
+
+    // A non-JSON inner answer is refused by name (upstream wrap guard),
+    // not wrapped as `inner: null`.
+    let err =
+        invoke_inner(&mut registry, b"not json").expect_err("non-JSON inner answer is refused");
+    let text = err.to_string();
+    assert!(text.contains("user.wrapdup"), "{text}");
+    assert!(text.contains("not JSON"), "{text}");
+
+    registry.unload("user.wrapdup").expect("unload");
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// Gate (P1-4): a child that exits after answering is refused on the next
 /// call, naming the closed stdout (or the failed write), and every later call
 /// is refused at once without touching a dead pipe.

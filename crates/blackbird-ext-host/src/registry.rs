@@ -1626,6 +1626,29 @@ impl ExtensionRegistry {
                     ),
                 }
             })?;
+            // Duplicate keys in the inner answer, refused before it is
+            // re-encoded into the wrap payload: the parse above keeps only
+            // the last occurrence, so an inner answer like
+            // `{"cl":0.44,...,"cl":9.99}` would hand the wrap the survivor
+            // and erase the contradicted first value with no error. Scan
+            // the raw text now that it is known-valid JSON. The answer is
+            // not echoed. (The arguments were already scanned at `invoke`.)
+            if let Ok(text) = std::str::from_utf8(&inner) {
+                if let Some((key, line, column)) =
+                    blackbird_ext_abi::manifest::duplicate_json_key(text)
+                {
+                    return Err(ExtHostError::Invoke {
+                        address: address.to_string(),
+                        reason: format!(
+                            "the inner answer below `{ext_id}`'s wrap carries \
+                             duplicate JSON key `{key}` at line {line}, column \
+                             {column}: serde keeps only the last occurrence, so \
+                             the earlier `{key}` would be silently dropped before \
+                             the wrap saw it; keep exactly one `{key}` per object"
+                        ),
+                    });
+                }
+            }
             let wrapped = serde_json::to_vec(&serde_json::json!({
                 "args": args,
                 "inner": inner_value,
