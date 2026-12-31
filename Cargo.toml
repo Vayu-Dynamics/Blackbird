@@ -20,6 +20,8 @@ members = [
     "crates/blackbird-rigid",
     "crates/blackbird-ext-abi",
     "crates/blackbird-ext-host",
+    "crates/blackbird-optics",
+    "crates/blackbird-process",
     "crates/blackbird-vcs",
     "crates/blackbird-remote",
 ]
