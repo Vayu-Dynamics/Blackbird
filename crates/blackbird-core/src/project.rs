@@ -272,7 +272,12 @@ impl Project {
             }
             if path.exists() {
                 std::fs::copy(path, &backup_tmp)?;
-                std::fs::File::open(&backup_tmp)?.sync_all()?;
+                // `File::open` is read-only; Windows requires write access for
+                // `FlushFileBuffers` (`sync_all`).
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&backup_tmp)?
+                    .sync_all()?;
                 std::fs::rename(&backup_tmp, &backup)?;
             }
             std::fs::rename(&tmp, path)?;
