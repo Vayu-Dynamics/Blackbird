@@ -332,7 +332,10 @@ impl Airfoil {
     /// within a 1%-of-chord tolerance for the small leading-edge dip
     /// surface-offset generators emit, |z/c| at most 1); a point far
     /// outside it is a wrong-unit or corrupt file and is refused by
-    /// value rather than solved as a section it is not.
+    /// value rather than solved as a section it is not. A point repeated
+    /// consecutively is a zero-length segment and is likewise refused;
+    /// the closed trailing edge (first point repeated as the last) is
+    /// not consecutive and stays valid.
     pub fn from_uiuc_dat(content: &str) -> Result<Self, AirfoilError> {
         let mut name: Option<String> = None;
         let mut coords = Vec::<[f64; 2]>::new();
@@ -425,6 +428,23 @@ impl Airfoil {
                 return Err(AirfoilError::InvalidDatFormat(format!(
                     "coordinate ({x}, {z}) is outside the normalized airfoil \
                      range x/c in [0, 1], |z/c| <= 1"
+                )));
+            }
+        }
+
+        // A point repeated immediately after itself is a zero-length
+        // segment in the section loop (a degenerate panel downstream),
+        // so it is refused rather than solved. Only exact repeats: dense
+        // leading-edge clustering legitimately places distinct points
+        // arbitrarily close, and the closed trailing edge repeats the
+        // first point as the last, which is not consecutive in loop
+        // order and stays valid.
+        for pair in points.windows(2) {
+            if pair[0] == pair[1] {
+                return Err(AirfoilError::InvalidDatFormat(format!(
+                    "coordinate ({}, {}) is repeated consecutively: a zero-length \
+                     segment is not a section point",
+                    pair[0][0], pair[0][1]
                 )));
             }
         }
@@ -629,5 +649,46 @@ mod tests {
         assert_eq!(Airfoil::from_uiuc_dat(body).unwrap().points.len(), 6);
         let dipped = format!("{body}-0.0001 0.001\n");
         assert_eq!(Airfoil::from_uiuc_dat(&dipped).unwrap().points.len(), 7);
+    }
+
+    #[test]
+    fn uiuc_dat_consecutive_duplicate_points_are_refused() {
+        // A point repeated immediately after itself is a zero-length
+        // segment in the section loop; it used to parse and reach the
+        // panel solver as a degenerate panel.
+        let selig_dup = "Test Selig\n1.0 0.0\n0.5 0.05\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n";
+        let err = Airfoil::from_uiuc_dat(selig_dup)
+            .expect_err("a consecutive duplicate point is refused");
+        assert!(matches!(err, AirfoilError::InvalidDatFormat(_)), "{err}");
+        assert!(
+            err.to_string().contains("consecutive"),
+            "must name the duplication: {err}"
+        );
+
+        // The Lednicer body is held to the same rule, including a
+        // duplicate that only becomes consecutive once the surfaces are
+        // joined at the leading edge.
+        for lednicer in [
+            "Test Lednicer\n3. 3.\n0.0 0.0\n0.5 0.05\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n",
+            "Test Lednicer\n3. 4.\n0.0 0.0\n0.5 0.05\n1.0 0.0\n0.0 0.0\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n",
+        ] {
+            assert!(
+                Airfoil::from_uiuc_dat(lednicer).is_err(),
+                "a Lednicer consecutive duplicate is refused: {lednicer}"
+            );
+        }
+
+        // Controls: the closed trailing edge repeats the first point as
+        // the last (not consecutive in the loop order) and stays valid,
+        // and near-but-distinct points from dense leading-edge clustering
+        // are not duplicates.
+        let closed_te = "Test Selig\n1.0 0.0\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n0.8 -0.02\n";
+        assert_eq!(Airfoil::from_uiuc_dat(closed_te).unwrap().points.len(), 6);
+        let clustered =
+            "Test Selig\n1.0 0.0\n0.001 0.01\n0.0 0.0\n0.001 -0.01\n0.5 -0.05\n1.0 0.0\n";
+        assert_eq!(Airfoil::from_uiuc_dat(clustered).unwrap().points.len(), 6);
+        let lednicer =
+            "Test Lednicer\n3. 3.\n0.0 0.0\n0.5 0.05\n1.0 0.0\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n";
+        assert_eq!(Airfoil::from_uiuc_dat(lednicer).unwrap().points.len(), 5);
     }
 }
