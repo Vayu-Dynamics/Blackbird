@@ -22,6 +22,7 @@ pub mod job6_scale;
 pub mod job7_geometry;
 pub mod kernel;
 pub mod lbm;
+pub mod linalg;
 pub mod verify;
 pub use cylinder_lbm::{CylinderLbmStepper, CylinderStepData, VelocityField3d};
 pub use lbm::{
