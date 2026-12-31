@@ -114,6 +114,8 @@ pub struct JobOutcome {
     pub stderr: Vec<u8>,
     pub workdir: PathBuf,
     pub workdir_preserved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<ResourceSnapshot>,
 }
 
 /// Best-effort resource snapshot captured around a managed job.
@@ -123,6 +125,8 @@ pub struct ResourceSnapshot {
     pub elapsed_ms: u64,
     pub workdir_bytes: u64,
     pub peak_rss_mb: Option<f64>,
+    #[serde(default)]
+    pub cpu_time_ms: Option<u64>,
 }
 
 /// Computes total regular-file bytes inside `dir` (non-failing, best effort).
@@ -229,28 +233,189 @@ impl Drop for JobWorkspace {
 }
 
 /// Minimal platform process-tree guard ensuring descendant processes are
-/// terminated when a job is cancelled or times out.
+/// terminated when a job is cancelled or times out. On Windows this creates a
+/// kernel Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and queries
+/// process-tree peak memory and CPU time (falling back to `taskkill /T /F` if
+/// the host denies `AssignProcessToJobObject`).
 #[cfg(windows)]
 mod tree {
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::io::AsRawHandle;
     use std::process::Child;
 
-    pub struct ProcessTree;
+    type Handle = *mut c_void;
+    const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: u32 = 1;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct IoCounters {
+        read_op_count: u64,
+        write_op_count: u64,
+        other_op_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct JobObjectBasicAccountingInformation {
+        total_user_time: i64,
+        total_kernel_time: i64,
+        this_period_total_user_time: i64,
+        this_period_total_kernel_time: i64,
+        total_page_fault_count: u32,
+        total_processes: u32,
+        active_processes: u32,
+        total_terminated_processes: u32,
+    }
+
+    extern "system" {
+        fn CreateJobObjectW(security_attributes: *mut c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            job: Handle,
+            info_class: u32,
+            info: *const c_void,
+            info_len: u32,
+        ) -> i32;
+        fn QueryInformationJobObject(
+            job: Handle,
+            info_class: u32,
+            info: *mut c_void,
+            info_len: u32,
+            return_len: *mut u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    pub struct ProcessTree {
+        job: Option<Handle>,
+    }
 
     impl ProcessTree {
-        pub fn attach(_child: &Child) -> Self {
-            Self
+        pub fn attach(child: &Child) -> Self {
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+                if job.is_null() {
+                    return Self { job: None };
+                }
+                let mut ext: JobObjectExtendedLimitInformation = zeroed();
+                ext.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok_set = SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    (&ext as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if ok_set == 0 {
+                    let _ = CloseHandle(job);
+                    return Self { job: None };
+                }
+                let ok_assign = AssignProcessToJobObject(job, child.as_raw_handle().cast::<c_void>());
+                if ok_assign == 0 {
+                    let _ = CloseHandle(job);
+                    return Self { job: None };
+                }
+                Self { job: Some(job) }
+            }
         }
 
-        pub fn kill(child: &mut Child) {
-            let pid = child.id();
-            // Terminate the full Windows process tree (`cargo` -> `rustc` -> `link`).
-            let _ = std::process::Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+        pub fn telemetry(&self) -> (Option<f64>, Option<u64>) {
+            let Some(job) = self.job else {
+                return (None, None);
+            };
+            unsafe {
+                let mut ext: JobObjectExtendedLimitInformation = zeroed();
+                let mut ret_len = 0_u32;
+                let peak_rss_mb = if QueryInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    (&mut ext as *mut JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    size_of::<JobObjectExtendedLimitInformation>() as u32,
+                    &mut ret_len,
+                ) != 0
+                    && ext.peak_job_memory_used > 0
+                {
+                    Some(ext.peak_job_memory_used as f64 / (1024.0 * 1024.0))
+                } else {
+                    None
+                };
+                let mut acct: JobObjectBasicAccountingInformation = zeroed();
+                let cpu_time_ms = if QueryInformationJobObject(
+                    job,
+                    JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+                    (&mut acct as *mut JobObjectBasicAccountingInformation).cast::<c_void>(),
+                    size_of::<JobObjectBasicAccountingInformation>() as u32,
+                    &mut ret_len,
+                ) != 0
+                {
+                    let total_100ns = acct
+                        .total_user_time
+                        .saturating_add(acct.total_kernel_time)
+                        .max(0) as u64;
+                    Some(total_100ns / 10_000)
+                } else {
+                    None
+                };
+                (peak_rss_mb, cpu_time_ms)
+            }
+        }
+
+        pub fn kill(&self, child: &mut Child) {
+            if let Some(job) = self.job {
+                unsafe {
+                    let _ = TerminateJobObject(job, 1);
+                }
+            } else {
+                let pid = child.id();
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
             let _ = child.kill();
             let _ = child.wait();
+        }
+    }
+
+    impl Drop for ProcessTree {
+        fn drop(&mut self) {
+            if let Some(job) = self.job.take() {
+                unsafe {
+                    let _ = CloseHandle(job);
+                }
+            }
         }
     }
 }
@@ -266,7 +431,11 @@ mod tree {
             Self
         }
 
-        pub fn kill(child: &mut Child) {
+        pub fn telemetry(&self) -> (Option<f64>, Option<u64>) {
+            (None, None)
+        }
+
+        pub fn kill(&self, child: &mut Child) {
             let pid = child.id();
             // Kill the child's process group (negative PID) when placed in its own group.
             let _ = std::process::Command::new("kill")
@@ -327,7 +496,7 @@ pub fn run_subprocess_managed(
         program: program.display().to_string(),
         source,
     })?;
-    let _tree = tree::ProcessTree::attach(&child);
+    let tree = tree::ProcessTree::attach(&child);
     state.transition(JobState::Running)?;
 
     let mut stdout_pipe = child.stdout.take();
@@ -352,7 +521,7 @@ pub fn run_subprocess_managed(
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if cancel.is_cancelled() {
-                    tree::ProcessTree::kill(&mut child);
+                    tree.kill(&mut child);
                     drop(stdout_reader);
                     drop(stderr_reader);
                     state.transition(JobState::Cancelled)?;
@@ -362,7 +531,7 @@ pub fn run_subprocess_managed(
                 }
                 if let Some(limit) = timeout {
                     if started.elapsed() >= limit {
-                        tree::ProcessTree::kill(&mut child);
+                        tree.kill(&mut child);
                         drop(stdout_reader);
                         drop(stderr_reader);
                         state.transition(JobState::Failed)?;
@@ -375,7 +544,7 @@ pub fn run_subprocess_managed(
                 std::thread::sleep(JOB_POLL_INTERVAL);
             }
             Err(source) => {
-                tree::ProcessTree::kill(&mut child);
+                tree.kill(&mut child);
                 drop(stdout_reader);
                 drop(stderr_reader);
                 state.transition(JobState::Failed)?;
@@ -388,9 +557,16 @@ pub fn run_subprocess_managed(
         }
     };
 
+    let (peak_rss_mb, cpu_time_ms) = tree.telemetry();
     let stdout = stdout_reader.join().unwrap_or_default();
     let stderr = stderr_reader.join().unwrap_or_default();
     let elapsed_ms = started.elapsed().as_millis() as u64;
+    let resources = Some(ResourceSnapshot {
+        elapsed_ms,
+        workdir_bytes: measure_dir_bytes(workdir),
+        peak_rss_mb,
+        cpu_time_ms,
+    });
     if status.success() {
         state.transition(JobState::Validating)?;
         state.transition(JobState::Completed)?;
@@ -406,6 +582,7 @@ pub fn run_subprocess_managed(
         stderr,
         workdir: workdir.to_path_buf(),
         workdir_preserved: !status.success(),
+        resources,
     })
 }
 
