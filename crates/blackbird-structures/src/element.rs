@@ -1137,6 +1137,68 @@ pub fn tri6_consistent_nodal_weights(area_m2: f64) -> [f64; 6] {
     [0.0, 0.0, 0.0, mid, mid, mid]
 }
 
+/// Curved Tri6 consistent weights via Dunavant 7-point degree-5
+/// quadrature on the reference triangle. Node order: corners 0,1,2,
+/// mid-edges 3=(0,1), 4=(1,2), 5=(2,0) (Gmsh MSH2 type 9).
+/// Returns `(scalar_weights, vector_weights, area)`: scalar
+/// `w_i = int N_i dA`, vector `v_i = int N_i (x_r x x_s) dr ds`
+/// (so uniform pressure force is `-p * v_i`, orientation as given),
+/// area `int |x_r x x_s| dr ds`. For a flat element these reduce to
+/// `tri6_consistent_nodal_weights` and `w_i * unit_normal`.
+/// The vector integrand is polynomial degree 4, integrated exactly;
+/// scalar/area involve a square root and are quadrature-accurate.
+pub fn tri6_curved_nodal_weights(pts: [[f64; 3]; 6]) -> ([f64; 6], [[f64; 3]; 6], f64) {
+    // Barycentric Dunavant points (degree 5), weights sum to 1/2.
+    let a = 0.7974269853530872; let b = 0.10128650732345633;
+    let c = 0.05971587178976981; let d = 0.47014206410511505;
+    let pts_bary: [([f64; 3], f64); 7] = [
+        ([1.0/3.0, 1.0/3.0, 1.0/3.0], 0.225 / 2.0),
+        ([a, b, b], 0.12593918054482717 / 2.0),
+        ([b, a, b], 0.12593918054482717 / 2.0),
+        ([b, b, a], 0.12593918054482717 / 2.0),
+        ([c, d, d], 0.13239415278850616 / 2.0),
+        ([d, c, d], 0.13239415278850616 / 2.0),
+        ([d, d, c], 0.13239415278850616 / 2.0),
+    ];
+    let mut scalar = [0.0; 6];
+    let mut vector = [[0.0; 3]; 6];
+    let mut area = 0.0;
+    for (l, w) in pts_bary {
+        // Shape functions and derivatives wrt barycentric coords.
+        // N_i = L_i(2L_i-1) corners; N_mid = 4 L_i L_j.
+        let n = [
+            l[0] * (2.0 * l[0] - 1.0), l[1] * (2.0 * l[1] - 1.0),
+            l[2] * (2.0 * l[2] - 1.0), 4.0 * l[0] * l[1],
+            4.0 * l[1] * l[2], 4.0 * l[2] * l[0],
+        ];
+        // dN/dL
+        let dn_dl = [
+            [4.0*l[0]-1.0, 0.0, 0.0], [0.0, 4.0*l[1]-1.0, 0.0],
+            [0.0, 0.0, 4.0*l[2]-1.0], [4.0*l[1], 4.0*l[0], 0.0],
+            [0.0, 4.0*l[2], 4.0*l[1]], [4.0*l[2], 0.0, 4.0*l[0]],
+        ];
+        // Reference coords r=L1, s=L2 (L0=1-r-s): d/dr = d/dL1-d/dL0 etc.
+        let mut xr = [0.0; 3]; let mut xs = [0.0; 3];
+        for i in 0..6 {
+            let dnr = dn_dl[i][1] - dn_dl[i][0];
+            let dns = dn_dl[i][2] - dn_dl[i][0];
+            for k in 0..3 { xr[k] += dnr * pts[i][k]; xs[k] += dns * pts[i][k]; }
+        }
+        let cross = [
+            xr[1]*xs[2] - xr[2]*xs[1],
+            xr[2]*xs[0] - xr[0]*xs[2],
+            xr[0]*xs[1] - xr[1]*xs[0],
+        ];
+        let jac = (cross[0]*cross[0] + cross[1]*cross[1] + cross[2]*cross[2]).sqrt();
+        area += w * jac;
+        for i in 0..6 {
+            scalar[i] += w * n[i] * jac;
+            for k in 0..3 { vector[i][k] += w * n[i] * cross[k]; }
+        }
+    }
+    (scalar, vector, area)
+}
+
 /// Keast (1986) 11-point degree-4 symmetric quadrature rule on the reference
 /// tetrahedron (`sum(w) = 1/6`). Exact for `Tet10` consistent mass matrices
 /// whose integrand `N_a * N_b` is degree 4.
@@ -2230,5 +2292,19 @@ mod tests {
         let cube = [[0.,0.,0.],[1.,0.1,0.],[1.1,1.,0.],[0.,1.,0.1],
                     [0.,0.,1.],[1.,0.,1.1],[1.,1.,1.],[0.1,1.,1.]];
         assert!(hex8_validate_sampled_jacobian(&cube).is_ok());
+    }
+
+    #[test]
+    fn tri6_curved_weights_flat_reduce_and_curved_area_exceeds_flat() {
+        let flat = [[0.,0.,0.],[2.,0.,0.],[0.,3.,0.],[1.,0.,0.],[1.,1.5,0.],[0.,1.5,0.]];
+        let (w, v, area) = tri6_curved_nodal_weights(flat);
+        assert!((area - 3.0).abs() < 1e-12, "area {area}");
+        for (i, wi) in w.iter().take(3).enumerate() { assert!(wi.abs() < 1e-12, "corner {i} {}", wi); }
+        for i in 3..6 { assert!((w[i] - 1.0).abs() < 1e-12); assert!((v[i][2] - 1.0).abs() < 1e-12); }
+        // Bulged mid-edge: curved area > flat, weights sum to area.
+        let mut curved = flat; curved[4][2] = 0.5;
+        let (w2, _v2, area2) = tri6_curved_nodal_weights(curved);
+        assert!(area2 > 3.0, "curved area {area2}");
+        assert!((w2.iter().sum::<f64>() - area2).abs() < 1e-12);
     }
 }

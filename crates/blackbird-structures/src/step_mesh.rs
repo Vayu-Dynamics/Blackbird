@@ -318,7 +318,8 @@ pub fn integrate_tri6_surface_load(
             "surface load face has no Tri6 elements to integrate over".into(),
         ));
     }
-    let mut elem_areas: Vec<([usize; 6], [f64; 3], f64)> = Vec::with_capacity(tri6.len());
+    #[allow(clippy::type_complexity)]
+    let mut elem_areas: Vec<([usize; 6], [f64; 3], f64, [f64; 6], [[f64; 3]; 6])> = Vec::with_capacity(tri6.len());
     for (ti, t) in tri6.iter().enumerate() {
         for &nid in t {
             if nid >= nodes.len() {
@@ -330,13 +331,14 @@ pub fn integrate_tri6_surface_load(
         }
         let label = format!("surface Tri6 {ti}");
         let nv = tri_area_vector(nodes, [t[0], t[1], t[2]], &label)?;
-        let area = (nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]).sqrt();
+        let pts: [[f64; 3]; 6] = std::array::from_fn(|i| nodes[t[i]]);
+        let (scalar_w, vector_w, area) = crate::element::tri6_curved_nodal_weights(pts);
         if !area.is_finite() || area <= 0.0 {
             return Err(MeshError::InvalidMesh(format!(
                 "{label} has degenerate area {area:.3e} m^2"
             )));
         }
-        elem_areas.push((*t, nv, area));
+        elem_areas.push((*t, nv, area, scalar_w, vector_w));
     }
     let mut forces: BTreeMap<usize, [f64; 3]> = BTreeMap::new();
     match load {
@@ -346,17 +348,16 @@ pub fn integrate_tri6_surface_load(
                     "total force load must be finite, got {total:?}"
                 )));
             }
-            let total_area: f64 = elem_areas.iter().map(|(_, _, a)| *a).sum();
+            let total_area: f64 = elem_areas.iter().map(|(_, _, a, _, _)| *a).sum();
             if !total_area.is_finite() || total_area <= 0.0 {
                 return Err(MeshError::InvalidMesh(format!(
                     "Tri6 surface load face has non-positive total area {total_area:.3e} m^2"
                 )));
             }
-            for (t, _, area) in elem_areas {
-                let w = crate::element::tri6_consistent_nodal_weights(area);
+            for (t, _, _area, w, _) in elem_areas {
                 for local in 0..6 {
                     let frac = w[local] / total_area;
-                    if frac == 0.0 {
+                    if frac.abs() <= 1e-15 {
                         continue;
                     }
                     let f = forces.entry(t[local]).or_insert([0.0; 3]);
@@ -395,7 +396,7 @@ pub fn integrate_tri6_surface_load(
                 outward_normal[2] / nlen,
             ];
             let mut hint_sign: Option<f64> = None;
-            for (ti, (_, nv, _)) in elem_areas.iter().enumerate() {
+            for (ti, (_, nv, _, _, _)) in elem_areas.iter().enumerate() {
                 let dot = nv[0] * hint[0] + nv[1] * hint[1] + nv[2] * hint[2];
                 if dot == 0.0 {
                     return Err(MeshError::InvalidMesh(format!(
@@ -414,16 +415,14 @@ pub fn integrate_tri6_surface_load(
                 }
             }
             let flip = if hint_sign == Some(-1.0) { -1.0 } else { 1.0 };
-            for (t, nv, area) in elem_areas {
-                let unit_n = [flip * nv[0] / area, flip * nv[1] / area, flip * nv[2] / area];
-                let w = crate::element::tri6_consistent_nodal_weights(area);
+            for (t, _nv, _area, _w, vector_w) in elem_areas {
                 for local in 0..6 {
-                    if w[local] == 0.0 {
+                    if vector_w[local].iter().all(|v| v.abs() <= 1e-15 * _area.max(1.0)) {
                         continue;
                     }
                     let f = forces.entry(t[local]).or_insert([0.0; 3]);
                     for d in 0..3 {
-                        f[d] += -pressure_pa * unit_n[d] * w[local];
+                        f[d] += -pressure_pa * flip * vector_w[local][d];
                     }
                 }
             }
@@ -434,8 +433,7 @@ pub fn integrate_tri6_surface_load(
                     "surface traction must be finite, got {traction:?}"
                 )));
             }
-            for (t, _, area) in elem_areas {
-                let w = crate::element::tri6_consistent_nodal_weights(area);
+            for (t, _, _area, w, _) in elem_areas {
                 for local in 0..6 {
                     if w[local] == 0.0 {
                         continue;
