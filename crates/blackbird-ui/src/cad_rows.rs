@@ -299,6 +299,17 @@ pub fn equilibrium_rows(report: Option<&EquilibriumReport>) -> Vec<DisplayRow> {
 /// or non-positive is not a size and renders UNAVAILABLE in the
 /// mesh row (the recorded node/element counts, which are integers
 /// and carry no such suspicion, still render as recorded).
+///
+/// The sole producer (the structural workflow) also guarantees a
+/// non-blank part id and material name, a non-empty `tet4` mesh
+/// (the only family it meshes with), and at least one named fixed
+/// and load face resolved to fixed nodes / point loads — the
+/// workflow loader refuses a saved file breaking the part, family
+/// or face-name pins. A record breaking those invariants is
+/// hand-edited or grafted, so each affected row renders
+/// UNAVAILABLE with a warning tone and its names/counts withheld,
+/// never a blank, zero-count or "none recorded" neutral fact,
+/// while unaffected rows still render as recorded.
 pub fn provenance_rows(provenance: Option<&AnalysisProvenance>) -> Vec<DisplayRow> {
     let Some(p) = provenance else {
         return vec![row(
@@ -306,6 +317,28 @@ pub fn provenance_rows(provenance: Option<&AnalysisProvenance>) -> Vec<DisplayRo
             "UNVERIFIED — results file carries no provenance; freshness cannot be checked.",
             RowTone::Warning,
         )];
+    };
+    // Loader-pinned hash shape: document and setup hashes are
+    // SHA-256 lower-hex; a non-blank string of any other shape is
+    // not a hash this workflow recorded (body hash is
+    // kernel-defined and deliberately not shape-checked).
+    let is_sha256_hex = |hash: &str| {
+        hash.len() == 64
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    let sha256_hash_row = |label: &str, hash: &str| {
+        if is_sha256_hex(hash) {
+            row(label, short_hash(hash), RowTone::Neutral)
+        } else {
+            row(
+                label,
+                "UNAVAILABLE — recorded hash is not a SHA-256 hash; \
+                 identity/freshness cannot be checked from it.",
+                RowTone::Warning,
+            )
+        }
     };
     let hash_row = |label: &str, hash: &str| {
         if hash.trim().is_empty() {
@@ -334,22 +367,64 @@ pub fn provenance_rows(provenance: Option<&AnalysisProvenance>) -> Vec<DisplayRo
         None => row(label, none_text.to_string(), RowTone::Neutral),
     };
     let mut rows = vec![
-        hash_row("Document hash", &p.document_hash),
+        sha256_hash_row("Document hash", &p.document_hash),
         optional_hash_row(
             "Body hash",
             p.body_hash.as_deref(),
             "none reported by kernel",
         ),
-        optional_hash_row(
-            "Setup hash",
-            p.engineering_setup_hash.as_deref(),
-            "unavailable (serialisation failed at run time)",
-        ),
+        match p.engineering_setup_hash.as_deref() {
+            Some(hash) => sha256_hash_row("Setup hash", hash),
+            None => row(
+                "Setup hash",
+                "unavailable (serialisation failed at run time)",
+                RowTone::Neutral,
+            ),
+        },
         hash_row("Results hash", &p.results_hash),
         hash_row("Solver scene hash", &p.solver_scene_hash),
-        row("Part", p.part_id.clone(), RowTone::Neutral),
-        row("Material", p.material.name.clone(), RowTone::Neutral),
-        if p.mesh_global_size_m.is_finite() && p.mesh_global_size_m > 0.0 {
+        if p.part_id.trim().is_empty() {
+            row(
+                "Part",
+                "UNAVAILABLE — recorded part id is blank; the solved \
+                 part cannot be established and is not assumed.",
+                RowTone::Warning,
+            )
+        } else {
+            row("Part", p.part_id.clone(), RowTone::Neutral)
+        },
+        if p.material.name.trim().is_empty() {
+            row(
+                "Material",
+                "UNAVAILABLE — recorded material name is blank; the \
+                 material solved with cannot be established and is \
+                 not assumed.",
+                RowTone::Warning,
+            )
+        } else {
+            row("Material", p.material.name.clone(), RowTone::Neutral)
+        },
+        if p.mesh_node_count == 0 || p.mesh_element_count == 0 || p.mesh_element_family != "tet4" {
+            row(
+                "Mesh",
+                "UNAVAILABLE — recorded mesh counts/family are \
+                 inconsistent (node or element count is zero, or \
+                 element family is not 'tet4', the only family this \
+                 workflow meshes with); counts, family and size not \
+                 shown as fact.",
+                RowTone::Warning,
+            )
+        } else if p.mesh_global_size_m.is_finite()
+            && p.mesh_global_size_m > 0.0
+            && [p.mesh_min_size_m, p.mesh_max_size_m]
+                .into_iter()
+                .flatten()
+                .all(|size| size.is_finite() && size > 0.0)
+            && p.mesh_min_size_m
+                .is_none_or(|min| min <= p.mesh_global_size_m)
+            && p.mesh_max_size_m
+                .is_none_or(|max| p.mesh_global_size_m <= max)
+        {
             row(
                 "Mesh",
                 format!(
@@ -366,45 +441,90 @@ pub fn provenance_rows(provenance: Option<&AnalysisProvenance>) -> Vec<DisplayRo
                 "Mesh",
                 format!(
                     "{} nodes, {} elements ({}, global size UNAVAILABLE — \
-                     recorded mesh global size is non-finite or \
-                     non-positive; inconsistent record, size not assumed)",
+                     recorded mesh sizes are non-finite, non-positive \
+                     or outside their recorded min/max bounds; \
+                     inconsistent record, size not assumed)",
                     p.mesh_node_count, p.mesh_element_count, p.mesh_element_family
                 ),
                 RowTone::Warning,
             )
         },
-        row(
-            "Fixed faces",
-            if p.fixed_face_names.is_empty() {
-                "none recorded".to_string()
-            } else {
+        if p.fixed_face_names.is_empty()
+            || p.fixed_face_names.iter().any(|name| name.trim().is_empty())
+            || p.fixed_node_count == 0
+            || p.fixed_node_count > p.mesh_node_count
+        {
+            row(
+                "Fixed faces",
+                "UNAVAILABLE — recorded fixed faces are inconsistent \
+                 (no fixed face named, a fixed face name is blank, \
+                 fixed node count is zero, or it exceeds the mesh node \
+                 count; a saved run always resolves at least one named \
+                 fixed face to fixed nodes of its mesh); faces \
+                 and count not shown as fact.",
+                RowTone::Warning,
+            )
+        } else {
+            row(
+                "Fixed faces",
                 format!(
                     "{} ({} nodes)",
                     p.fixed_face_names.join(", "),
                     p.fixed_node_count
-                )
-            },
-            RowTone::Neutral,
-        ),
-        row(
-            "Load faces",
-            if p.load_face_names.is_empty() {
-                format!("none recorded ({} point loads)", p.point_load_count)
-            } else {
+                ),
+                RowTone::Neutral,
+            )
+        },
+        if p.load_face_names.is_empty()
+            || p.load_face_names.iter().any(|name| name.trim().is_empty())
+            || p.point_load_count == 0
+        {
+            row(
+                "Load faces",
+                "UNAVAILABLE — recorded load faces are inconsistent \
+                 (no load face named, a load face name is blank, or \
+                 point load count is zero; a saved run always resolves \
+                 at least one named load face to point loads); faces \
+                 and count not shown as fact.",
+                RowTone::Warning,
+            )
+        } else {
+            row(
+                "Load faces",
                 format!(
                     "{} ({} point loads)",
                     p.load_face_names.join(", "),
                     p.point_load_count
-                )
-            },
-            RowTone::Neutral,
-        ),
-        row(
-            "Solver",
-            format!("{} {}", p.solver, p.solver_version),
-            RowTone::Neutral,
-        ),
-        row("Units", p.units.clone(), RowTone::Neutral),
+                ),
+                RowTone::Neutral,
+            )
+        },
+        if p.solver.trim().is_empty() || p.solver_version.trim().is_empty() {
+            row(
+                "Solver",
+                "UNAVAILABLE — recorded solver name or version is \
+                 blank; the solver that produced this run cannot be \
+                 established and is not assumed.",
+                RowTone::Warning,
+            )
+        } else {
+            row(
+                "Solver",
+                format!("{} {}", p.solver, p.solver_version),
+                RowTone::Neutral,
+            )
+        },
+        if p.units == "SI (m, N, Pa, N*m)" {
+            row("Units", p.units.clone(), RowTone::Neutral)
+        } else {
+            row(
+                "Units",
+                "UNAVAILABLE — recorded units are not the SI units \
+                 this workflow solves in; quantities are not assumed \
+                 to be in the recorded units.",
+                RowTone::Warning,
+            )
+        },
         row(
             "Convergence",
             format!(
@@ -414,8 +534,26 @@ pub fn provenance_rows(provenance: Option<&AnalysisProvenance>) -> Vec<DisplayRo
             RowTone::Neutral,
         ),
     ];
-    for warning in &p.warnings {
-        rows.push(row("Run warning", warning.clone(), RowTone::Warning));
+    // The only warning the producer records is the single
+    // mesh-provenance-unavailable one; any other shape is grafted
+    // text and is withheld, not rendered as a run warning.
+    let warnings_valid = p.warnings.len() <= 1
+        && p.warnings.iter().all(|warning| {
+            warning
+                .strip_prefix("mesh_provenance_unavailable: ")
+                .is_some_and(|reason| !reason.trim().is_empty())
+        });
+    if warnings_valid {
+        for warning in &p.warnings {
+            rows.push(row("Run warning", warning.clone(), RowTone::Warning));
+        }
+    } else {
+        rows.push(row(
+            "Run warning",
+            "UNAVAILABLE — recorded warnings are not warnings this \
+             workflow records; their text is not shown as fact.",
+            RowTone::Warning,
+        ));
     }
     rows
 }
@@ -5366,8 +5504,8 @@ mod tests {
             run_id: "run-1".into(),
             results_hash: "c".repeat(64),
             solver_scene_hash: "d".repeat(64),
-            units: "SI".into(),
-            warnings: vec!["coarse mesh".into()],
+            units: "SI (m, N, Pa, N*m)".into(),
+            warnings: vec!["mesh_provenance_unavailable: coarse mesh".into()],
             equilibrium: EquilibriumReport::new([0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3]),
             convergence_state: ConvergenceState::NotAssessed,
             recorded_at_unix_seconds: None,
@@ -5386,7 +5524,7 @@ mod tests {
             "FixedSupport_01 (3 nodes)",
             "LoadFace_01 (4 point loads)",
             "Convergence=NotAssessed",
-            "Run warning=coarse mesh",
+            "Run warning=mesh_provenance_unavailable: coarse mesh",
         ] {
             assert!(joined.contains(needle), "missing {needle} in:\n{joined}");
         }
@@ -5496,6 +5634,268 @@ mod tests {
             assert!(hash.value.starts_with("UNAVAILABLE"), "{label}: {rows:?}");
             assert_eq!(by_label(&rows, "Document hash").tone, RowTone::Neutral);
         }
+    }
+
+    #[test]
+    fn provenance_producer_impossible_identity_mesh_and_faces_render_unavailable() {
+        // The sole producer (the structural workflow) records a
+        // non-blank part and material, a non-empty tet4 mesh, and
+        // at least one named fixed and load face resolved to fixed
+        // nodes / point loads; the workflow loader refuses a saved
+        // file breaking the part/family/face-name pins. A record
+        // breaking them was hand-edited or grafted, so the affected
+        // row is UNAVAILABLE with a warning and its names/counts
+        // withheld, never a blank or "none recorded" neutral fact.
+        let by_label = |rows: &[DisplayRow], label: &str| {
+            rows.iter()
+                .find(|r| r.label == label)
+                .unwrap_or_else(|| panic!("no {label} row in {rows:?}"))
+                .clone()
+        };
+        // Valid record renders exactly as before the guard.
+        let rows = provenance_rows(Some(&naming_provenance()));
+        for (label, value) in [
+            ("Part", "bracket"),
+            ("Material", "Al 7075-T6"),
+            ("Mesh", "8 nodes, 4 elements (tet4, global size 0.0050 m)"),
+            ("Fixed faces", "FixedSupport_01 (3 nodes)"),
+            ("Load faces", "LoadFace_01 (3 point loads)"),
+        ] {
+            assert_eq!(by_label(&rows, label).value, value, "{label}");
+            assert_eq!(by_label(&rows, label).tone, RowTone::Neutral, "{label}");
+        }
+
+        let part_unavailable = "UNAVAILABLE — recorded part id is blank; \
+             the solved part cannot be established and is not assumed.";
+        let material_unavailable = "UNAVAILABLE — recorded material name \
+             is blank; the material solved with cannot be established \
+             and is not assumed.";
+        let mesh_unavailable = "UNAVAILABLE — recorded mesh counts/family \
+             are inconsistent (node or element count is zero, or element \
+             family is not 'tet4', the only family this workflow meshes \
+             with); counts, family and size not shown as fact.";
+        let fixed_unavailable = "UNAVAILABLE — recorded fixed faces are \
+             inconsistent (no fixed face named, a fixed face name is \
+             blank, fixed node count is zero, or it exceeds the mesh \
+             node count; a saved run always resolves at least one \
+             named fixed face to fixed nodes of its mesh); faces and \
+             count not shown as fact.";
+        let load_unavailable = "UNAVAILABLE — recorded load faces are \
+             inconsistent (no load face named, a load face name is \
+             blank, or point load count is zero; a saved run always \
+             resolves at least one named load face to point loads); \
+             faces and count not shown as fact.";
+
+        // Each mutation breaks one producer invariant; only its row
+        // changes, the rest of the record still renders.
+        type Mutate = Box<dyn Fn(&mut AnalysisProvenance)>;
+        let cases: Vec<(&str, &str, Mutate)> = vec![
+            (
+                "Part",
+                part_unavailable,
+                Box::new(|p| p.part_id = "  ".into()),
+            ),
+            (
+                "Material",
+                material_unavailable,
+                Box::new(|p| p.material.name = String::new()),
+            ),
+            (
+                "Mesh",
+                mesh_unavailable,
+                Box::new(|p| p.mesh_node_count = 0),
+            ),
+            (
+                "Mesh",
+                mesh_unavailable,
+                Box::new(|p| p.mesh_element_count = 0),
+            ),
+            (
+                "Mesh",
+                mesh_unavailable,
+                Box::new(|p| p.mesh_element_family = "hex8".into()),
+            ),
+            (
+                "Mesh",
+                mesh_unavailable,
+                Box::new(|p| p.mesh_element_family = "  ".into()),
+            ),
+            // Combined mesh breakage (zero count, wrong family, bad
+            // size) is the same single UNAVAILABLE row.
+            (
+                "Mesh",
+                mesh_unavailable,
+                Box::new(|p| {
+                    p.mesh_node_count = 0;
+                    p.mesh_element_family = "hex8".into();
+                    p.mesh_global_size_m = f64::NAN;
+                }),
+            ),
+            (
+                "Fixed faces",
+                fixed_unavailable,
+                Box::new(|p| p.fixed_face_names = Vec::new()),
+            ),
+            (
+                "Fixed faces",
+                fixed_unavailable,
+                Box::new(|p| p.fixed_face_names = vec!["FixedSupport_01".into(), " ".into()]),
+            ),
+            (
+                "Fixed faces",
+                fixed_unavailable,
+                Box::new(|p| p.fixed_node_count = 0),
+            ),
+            (
+                "Load faces",
+                load_unavailable,
+                Box::new(|p| p.load_face_names = Vec::new()),
+            ),
+            (
+                "Load faces",
+                load_unavailable,
+                Box::new(|p| p.load_face_names = vec!["\t".into()]),
+            ),
+            (
+                "Load faces",
+                load_unavailable,
+                Box::new(|p| p.point_load_count = 0),
+            ),
+        ];
+        for (label, expected, mutate) in cases {
+            let mut p = naming_provenance();
+            mutate(&mut p);
+            let rows = provenance_rows(Some(&p));
+            assert_eq!(by_label(&rows, label).value, expected, "{label}: {rows:?}");
+            assert_eq!(
+                by_label(&rows, label).tone,
+                RowTone::Warning,
+                "{label}: {rows:?}"
+            );
+            assert_eq!(
+                by_label(&rows, "Document hash").tone,
+                RowTone::Neutral,
+                "{label}: {rows:?}"
+            );
+            if label != "Mesh" {
+                assert_eq!(
+                    by_label(&rows, "Mesh").value,
+                    "8 nodes, 4 elements (tet4, global size 0.0050 m)",
+                    "{label}: {rows:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn provenance_producer_impossible_solver_units_hashes_bounds_and_warnings() {
+        let by_label = |rows: &[DisplayRow], label: &str| {
+            rows.iter()
+                .find(|r| r.label == label)
+                .unwrap_or_else(|| panic!("no {label} row in {rows:?}"))
+                .clone()
+        };
+        // Valid record renders exactly as before the guard.
+        let rows = provenance_rows(Some(&naming_provenance()));
+        for (label, value) in [
+            ("Solver", "blackbird-structures 0.1.0"),
+            ("Units", "SI (m, N, Pa, N*m)"),
+            ("Document hash", "aaaaaaaaaaaaaaaa…"),
+        ] {
+            assert_eq!(by_label(&rows, label).value, value, "{label}");
+            assert_eq!(by_label(&rows, label).tone, RowTone::Neutral, "{label}");
+        }
+        assert!(rows.iter().all(|r| r.label != "Run warning"));
+
+        type Mutate = Box<dyn Fn(&mut AnalysisProvenance)>;
+        let cases: Vec<(&str, Mutate)> = vec![
+            ("Solver", Box::new(|p| p.solver = " ".into())),
+            ("Solver", Box::new(|p| p.solver_version = String::new())),
+            ("Units", Box::new(|p| p.units = "SI".into())),
+            ("Units", Box::new(|p| p.units = "imperial".into())),
+            (
+                "Document hash",
+                Box::new(|p| p.document_hash = "abc".into()),
+            ),
+            (
+                "Document hash",
+                Box::new(|p| p.document_hash = "A".repeat(64)),
+            ),
+            (
+                "Setup hash",
+                Box::new(|p| p.engineering_setup_hash = Some("xyz".into())),
+            ),
+            ("Fixed faces", Box::new(|p| p.fixed_node_count = 9)),
+            (
+                "Run warning",
+                Box::new(|p| p.warnings = vec!["coarse mesh".into()]),
+            ),
+            (
+                "Run warning",
+                Box::new(|p| {
+                    p.warnings = vec![
+                        "mesh_provenance_unavailable: a".into(),
+                        "mesh_provenance_unavailable: b".into(),
+                    ]
+                }),
+            ),
+            (
+                "Run warning",
+                Box::new(|p| p.warnings = vec!["mesh_provenance_unavailable:  ".into()]),
+            ),
+        ];
+        for (label, mutate) in cases {
+            let mut p = naming_provenance();
+            mutate(&mut p);
+            let rows = provenance_rows(Some(&p));
+            let row = by_label(&rows, label);
+            assert_eq!(row.tone, RowTone::Warning, "{label}: {rows:?}");
+            assert!(
+                row.value.starts_with("UNAVAILABLE"),
+                "{label}: {rows:?}"
+            );
+            assert_eq!(
+                by_label(&rows, "Part").value,
+                "bracket",
+                "{label}: {rows:?}"
+            );
+        }
+
+        // Mesh size bounds: min above global / max below global /
+        // non-finite bound withhold only the size; counts render.
+        for mutate in [
+            Box::new(|p: &mut AnalysisProvenance| p.mesh_min_size_m = Some(0.01))
+                as Mutate,
+            Box::new(|p: &mut AnalysisProvenance| p.mesh_max_size_m = Some(0.001)),
+            Box::new(|p: &mut AnalysisProvenance| {
+                p.mesh_max_size_m = Some(f64::INFINITY)
+            }),
+        ] {
+            let mut p = naming_provenance();
+            mutate(&mut p);
+            let rows = provenance_rows(Some(&p));
+            let mesh = by_label(&rows, "Mesh");
+            assert_eq!(mesh.tone, RowTone::Warning, "{rows:?}");
+            assert!(
+                mesh.value
+                    .contains("8 nodes, 4 elements (tet4, global size UNAVAILABLE"),
+                "{rows:?}"
+            );
+        }
+        // Bounds containing the global size render as before.
+        let mut p = naming_provenance();
+        p.mesh_min_size_m = Some(0.001);
+        p.mesh_max_size_m = Some(0.01);
+        p.warnings = vec!["mesh_provenance_unavailable: no record".into()];
+        let rows = provenance_rows(Some(&p));
+        assert_eq!(
+            by_label(&rows, "Mesh").value,
+            "8 nodes, 4 elements (tet4, global size 0.0050 m)"
+        );
+        assert_eq!(
+            by_label(&rows, "Run warning").value,
+            "mesh_provenance_unavailable: no record"
+        );
     }
 
     fn full_quality_report() -> MeshQualityReport {
@@ -7858,7 +8258,7 @@ mod tests {
             run_id: "run-1".into(),
             results_hash: "c".repeat(64),
             solver_scene_hash: "d".repeat(64),
-            units: "SI".into(),
+            units: "SI (m, N, Pa, N*m)".into(),
             warnings: Vec::new(),
             equilibrium: EquilibriumReport::new([0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3]),
             convergence_state: ConvergenceState::NotAssessed,
