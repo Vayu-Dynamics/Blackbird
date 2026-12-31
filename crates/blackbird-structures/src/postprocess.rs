@@ -560,6 +560,56 @@ pub fn probe_element(
     })
 }
 
+/// Deterministic CSV export containing nodal displacements `[m]` and element
+/// stress invariants (`von_mises_pa`, `tresca_pa`, `axial_stress_pa`).
+pub fn export_results_csv(
+    mesh: &StructMesh,
+    results: &StructResults,
+) -> Result<String, PostprocessError> {
+    validate_displacements(mesh, results)?;
+    let mut out = String::from("record_type,id,x_or_vm_pa,y_or_tresca_pa,z_or_axial_pa\n");
+    for (nid, u) in results.nodal_displacements_m.iter().enumerate() {
+        out.push_str(&format!("node,{nid},{:.8e},{:.8e},{:.8e}\n", u[0], u[1], u[2]));
+    }
+    for e in &results.element_stresses {
+        out.push_str(&format!(
+            "element,{},{:.8e},{:.8e},{:.8e}\n",
+            e.element_id, e.von_mises_pa, e.tresca_pa, e.axial_stress_pa
+        ));
+    }
+    Ok(out)
+}
+
+/// Side-by-side structured comparison summary between two structural runs.
+pub fn compare_results_summary(
+    label_a: &str,
+    a: &StructResults,
+    label_b: &str,
+    b: &StructResults,
+) -> serde_json::Value {
+    let pct = |va: f64, vb: f64| -> Option<f64> {
+        if va.is_finite() && vb.is_finite() && va.abs() > 0.0 {
+            Some((vb - va) / va.abs() * 100.0)
+        } else {
+            None
+        }
+    };
+    serde_json::json!({
+        "run_a": label_a,
+        "run_b": label_b,
+        "max_displacement_a_m": a.max_displacement_m,
+        "max_displacement_b_m": b.max_displacement_m,
+        "displacement_diff_percent": pct(a.max_displacement_m, b.max_displacement_m),
+        "max_von_mises_a_pa": a.max_von_mises_pa,
+        "max_von_mises_b_pa": b.max_von_mises_pa,
+        "von_mises_diff_percent": pct(a.max_von_mises_pa, b.max_von_mises_pa),
+        "node_count_a": a.nodal_displacements_m.len(),
+        "node_count_b": b.nodal_displacements_m.len(),
+        "element_count_a": a.element_stresses.len(),
+        "element_count_b": b.element_stresses.len(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -974,5 +1024,25 @@ mod tests {
             let err = probe_element(&results, 11).unwrap_err();
             assert!(format!("{err}").contains("11"), "{err}");
         }
+    }
+
+    #[test]
+    fn csv_export_and_results_comparison_are_deterministic() {
+        let (mesh, results) = mesh_and_results();
+        let csv = export_results_csv(&mesh, &results).expect("csv export");
+        assert!(csv.starts_with("record_type,id,x_or_vm_pa,y_or_tresca_pa,z_or_axial_pa\n"));
+        assert!(csv.contains("node,0,"));
+        assert!(csv.contains("element,11,"));
+
+        let mut b = results.clone();
+        b.max_displacement_m *= 1.10;
+        b.max_von_mises_pa *= 0.95;
+        let cmp = compare_results_summary("run_a", &results, "run_b", &b);
+        assert_eq!(cmp["run_a"], "run_a");
+        assert_eq!(cmp["run_b"], "run_b");
+        let disp_pct = cmp["displacement_diff_percent"].as_f64().unwrap();
+        assert!((disp_pct - 10.0).abs() < 1e-9, "got {disp_pct}");
+        let vm_pct = cmp["von_mises_diff_percent"].as_f64().unwrap();
+        assert!((vm_pct - (-5.0)).abs() < 1e-9, "got {vm_pct}");
     }
 }
