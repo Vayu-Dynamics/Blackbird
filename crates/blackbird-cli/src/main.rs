@@ -8360,6 +8360,21 @@ fn load_assembly_file(path: &Path) -> Result<AircraftAssembly> {
         .with_context(|| format!("reading assembly file {}", path.display()))?;
     let value: serde_json::Value =
         serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+    // That parse already dropped any earlier duplicate key silently;
+    // refuse the raw text instead of listing or building an aircraft
+    // the file did not unambiguously describe. The scan covers the
+    // whole file, so a scene file carrying the assembly is refused
+    // for a duplicate in its scene fields too, matching the scene
+    // duplicate-key policy.
+    if let Some((key, line, column)) = blackbird_ext_host::duplicate_json_key(&raw) {
+        anyhow::bail!(
+            "assembly file {} contains duplicate JSON key `{key}` \
+             at line {line}, column {column}: serde keeps only the last \
+             occurrence, so the earlier `{key}` would be silently dropped; \
+             keep exactly one `{key}` per object",
+            path.display()
+        );
+    }
     let assembly_value = match value.get("aircraft") {
         Some(aircraft) if value.get("case_name").is_some() => aircraft.clone(),
         _ => value,

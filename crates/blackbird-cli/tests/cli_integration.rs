@@ -561,6 +561,229 @@ fn aircraft_list_and_build_a_one_wing_assembly() {
     );
 }
 
+/// Duplicate keys in an aircraft assembly file are refused on load:
+/// serde would keep only the last, so the aircraft listed or built
+/// (and the material its mass is computed from) would not be the one
+/// the file first described. The scan covers the whole file, so a
+/// scene file carrying the assembly is refused the same way.
+#[test]
+fn aircraft_assembly_refuses_duplicate_json_keys() {
+    let dir = temp_dir("aircraft-dup-keys");
+    let wing_params = r#""params":{"kind":"wing","span_m":4.0,"root_chord_m":1.0,
+                        "tip_chord_m":0.8,"thickness_ratio":0.12,
+                        "span_stations":5,"chord_points":12}"#;
+    let component = |name: &str, material_keys: &str| {
+        format!(r#"{{"kind":"wing",{material_keys},"name":"{name}",{wing_params}}}"#)
+    };
+    let clean_component = component("main_wing", r#""material":"Al 7075-T6""#);
+
+    // A repeated nested material is refused by both list and build,
+    // naming the file and the key; the build creates no output dir.
+    let dup = write(
+        &dir,
+        "assembly_dup_material.json",
+        &format!(
+            r#"{{"name":"trainer","components":[{}]}}"#,
+            component(
+                "main_wing",
+                r#""material":"Al 7075-T6","material":"Steel 4340""#
+            )
+        ),
+    );
+    let err = assert_fails(
+        &run(&dir, &["aircraft", "list", dup.to_str().unwrap()]),
+        "aircraft list duplicate material",
+    );
+    assert!(err.contains("assembly_dup_material.json"), "stderr: {err}");
+    assert!(
+        err.contains("duplicate JSON key `material`"),
+        "stderr: {err}"
+    );
+    assert!(err.contains("line 1, column"), "stderr: {err}");
+    let out_dir = dir.join("built_dup");
+    let materials = repo_path(&["materials"]);
+    let err = assert_fails(
+        &run(
+            &dir,
+            &[
+                "aircraft",
+                "build",
+                dup.to_str().unwrap(),
+                out_dir.to_str().unwrap(),
+                "--materials-dir",
+                materials.to_str().unwrap(),
+            ],
+        ),
+        "aircraft build duplicate material",
+    );
+    assert!(
+        err.contains("duplicate JSON key `material`"),
+        "stderr: {err}"
+    );
+    assert!(!out_dir.exists(), "no output dir for a refused assembly");
+
+    // A repeated top-level name and an escaped spelling of material
+    // are refused too.
+    let dup_name = write(
+        &dir,
+        "assembly_dup_name.json",
+        &format!(r#"{{"name":"trainer","name":"other","components":[{clean_component}]}}"#),
+    );
+    let err = assert_fails(
+        &run(&dir, &["aircraft", "list", dup_name.to_str().unwrap()]),
+        "aircraft list duplicate name",
+    );
+    assert!(err.contains("duplicate JSON key `name`"), "stderr: {err}");
+    let escaped = write(
+        &dir,
+        "assembly_dup_escaped.json",
+        &format!(
+            r#"{{"name":"trainer","components":[{}]}}"#,
+            component(
+                "main_wing",
+                r#""material":"Al 7075-T6","materi\u0061l":"Steel 4340""#
+            )
+        ),
+    );
+    let err = assert_fails(
+        &run(&dir, &["aircraft", "list", escaped.to_str().unwrap()]),
+        "aircraft list escaped duplicate material",
+    );
+    assert!(
+        err.contains("duplicate JSON key `material`"),
+        "stderr: {err}"
+    );
+
+    // A scene file carrying the assembly is scanned whole: a
+    // duplicate inside the embedded aircraft, and one in the scene
+    // fields around it, are both refused via aircraft list.
+    let scene_dup = write(
+        &dir,
+        "scene_dup_material.json",
+        &format!(
+            r#"{{"schema_version":"0.1.0","case_name":"x",
+                "aircraft":{{"name":"trainer","components":[{}]}}}}"#,
+            component(
+                "main_wing",
+                r#""material":"Al 7075-T6","material":"Steel 4340""#
+            )
+        ),
+    );
+    let err = assert_fails(
+        &run(&dir, &["aircraft", "list", scene_dup.to_str().unwrap()]),
+        "aircraft list scene-embedded duplicate material",
+    );
+    assert!(
+        err.contains("duplicate JSON key `material`"),
+        "stderr: {err}"
+    );
+    let scene_field_dup = write(
+        &dir,
+        "scene_dup_case_name.json",
+        &format!(
+            r#"{{"schema_version":"0.1.0","case_name":"x","case_name":"y",
+                "aircraft":{{"name":"trainer","components":[{clean_component}]}}}}"#
+        ),
+    );
+    let err = assert_fails(
+        &run(
+            &dir,
+            &["aircraft", "list", scene_field_dup.to_str().unwrap()],
+        ),
+        "aircraft list scene duplicate case_name",
+    );
+    assert!(
+        err.contains("duplicate JSON key `case_name`"),
+        "stderr: {err}"
+    );
+
+    // Controls: a clean assembly lists and builds with real mass and
+    // STLs, sibling components may reuse the same keys, duplicate-
+    // looking text inside a string value is legal, and a clean
+    // scene-embedded assembly lists.
+    let clean = write(
+        &dir,
+        "assembly_clean.json",
+        &format!(r#"{{"name":"trainer","components":[{clean_component}]}}"#),
+    );
+    let listed = assert_ok(
+        &run(&dir, &["aircraft", "list", clean.to_str().unwrap()]),
+        "aircraft list clean assembly",
+    );
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+    let built_dir = dir.join("built_clean");
+    let report = assert_ok(
+        &run(
+            &dir,
+            &[
+                "aircraft",
+                "build",
+                clean.to_str().unwrap(),
+                built_dir.to_str().unwrap(),
+                "--materials-dir",
+                materials.to_str().unwrap(),
+            ],
+        ),
+        "aircraft build clean assembly",
+    );
+    assert!(report["total_mass_kg"].as_f64().unwrap() > 0.0, "{report}");
+    let stls: Vec<_> = std::fs::read_dir(&built_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "stl"))
+        .collect();
+    assert!(!stls.is_empty(), "component STLs written to {built_dir:?}");
+
+    let siblings = write(
+        &dir,
+        "assembly_siblings.json",
+        &format!(
+            r#"{{"name":"trainer","components":[{clean_component},{}]}}"#,
+            component("tail_wing", r#""material":"Al 7075-T6""#)
+        ),
+    );
+    let listed = assert_ok(
+        &run(&dir, &["aircraft", "list", siblings.to_str().unwrap()]),
+        "aircraft list sibling components",
+    );
+    assert_eq!(listed.as_array().unwrap().len(), 2, "{listed}");
+
+    let string_value = write(
+        &dir,
+        "assembly_string_value.json",
+        &format!(
+            r#"{{"name":"trainer {{\"material\":1,\"material\":2}}",
+                "components":[{clean_component}]}}"#
+        ),
+    );
+    assert_ok(
+        &run(&dir, &["aircraft", "list", string_value.to_str().unwrap()]),
+        "aircraft list duplicate-looking string value",
+    );
+
+    let clean_scene = write(
+        &dir,
+        "scene_clean.json",
+        &format!(
+            r#"{{"schema_version":"0.1.0","case_name":"x",
+                "aircraft":{{"name":"trainer","components":[{clean_component}]}}}}"#
+        ),
+    );
+    let listed = assert_ok(
+        &run(&dir, &["aircraft", "list", clean_scene.to_str().unwrap()]),
+        "aircraft list clean scene-embedded assembly",
+    );
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+
+    // Malformed JSON still reports as a parse error, not a duplicate.
+    let bad = write(&dir, "bad_dup.json", "{not json");
+    let err = assert_fails(
+        &run(&dir, &["aircraft", "list", bad.to_str().unwrap()]),
+        "aircraft list malformed JSON",
+    );
+    assert!(!err.contains("duplicate JSON key"), "stderr: {err}");
+}
+
 #[test]
 fn scene_validate_and_run_panel_case_deterministically() {
     let dir = temp_dir("scene-run");
