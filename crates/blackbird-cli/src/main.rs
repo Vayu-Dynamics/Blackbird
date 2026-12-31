@@ -4272,6 +4272,23 @@ fn dispatch(cli: Cli) -> Result<()> {
                         serde_json::from_str(&body).with_context(|| {
                             format!("parsing recorded Open-Meteo response {}", file.display())
                         })?;
+                    // That parse already dropped any earlier duplicate
+                    // key silently; refuse the raw text instead of
+                    // freezing weather the file did not unambiguously
+                    // record. The scan covers the whole file, so a
+                    // duplicate in a field the importer ignores is
+                    // refused too, matching the scene duplicate-key
+                    // policy.
+                    if let Some((key, line, column)) = blackbird_ext_host::duplicate_json_key(&body)
+                    {
+                        anyhow::bail!(
+                            "recorded Open-Meteo response {} contains duplicate JSON key \
+                             `{key}` at line {line}, column {column}: serde keeps only the \
+                             last occurrence, so the earlier `{key}` would be silently \
+                             dropped; keep exactly one `{key}` per object",
+                            file.display()
+                        );
+                    }
                     for field in ["latitude", "longitude"] {
                         anyhow::ensure!(
                             recorded

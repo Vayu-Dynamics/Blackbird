@@ -5507,6 +5507,146 @@ fn weather_fixture_replay_is_offline_and_malformed_is_named() {
     assert!(!string_lat_out.exists(), "nothing frozen from a string-latitude fixture");
 }
 
+/// Duplicate keys in a recorded Open-Meteo response are refused
+/// before anything is frozen: serde would keep only the last, so
+/// the weather frozen would not be the one the file first recorded.
+#[test]
+fn weather_from_file_refuses_duplicate_json_keys() {
+    let dir = temp_dir("weather-dup-keys");
+    let hourly = r#""hourly": {"time": ["2026-12-13T00:00"],
+        "temperature_2m": [18.5], "surface_pressure": [1013.2],
+        "wind_speed_10m": [36.0], "wind_direction_10m": [270.0]}"#;
+    let run_weather = |fixture: &PathBuf, out_name: &str| {
+        run(
+            &dir,
+            &[
+                "weather",
+                "--lat",
+                "22.57",
+                "--lon",
+                "88.36",
+                "--from-file",
+                fixture.to_str().unwrap(),
+                "--out-dir",
+                dir.join(out_name).to_str().unwrap(),
+            ],
+        )
+    };
+
+    // A far first latitude silently replaced by a near last one is
+    // refused naming the file, the key, and where it repeats;
+    // nothing is frozen.
+    let dup_lat = write(
+        &dir,
+        "open_meteo_dup_lat.json",
+        &format!(r#"{{"latitude": 0.0, "longitude": 88.375, {hourly}, "latitude": 22.5625}}"#),
+    );
+    let err = assert_fails(
+        &run_weather(&dup_lat, "frozen_dup_lat"),
+        "weather duplicate latitude",
+    );
+    assert!(err.contains("open_meteo_dup_lat.json"), "stderr: {err}");
+    assert!(
+        err.contains("duplicate JSON key `latitude`"),
+        "stderr: {err}"
+    );
+    assert!(err.contains("line 3, column 67"), "stderr: {err}");
+    assert!(
+        !dir.join("frozen_dup_lat").exists(),
+        "nothing frozen from a duplicate-key fixture"
+    );
+
+    // A duplicate inside the nested hourly object is refused too.
+    let dup_hourly = write(
+        &dir,
+        "open_meteo_dup_hourly.json",
+        r#"{"latitude": 22.5625, "longitude": 88.375,
+            "hourly": {"time": ["2026-12-13T00:00"],
+                "temperature_2m": [0.0], "temperature_2m": [18.5],
+                "surface_pressure": [1013.2], "wind_speed_10m": [36.0],
+                "wind_direction_10m": [270.0]}}"#,
+    );
+    let err = assert_fails(
+        &run_weather(&dup_hourly, "frozen_dup_hourly"),
+        "weather duplicate hourly temperature",
+    );
+    assert!(
+        err.contains("duplicate JSON key `temperature_2m`"),
+        "stderr: {err}"
+    );
+    assert!(!dir.join("frozen_dup_hourly").exists());
+
+    // An escaped spelling of the same key still collides.
+    let escaped = write(
+        &dir,
+        "open_meteo_dup_escaped.json",
+        &format!(r#"{{"latitude": 22.5625, "longitude": 88.375, {hourly}, "latitu\u0064e": 0.0}}"#),
+    );
+    let err = assert_fails(
+        &run_weather(&escaped, "frozen_dup_escaped"),
+        "weather escaped duplicate latitude",
+    );
+    assert!(
+        err.contains("duplicate JSON key `latitude`"),
+        "stderr: {err}"
+    );
+    assert!(!dir.join("frozen_dup_escaped").exists());
+
+    // The scan covers the whole file: a duplicate in a field the
+    // importer ignores is refused too.
+    let dup_ignored = write(
+        &dir,
+        "open_meteo_dup_timezone.json",
+        &format!(
+            r#"{{"latitude": 22.5625, "longitude": 88.375, "timezone": "GMT", {hourly}, "timezone": "Asia/Kolkata"}}"#
+        ),
+    );
+    let err = assert_fails(
+        &run_weather(&dup_ignored, "frozen_dup_timezone"),
+        "weather duplicate ignored timezone",
+    );
+    assert!(
+        err.contains("duplicate JSON key `timezone`"),
+        "stderr: {err}"
+    );
+    assert!(!dir.join("frozen_dup_timezone").exists());
+
+    // Legal control: the same key names in sibling objects
+    // (hourly_units beside hourly), ignored fields, and a string
+    // value that merely looks like a duplicate key all replay.
+    let clean = write(
+        &dir,
+        "open_meteo_clean.json",
+        r#"{"latitude": 22.5625, "longitude": 88.375,
+            "timezone": "Asia/Kolkata", "elevation": 6.0,
+            "note": "\"latitude\": 0.0, \"latitude\": 1.0",
+            "hourly_units": {"time": "iso8601", "temperature_2m": "degC",
+                "surface_pressure": "hPa", "wind_speed_10m": "km/h",
+                "wind_direction_10m": "deg"},
+            "hourly": {"time": ["2026-12-13T00:00"],
+                "temperature_2m": [18.5], "surface_pressure": [1013.2],
+                "wind_speed_10m": [36.0], "wind_direction_10m": [270.0]}}"#,
+    );
+    let out = assert_ok(
+        &run_weather(&clean, "frozen_clean"),
+        "weather clean sibling keys",
+    );
+    assert!(
+        (out["weather"]["surface_temperature_k"].as_f64().unwrap() - 291.65).abs() < 1e-9,
+        "{out}"
+    );
+
+    // Malformed JSON still reports as a parse error, not a duplicate.
+    let malformed = write(&dir, "open_meteo_malformed.json", "{\"latitude\": 22.5625,");
+    let err = assert_fails(
+        &run_weather(&malformed, "frozen_malformed"),
+        "weather malformed json",
+    );
+    assert!(err.contains("open_meteo_malformed.json"), "stderr: {err}");
+    assert!(!err.contains("duplicate JSON key"), "stderr: {err}");
+    assert!(!dir.join("frozen_malformed").exists());
+}
+
 // ---------------------------------------------------------------------------
 // Refresh cycle 7: user-mesh CFD at scale (bounded), nested struct typos.
 // ---------------------------------------------------------------------------
