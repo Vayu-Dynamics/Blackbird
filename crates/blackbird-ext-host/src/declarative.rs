@@ -505,8 +505,15 @@ impl ExtensionBackend for DeclarativePack {
         ctx: &mut InvokeContext<'_>,
     ) -> Result<Vec<u8>, ExtHostError> {
         ctx.log(format!("declarative: answering `{capability}`"));
-        let args: serde_json::Value =
-            serde_json::from_slice(args_json).unwrap_or(serde_json::Value::Null);
+        let args: serde_json::Value = if args_json.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(args_json).map_err(|e| {
+                self.bad(format!(
+                    "the arguments for `{capability}` are not JSON, and this backend substitutes $args into pack.json as JSON: {e}"
+                ))
+            })?
+        };
         let kind = self.kinds.get(capability).copied();
         let answer: serde_json::Value = if let Some(kind) = kind {
             match kind {
@@ -759,6 +766,66 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         assert_eq!(out["nested"][0], args);
         assert_eq!(out["nested"][1], serde_json::json!(1));
         assert_eq!(out["kept"], serde_json::json!("literal"));
+    }
+
+
+    /// Gate: malformed arguments are refused by name, not silently replaced
+    /// with `null` and substituted into the answer.
+    ///
+    /// The process backend has always refused them ("the arguments are not
+    /// JSON, and this backend passes arguments as JSON"); the declarative and
+    /// wrap paths used `unwrap_or(Value::Null)`, so a library caller handing
+    /// broken bytes got a plausible answer computed from `null` instead.
+    #[test]
+    fn malformed_arguments_are_refused_by_name_and_empty_arguments_are_null() {
+        let dir = std::env::temp_dir().join(format!("bb-pack-args-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pack.json");
+        std::fs::write(
+            &path,
+            r#"{"data": {"user.pack.table": {"seen": "$args"}}}"#,
+        )
+        .unwrap();
+        let manifest = manifest_with(&[("user.pack.table", CapabilityKind::AssetPack)]);
+        let mut pack = DeclarativePack::load(&manifest, &path).unwrap();
+        let never = blackbird_core::CancelToken::never();
+        let mut ctx = InvokeContext {
+            extension_id: "user.pack",
+            capability: "user.pack.table",
+            cancel: &never,
+            vram_limit_bytes: crate::DEFAULT_VRAM_BUDGET_BYTES,
+            logs: Vec::new(),
+        };
+
+        // Valid JSON reaches `$args` unchanged.
+        let out = pack
+            .invoke("user.pack.table", br#"{"alpha_deg": 4.0}"#, &mut ctx)
+            .expect("valid arguments answer");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+            serde_json::json!({"seen": {"alpha_deg": 4.0}})
+        );
+
+        // Empty arguments still mean `null` (same rule as the process backend).
+        let out = pack
+            .invoke("user.pack.table", b"", &mut ctx)
+            .expect("empty arguments answer");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+            serde_json::json!({"seen": null})
+        );
+
+        // Malformed arguments are refused, naming the extension and the
+        // capability, with the parse error attached.
+        let err = pack
+            .invoke("user.pack.table", b"{not json", &mut ctx)
+            .expect_err("malformed arguments must be refused")
+            .to_string();
+        assert!(err.contains("user.pack"), "{err}");
+        assert!(err.contains("user.pack.table"), "{err}");
+        assert!(err.contains("not JSON"), "{err}");
+        assert!(err.contains("line 1"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn manifest_with(ids: &[(&str, CapabilityKind)]) -> ExtensionManifest {
