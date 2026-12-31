@@ -1113,10 +1113,17 @@ fn known_arg_keys(tool: &str, args: &Value) -> Option<&'static [&'static str]> {
         "vcs.status" => &[],
         "vcs.merge" => &["branch", "strategy", "message", "author"],
         "vcs.fsck" => &[],
-        "remote.health" | "remote.submit" | "remote.status" | "remote.cancel"
-        | "remote.result" => &[
-            "url", "token_env", "scene", "job_id", "out_dir", "wait", "timeout_s",
-        ],
+        // Each `remote.*` tool declares exactly the keys
+        // `call_remote_tool` reads for it: the shared union let a
+        // sibling tool's key through to be silently dropped
+        // (`remote.health` ignoring `token_env`, `remote.submit`
+        // ignoring `job_id`). Health is the unauthenticated route,
+        // so it takes no `token_env` at all.
+        "remote.health" => &["url"],
+        "remote.submit" => &["url", "token_env", "scene", "wait", "timeout_s", "out_dir"],
+        "remote.status" => &["url", "token_env", "job_id"],
+        "remote.cancel" => &["url", "token_env", "job_id", "timeout_s"],
+        "remote.result" => &["url", "token_env", "job_id", "out_dir"],
         _ => return None,
     })
 }
@@ -4276,6 +4283,28 @@ impl McpServer {
                 serde_json::to_value(anon.health().map_err(map_err)?)
             }
             "remote.submit" => {
+                // `timeout_s` only bounds the wait poll and `out_dir`
+                // only receives the fetched result, so without
+                // `wait:true` both were silently dropped while the
+                // job was submitted (mirrors the CLI's refusal).
+                // `null` counts as absent and stays legal.
+                if args.get("wait").and_then(Value::as_bool) != Some(true) {
+                    let ignored: Vec<&str> = ["timeout_s", "out_dir"]
+                        .into_iter()
+                        .filter(|key| {
+                            matches!(args.get(key), Some(v) if !v.is_null())
+                        })
+                        .collect();
+                    if !ignored.is_empty() {
+                        return Err(format!(
+                            "'{}' only take{} effect with 'wait': true on tool \
+                             'remote.submit'; pass 'wait': true or drop '{}'",
+                            ignored.join("' and '"),
+                            if ignored.len() == 1 { "s" } else { "" },
+                            ignored.join("' and '")
+                        ));
+                    }
+                }
                 let client = client(args)?;
                 let scene_arg = req_str(args, "scene")?;
                 let scene_path = resolve_project_script_path(root, scene_arg)?;
@@ -6210,6 +6239,160 @@ mod tests {
         let resp = call(28, "cfd.lbm_external", json!({"nx": 12, "steps": 2}));
         let err = resp["error"]["message"].as_str().unwrap_or("");
         assert!(err.contains("pass 'res' instead"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The five `remote.*` tools shared one union of known keys, so
+    /// a key only a sibling tool reads was silently dropped:
+    /// `remote.health` ignored `token_env` (health is the
+    /// unauthenticated route), `remote.submit` ignored `job_id`,
+    /// and so on. Each tool now declares exactly the keys it reads.
+    /// `remote.submit` also refuses `timeout_s`/`out_dir` when
+    /// `wait` is not true — both are only read on the wait path, so
+    /// without it they were dropped and no result was ever fetched
+    /// into `out_dir`; `null` counts as absent and stays legal.
+    #[test]
+    fn remote_tools_refuse_arguments_the_named_tool_ignores() {
+        let dir = std::env::temp_dir().join("blackbird_mcp_remote_ignored_args");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let srv = McpServer::new(dir.clone()).unwrap();
+        let call = |id: u32, tool: &str, args: Value| {
+            let req = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":args}}).to_string();
+            srv.handle_jsonrpc_line(&req).unwrap()
+        };
+        // Unreachable local URL and a token env var that exists, so a
+        // call that slips past the argument checks fails locally and
+        // fast instead of touching a real worker.
+        let url = "http://127.0.0.1:9";
+
+        // A sibling tool's key is unknown for the named tool.
+        for (id, tool, args, key) in [
+            (
+                1,
+                "remote.health",
+                json!({"url": url, "token_env": "PATH"}),
+                "token_env",
+            ),
+            (
+                2,
+                "remote.submit",
+                json!({"url": url, "token_env": "PATH", "scene": "missing.json", "job_id": "j1"}),
+                "job_id",
+            ),
+            (
+                3,
+                "remote.status",
+                json!({"url": url, "token_env": "PATH", "job_id": "j1", "wait": true}),
+                "wait",
+            ),
+            (
+                4,
+                "remote.cancel",
+                json!({"url": url, "token_env": "PATH", "job_id": "j1", "out_dir": "out"}),
+                "out_dir",
+            ),
+            (
+                5,
+                "remote.result",
+                json!({"url": url, "token_env": "PATH", "job_id": "j1", "timeout_s": 5}),
+                "timeout_s",
+            ),
+        ] {
+            let resp = call(id, tool, args);
+            let err = resp["error"]["message"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{tool} accepted ignored key {key}: {resp}"));
+            assert!(
+                err.contains(&format!("unknown argument '{key}'")) && err.contains(tool),
+                "{tool} must refuse {key} by name: {err}"
+            );
+        }
+
+        // `timeout_s`/`out_dir` without `wait:true` on submit are
+        // known keys that would never be read: refused naming the
+        // key(s) and `wait`, before any client or submit work.
+        let resp = call(
+            6,
+            "remote.submit",
+            json!({"url": url, "token_env": "PATH", "scene": "missing.json", "out_dir": "out"}),
+        );
+        let err = resp["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            err.contains("out_dir") && err.contains("wait"),
+            "submit out_dir without wait must name out_dir and wait: {err}"
+        );
+        let resp = call(
+            7,
+            "remote.submit",
+            json!({"url": url, "token_env": "PATH", "scene": "missing.json", "wait": false, "timeout_s": 5}),
+        );
+        let err = resp["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            err.contains("timeout_s") && err.contains("wait"),
+            "submit wait:false with timeout_s must name timeout_s and wait: {err}"
+        );
+        let resp = call(
+            8,
+            "remote.submit",
+            json!({"url": url, "token_env": "PATH", "scene": "missing.json", "timeout_s": 5, "out_dir": "out"}),
+        );
+        let err = resp["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            err.contains("timeout_s") && err.contains("out_dir") && err.contains("wait"),
+            "submit with both keys and no wait must name both and wait: {err}"
+        );
+
+        // Controls: each tool's own keys pass the known-args check.
+        for (tool, args) in [
+            ("remote.health", json!({"url": url})),
+            (
+                "remote.submit",
+                json!({"url": url, "token_env": "PATH", "scene": "s.json", "wait": true, "timeout_s": 5, "out_dir": "out"}),
+            ),
+            (
+                "remote.status",
+                json!({"url": url, "token_env": "PATH", "job_id": "j1"}),
+            ),
+            (
+                "remote.cancel",
+                json!({"url": url, "token_env": "PATH", "job_id": "j1", "timeout_s": 5}),
+            ),
+            (
+                "remote.result",
+                json!({"url": url, "token_env": "PATH", "job_id": "j1", "out_dir": "out"}),
+            ),
+        ] {
+            assert!(
+                check_known_args(tool, &args).is_ok(),
+                "{tool} own keys must pass check_known_args: {args}"
+            );
+        }
+
+        // `wait:true` with `timeout_s`/`out_dir`, and `null`
+        // `timeout_s`/`out_dir` without wait, pass the wait guard:
+        // both get as far as reading the (missing) scene.
+        let resp = call(
+            9,
+            "remote.submit",
+            json!({"url": url, "token_env": "PATH", "scene": "missing.json", "wait": true, "timeout_s": 5, "out_dir": "out"}),
+        );
+        let err = resp["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            err.contains("reading scene"),
+            "wait:true with timeout_s/out_dir must pass the guard: {err}"
+        );
+        let resp = call(
+            10,
+            "remote.submit",
+            json!({"url": url, "token_env": "PATH", "scene": "missing.json", "timeout_s": null, "out_dir": null}),
+        );
+        let err = resp["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            err.contains("reading scene"),
+            "null timeout_s/out_dir without wait must stay legal: {err}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
