@@ -1119,6 +1119,97 @@ fn process_response_duplicate_result_keys_are_refused() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// Gate: request arguments carrying a duplicate JSON key are refused at the
+/// registry choke point, naming the address and the key. Every backend
+/// parses the arguments into a `Value` (or a struct) before use, so without
+/// a raw scan serde's last-wins survivor would be all the extension ever
+/// saw and the contradicted first value would be erased with no error. The
+/// refusal happens before the call, so the child is not desynced.
+#[test]
+fn extension_request_duplicate_argument_keys_are_refused() {
+    let root = test_root("process-dup-args");
+    write_process_extension(&root);
+    let mut registry = discovered(&root);
+    registry
+        .load("user.proc")
+        .expect("load the process extension");
+    let token = CancelToken::never();
+
+    let err = registry
+        .invoke(
+            "user.proc.echo",
+            br#"{"alpha_deg":1,"alpha_deg":2}"#,
+            &token,
+        )
+        .expect_err("a duplicate argument key is refused, not last-won");
+    let text = err.to_string();
+    assert!(text.contains("duplicate JSON key `alpha_deg`"), "{text}");
+    assert!(text.contains("line 1, column 16"), "{text}");
+    assert!(
+        text.contains("user.proc.echo"),
+        "must name the address: {text}"
+    );
+    assert!(
+        !text.contains(r#"{"alpha_deg""#),
+        "must not echo the arguments: {text}"
+    );
+
+    // Nested duplicates and an escaped spelling of the same key collide too.
+    for args in [
+        &br#"{"outer":{"alpha":1,"alpha":2}}"#[..],
+        &br#"{"alpha":1,"alph\u0061":2}"#[..],
+    ] {
+        let err = registry
+            .invoke("user.proc.echo", args, &token)
+            .expect_err("a nested or escaped duplicate is refused");
+        let text = err.to_string();
+        assert!(text.contains("duplicate JSON key `alpha`"), "{text}");
+    }
+
+    // The refusals never reached the child: echo still answers in sync.
+    let out = registry
+        .invoke("user.proc.echo", b"{}", &token)
+        .expect("the child was never sent the duplicates: echo still works");
+    let out: serde_json::Value = serde_json::from_slice(&out).expect("json");
+    assert_eq!(out["cl"], 0.44);
+
+    // Controls: ordinary arguments, the same key in sibling objects, and
+    // duplicate-looking text inside a string value all pass through.
+    let out = registry
+        .invoke("user.proc.echo", br#"{"alpha_deg":4.0}"#, &token)
+        .expect("ordinary arguments pass");
+    let out: serde_json::Value = serde_json::from_slice(&out).expect("json");
+    assert_eq!(out["args"]["alpha_deg"], 4.0);
+
+    let out = registry
+        .invoke(
+            "user.proc.echo",
+            br#"{"a":{"alpha":1},"b":{"alpha":2}}"#,
+            &token,
+        )
+        .expect("the same key in sibling objects is not a duplicate");
+    let out: serde_json::Value = serde_json::from_slice(&out).expect("json");
+    assert_eq!(out["args"]["b"]["alpha"], 2);
+
+    registry
+        .invoke(
+            "user.proc.echo",
+            br#"{"note":"\"alpha\":1,\"alpha\":2"}"#,
+            &token,
+        )
+        .expect("duplicate-looking text in a string value is legal");
+
+    // Non-JSON arguments keep the backend's existing refusal.
+    let err = registry
+        .invoke("user.proc.echo", b"not json", &token)
+        .expect_err("non-JSON arguments are refused by the backend");
+    let text = err.to_string();
+    assert!(text.contains("the arguments are not JSON"), "{text}");
+
+    registry.unload("user.proc").expect("unload");
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// Gate (P1-4): a child that exits after answering is refused on the next
 /// call, naming the closed stdout (or the failed write), and every later call
 /// is refused at once without touching a dead pipe.

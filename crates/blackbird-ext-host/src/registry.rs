@@ -1455,6 +1455,36 @@ impl ExtensionRegistry {
         args_json: &[u8],
         cancel: &CancelToken,
     ) -> Result<Vec<u8>, ExtHostError> {
+        // Duplicate keys in the arguments, refused here at the one choke
+        // point every backend passes through: each backend parses the raw
+        // bytes into a `Value` (or a struct) before use — the process
+        // backend re-encodes from that parse, the wrap path embeds it,
+        // the declarative backend reads fields from it — so serde's
+        // last-wins survivor would be all the extension ever saw and the
+        // contradicted first value would be erased with no error. Scan
+        // the raw text, but only once it is known-valid JSON: non-JSON
+        // or opaque arguments are left for the backend's own refusal,
+        // exactly as before. The arguments are not echoed.
+        if !args_json.is_empty() {
+            if let Ok(text) = std::str::from_utf8(args_json) {
+                if serde_json::from_str::<serde_json::Value>(text).is_ok() {
+                    if let Some((key, line, column)) =
+                        blackbird_ext_abi::manifest::duplicate_json_key(text)
+                    {
+                        return Err(ExtHostError::Invoke {
+                            address: address_or_id.to_string(),
+                            reason: format!(
+                                "the arguments carry duplicate JSON key `{key}` at line \
+                                 {line}, column {column}: serde keeps only the last \
+                                 occurrence, so the earlier `{key}` would be silently \
+                                 dropped before the extension saw it; keep exactly one \
+                                 `{key}` per object"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
         let address = if address_or_id.contains(':') {
             address_or_id.to_string()
         } else {
