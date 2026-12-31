@@ -5997,6 +5997,7 @@ fn cmd_mesh_quality(
             ElementKind::Bar2 => MeshElementType::Bar2,
             ElementKind::Beam2 => MeshElementType::Beam2,
             ElementKind::Tri3 => MeshElementType::Tri3,
+            ElementKind::Tri6 => MeshElementType::Tri3,
             ElementKind::Quad4 => MeshElementType::Quad4,
             ElementKind::Tet4 => MeshElementType::Tet4,
             ElementKind::Tet10 => MeshElementType::Tet4,
