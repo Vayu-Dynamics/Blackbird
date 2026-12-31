@@ -11,6 +11,7 @@ pub mod esri_grid;
 pub mod export;
 pub mod job9;
 pub mod partition;
+pub mod tcp_transport;
 pub mod truth;
 
 pub use comm::{MultiGpuInventory, RankCommunicator, ThreadRankTeam, probe_multi_gpu_inventory};
