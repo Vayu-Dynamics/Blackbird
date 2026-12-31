@@ -17,8 +17,8 @@ use crate::assemble::{
     DirichletBc,
 };
 use crate::element::{
-    bar2_mass_3d, bar2_thermal_2x2, beam2_mass_3d, hex8_mass_3d, quad4_shell_mass, tet4_mass_3d,
-    tri3_shell_mass, ElementError,
+    bar2_mass_3d, bar2_thermal_2x2, beam2_mass_3d, hex8_mass_3d, quad4_shell_mass, tet10_mass_3d,
+    tet4_mass_3d, tri3_shell_mass, ElementError,
 };
 use crate::material::{load_material, MaterialError};
 use crate::mesh::ElementKind;
@@ -315,10 +315,29 @@ pub fn run_modal_analysis(
                 }
             }
             ElementKind::Tet10 => {
-                return Err(ThermalError::InvalidConfig(
-                    "Tet10 consistent mass matrix is not implemented for modal analysis yet"
-                        .to_string(),
-                ));
+                if dof_per_node != 3 {
+                    return Err(ThermalError::InvalidConfig(format!(
+                        "Tet10 is a 3-DOF solid and has no rotational inertia, but this mesh \
+                         reports {dof_per_node} DOF/node because it mixes solids with \
+                         shells/beams; split them into separate modal cases"
+                    )));
+                }
+                let mut pts = [[0.0_f64; 3]; 10];
+                for (a, &nid) in elem.nodes.iter().enumerate() {
+                    pts[a] = scene.mesh.nodes[nid];
+                }
+                let (me, _vol) = tet10_mass_3d(pts, mat.rho_kg_m3)?;
+                let mut map = [0_usize; 30];
+                for (a, &nid) in elem.nodes.iter().enumerate() {
+                    for d in 0..3 {
+                        map[a * 3 + d] = nid * dof_per_node + d;
+                    }
+                }
+                for i in 0..30 {
+                    for j in 0..30 {
+                        m_global[map[i] * n_dof + map[j]] += me[i][j];
+                    }
+                }
             }
             ElementKind::Hex8 => {
                 if dof_per_node != 3 {
