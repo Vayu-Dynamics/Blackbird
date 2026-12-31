@@ -306,7 +306,9 @@ pub fn resolve_bundle(bundle: &CaseBundle, max_bytes: usize) -> Result<ResolvedB
         .canonical_hash()
         .map_err(|e| RemoteError::InvalidScene(e.to_string()))?;
     if let Some(stated) = &bundle.scene_hash {
-        if stated != &scene_hash {
+        // Hex digests are case-insensitive: an uppercase spelling of
+        // the canonical hash is the same hash, not a mismatch.
+        if !stated.eq_ignore_ascii_case(&scene_hash) {
             return Err(RemoteError::InvalidBundle(format!(
                 "scene_hash `{stated}` does not match the scene's canonical hash `{scene_hash}`"
             )));
@@ -428,7 +430,9 @@ pub fn resolve_bundle(bundle: &CaseBundle, max_bytes: usize) -> Result<ResolvedB
                 ))
             })?;
         let actual = sha256_hex(&bytes);
-        if actual != file.sha256 {
+        // As with the scene hash above, hex case is spelling, not
+        // content: accept an uppercase declared digest.
+        if !actual.eq_ignore_ascii_case(&file.sha256) {
             return Err(RemoteError::BundleHashMismatch {
                 path: file.path.clone(),
                 declared: file.sha256.clone(),
@@ -747,6 +751,81 @@ mod tests {
             assert!(
                 err.to_string().contains("not 64 hex characters"),
                 "must name the shape: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn uppercase_bundle_file_and_scene_hashes_resolve() {
+        // Hex digests are case-insensitive spellings of the same hash,
+        // and other producers (PowerShell `Get-FileHash`, .NET
+        // `Convert.ToHexString`) emit uppercase. The file and scene
+        // hashes were compared exactly against the lowercase
+        // `sha256_hex` / canonical hash, so an uppercase spelling of
+        // the correct digest was refused as a mismatch.
+        let bytes: &[u8] = b"mesh-bytes";
+        let digest = sha256_hex(bytes);
+        assert!(
+            digest.chars().any(|c| ('a'..='f').contains(&c)),
+            "fixture digest must contain a hex letter: {digest}"
+        );
+
+        // Uppercase file hash resolves and the bytes round-trip.
+        let mut bundle = bundle_with(vec![("mesh.dat", bytes)]);
+        bundle.files[0].sha256 = digest.to_ascii_uppercase();
+        let resolved = resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES)
+            .expect("uppercase file hash resolves");
+        assert_eq!(
+            resolved.files,
+            vec![("mesh.dat".to_string(), bytes.to_vec())]
+        );
+
+        // Mixed-case file hash resolves too.
+        let mixed: String = digest
+            .chars()
+            .enumerate()
+            .map(|(index, c)| {
+                if index % 2 == 0 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let mut bundle = bundle_with(vec![("mesh.dat", bytes)]);
+        bundle.files[0].sha256 = mixed;
+        resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES).expect("mixed-case file hash resolves");
+
+        // Uppercase scene hash resolves, and the resolved hash stays
+        // the lowercase canonical spelling.
+        let canonical = resolve_bundle(&bundle_with(Vec::new()), DEFAULT_MAX_BUNDLE_BYTES)
+            .expect("fixture bundle resolves")
+            .scene_hash;
+        assert!(
+            canonical.chars().any(|c| ('a'..='f').contains(&c)),
+            "fixture scene hash must contain a hex letter: {canonical}"
+        );
+        let mut bundle = bundle_with(Vec::new());
+        bundle.scene_hash = Some(canonical.to_ascii_uppercase());
+        let resolved = resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES)
+            .expect("uppercase scene hash resolves");
+        assert_eq!(resolved.scene_hash, canonical);
+
+        // Controls: case-insensitivity does not loosen the check. An
+        // uppercase wrong digest, a short digest, and a non-hex digest
+        // are refused in either field.
+        for bad in ["AB".repeat(32), "AB".repeat(31), "G".repeat(64)] {
+            let mut bundle = bundle_with(vec![("mesh.dat", bytes)]);
+            bundle.files[0].sha256 = bad.clone();
+            assert!(
+                resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES).is_err(),
+                "bad file hash {bad} is refused"
+            );
+            let mut bundle = bundle_with(Vec::new());
+            bundle.scene_hash = Some(bad.clone());
+            assert!(
+                resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES).is_err(),
+                "bad scene hash {bad} is refused"
             );
         }
     }
