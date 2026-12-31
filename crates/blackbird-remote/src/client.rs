@@ -114,10 +114,7 @@ impl WorkerClient {
                 message: error_message(&body),
             });
         }
-        serde_json::from_str(&body).map_err(|e| RemoteError::Http {
-            url,
-            message: format!("health response is not JSON: {e}"),
-        })
+        parse_value_response("health", &url, &body)
     }
 
     /// `GET /jobs`.
@@ -137,10 +134,7 @@ impl WorkerClient {
                 message: error_message(&body),
             });
         }
-        serde_json::from_str(&body).map_err(|e| RemoteError::Http {
-            url,
-            message: format!("jobs response is not JSON: {e}"),
-        })
+        parse_value_response("jobs", &url, &body)
     }
 
     /// `POST /jobs`. Returns the worker-assigned `job_id`.
@@ -184,10 +178,7 @@ impl WorkerClient {
                 message: error_message(&body),
             });
         }
-        serde_json::from_str(&body).map_err(|e| RemoteError::Http {
-            url,
-            message: format!("status response is not JSON: {e}"),
-        })
+        parse_value_response("status", &url, &body)
     }
 
     /// `POST /jobs/<id>/cancel`.
@@ -207,10 +198,7 @@ impl WorkerClient {
                 message: error_message(&body),
             });
         }
-        serde_json::from_str(&body).map_err(|e| RemoteError::Http {
-            url,
-            message: format!("cancel response is not JSON: {e}"),
-        })
+        parse_value_response("cancel", &url, &body)
     }
 
     /// `GET /jobs/<id>/result`. Returns `JobPending` while the job is not
@@ -228,6 +216,9 @@ impl WorkerClient {
         match status {
             200 => Ok((parse_result_bundle(&body)?, body)),
             202 => {
+                if let Some(err) = result_duplicate_key_error(&url, &body) {
+                    return Err(err);
+                }
                 let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                 Err(RemoteError::JobPending {
                     job_id: job_id.to_string(),
@@ -239,6 +230,9 @@ impl WorkerClient {
                 })
             }
             409 => {
+                if let Some(err) = result_duplicate_key_error(&url, &body) {
+                    return Err(err);
+                }
                 let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                 let state = v
                     .get("status")
@@ -268,6 +262,38 @@ impl WorkerClient {
             }),
         }
     }
+}
+
+/// Parses a free-form JSON response (`health`/`jobs`/`status`/`cancel`).
+/// Duplicate keys would last-win silently -- a duplicate `status` can
+/// flip a failed job to done in the client's poll loops -- so refuse
+/// them by name after a successful parse. (`error_message` is
+/// deliberately not scanned: it is the error path, and refusing there
+/// would mask the real HTTP/auth failure.)
+fn parse_value_response(context: &str, url: &str, body: &str) -> Result<Value, RemoteError> {
+    let value: Value = serde_json::from_str(body).map_err(|e| RemoteError::Http {
+        url: url.to_string(),
+        message: format!("{context} response is not JSON: {e}"),
+    })?;
+    if let Some(message) = duplicate_key_message(&format!("{context} response"), body) {
+        return Err(RemoteError::Http {
+            url: url.to_string(),
+            message,
+        });
+    }
+    Ok(value)
+}
+
+/// Duplicate-key refusal for a non-200 result body (202 pending / 409
+/// failed-or-cancelled), where a duplicate `status` would misclassify
+/// the terminal state. Only when the body parses: a non-JSON body keeps
+/// the existing fallback classification.
+fn result_duplicate_key_error(url: &str, body: &str) -> Option<RemoteError> {
+    serde_json::from_str::<Value>(body).ok()?;
+    duplicate_key_message("result response", body).map(|message| RemoteError::Http {
+        url: url.to_string(),
+        message,
+    })
 }
 
 /// Parses a submit response body, returning the worker-assigned job id.
@@ -596,6 +622,53 @@ mod tests {
         format!(
             r#"{{"job_id":"job-1","receipt":{{"run_id":"r1","scene_hash":"s","solver_version":"0","seed":1,"host_gpu":"cpu","status":"completed","results_hash":"h","headline_coefficients":{{"cl":0.5,"cd":0.01,"cm":0.0,"attached_flow":true}}}},"results":{results},"artifacts":[]}}"#
         )
+    }
+
+    #[test]
+    fn status_loaders_refuse_duplicate_json_keys() {
+        // Duplicate status last-wins pre-fix: a failed job reads done.
+        let client = canned_client(200, r#"{"job_id":"j1","status":"failed","status":"done"}"#);
+        let err = client.status("j1").unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate JSON key `status`"),
+            "{err}"
+        );
+        // Escaped spelling collides too.
+        let client = canned_client(200, r#"{"status":"failed","statu\u0073":"done"}"#);
+        assert!(client.status("j1").is_err());
+        let client = canned_client(200, r#"{"ok":true,"ok":false}"#);
+        assert!(client.health().is_err());
+        let client = canned_client(200, r#"[{"job_id":"a","job_id":"b"}]"#);
+        assert!(client.jobs().is_err());
+        let client = canned_client(200, r#"{"status":"running","status":"cancelled"}"#);
+        assert!(client.cancel("j1").is_err());
+        // Result 409: duplicate status misclassifies failed vs cancelled.
+        let client = canned_client(
+            409,
+            r#"{"status":"failed","status":"cancelled","error":"x"}"#,
+        );
+        let err = client.result("j1").unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate JSON key `status`"),
+            "{err}"
+        );
+        // Result 202 duplicate status likewise refused, not JobPending.
+        let client = canned_client(202, r#"{"status":"queued","status":"running"}"#);
+        let err = client.result("j1").unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate JSON key `status`"),
+            "{err}"
+        );
+        // Controls: clean and sibling-key bodies parse unchanged.
+        let client = canned_client(200, r#"{"job_id":"j1","status":"done"}"#);
+        assert_eq!(client.status("j1").unwrap()["status"], "done");
+        let client = canned_client(200, r#"{"a":{"status":"x"},"b":{"status":"y"}}"#);
+        assert!(client.health().is_ok());
+        let client = canned_client(409, r#"{"status":"cancelled","error":"x"}"#);
+        assert!(matches!(
+            client.result("j1").unwrap_err(),
+            RemoteError::JobCancelled { .. }
+        ));
     }
 
     #[test]
