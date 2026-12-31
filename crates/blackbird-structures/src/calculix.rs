@@ -48,8 +48,9 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::time::Duration;
 
+use blackbird_core::cancel::CancelToken;
 use thiserror::Error;
 
 use crate::assemble::ConstraintPreset;
@@ -546,13 +547,35 @@ pub fn write_calculix_deck(
     })
 }
 
+/// Default wall-clock timeout for an external CalculiX run.
+pub const DEFAULT_CALCULIX_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// Runs `ccx -i <job>` for the deck at `deck_path` (job = file stem, working
-/// directory = deck's directory) and parses `<job>.dat`, expecting
-/// `expected_nodes` displacement rows aligned to scene node order.
+/// directory = deck's directory) using the default timeout and no cancel token.
 pub fn run_calculix(
     ccx_path: &Path,
     deck_path: &Path,
     expected_nodes: usize,
+) -> Result<CalculixResults, CalculixError> {
+    let cancel = CancelToken::never();
+    run_calculix_managed(
+        ccx_path,
+        deck_path,
+        expected_nodes,
+        DEFAULT_CALCULIX_TIMEOUT,
+        &cancel,
+    )
+}
+
+/// Runs `ccx -i <job>` through [`blackbird_core::job_runner::run_subprocess_managed`]
+/// so cancellation, wall-clock timeouts, and process-tree termination share one
+/// implementation with Gmsh and cargo builds.
+pub fn run_calculix_managed(
+    ccx_path: &Path,
+    deck_path: &Path,
+    expected_nodes: usize,
+    timeout: Duration,
+    cancel: &CancelToken,
 ) -> Result<CalculixResults, CalculixError> {
     if deck_path.extension().and_then(|e| e.to_str()) != Some("inp") {
         return Err(CalculixError::BadDeckPath(deck_path.display().to_string()));
@@ -567,16 +590,20 @@ pub fn run_calculix(
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let output = Command::new(ccx_path)
-        .arg("-i")
-        .arg(&job)
-        .current_dir(&work_dir)
-        .output()
-        .map_err(|source| CalculixError::SpawnFailed {
-            path: ccx_path.display().to_string(),
-            source,
-        })?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let args = vec!["-i".to_string(), job.clone()];
+    let outcome = blackbird_core::job_runner::run_subprocess_managed(
+        &format!("calculix-{job}"),
+        ccx_path,
+        &args,
+        &work_dir,
+        cancel,
+        Some(timeout),
+    )
+    .map_err(|err| CalculixError::SpawnFailed {
+        path: ccx_path.display().to_string(),
+        source: std::io::Error::other(err.to_string()),
+    })?;
+    let stdout = String::from_utf8_lossy(&outcome.stdout).into_owned();
     let tail: String = stdout
         .lines()
         .rev()
@@ -586,10 +613,10 @@ pub fn run_calculix(
         .rev()
         .collect::<Vec<_>>()
         .join(" | ");
-    if !output.status.success() {
+    if outcome.exit_code != Some(0) {
         return Err(CalculixError::NonZeroExit {
             job,
-            status: output.status.to_string(),
+            status: format!("exit code {:?}", outcome.exit_code),
             stdout_tail: tail,
         });
     }
