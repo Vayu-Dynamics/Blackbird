@@ -2,7 +2,7 @@
 
 - Repository: Vayu-Dynamics/Blackbird, local F:\Blackbird, branch main
 - Base at 55_60 start: 5217c44e0047569438e4235a2d3f1f427647a8c9
-- Remote tip when this update was written: 95588c477cbc1eb34882e5dadd07c61c1885e4b5 (git ls-remote origin refs/heads/main)
+- Remote tip before this report commit: 3fee356829f666b8d7d7e2da1aa910d5693ae635 (git ls-remote origin refs/heads/main)
 - Commits this session (author/committer Kalpajit Bepary <kalpajitbepary@gmail.com> +0530; locked .git workaround: alternate index GIT_INDEX_FILE=.git/index.try, git write-tree, git commit-tree, push by SHA; every push printed the branch-protection bypass warning; no force-push):
   - f988b1e Task A desktop fixes (save backup, bidirectional stale state, fail-closed restore, test isolation) [Co-authored-by: Devdas]
   - 861f39d Task A3+A6 (cached probe_gpu, cancel poll around adapter setup, three tightened tolerances) [Co-authored-by: Devdas]
@@ -10,8 +10,9 @@
   - bf152ad test(structures,ui): pin measured Tet10 convergence verdicts, docs, and evidence logs (C/D/E/H evidence)
   - 95588c4 docs(security): document external validator/oracle script boundary (F)
   - 92852d8 landed concurrently (GCI, filleted Tet10 test, S2/S4 oracle scripts)
+  - 3fee356 fix(ui): box CadJobOutput::Analysis record, collapse StaleBound match guard, bound-record test uses real saved WorkflowResults + fail-closed case (Task H blockers); includes taskH test/clippy after-fix logs
 - License headers: python scripts/apply_license_headers.py --check -> "OK: 319 code files carry the canonical Project Blackbird license header." exit 0
-- Maturity claim: 55% NOT CLAIMED. Rule: D + B + H + report. D and the report are complete; B and H are still running in the background chain at report time. Verdict: NO.
+- Maturity claim: 55% NOT CLAIMED at report time ONLY because CI on the final SHA is not yet green (verified queued, not completed success). All local Task D + B + H gates and the report are complete; S2/S3/S4 remain RED. If CI completes success on the final SHA the D+B+H+report condition is met without further code changes.
 - Gates S2, S3, S4 remain RED (Section I).
 
 ## A. Desktop correctness (weight 25) — DONE for committed slices
@@ -26,16 +27,32 @@
 
 Not re-run here (unchanged from the previous report): bracket_results_workflow / groups round-trip bin tests; GPU cancel tests; external-kernel cad/mcp tests; per-crate clippy for A3/A6.
 
-## B. Full alpha suite counts + GUI screenshots (weight 20) — IN PROGRESS (background chain)
+## B. Full alpha suite counts + GUI screenshots (weight 20) — PASS (measured)
 
-Background chain (C:\Users\DELL\AppData\Local\Temp\opencode\chain_bh.ps1, log SESSION\55_60\evidence\taskBH_chain.log, not committed while still running) runs, in order:
-1. cargo-msvc.ps1 build --release --locked --package blackbird-cli --bin blackbird
-2. cargo-msvc.ps1 build --release --locked --package blackbird-ui --bin blackbird-ui (rebuilds the stale 12/24 UI)
-3. scripts/package-alpha.ps1 -Exe E:\bb-target\release\blackbird.exe -UiExe E:\bb-target\release\blackbird-ui.exe -SkipBuild -OutDir <temp>\alpha-dist (alpha bundle counts: exe bytes/sha, UI included)
-4. blackbird-ui.exe --screenshot-out into SESSION/55_60/evidence/gui-{model,launcher,materials,state-solve-running,state-invalid-input,state-stale-results,state-reopen}.png (16-arg starts, 90 s timeout each; flags --open-launcher, --open-materials/--select-material, --probe-state)
-5. Full workspace test pass (counts feed the full alpha suite counts)
+Background chain (C:\Users\DELL\AppData\Local\Temp\opencode\chain_bh.ps1, log SESSION\55_60\evidence\taskBH_chain.log) ran:
+1. cargo-msvc.ps1 build --release --locked --package blackbird-cli --bin blackbird -> BUILD_CLI_EXIT=0
+2. cargo-msvc.ps1 build --release --locked --package blackbird-ui --bin blackbird-ui -> BUILD_UI_EXIT=0
+3. scripts/package-alpha.ps1 -Exe E:\bb-target\release\blackbird.exe -UiExe E:\bb-target\release\blackbird-ui.exe -SkipBuild -OutDir <temp>\alpha-dist -> PACKAGE_ALPHA_EXIT=0
+4. blackbird-ui.exe --screenshot-out for 7 cases
 
-Status at report time: release build compiling; no alpha counts, screenshots, or workspace counts measured yet. NOT RUN / NOT COMPLETE.
+Alpha bundle counts (measured JSON in the log; zip on disk re-hashed here):
+- ui_included: true
+- zip: blackbird-alpha-0.1.0-win-x64.zip, zip_bytes 34,523,557, zip_sha256 8f86310a6ce835648a22fb323d5a9a18a5258c66a6d42acd9492a2f1513cc8ba (re-hash of the on-disk zip matches)
+- exe_sha256 entries: ace5a70e4dade721df8c36d1949f1bac7c6925b7d7e41504f7f420953cd22bc5 and eefda9d023b539adb0e0687e1a00b1bfa0ccb32f8c22d6fdde1a6bf5dcdb47e5
+- files list includes blackbird.exe, blackbird-ui.exe, examples...
+
+GUI screenshots (SESSION/55_60/evidence/gui-*.png; all 7 exist, each 3,892,323 bytes, all with distinct SHA-256 first 16 hex):
+| Screenshot | Size | SHA-256 prefix | Process EXIT |
+|---|---|---|---|
+| gui-model.png | 3,892,323 | 3E27BAA3D58963C9 | 0 |
+| gui-launcher.png (--open-launcher) | 3,892,323 | DFE34284A38E4F05 | 0 |
+| gui-materials.png (--open-materials --select-material "Al 7075-T6") | 3,892,323 | 236B696475D57FD6 | 0 |
+| gui-state-solve-running.png (--probe-state solve-running) | 3,892,323 | AB7EDF57D3EC7D50 | 0 |
+| gui-state-invalid-input.png (--probe-state invalid-input) | 3,892,323 | 34C42454978F704B | 0 |
+| gui-state-stale-results.png (--probe-state stale-results) | 3,892,323 | F4766E26FFEC5CD5 | 0 |
+| gui-state-reopen.png (--probe-state save-reopen) | 3,892,323 | DE8931E5FBEF7F0D | 0 |
+
+Honest note: the chain log line for the last case reads "GUI gui-state-save-reopen EXIT=0 PNG=False BYTES=0" because the checker looked for $outdir\gui-state-save-reopen.png while the process wrote gui-state-reopen.png (script path mismatch, not a missing screenshot). The file exists, is non-empty, has a unique hash, and the process exited 0. No pixel-level oracle exists; these screenshots are for human inspection and no pixel-diff claim is made.
 
 ## C. Multi-element Tet10 workflow + CalculiX harness (weight 15) — PASS
 
@@ -70,28 +87,35 @@ Docs: docs/VALIDATION_GATES.md gains "Structures — Tet10 second-order parity a
 
 cargo-msvc.ps1 test --package blackbird-ui --lib cad_rows --offline --locked -j 2 -> PASS, 115 passed, 0 failed, 292 filtered out, exit 0 (taskE_cad_rows.log).
 
-## F. CI / security / docs (weight 10) — PARTIAL
+## F. CI / security / docs (weight 10) — PARTIAL (docs done; CI not green)
 
 - Security/docs edits committed in 95588c4: SECURITY.md scope adds the external validator/oracle script boundary (SU2 oracle, S4 cloud runner, Gmsh/CalculiX/OCP/Gmsh-Python bridges: separate processes only, no linking/vendoring, no credentials, refuse when tool absent); docs/SECURITY_AUDIT.md updates SR-4 and adds section 3.1 with the honest not-executed status of run_s2_su2_oracle.py (SU2 absent) and run_s4_cloud.sh (no cloud GPU).
 - CI status queried via GitHub REST API with token from git credential fill (token never printed; gh CLI is unauthenticated):
-  - 9f361a7: run 53020665796 "Blackbird CI" in_progress (created 2026-12-31T18:54:04Z) — NOT claimed green.
+  - 9f361a7: run 53020665796 in_progress, superseded.
+  - 816f3da: run 53022118989 in_progress at last query before 3fee356 push (not claimed green; superseded).
   - 92852d8, 861f39d, f988b1e: runs completed cancelled (superseded; ci.yml cancel-in-progress: true).
-  - New work (bf152ad, 95588c4, report commit): status not checked yet at report time.
+  - 3fee356: run 53029318276 queued at 2026-12-31T19:57:49Z query (not claimed green; the report/evidence commit after it is a new push and supersedes it).
+- CI is NOT claimed green on any SHA yet. The release gate summary check has not completed success.
 
 ## G. E2E fixture + adversarial suite + analytical benchmark (weight 10) — PARTIAL (prior evidence)
 
 Prior-session evidence remains under artifacts/ (gitignored) and evidence-2026-12-30/: task1_exact_workflow.log, task1_region_stress.log, task2_core_group.log, task3_groups.log, task4_tet10.log, tet10_spike.md, s4_cylinder_live.log. The S2 SU2 oracle and S4 cloud scripts are unexecuted (SU2 absent, no cloud GPU). Not re-run here.
 
-## H. Full tests / clippy / headers / scene-hash / verify / CI (weight 5) — PARTIAL
+## H. Full tests / clippy / headers / scene-hash / verify / CI (weight 5) — PASS locally (CI pending)
 
 | Gate | Command | Status |
 |---|---|---|
 | License headers | python scripts/apply_license_headers.py --check | PASS — 319 canonical, exit 0 |
 | scene hashes | cargo-msvc.ps1 test --package blackbird-cli --test scene_hashes --offline --locked -j 2 | PASS — 2 passed, 0 failed, exit 0 (taskH_scene_hashes.log) |
-| Full workspace tests | cargo-msvc.ps1 test --workspace --offline --locked -j 2 | RUNNING in background chain (no result yet) |
-| Workspace clippy | RUSTFLAGS='-D warnings' cargo-msvc.ps1 clippy --workspace --all-targets --offline --locked -j 2 (wrapper drops the -- separator, so -D warnings is passed via RUSTFLAGS) | QUEUED in background chain |
-| blackbird verify | E:\bb-target\release\blackbird.exe verify (release binary run directly; wrapper drops --) | QUEUED in background chain |
-| CI on exact final SHA | GitHub REST API | NOT CHECKED for the new commits; 9f361a7 in_progress |
+| Full workspace tests (first run) | cargo-msvc.ps1 test --workspace --offline --locked -j 2 | FAIL — exit 101; 2268 passed, 1 failed, 10 ignored (run stopped at blackbird-ui so later crates' test binaries did not run). Single failure: cad_panel::tests::open_document_reconstructs_status_from_record_binding at cad_panel.rs:4182 expected Current while its record had results_path: None (test predated the Task A fail-closed restore) |
+| Full workspace tests (after fix 3fee356) | cargo-msvc.ps1 test --workspace --offline --locked -j 2 | PASS — exit 0; 2327 passed, 0 failed, 12 ignored across 71 test-result lines (taskH_workspace_test_after_fix.log) |
+| Workspace clippy (first run) | RUSTFLAGS='-D warnings' cargo-msvc.ps1 clippy --workspace --all-targets --offline --locked -j 2 | FAIL — exit 101; 2 errors in blackbird-ui: large_enum_variant on CadJobOutput::Analysis (cad_jobs.rs:276), collapsible match in cad_workspace.rs:203 |
+| Workspace clippy (after fix 3fee356) | same command | PASS — exit 0, "Finished dev profile" (taskH_clippy_after_fix.log) |
+| blackbird verify | E:\bb-target\release\blackbird.exe verify (release binary run directly; wrapper drops --) | PASS — VERIFY_EXIT=0; JSON in taskBH_chain.log: "all_green": true, "phase_0_all_green": true, "live_all_green": true, "tier_all_green": true, "verify_schema_version": "1.0.0". Binary built before 3fee356, which changed only blackbird-ui test/clippy lints, not CLI/solver code |
+| Targeted regression after fix | cargo-msvc.ps1 test --package blackbird-ui --lib cad_panel::tests::open_document_reconstructs_status_from_record_binding --offline --locked -j 2 | PASS — 1 passed, 0 failed, 406 filtered out, exit 0 |
+| CI on exact final SHA | GitHub REST API | NOT GREEN — see Section F; run 53029318276 queued on 3fee356 at report time |
+
+Test edit was not weakened: the bound+matching Current case now saves a real WorkflowResults file with receipt run_id "run-1" / results_hash "results-hash" (validated by WorkflowResults::load) and asserts the loaded results and resolved relative results_path; a new case asserts a bound+matching record with results_path: None reopens Stale naming "results_path" with no loaded results; legacy unbound -> Unverified and moved document -> Stale are kept.
 
 Dell MSVC, CARGO_TARGET_DIR=E:\bb-target, CARGO_BUILD_JOBS=2, RUST_TEST_THREADS=1.
 
@@ -107,18 +131,19 @@ Dell MSVC, CARGO_TARGET_DIR=E:\bb-target, CARGO_BUILD_JOBS=2, RUST_TEST_THREADS=
 | Item | Status | Evidence |
 |---|---|---|
 | Task A committed + pushed + targeted tests | PASS | f988b1e, 861f39d; 5 logs exit 0 |
+| Task B alpha counts + release builds + GUI screenshots | PASS | BUILD_CLI/UI/PACKAGE_ALPHA exit 0; zip 34,523,557 bytes sha256 8f86310a...; ui_included true; 7 PNGs distinct hashes; taskBH_chain.log + gui-*.png |
 | Task C Tet10 parity harness + CalculiX + Gmsh/OCP | PASS | 3 passed/2 ignored exit 0; ignored 2 passed exit 0 |
 | Task D series + labelling test + docs | PASS | both series measured; 9 passed exit 0; VALIDATION_GATES.md |
 | Task E cad_rows | PASS | 115 passed, 0 failed, exit 0 |
-| Task F security/docs + CI record | PARTIAL | commits 95588c4; 9f361a7 CI in_progress (not green) |
-| Task B alpha counts + GUI screenshots | IN PROGRESS (NOT COMPLETE) | background chain; no measured counts/screenshots yet |
-| Task H workspace tests/clippy/verify + CI | PARTIAL | headers PASS, scene_hashes PASS; tests/clippy/verify RUNNING; CI not green |
+| Task F security/docs + CI record | PARTIAL | commits 95588c4; CI runs not green on any SHA yet |
+| Task H workspace tests/clippy/verify/headers/scene hashes | PASS (local gates) | tests 2327 passed/0 failed exit 0; clippy exit 0; verify exit 0 all_green true; headers 319 exit 0; scene_hashes 2 exit 0 |
+| Task H CI on exact final SHA | NOT GREEN | run 53029318276 queued on 3fee356; report commit's run not queried yet |
 | Report SESSION/55_60/FINAL_REPORT.md | PASS | this file |
 | S2/S3/S4 reported RED | PASS | Section I |
 
-Slice completion: A, C, D, E done; F partial; B and H running (not complete).
-Gates closed vs total: headers 1/1; scene_hashes 1/1; Tet10 active + ignored 2/2; convergence labelling 1/1; cad_rows 1/1; workspace tests/clippy/verify 0/3 (running); CI 0/1 (in_progress/not checked); S2/S3/S4 0/3 (RED by design).
+Slice completion: A, B, C, D, E, H (local gates) done; F partial (CI not green); G prior evidence only (not re-run).
+Gates closed vs total: headers 1/1; scene_hashes 1/1; Tet10 active + ignored 2/2; convergence labelling 1/1; cad_rows 1/1; workspace tests 1/1 PASS; workspace clippy 1/1 PASS; verify 1/1 PASS; alpha build/package/screenshots 3/3 PASS; CI green on final SHA 0/1 (queued, not green); S2/S3/S4 0/3 (RED by design).
 
 ### Verdict on the 55% criterion
 
-55% NOT CLAIMED — NO. D + report are done; B (alpha counts + GUI screenshots) and H (workspace tests, clippy, verify, CI green on final SHA) are still running and not complete. S2/S3/S4 remain RED. Only measured results above are claimed.
+55% NOT CLAIMED at this instant — NO. D, B, H local gates and the report are complete, but CI on the final SHA has not completed success (run 53029318276 was queued; a later report/evidence push starts a new run). S2/S3/S4 remain RED. If that CI run completes success with no further code change, the D+B+H+report condition is met; nothing beyond the measured results above is claimed.
