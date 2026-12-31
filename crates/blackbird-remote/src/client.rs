@@ -164,15 +164,7 @@ impl WorkerClient {
                 message,
             });
         }
-        let value: Value = serde_json::from_str(&body).map_err(|e| RemoteError::Http {
-            url,
-            message: format!("submit response is not JSON: {e}"),
-        })?;
-        value
-            .get("job_id")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .ok_or_else(|| RemoteError::BadResultBundle("submit response has no job_id".to_string()))
+        parse_submit_response(&url, &body)
     }
 
     /// `GET /jobs/<id>`.
@@ -278,6 +270,28 @@ impl WorkerClient {
     }
 }
 
+/// Parses a submit response body, returning the worker-assigned job id.
+/// A duplicate `job_id` would last-win silently and the client would
+/// poll/cancel/fetch a different job than a first-win reader sees, so
+/// refuse duplicate keys by name after a successful parse.
+fn parse_submit_response(url: &str, body: &str) -> Result<String, RemoteError> {
+    let value: Value = serde_json::from_str(body).map_err(|e| RemoteError::Http {
+        url: url.to_string(),
+        message: format!("submit response is not JSON: {e}"),
+    })?;
+    if let Some(message) = duplicate_key_message("submit response", body) {
+        return Err(RemoteError::Http {
+            url: url.to_string(),
+            message,
+        });
+    }
+    value
+        .get("job_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| RemoteError::BadResultBundle("submit response has no job_id".to_string()))
+}
+
 /// Parses a result-bundle body. Split out of `result` so the parse
 /// contract is testable without a live worker.
 fn parse_result_bundle(body: &str) -> Result<ResultBundle, RemoteError> {
@@ -297,12 +311,18 @@ fn parse_result_bundle(body: &str) -> Result<ResultBundle, RemoteError> {
 /// The duplicate-key refusal for one raw JSON document, if it has one.
 /// Call only after a successful parse (the scanner's contract).
 fn duplicate_key_error(context: &str, text: &str) -> Option<RemoteError> {
+    duplicate_key_message(context, text).map(RemoteError::BadResultBundle)
+}
+
+/// The duplicate-key refusal message for one raw JSON document, if any.
+/// Call only after a successful parse (the scanner's contract).
+fn duplicate_key_message(context: &str, text: &str) -> Option<String> {
     blackbird_ext_host::duplicate_json_key(text).map(|(key, line, column)| {
-        RemoteError::BadResultBundle(format!(
+        format!(
             "{context} has duplicate JSON key `{key}` at line {line}, column {column}: \
              serde keeps only the last occurrence, so the earlier `{key}` would be \
              silently dropped; keep exactly one `{key}` per object"
-        ))
+        )
     })
 }
 
@@ -494,6 +514,83 @@ fn decode_artifact(artifact: &Artifact) -> Result<Vec<u8>, RemoteError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read as _, Write as _};
+
+    /// One-shot HTTP server returning a canned status/body, so client
+    /// response parsing is testable without a live worker.
+    fn canned_client(status: u16, body: &str) -> WorkerClient {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = body.to_string();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 65536];
+                let mut req = Vec::new();
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req.extend_from_slice(&buf[..n]);
+                            let text = String::from_utf8_lossy(&req);
+                            if let Some(pos) = text.find("\r\n\r\n") {
+                                let len = text[..pos]
+                                    .lines()
+                                    .find_map(|l| {
+                                        l.to_ascii_lowercase()
+                                            .strip_prefix("content-length:")
+                                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                                    })
+                                    .unwrap_or(0);
+                                if req.len() >= pos + 4 + len {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        WorkerClient::new(format!("http://{addr}"), "test-token")
+    }
+
+    fn dummy_bundle() -> CaseBundle {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": "1", "case_name": "c", "scene_json": "{}",
+            "solver": "panel_2d"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn submit_refuses_duplicate_json_keys() {
+        // Duplicate job_id last-wins pre-fix: client polls the second job.
+        let client = canned_client(
+            201,
+            r#"{"job_id":"job-1","job_id":"job-2","status":"queued"}"#,
+        );
+        let err = client.submit(&dummy_bundle()).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate JSON key `job_id`"),
+            "{err}"
+        );
+        // Escaped spelling collides too.
+        let client = canned_client(201, r#"{"job_id":"job-1","job\u005fid":"job-2"}"#);
+        let err = client.submit(&dummy_bundle()).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate JSON key `job_id`"),
+            "{err}"
+        );
+        // Controls: clean body returns its id; missing id still refused.
+        let client = canned_client(201, r#"{"job_id":"job-1","status":"queued"}"#);
+        assert_eq!(client.submit(&dummy_bundle()).unwrap(), "job-1");
+        let client = canned_client(201, r#"{"status":"queued"}"#);
+        assert!(client.submit(&dummy_bundle()).is_err());
+    }
 
     fn bundle_json(results: &str) -> String {
         format!(
