@@ -51,10 +51,8 @@
 //! `powershell -File`, so the wrapper is invoked the way its author intended
 //! instead of being handed to `CreateProcess` as an unopenable file.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use blackbird_core::CancelToken;
 use blackbird_ext_abi::{BackendKind, ExtFilePin, ExtensionManifest};
@@ -440,9 +438,6 @@ pub fn build_extension_cancellable(
     })
 }
 
-/// How often a running cargo child is checked against the cancel token.
-const CARGO_CANCEL_POLL: Duration = Duration::from_millis(20);
-
 enum CargoRunError {
     Cancelled,
     Spawn(std::io::Error),
@@ -463,67 +458,35 @@ fn run_cargo_cancellable(
     dir: &Path,
     cancel: &CancelToken,
 ) -> Result<std::process::Output, CargoRunError> {
-    if cancel.is_cancelled() {
-        return Err(CargoRunError::Cancelled);
-    }
-    let mut child = Command::new(program)
-        .args(args)
-        .current_dir(dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(CargoRunError::Spawn)?;
-    let mut stdout_pipe = child.stdout.take();
-    let stdout_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(pipe) = stdout_pipe.as_mut() {
-            let _ = pipe.read_to_end(&mut buf);
+    let outcome = blackbird_core::job_runner::run_subprocess_managed(
+        "ext-host-cargo",
+        program,
+        args,
+        dir,
+        cancel,
+        None,
+    )
+    .map_err(|e| match e {
+        blackbird_core::job_runner::JobRunnerError::Cancelled { .. } => CargoRunError::Cancelled,
+        blackbird_core::job_runner::JobRunnerError::Spawn { source, .. } => {
+            CargoRunError::Spawn(source)
         }
-        buf
-    });
-    let mut stderr_pipe = child.stderr.take();
-    let stderr_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(pipe) = stderr_pipe.as_mut() {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if cancel.is_cancelled() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    // Do not join the reader threads: a grandchild the
-                    // child spawned (rustc under cargo, `sleep` under a
-                    // wrapper script) inherits the pipes and would keep
-                    // them open long after the child died, turning the
-                    // cancel back into a wait. The readers are detached;
-                    // they end when the pipes finally close and their
-                    // buffers are dropped with them.
-                    drop(stdout_reader);
-                    drop(stderr_reader);
-                    return Err(CargoRunError::Cancelled);
-                }
-                std::thread::sleep(CARGO_CANCEL_POLL);
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                drop(stdout_reader);
-                drop(stderr_reader);
-                return Err(CargoRunError::Spawn(e));
-            }
-        }
+        other => CargoRunError::Spawn(std::io::Error::other(other.to_string())),
+    })?;
+    #[cfg(unix)]
+    let status = {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(outcome.exit_code.unwrap_or(1) << 8)
     };
-    let stdout = stdout_reader.join().unwrap_or_default();
-    let stderr = stderr_reader.join().unwrap_or_default();
+    #[cfg(windows)]
+    let status = {
+        use std::os::windows::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(outcome.exit_code.unwrap_or(1) as u32)
+    };
     Ok(std::process::Output {
         status,
-        stdout,
-        stderr,
+        stdout: outcome.stdout,
+        stderr: outcome.stderr,
     })
 }
 
