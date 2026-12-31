@@ -1468,7 +1468,11 @@ fn write_results_atomic(path: &Path, bytes: &[u8]) -> Result<(), WorkflowError> 
         }
         if path.exists() {
             std::fs::copy(path, &bak_tmp).map_err(|e| io(&bak, e))?;
-            std::fs::File::open(&bak_tmp)
+            // `File::open` is read-only; Windows requires write access for
+            // `FlushFileBuffers` (`sync_all`).
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&bak_tmp)
                 .and_then(|f| f.sync_all())
                 .map_err(|e| io(&bak, e))?;
             std::fs::rename(&bak_tmp, &bak).map_err(|e| io(&bak, e))?;
