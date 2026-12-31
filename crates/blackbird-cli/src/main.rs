@@ -6978,8 +6978,23 @@ fn cmd_cad_build(req: CadBuildRequest<'_>) -> Result<()> {
             Some(p) => {
                 let text = std::fs::read_to_string(p)
                     .with_context(|| format!("reading body parameters {} ", p.display()))?;
-                Ok(serde_json::from_str(&text)
-                    .with_context(|| format!("parsing body parameters {} ", p.display()))?)
+                let value: serde_json::Value = serde_json::from_str(&text)
+                    .with_context(|| format!("parsing body parameters {} ", p.display()))?;
+                // That parse already dropped any earlier duplicate key
+                // silently; refuse the raw text instead of building a
+                // body from parameters the file did not unambiguously
+                // state. This runs before any flag override, build, or
+                // write, for every body kind.
+                if let Some((key, line, column)) = blackbird_ext_host::duplicate_json_key(&text) {
+                    anyhow::bail!(
+                        "body parameters {} contain duplicate JSON key `{key}` \
+                         at line {line}, column {column}: serde keeps only the last \
+                         occurrence, so the earlier `{key}` would be silently dropped; \
+                         keep exactly one `{key}` per object",
+                        p.display()
+                    );
+                }
+                Ok(value)
             }
             None => Ok(default_json),
         }

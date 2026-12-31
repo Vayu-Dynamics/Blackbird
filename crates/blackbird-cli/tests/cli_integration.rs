@@ -5610,6 +5610,204 @@ fn cad_build_params_refuse_typos_and_apply_sweep() {
     );
 }
 
+/// Duplicate keys in a `cad build --params` file are refused before
+/// anything is built or written: serde would keep only the last, so
+/// the body built would not be the one the file first described.
+#[test]
+fn cad_build_params_refuse_duplicate_json_keys() {
+    let dir = temp_dir("cad-build-dup-params");
+    let wing_tail = r#""root_chord_m":1.5,"tip_chord_m":1.0,
+            "thickness_ratio":0.12,"span_stations":9,"chord_points":24}"#;
+
+    // A repeated span names the file, the key, and where it repeats;
+    // neither the STL nor its validation report is written.
+    let dup = write(
+        &dir,
+        "wing_dup_span.json",
+        &format!(r#"{{"span_m":10.0,"span_m":2.0,{wing_tail}"#),
+    );
+    let out_stl = dir.join("wing_dup.stl");
+    let err = assert_fails(
+        &run(
+            &dir,
+            &[
+                "cad",
+                "build",
+                "wing",
+                out_stl.to_str().unwrap(),
+                "--params",
+                dup.to_str().unwrap(),
+            ],
+        ),
+        "cad build wing duplicate span_m",
+    );
+    assert!(err.contains("wing_dup_span.json"), "stderr: {err}");
+    assert!(err.contains("duplicate JSON key `span_m`"), "stderr: {err}");
+    assert!(err.contains("line 1, column 16"), "stderr: {err}");
+    assert!(!out_stl.exists(), "no STL written for refused params");
+    assert!(
+        !out_stl.with_extension("validation.json").exists(),
+        "no validation report written for refused params"
+    );
+
+    // A duplicate inside the nested airfoil object is refused too.
+    let nested = write(
+        &dir,
+        "wing_dup_airfoil.json",
+        &format!(
+            r#"{{"span_m":10.0,{wing_tail}"#
+        )
+        .replace(
+            "\"chord_points\":24}",
+            "\"chord_points\":24,\"airfoil\":{\"kind\":\"naca4\",\"code\":\"0012\",\"code\":\"2412\"}}",
+        ),
+    );
+    let err = assert_fails(
+        &run(
+            &dir,
+            &[
+                "cad",
+                "build",
+                "wing",
+                out_stl.to_str().unwrap(),
+                "--params",
+                nested.to_str().unwrap(),
+            ],
+        ),
+        "cad build wing nested duplicate code",
+    );
+    assert!(err.contains("duplicate JSON key `code`"), "stderr: {err}");
+    assert!(!out_stl.exists(), "no STL written for refused params");
+
+    // An escaped spelling of the same key still collides.
+    let escaped = write(
+        &dir,
+        "wing_dup_escaped.json",
+        &format!(r#"{{"span_m":10.0,"span\u005fm":2.0,{wing_tail}"#),
+    );
+    let err = assert_fails(
+        &run(
+            &dir,
+            &[
+                "cad",
+                "build",
+                "wing",
+                out_stl.to_str().unwrap(),
+                "--params",
+                escaped.to_str().unwrap(),
+            ],
+        ),
+        "cad build wing escaped duplicate span_m",
+    );
+    assert!(err.contains("duplicate JSON key `span_m`"), "stderr: {err}");
+
+    // The refusal covers every body kind, not just wing: a repeated
+    // rocket length is refused before the rocket is built.
+    let rocket = write(
+        &dir,
+        "rocket_dup_length.json",
+        r#"{"length_m":1.4,"length_m":0.7,"body_diameter_m":0.12,
+            "nose_shape":"ogive","nose_length_m":0.35,"nose_stations":12,
+            "body_axial_stations":8,"radial_points":24,"fin_count":3,
+            "fin_root_chord_m":0.2,"fin_tip_chord_m":0.1,"fin_span_m":0.11,
+            "fin_thickness_m":0.005,"motor_mount_length_m":0.3,
+            "motor_mount_outer_diameter_m":0.07,
+            "motor_mount_inner_diameter_m":0.06}"#,
+    );
+    let rocket_stl = dir.join("rocket_dup.stl");
+    let err = assert_fails(
+        &run(
+            &dir,
+            &[
+                "cad",
+                "build",
+                "rocket",
+                rocket_stl.to_str().unwrap(),
+                "--params",
+                rocket.to_str().unwrap(),
+            ],
+        ),
+        "cad build rocket duplicate length_m",
+    );
+    assert!(
+        err.contains("duplicate JSON key `length_m`"),
+        "stderr: {err}"
+    );
+    assert!(!rocket_stl.exists(), "no STL written for refused params");
+
+    // Controls: clean params build, a single escaped key builds, and
+    // a wing flag still overrides the params file (the file's airfoil
+    // code is invalid on its own, so a successful build proves the
+    // flag won).
+    let clean = write(
+        &dir,
+        "wing_clean.json",
+        &format!(r#"{{"span_m":10.0,{wing_tail}"#),
+    );
+    let built = assert_ok(
+        &run(
+            &dir,
+            &[
+                "cad",
+                "build",
+                "wing",
+                out_stl.to_str().unwrap(),
+                "--params",
+                clean.to_str().unwrap(),
+            ],
+        ),
+        "cad build wing clean params",
+    );
+    assert_eq!(built["valid_for_solver"], true, "{built}");
+
+    let single_escaped = write(
+        &dir,
+        "wing_escaped_key.json",
+        &format!(r#"{{"span\u005fm":10.0,{wing_tail}"#),
+    );
+    let built = assert_ok(
+        &run(
+            &dir,
+            &[
+                "cad",
+                "build",
+                "wing",
+                out_stl.to_str().unwrap(),
+                "--params",
+                single_escaped.to_str().unwrap(),
+            ],
+        ),
+        "cad build wing single escaped key",
+    );
+    assert_eq!(built["valid_for_solver"], true, "{built}");
+
+    let bad_code = write(
+        &dir,
+        "wing_bad_code.json",
+        &format!(r#"{{"span_m":10.0,{wing_tail}"#).replace(
+            "\"chord_points\":24}",
+            "\"chord_points\":24,\"airfoil\":{\"kind\":\"naca4\",\"code\":\"ab12\"}}",
+        ),
+    );
+    let built = assert_ok(
+        &run(
+            &dir,
+            &[
+                "cad",
+                "build",
+                "wing",
+                out_stl.to_str().unwrap(),
+                "--params",
+                bad_code.to_str().unwrap(),
+                "--airfoil",
+                "2412",
+            ],
+        ),
+        "cad build wing flag overrides params airfoil",
+    );
+    assert_eq!(built["valid_for_solver"], true, "{built}");
+}
+
 #[test]
 fn cad_build_wing_applies_airfoil_and_incidence_flags() {
     // F8: `cad build wing --airfoil 2412 --root-incidence-deg ...
