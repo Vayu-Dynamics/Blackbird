@@ -883,6 +883,13 @@ while True:
         sys.stdout.flush()
     elif name == "wrong_id":
         answer({"id": rid + 1, "ok": True, "result": {}})
+    elif name == "dup_result":
+        # Raw line, not json.dumps: a dict cannot carry the duplicate `cl`
+        # this gate exists to refuse.
+        sys.stdout.write(
+            '{"id": %d, "ok": true, "result": {"cl": 0.44, "cl": 9.99}}\n' % rid
+        )
+        sys.stdout.flush()
     elif name == "fail":
         answer({"id": rid, "ok": False, "error": "the model refused the input"})
     elif name == "once":
@@ -921,16 +928,25 @@ fn write_process_extension(root: &Path) -> PathBuf {
                 .expect("chmod the launcher");
         }
     }
-    let capabilities = ["echo", "hang", "garbage", "wrong_id", "fail", "once", "oversize"]
-        .iter()
-        .map(|name| {
-            format!(
-                r#"{{"kind":"mcp_tool","id":"user.proc.{name}","mode":"add",
+    let capabilities = [
+        "echo",
+        "hang",
+        "garbage",
+        "wrong_id",
+        "dup_result",
+        "fail",
+        "once",
+        "oversize",
+    ]
+    .iter()
+    .map(|name| {
+        format!(
+            r#"{{"kind":"mcp_tool","id":"user.proc.{name}","mode":"add",
                      "description":"process gate fixture"}}"#
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",\n    ");
+        )
+    })
+    .collect::<Vec<_>>()
+    .join(",\n    ");
     write(
         &dir.join("extension.json"),
         &manifest_json("user.proc", "process", entry, &capabilities),
@@ -1057,6 +1073,47 @@ fn a_process_mod_answers_and_bad_lines_are_refused_naming_them() {
     let text = err.to_string();
     assert!(text.contains("answered request"), "{text}");
     assert!(text.contains("to request"), "{text}");
+
+    registry.unload("user.proc").expect("unload");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Gate: a process response whose result carries a duplicate JSON key is
+/// refused naming the key and the extension. The host re-encodes the parsed
+/// result, so without a raw-line scan serde's last-wins survivor (`cl: 9.99`)
+/// would be all that reached the caller and the contradicted first value
+/// would be erased. The refusal is not a kill: the child stays usable.
+#[test]
+fn process_response_duplicate_result_keys_are_refused() {
+    let root = test_root("process-dup-result");
+    write_process_extension(&root);
+    let mut registry = discovered(&root);
+    registry
+        .load("user.proc")
+        .expect("load the process extension");
+    let token = CancelToken::never();
+
+    let out = registry
+        .invoke("user.proc.echo", b"{}", &token)
+        .expect("echo works before the duplicate");
+    let out: serde_json::Value = serde_json::from_slice(&out).expect("json");
+    assert_eq!(out["cl"], 0.44);
+
+    let err = registry
+        .invoke("user.proc.dup_result", b"{}", &token)
+        .expect_err("a duplicate result key is refused, not last-won");
+    let text = err.to_string();
+    assert!(text.contains("duplicate JSON key `cl`"), "{text}");
+    assert!(
+        text.contains("user.proc"),
+        "must name the extension: {text}"
+    );
+
+    let out = registry
+        .invoke("user.proc.echo", b"{}", &token)
+        .expect("the child was refused, not killed: echo still works");
+    let out: serde_json::Value = serde_json::from_slice(&out).expect("json");
+    assert_eq!(out["cl"], 0.44);
 
     registry.unload("user.proc").expect("unload");
     std::fs::remove_dir_all(&root).ok();

@@ -359,6 +359,22 @@ impl ExtensionBackend for ProcessBackend {
                 "the child's line is not a `{PROCESS_PROTOCOL}` response: {e} (line: {answer})"
             ))
         })?;
+        // Duplicate keys anywhere in the line, the result included: serde
+        // keeps only the last occurrence when parsing into `Response`, and
+        // the result is re-encoded from that survivor below, so a result
+        // like `{"cl":0.44,"cl":9.99}` would reach the caller as just
+        // `9.99` with the contradicted first value erased. Scan the raw
+        // line (only now that it is known-valid JSON) and refuse naming
+        // the key, without echoing the line. The child is not killed: it
+        // answered, and the next call may answer cleanly.
+        if let Some((key, line, column)) = blackbird_ext_abi::manifest::duplicate_json_key(answer) {
+            return Err(self.refuse(&format!(
+                "the child's response carries duplicate JSON key `{key}` at line {line}, \
+                 column {column}: serde keeps only the last occurrence, so the earlier \
+                 `{key}` would be silently dropped when the result is re-encoded; keep \
+                 exactly one `{key}` per object"
+            )));
+        }
         if response.id != id {
             return Err(self.refuse(&format!(
                 "the child answered request {} to request {id}: responses must carry the id \
