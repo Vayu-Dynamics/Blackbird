@@ -190,27 +190,41 @@ fn serve_stdio(queue: Arc<PersistentJobQueue>) {
         if trimmed.is_empty() {
             continue;
         }
-        let request: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(e) => {
-                let out = reply(Value::Null, Err(format!("invalid JSON: {e}")));
-                let _ = writeln!(stdout, "{out}");
-                let _ = stdout.flush();
-                continue;
-            }
-        };
-        let id = request.get("id").cloned().unwrap_or(Value::Null);
-        let method = request
-            .get("method")
-            .and_then(|m| m.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let params = request.get("params").cloned().unwrap_or(Value::Null);
-        let handled = handle(&queue, &method, &params);
-        let out = reply(id, handled);
+        let out = dispatch_line(&queue, trimmed);
         let _ = writeln!(stdout, "{out}");
         let _ = stdout.flush();
     }
+}
+
+/// One stdio JSON-RPC request line in, one reply value out.
+fn dispatch_line(queue: &PersistentJobQueue, trimmed: &str) -> Value {
+    let request: Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(e) => return reply(Value::Null, Err(format!("invalid JSON: {e}"))),
+    };
+    // Duplicate keys have already last-won in the parsed `Value` (a second
+    // `method`, `params.job_id`, or scene field silently replaces the
+    // first), so scan the raw line and refuse by name before dispatch --
+    // the same guard the MCP transport applies. The reply id is null: a
+    // duplicated `id` cannot be echoed honestly.
+    if let Some((key, line, column)) = blackbird_ext_abi::manifest::duplicate_json_key(trimmed) {
+        return reply(
+            Value::Null,
+            Err(format!(
+                "invalid JSON: duplicate JSON key `{key}` at line {line}, column {column}: \
+                 serde keeps only the last occurrence, so the earlier `{key}` would be \
+                 silently dropped; keep exactly one `{key}` per object"
+            )),
+        );
+    }
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    let method = request
+        .get("method")
+        .and_then(|m| m.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let params = request.get("params").cloned().unwrap_or(Value::Null);
+    reply(id, handle(queue, &method, &params))
 }
 
 fn handle(queue: &PersistentJobQueue, method: &str, params: &Value) -> Result<Value, String> {
@@ -342,6 +356,64 @@ mod tests {
         // An unknown method names the ones that exist instead of a bare error.
         let err = handle(&queue, "jobs.nope", &Value::Null).unwrap_err();
         assert!(err.contains("jobs.submit"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn stdio_line_refuses_duplicate_json_keys() {
+        let dir = std::env::temp_dir().join("blackbird_d_dup_keys_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let queue = PersistentJobQueue::open(dir.join("jobs.json"), dir.clone()).unwrap();
+        // Duplicate nested in the scene: refused naming the key, id null,
+        // and no job is issued.
+        let scene = r#"{"schema_version":"0.1.0","case_name":"dup","airfoil":{"kind":"naca4","code":"0012"},"operating_point":{"angle_of_attack_deg":2.0,"angle_of_attack_deg":9.0,"reynolds_number":500000.0}}"#;
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":7,"method":"jobs.submit","params":{{"scene":{scene}}}}}"#
+        );
+        let out = dispatch_line(&queue, &line);
+        assert_eq!(out["id"], Value::Null, "{out}");
+        let msg = out["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            msg.contains("duplicate JSON key `angle_of_attack_deg`"),
+            "{out}"
+        );
+        assert!(out.get("result").is_none(), "{out}");
+        // Duplicate top-level method and params.job_id, and an escaped
+        // spelling of `force`, are likewise refused by name.
+        for (line, key) in [
+            (
+                r#"{"id":1,"method":"health","method":"jobs.cancel"}"#,
+                "method",
+            ),
+            (
+                r#"{"id":2,"method":"jobs.get","params":{"job_id":"a","job_id":"b"}}"#,
+                "job_id",
+            ),
+            (
+                r#"{"id":3,"method":"health","params":{"force":true,"\u0066orce":false}}"#,
+                "force",
+            ),
+        ] {
+            let out = dispatch_line(&queue, line);
+            assert_eq!(out["id"], Value::Null, "{out}");
+            let msg = out["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                msg.contains(&format!("duplicate JSON key `{key}`")),
+                "{out}"
+            );
+        }
+        // Controls: same key in sibling objects and duplicate-looking text
+        // inside a string value are fine; a clean health line echoes its id;
+        // malformed JSON keeps the existing reply.
+        let out = dispatch_line(
+            &queue,
+            r#"{"id":4,"method":"health","params":{"a":{"x":1},"b":{"x":2},"note":"\"x\":1,\"x\":2"}}"#,
+        );
+        assert_eq!(out["id"], 4, "{out}");
+        assert_eq!(out["result"]["status"], "ok", "{out}");
+        let out = dispatch_line(&queue, "{not json");
+        let msg = out["error"]["message"].as_str().unwrap_or_default();
+        assert!(msg.starts_with("invalid JSON:"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
