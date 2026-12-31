@@ -277,6 +277,16 @@ pub fn referenced_paths(scene: &CaseScene) -> Vec<String> {
     out
 }
 
+/// The key two bundle paths must not share: NFC, then lowercased, then
+/// NFC again (lowercasing can itself produce a decomposed sequence).
+/// Paths equal under this key are the same file on case-insensitive or
+/// normalization-insensitive filesystems even when their bytes differ.
+fn bundle_path_collision_key(path: &str) -> String {
+    let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
+    nfc.normalize(&nfc.normalize(path).to_lowercase())
+        .into_owned()
+}
+
 /// Validates a bundle completely before the worker writes anything.
 ///
 /// Checks, in order: schema version, scene parse and hash, solver match,
@@ -346,17 +356,24 @@ pub fn resolve_bundle(bundle: &CaseBundle, max_bytes: usize) -> Result<ResolvedB
                 file.path
             )));
         }
-        // Case-only collisions too: `Mesh.dat` and `mesh.dat` are distinct
+        // Case-only and normalization-only collisions too: `Mesh.dat` and
+        // `mesh.dat`, or NFC and NFD spellings of one name, are distinct
         // here and both hash-valid, but the worker writes files
         // sequentially, so on a case-insensitive filesystem (NTFS, APFS)
-        // the second write truncates the first and one file silently
-        // overwrites the other while the scene hash still verifies.
-        // Compare the whole path case-insensitively, directories included.
-        let folded = file.path.to_lowercase();
-        if let Some((accepted, _)) = files.iter().find(|(p, _)| p.to_lowercase() == folded) {
+        // or a normalization-insensitive one (APFS) the second write
+        // truncates the first and one file silently overwrites the other
+        // while the scene hash still verifies. Compare the whole path,
+        // directories included, under the collision key. A lone non-NFC
+        // path is fine; only a colliding pair is refused.
+        let folded = bundle_path_collision_key(&file.path);
+        if let Some((accepted, _)) = files
+            .iter()
+            .find(|(p, _)| bundle_path_collision_key(p) == folded)
+        {
             return Err(RemoteError::InvalidBundle(format!(
                 "bundle carries `{}` and `{}`, which collide on case-insensitive \
-                 filesystems: the second write would silently overwrite the first",
+                 or normalization-insensitive filesystems: the second write would \
+                 silently overwrite the first",
                 accepted, file.path
             )));
         }
@@ -611,5 +628,45 @@ mod tests {
         ] {
             validate_bundle_path(path).expect("a plain relative name stays valid");
         }
+    }
+
+    #[test]
+    fn normalization_colliding_bundle_paths_are_refused() {
+        // NFC and NFD spellings are distinct here and both hash-valid, but
+        // on a normalization-insensitive filesystem (APFS) the worker's
+        // second sequential write truncates the first, so one silently
+        // overwrites the other while the hashes still verify.
+        let refused: &[(&str, &str)] = &[
+            ("caf\u{e9}.dat", "cafe\u{301}.dat"),
+            ("caf\u{e9}/mesh.dat", "cafe\u{301}/mesh.dat"),
+            ("CAF\u{c9}.dat", "cafe\u{301}.dat"),
+            ("\u{ac00}.dat", "\u{1100}\u{1161}.dat"),
+        ];
+        for (first, second) in refused {
+            let bundle = bundle_with(vec![(first, b"first"), (second, b"second")]);
+            let err = resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES)
+                .expect_err("normalization-colliding paths are refused, not overwritten");
+            let text = err.to_string();
+            assert!(
+                text.contains(&format!("`{first}`")),
+                "must name both: {text}"
+            );
+            assert!(
+                text.contains(&format!("`{second}`")),
+                "must name both: {text}"
+            );
+            assert!(text.contains("normalization-insensitive"), "{text}");
+        }
+
+        // Controls: a lone non-NFC path is not refused, and names that
+        // merely lose an accent are distinct files.
+        let bundle = bundle_with(vec![("cafe\u{301}.dat", b"only")]);
+        let resolved =
+            resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES).expect("a lone NFD path resolves");
+        assert_eq!(resolved.files.len(), 1);
+        let bundle = bundle_with(vec![("caf\u{e9}.dat", b"first"), ("cafe.dat", b"second")]);
+        let resolved = resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES)
+            .expect("accented and unaccented names are distinct");
+        assert_eq!(resolved.files.len(), 2);
     }
 }
