@@ -12112,6 +12112,18 @@ fn cmd_ext_call(
     serde_json::from_str::<serde_json::Value>(&text).with_context(|| {
         format!("the arguments to `{address}` must be JSON (an object is the usual shape)")
     })?;
+    // That parse already dropped any earlier duplicate key silently;
+    // refuse the raw text (still before the boot) instead of handing
+    // the mod arguments the caller did not write. The arguments
+    // themselves are not echoed back.
+    if let Some((key, line, column)) = blackbird_ext_host::duplicate_json_key(&text) {
+        anyhow::bail!(
+            "the arguments to `{address}` contain duplicate JSON key `{key}` \
+             at line {line}, column {column}: serde keeps only the last \
+             occurrence, so the earlier `{key}` would be silently dropped; \
+             keep exactly one `{key}` per object"
+        );
+    }
     let host = flags.host()?;
     let mut registry = host.registry;
     let answer = registry

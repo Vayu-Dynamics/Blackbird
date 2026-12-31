@@ -67,9 +67,9 @@ use blackbird_ext_abi::ExtensionManifest;
 // `blackbird-ext-abi` directly would be a second place that knows the ABI
 // version.
 pub use blackbird_ext_abi::{
-    capability_address, parse_capability_address, AppliedCapability, AppliedExtension, BackendKind,
-    CapabilityDecl, CapabilityKind, CapabilityMode, ExtError, ExtFilePin, ALL_CAPABILITY_KINDS,
-    EXT_ABI_VERSION, EXT_SCHEMA_VERSION, SEALED_TARGETS,
+    capability_address, manifest::duplicate_json_key, parse_capability_address, AppliedCapability,
+    AppliedExtension, BackendKind, CapabilityDecl, CapabilityKind, CapabilityMode, ExtError,
+    ExtFilePin, ALL_CAPABILITY_KINDS, EXT_ABI_VERSION, EXT_SCHEMA_VERSION, SEALED_TARGETS,
 };
 
 pub use builder::{build_extension, build_extension_cancellable, BuildOptions, BuildReport};

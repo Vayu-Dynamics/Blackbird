@@ -6731,6 +6731,71 @@ fn ext_call_before_load_names_the_discovered_extension_and_its_load_command() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Duplicate keys in `ext call` arguments are refused before the boot:
+/// serde would keep only the last, so the mod would receive arguments
+/// the caller did not write, with no error anywhere.
+#[test]
+fn ext_call_refuses_duplicate_json_keys_in_arguments() {
+    let dir = temp_dir("ext-call-dup-args");
+    scaffold_rune_solver(&dir, "ext-root", "user.probe", PROBE_ANSWER);
+    let call = |extra: &[&str]| {
+        let mut argv = vec![
+            "--ext-dir",
+            "ext-root",
+            "--ext",
+            "user.probe",
+            "ext",
+            "call",
+            "solver:user.probe.main",
+        ];
+        argv.extend_from_slice(extra);
+        run(&dir, &argv)
+    };
+
+    // A repeated top-level key names the address, the key, and where
+    // it repeats, without echoing the arguments back.
+    let out = call(&["--args", "{\"alpha\":1,\"alpha\":2}"]);
+    let err = assert_fails(&out, "ext call with duplicate --args keys");
+    assert!(err.contains("solver:user.probe.main"), "{err}");
+    assert!(err.contains("duplicate JSON key `alpha`"), "{err}");
+    assert!(err.contains("line 1, column 12"), "{err}");
+
+    // Nested duplicates and an escaped spelling of the same key are
+    // refused too.
+    let out = call(&["--args", "{\"outer\":{\"alpha\":1,\"alpha\":2}}"]);
+    let err = assert_fails(&out, "ext call with nested duplicate --args keys");
+    assert!(err.contains("duplicate JSON key `alpha`"), "{err}");
+    let out = call(&["--args", "{\"alpha\":1,\"alph\\u0061\":2}"]);
+    let err = assert_fails(&out, "ext call with escaped duplicate --args key");
+    assert!(err.contains("duplicate JSON key `alpha`"), "{err}");
+
+    // Legal controls all answer with the mod's own numbers: a single
+    // key, no arguments at all, the same key in sibling objects,
+    // duplicate-looking text inside a string value, and unique keys
+    // read from --args-file.
+    for (label, extra) in [
+        ("single key", vec!["--args", "{\"alpha\":1}"]),
+        ("no args", vec![]),
+        (
+            "sibling nested same key",
+            vec!["--args", "{\"a\":{\"alpha\":1},\"b\":{\"alpha\":2}}"],
+        ),
+        (
+            "dup-looking string value",
+            vec!["--args", "{\"note\":\"{\\\"a\\\":1,\\\"a\\\":2}\"}"],
+        ),
+    ] {
+        let out = call(&extra);
+        let report = assert_ok(&out, label);
+        assert_eq!(report["answer"]["cl"], 0.42, "{label}");
+    }
+    std::fs::write(dir.join("args.json"), "{\"alpha\":1,\"beta\":2}").expect("write args file");
+    let out = call(&["--args-file", "args.json"]);
+    let report = assert_ok(&out, "--args-file with unique keys");
+    assert_eq!(report["answer"]["cl"], 0.42);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `reload` on a discovered but never-loaded mod loads it, and the report says
 /// what state it came from instead of implying it had been running.
 #[test]
