@@ -1297,6 +1297,18 @@ pub fn load_project_assembly(
     let raw = std::fs::read_to_string(&full)
         .map_err(|e| format!("failed to read '{}': {e}", full.display()))?;
     let value: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    // The parse above already dropped any earlier duplicate key
+    // silently (a `Value` object keeps the last occurrence), in
+    // the assembly or anywhere else in a scene-carrying file; a
+    // duplicated `material` would silently replace the first, so
+    // refuse the raw text.
+    if let Some((key, line, column)) = blackbird_ext_host::duplicate_json_key(&raw) {
+        return Err(format!(
+            "assembly file '{rel}' contains duplicate JSON key `{key}` at line {line}, \
+             column {column}: serde keeps only the last occurrence, so the earlier \
+             `{key}` would be silently dropped; keep exactly one `{key}` per object"
+        ));
+    }
     // A scene without an `aircraft` field is not an assembly: say so by
     // name instead of letting the assembly parse fail on `missing field
     // 'name'`, which sent the caller looking for a name the file never
@@ -5187,6 +5199,102 @@ mod tests {
         let bad = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"aircraft.list","arguments":{"assembly_path":"../outside.json"}}}).to_string();
         let resp = srv.handle_jsonrpc_line(&bad).unwrap();
         assert!(resp.get("error").is_some(), "escape must fail: {resp}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A duplicated key in an assembly file used to load keeping
+    /// only the last occurrence (the file parses through a serde
+    /// `Value`), so e.g. a second `material` silently replaced the
+    /// first. The raw text is refused, naming the key, before any
+    /// build output is written.
+    #[test]
+    fn aircraft_assembly_refuses_duplicate_json_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "bb-mcp-aircraft-dup-keys-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wing_params = r#"{"kind":"wing","root_chord_m":1.5,"tip_chord_m":1.0,"span_m":10.0,"thickness_ratio":0.12,"chord_points":24,"span_stations":9}"#;
+        let component = |material: &str| {
+            format!(r#"{{"name":"main_wing","kind":"wing",{material},"params":{wing_params}}}"#)
+        };
+        let assembly =
+            |name: &str, comp: &str| format!(r#"{{"name":{name},"components":[{comp}]}}"#);
+        let valid = assembly(r#""trainer""#, &component(r#""material":"Al 7075-T6""#));
+        let path = dir.join("assembly.json");
+        let load_err = |raw: &str| -> String {
+            std::fs::write(&path, raw).unwrap();
+            load_project_assembly(&dir, "assembly.json")
+                .expect_err("duplicate keys must refuse to load")
+        };
+
+        // Nested duplicate material: the steel would silently win.
+        let dup_material = assembly(
+            r#""trainer""#,
+            &component(r#""material":"Al 7075-T6","material":"Steel 4340""#),
+        );
+        let err = load_err(&dup_material);
+        assert!(err.contains("assembly file 'assembly.json'"), "{err}");
+        assert!(err.contains("duplicate JSON key `material`"), "{err}");
+        std::fs::write(&path, &dup_material).unwrap();
+        let err = mcp_aircraft_build(&dir, "assembly.json", "out")
+            .expect_err("duplicate material must refuse to build");
+        assert!(err.contains("duplicate JSON key `material`"), "{err}");
+        assert!(!dir.join("out").exists(), "no build output may be written");
+
+        // Top-level duplicate name.
+        let err = load_err(&format!(
+            r#"{{"name":"a","name":"b","components":[{}]}}"#,
+            component(r#""material":"Al 7075-T6""#)
+        ));
+        assert!(err.contains("duplicate JSON key `name`"), "{err}");
+
+        // Escaped spelling of material collides too.
+        let err = load_err(&assembly(
+            r#""trainer""#,
+            &component(r#""material":"Al 7075-T6","materi\u0061l":"Steel 4340""#),
+        ));
+        assert!(err.contains("duplicate JSON key `material`"), "{err}");
+
+        // Scene-carrying file: a duplicate outside `aircraft`
+        // refuses, and the duplicate check wins over the
+        // scene-without-aircraft refusal.
+        let err = load_err(&format!(
+            r#"{{"case_name":"x","case_name":"y","aircraft":{valid}}}"#
+        ));
+        assert!(err.contains("duplicate JSON key `case_name`"), "{err}");
+        let err = load_err(r#"{"case_name":"x","case_name":"y"}"#);
+        assert!(err.contains("duplicate JSON key `case_name`"), "{err}");
+
+        // Malformed JSON still reports the parse error first.
+        let err = load_err(r#"{"name":"a","name":"#);
+        assert!(!err.contains("duplicate JSON key"), "{err}");
+
+        // Legal: duplicate-looking text inside a string value loads.
+        std::fs::write(
+            &path,
+            assembly(
+                r#""{\"material\":\"Al\",\"material\":\"Steel\"}""#,
+                &component(r#""material":"Al 7075-T6""#),
+            ),
+        )
+        .unwrap();
+        let (loaded, _value) = load_project_assembly(&dir, "assembly.json").unwrap();
+        assert_eq!(loaded.components.len(), 1);
+
+        // Legal: the committed trainer file lists six components.
+        let trainer = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("cases")
+            .join("aircraft_trainer")
+            .join("aircraft.json");
+        std::fs::copy(&trainer, &path).unwrap();
+        let list = mcp_aircraft_list(&dir, "assembly.json").unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 6, "list: {list}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
