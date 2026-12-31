@@ -226,6 +226,18 @@ fn load_script_task_store(path: &Path) -> Result<(HashMap<String, ScriptTaskReco
             path.display()
         )
     };
+    // The parse above already dropped any earlier duplicate key
+    // silently (the tasks map keeps the last occurrence), in
+    // either store shape; a duplicated task id would lose a
+    // record and the next persist would make that loss
+    // permanent, so refuse the raw text as corrupt.
+    if let Some((key, line, column)) = blackbird_ext_host::duplicate_json_key(&raw) {
+        return Err(corrupt(format!(
+            "duplicate JSON key `{key}` at line {line}, column {column}: \
+             serde keeps only the last occurrence, so the earlier `{key}` \
+             would be silently dropped; keep exactly one `{key}` per object"
+        )));
+    }
     if next_seq == u64::MAX {
         return Err(corrupt(
             "next_seq is u64::MAX, so the next submit would wrap and reissue an id".to_string(),
@@ -588,6 +600,22 @@ fn load_lbm_external_task_store(
             path.display()
         )
     })?;
+    // The parse above already dropped any earlier duplicate key
+    // silently (the tasks map keeps the last occurrence); a
+    // duplicated task id would lose a record and the next
+    // persist would make that loss permanent, so refuse the
+    // raw text as corrupt.
+    if let Some((key, line, column)) = blackbird_ext_host::duplicate_json_key(&raw) {
+        return Err(format!(
+            "external LBM task store '{}' is corrupt (duplicate JSON key `{key}` \
+             at line {line}, column {column}: serde keeps only the last \
+             occurrence, so the earlier `{key}` would be silently dropped; \
+             keep exactly one `{key}` per object); refusing to start with \
+             an empty store and silently forget every issued external LBM task — move it aside \
+             to start fresh",
+            path.display()
+        ));
+    }
     if file.version != LBM_EXTERNAL_TASK_STORE_VERSION {
         return Err(format!(
             "external LBM task store '{}' has unsupported version {} (this server writes version {}); \
@@ -7002,6 +7030,114 @@ mod tests {
         // The 2_000-float sweep rides in the script outcome
         // above; the LBM request summary shape (cycle 10) has no
         // free-form array field.
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A duplicated task id in a store file used to load keeping
+    /// only the last record (the tasks maps are HashMaps), and
+    /// the next persist made that loss permanent. Both loaders
+    /// refuse the raw text as corrupt, naming the key.
+    #[test]
+    fn task_stores_refuse_duplicate_json_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "bb-mcp-dup-keys-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_id = "task-script-aaaaaaaaaaaa-0";
+        let rec = r#"{"status":"failed","error":"boom"}"#;
+
+        // Versioned script store, duplicated task id.
+        let path = dir.join("script_tasks.json");
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"version":1,"next_seq":1,"tasks":{{"{script_id}":{rec},"{script_id}":{rec}}}}}"#
+            ),
+        )
+        .unwrap();
+        let err = load_script_task_store(&path).expect_err("duplicate script id must refuse");
+        assert!(err.contains("corrupt"), "{err}");
+        assert!(
+            err.contains(&format!("duplicate JSON key `{script_id}`")),
+            "{err}"
+        );
+
+        // Legacy bare-map script store, duplicated task id.
+        std::fs::write(
+            &path,
+            format!(r#"{{"{script_id}":{rec},"{script_id}":{rec}}}"#),
+        )
+        .unwrap();
+        let err = load_script_task_store(&path).expect_err("legacy duplicate id must refuse");
+        assert!(
+            err.contains(&format!("duplicate JSON key `{script_id}`")),
+            "{err}"
+        );
+
+        // Escaped spelling of the same id collides too.
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"version":1,"next_seq":1,"tasks":{{"{script_id}":{rec},"task-script-aaaaaaaaaaa\u0061-0":{rec}}}}}"#
+            ),
+        )
+        .unwrap();
+        let err = load_script_task_store(&path).expect_err("escaped duplicate id must refuse");
+        assert!(
+            err.contains(&format!("duplicate JSON key `{script_id}`")),
+            "{err}"
+        );
+
+        // External LBM store, duplicated task id.
+        let lbm_path = dir.join("lbm_external_tasks.json");
+        std::fs::write(
+            &lbm_path,
+            format!(
+                r#"{{"version":1,"next_seq":1,"tasks":{{"task-lbm-external-0":{rec},"task-lbm-external-0":{rec}}}}}"#
+            ),
+        )
+        .unwrap();
+        let err =
+            load_lbm_external_task_store(&lbm_path).expect_err("duplicate LBM id must refuse");
+        assert!(err.contains("corrupt"), "{err}");
+        assert!(
+            err.contains("duplicate JSON key `task-lbm-external-0`"),
+            "{err}"
+        );
+
+        // Controls: distinct ids load, duplicate-looking text in
+        // an error string loads, missing/empty still load empty.
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"version":1,"next_seq":2,"tasks":{{"{script_id}":{{"status":"failed","error":"{{\"a\":1,\"a\":2}}"}},"task-script-aaaaaaaaaaaa-1":{rec}}}}}"#
+            ),
+        )
+        .unwrap();
+        let (tasks, next_seq) = load_script_task_store(&path).unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(next_seq, 2);
+        std::fs::write(
+            &lbm_path,
+            format!(
+                r#"{{"version":1,"next_seq":2,"tasks":{{"task-lbm-external-0":{rec},"task-lbm-external-1":{rec}}}}}"#
+            ),
+        )
+        .unwrap();
+        let (tasks, next_seq) = load_lbm_external_task_store(&lbm_path).unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(next_seq, 2);
+        let missing = dir.join("missing.json");
+        assert_eq!(load_script_task_store(&missing).unwrap().0.len(), 0);
+        assert_eq!(load_lbm_external_task_store(&missing).unwrap().0.len(), 0);
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(load_script_task_store(&path).unwrap().0.len(), 0);
+        std::fs::write(&lbm_path, "  \n").unwrap();
+        assert_eq!(load_lbm_external_task_store(&lbm_path).unwrap().0.len(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
