@@ -341,7 +341,11 @@ impl Airfoil {
     /// rises after it, allowing 0.1%-of-chord rounding jitter and
     /// equal-x points such as a blunt trailing edge. A scrambled
     /// surface or a single surface with no return side is refused
-    /// rather than solved as crossing panels.
+    /// rather than solved as crossing panels. The leading edge must
+    /// likewise sit at x/c = 0 and the trailing edge at x/c = 1, each
+    /// within the same 1%-of-chord tolerance; a file truncated short
+    /// of either end is refused rather than solved as a section it
+    /// is not.
     pub fn from_uiuc_dat(content: &str) -> Result<Self, AirfoilError> {
         let mut name: Option<String> = None;
         let mut coords = Vec::<[f64; 2]>::new();
@@ -486,6 +490,24 @@ impl Airfoil {
                  edge and rise after it"
                     .to_string(),
             ));
+        }
+
+        // The leading edge must actually be at x/c = 0 (within the same
+        // 1%-of-chord tolerance as the range check), mirroring the
+        // trailing-edge check below: everything downstream assumes the
+        // foremost point is the nose there — the panel solver wraps its
+        // panels around it, the CST fit anchors its shape functions at
+        // it, and CAD lofts scale by the declared chord. A file
+        // truncated short of the nose used to parse and solve as a
+        // section whose chord starts mid-airfoil. No z limit: a blunt
+        // vertical leading-edge face at x = 0 is a legal section.
+        let foremost = points[le_idx];
+        if foremost[0] > X_TOLERANCE {
+            return Err(AirfoilError::InvalidDatFormat(format!(
+                "leading edge is not at x/c = 0: foremost point ({}, {}) \
+                 must reach the nose",
+                foremost[0], foremost[1]
+            )));
         }
 
         // The trailing edge must actually be at x/c = 1 (within the same
@@ -835,6 +857,52 @@ mod tests {
         let near_te =
             "Test Selig\n0.995 0.01\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n0.8 -0.02\n0.995 -0.01\n";
         assert_eq!(Airfoil::from_uiuc_dat(near_te).unwrap().points.len(), 6);
+        let lednicer =
+            "Test Lednicer\n3. 3.\n0.0 0.0\n0.5 0.05\n1.0 0.0\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n";
+        assert_eq!(Airfoil::from_uiuc_dat(lednicer).unwrap().points.len(), 5);
+    }
+
+    #[test]
+    fn uiuc_dat_truncated_leading_edge_is_refused() {
+        // Mirror of the trailing-edge rule: everything downstream assumes
+        // the foremost point is the leading edge at x/c = 0, so a file
+        // truncated short of the nose used to parse and solve as a
+        // section whose chord starts mid-airfoil.
+        for content in [
+            // Selig, both surfaces truncated at x/c = 0.2.
+            "Test Selig\n1.0 0.01\n0.5 0.05\n0.2 0.03\n0.5 -0.05\n0.8 -0.02\n1.0 -0.01\n",
+            // Lednicer, both surfaces starting at x/c = 0.2.
+            "Test Lednicer\n3. 3.\n0.2 0.03\n0.5 0.05\n1.0 0.0\n0.2 -0.03\n0.5 -0.05\n1.0 0.0\n",
+            // Lednicer, upper surface alone starting at x/c = 0.2: the
+            // lower surface's leading-edge point is the join point and
+            // is not repeated, so the joined loop's foremost point is
+            // the truncated upper one.
+            "Test Lednicer\n3. 3.\n0.2 0.03\n0.5 0.05\n1.0 0.0\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n",
+        ] {
+            let err = Airfoil::from_uiuc_dat(content)
+                .expect_err("a leading edge short of x/c = 0 is refused, not solved");
+            assert!(
+                matches!(err, AirfoilError::InvalidDatFormat(_)),
+                "{content}: {err}"
+            );
+            assert!(
+                err.to_string().contains("leading edge"),
+                "must name the leading edge: {err}"
+            );
+        }
+
+        // Controls: a leading edge at x/c = 0, one within the
+        // 1%-of-chord tolerance at 0.005, a blunt vertical leading-edge
+        // face at x = 0 spanning z = +/-0.01, and an exact Lednicer
+        // file all stay accepted.
+        let at_zero = "Test Selig\n1.0 0.0\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n0.8 -0.02\n1.0 0.0\n";
+        assert_eq!(Airfoil::from_uiuc_dat(at_zero).unwrap().points.len(), 6);
+        let near_zero =
+            "Test Selig\n1.0 0.01\n0.5 0.05\n0.005 0.0\n0.5 -0.05\n0.8 -0.02\n1.0 -0.01\n";
+        assert_eq!(Airfoil::from_uiuc_dat(near_zero).unwrap().points.len(), 6);
+        let blunt_le =
+            "Test Selig\n1.0 0.01\n0.5 0.05\n0.0 0.01\n0.0 -0.01\n0.5 -0.05\n1.0 -0.01\n";
+        assert_eq!(Airfoil::from_uiuc_dat(blunt_le).unwrap().points.len(), 6);
         let lednicer =
             "Test Lednicer\n3. 3.\n0.0 0.0\n0.5 0.05\n1.0 0.0\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n";
         assert_eq!(Airfoil::from_uiuc_dat(lednicer).unwrap().points.len(), 5);
