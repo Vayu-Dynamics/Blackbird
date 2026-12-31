@@ -319,6 +319,20 @@ pub fn resolve_bundle(bundle: &CaseBundle, max_bytes: usize) -> Result<ResolvedB
                 file.path
             )));
         }
+        // Case-only collisions too: `Mesh.dat` and `mesh.dat` are distinct
+        // here and both hash-valid, but the worker writes files
+        // sequentially, so on a case-insensitive filesystem (NTFS, APFS)
+        // the second write truncates the first and one file silently
+        // overwrites the other while the scene hash still verifies.
+        // Compare the whole path case-insensitively, directories included.
+        let folded = file.path.to_lowercase();
+        if let Some((accepted, _)) = files.iter().find(|(p, _)| p.to_lowercase() == folded) {
+            return Err(RemoteError::InvalidBundle(format!(
+                "bundle carries `{}` and `{}`, which collide on case-insensitive \
+                 filesystems: the second write would silently overwrite the first",
+                accepted, file.path
+            )));
+        }
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(file.content_base64.as_bytes())
             .map_err(|e| {
@@ -439,5 +453,75 @@ impl CaseBundle {
             extension_pins,
             resource: ResourceRequest::default(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bundle_with(files: Vec<(&str, &[u8])>) -> CaseBundle {
+        let scene_json = CaseScene::first_flight_naca0012_json().to_string();
+        let scene = CaseScene::from_json_str(&scene_json).expect("fixture scene parses");
+        CaseBundle {
+            schema_version: BUNDLE_SCHEMA_VERSION.to_string(),
+            case_name: scene.case_name.clone(),
+            scene_json,
+            scene_hash: None,
+            solver: scene.solver.name().to_string(),
+            files: files
+                .into_iter()
+                .map(|(path, bytes)| BundleFile {
+                    path: path.to_string(),
+                    sha256: sha256_hex(bytes),
+                    content_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                })
+                .collect(),
+            extension_pins: Vec::new(),
+            resource: ResourceRequest::default(),
+        }
+    }
+
+    #[test]
+    fn case_colliding_bundle_paths_are_refused() {
+        // Both files are hash-valid, but on NTFS/APFS the worker's second
+        // sequential write truncates the first, so one silently overwrites
+        // the other while the scene hash still verifies.
+        let bundle = bundle_with(vec![("Mesh.dat", b"first"), ("mesh.dat", b"second")]);
+        let err = resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES)
+            .expect_err("case-colliding paths are refused, not overwritten");
+        let text = err.to_string();
+        assert!(
+            text.contains("`Mesh.dat`"),
+            "must name both spellings: {text}"
+        );
+        assert!(
+            text.contains("`mesh.dat`"),
+            "must name both spellings: {text}"
+        );
+        assert!(text.contains("case-insensitive"), "{text}");
+
+        // The collision is on the whole path, directories included.
+        let bundle = bundle_with(vec![
+            ("data/Mesh.dat", b"first"),
+            ("Data/mesh.dat", b"second"),
+        ]);
+        let err = resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES)
+            .expect_err("a case-colliding directory segment is refused");
+        let text = err.to_string();
+        assert!(text.contains("`data/Mesh.dat`"), "{text}");
+        assert!(text.contains("`Data/mesh.dat`"), "{text}");
+
+        // Controls: distinct names resolve, and an exact duplicate keeps
+        // its existing refusal.
+        let bundle = bundle_with(vec![("Mesh.dat", b"first"), ("other.dat", b"second")]);
+        let resolved =
+            resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES).expect("distinct paths resolve");
+        assert_eq!(resolved.files.len(), 2);
+
+        let bundle = bundle_with(vec![("mesh.dat", b"first"), ("mesh.dat", b"second")]);
+        let err = resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES)
+            .expect_err("an exact duplicate is still refused");
+        assert!(err.to_string().contains("twice"), "{err}");
     }
 }
