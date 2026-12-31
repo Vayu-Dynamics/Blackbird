@@ -978,12 +978,35 @@ pub fn tet10_dshape_ref(r: f64, s: f64, t: f64) -> [[f64; 3]; 10] {
     ]
 }
 
+fn tet10_scale_eps(pts: &[[f64; 3]; 10]) -> Result<f64, ElementError> {
+    let mut scale = 0.0_f64;
+    for p in &pts[1..] {
+        let dx = p[0] - pts[0][0];
+        let dy = p[1] - pts[0][1];
+        let dz = p[2] - pts[0][2];
+        let d = (dx * dx + dy * dy + dz * dz).sqrt();
+        if !d.is_finite() {
+            return Err(ElementError::DegenerateGeometry(
+                "Tet10 node coordinates are not finite".into(),
+            ));
+        }
+        scale = scale.max(d);
+    }
+    if scale <= 0.0 {
+        return Err(ElementError::DegenerateGeometry(
+            "Tet10 element has zero characteristic length".into(),
+        ));
+    }
+    Ok(1e-12 * scale * scale * scale)
+}
+
 fn tet10_jacobian_and_b(
     pts: [[f64; 3]; 10],
     r: f64,
     s: f64,
     t: f64,
 ) -> Result<(f64, [[f64; 30]; 6]), ElementError> {
+    let eps = tet10_scale_eps(&pts)?;
     let d_xi = tet10_dshape_ref(r, s, t);
     let mut j = [[0.0_f64; 3]; 3];
     for a in 0..10 {
@@ -994,9 +1017,9 @@ fn tet10_jacobian_and_b(
         }
     }
     let det = det3(j);
-    if !det.is_finite() || det <= 1e-15 {
+    if !det.is_finite() || det <= eps {
         return Err(ElementError::DegenerateGeometry(format!(
-            "Tet10 Jacobian determinant must be positive, got {det:.3e}"
+            "Tet10 Jacobian determinant must be positive, got {det:.3e} (eps={eps:.3e})"
         )));
     }
     let inv_j = inv3(j, det);
@@ -1019,16 +1042,60 @@ fn tet10_jacobian_and_b(
     Ok((det, b))
 }
 
+/// Scale-aware curved `Tet10` Jacobian validation across 14 reference points
+/// (4 corners + 6 mid-edge nodes + 4 Gauss quadrature points). Returns the
+/// minimum Jacobian determinant if all 14 points exceed `1e-12 * L^3`.
+pub fn tet10_validate_jacobian(pts: [[f64; 3]; 10]) -> Result<f64, ElementError> {
+    let eps = tet10_scale_eps(&pts)?;
+    let mut samples: Vec<[f64; 3]> = vec![
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.5, 0.0, 0.0],
+        [0.5, 0.5, 0.0],
+        [0.0, 0.5, 0.0],
+        [0.0, 0.0, 0.5],
+        [0.5, 0.0, 0.5],
+        [0.0, 0.5, 0.5],
+    ];
+    for (gp, _) in tet10_gauss_points() {
+        samples.push(gp);
+    }
+    let mut min_det = f64::INFINITY;
+    for (idx, [r, s, t]) in samples.into_iter().enumerate() {
+        let d_xi = tet10_dshape_ref(r, s, t);
+        let mut j = [[0.0_f64; 3]; 3];
+        for a in 0..10 {
+            for coord in 0..3 {
+                j[coord][0] += pts[a][coord] * d_xi[a][0];
+                j[coord][1] += pts[a][coord] * d_xi[a][1];
+                j[coord][2] += pts[a][coord] * d_xi[a][2];
+            }
+        }
+        let det = det3(j);
+        if !det.is_finite() || det <= eps {
+            return Err(ElementError::DegenerateGeometry(format!(
+                "Tet10 Jacobian determinant must be positive at sample {idx} \
+                 ({r:.3}, {s:.3}, {t:.3}): got {det:.3e} (eps={eps:.3e})"
+            )));
+        }
+        min_det = min_det.min(det);
+    }
+    Ok(min_det)
+}
+
 /// Integrated volume of a `Tet10` element via the 4-point symmetric Gauss rule.
 pub(crate) fn tet10_volume(pts: [[f64; 3]; 10]) -> Result<f64, ElementError> {
+    let eps = tet10_scale_eps(&pts)?;
     let mut vol = 0.0;
     for ([r, s, t], w) in tet10_gauss_points() {
         let (det, _b) = tet10_jacobian_and_b(pts, r, s, t)?;
         vol += det * w;
     }
-    if !vol.is_finite() || vol <= 1e-15 {
+    if !vol.is_finite() || vol <= eps {
         return Err(ElementError::DegenerateGeometry(format!(
-            "Tet10 volume must be positive, got {vol:.3e}"
+            "Tet10 volume must be positive, got {vol:.3e} (eps={eps:.3e})"
         )));
     }
     Ok(vol)
@@ -1199,6 +1266,98 @@ pub fn tri6_curved_nodal_weights(pts: [[f64; 3]; 6]) -> ([f64; 6], [[f64; 3]; 6]
     (scalar, vector, area)
 }
 
+/// Validates curved `Tri6` isoparametric surface normals `n(r,s) = x_r x x_s`
+/// at all 7 Dunavant degree-5 quadrature points against unit `hint`.
+/// Refuses degenerate quadrature points (`||n|| <= 1e-12 * h^2`) and folded
+/// elements whose quadrature normals change sign against `hint`.
+/// Returns the common orientation sign (`+1.0` or `-1.0`).
+pub fn tri6_check_curved_orientation(
+    pts: [[f64; 3]; 6],
+    hint: [f64; 3],
+) -> Result<f64, ElementError> {
+    let a = 0.7974269853530872;
+    let b = 0.10128650732345633;
+    let c = 0.05971587178976981;
+    let d = 0.47014206410511505;
+    let pts_bary: [[f64; 3]; 7] = [
+        [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+        [a, b, b],
+        [b, a, b],
+        [b, b, a],
+        [c, d, d],
+        [d, c, d],
+        [d, d, c],
+    ];
+    let mut scale = 0.0_f64;
+    for p in &pts[1..] {
+        let dx = p[0] - pts[0][0];
+        let dy = p[1] - pts[0][1];
+        let dz = p[2] - pts[0][2];
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        if !dist.is_finite() {
+            return Err(ElementError::DegenerateGeometry(
+                "Tri6 node coordinates are not finite".into(),
+            ));
+        }
+        scale = scale.max(dist);
+    }
+    if scale <= 0.0 {
+        return Err(ElementError::DegenerateGeometry(
+            "Tri6 element has zero characteristic length".into(),
+        ));
+    }
+    let eps_n = 1e-12 * scale * scale;
+    let mut elem_sign: Option<f64> = None;
+    for (qi, l) in pts_bary.iter().enumerate() {
+        let dn_dl = [
+            [4.0 * l[0] - 1.0, 0.0, 0.0],
+            [0.0, 4.0 * l[1] - 1.0, 0.0],
+            [0.0, 0.0, 4.0 * l[2] - 1.0],
+            [4.0 * l[1], 4.0 * l[0], 0.0],
+            [0.0, 4.0 * l[2], 4.0 * l[1]],
+            [4.0 * l[2], 0.0, 4.0 * l[0]],
+        ];
+        let mut xr = [0.0; 3];
+        let mut xs = [0.0; 3];
+        for i in 0..6 {
+            let dnr = dn_dl[i][1] - dn_dl[i][0];
+            let dns = dn_dl[i][2] - dn_dl[i][0];
+            for k in 0..3 {
+                xr[k] += dnr * pts[i][k];
+                xs[k] += dns * pts[i][k];
+            }
+        }
+        let cross = [
+            xr[1] * xs[2] - xr[2] * xs[1],
+            xr[2] * xs[0] - xr[0] * xs[2],
+            xr[0] * xs[1] - xr[1] * xs[0],
+        ];
+        let norm = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
+        if !norm.is_finite() || norm <= eps_n {
+            return Err(ElementError::DegenerateGeometry(format!(
+                "Tri6 surface Jacobian degenerate at Dunavant point {qi}: ||n||={norm:.3e}"
+            )));
+        }
+        let dot = cross[0] * hint[0] + cross[1] * hint[1] + cross[2] * hint[2];
+        if dot.abs() <= eps_n * 1e-3 {
+            return Err(ElementError::DegenerateGeometry(format!(
+                "Tri6 quadrature normal at Dunavant point {qi} is perpendicular to hint"
+            )));
+        }
+        let sign = dot.signum();
+        match elem_sign {
+            None => elem_sign = Some(sign),
+            Some(first) if first != sign => {
+                return Err(ElementError::DegenerateGeometry(format!(
+                    "Tri6 element folds relative to outward normal hint at Dunavant point {qi}"
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(elem_sign.unwrap_or(1.0))
+}
+
 /// Keast (1986) 11-point degree-4 symmetric quadrature rule on the reference
 /// tetrahedron (`sum(w) = 1/6`). Exact for `Tet10` consistent mass matrices
 /// whose integrand `N_a * N_b` is degree 4.
@@ -1257,6 +1416,7 @@ pub fn tet10_mass_3d(
             "Tet10 density must be finite and positive, got {rho_kg_m3}"
         )));
     }
+    let eps = tet10_scale_eps(&pts)?;
     let mut me = [[0.0_f64; 30]; 30];
     let mut vol = 0.0;
     for ([r, s, t], w) in tet10_keast11_points() {
@@ -1270,9 +1430,9 @@ pub fn tet10_mass_3d(
             }
         }
         let det = det3(j);
-        if !det.is_finite() || det <= 1e-15 {
+        if !det.is_finite() || det <= eps {
             return Err(ElementError::DegenerateGeometry(format!(
-                "Tet10 Jacobian determinant must be positive, got {det:.3e}"
+                "Tet10 Jacobian determinant must be positive, got {det:.3e} (eps={eps:.3e})"
             )));
         }
         let dv = det * w;
@@ -1336,11 +1496,12 @@ fn hex8_jacobian_det(
             }
         }
     }
+    let eps = hex8_scale_eps(pts)?;
     let det = det3(jac);
-    if !det.is_finite() || det <= 1e-15 {
+    if !det.is_finite() || det <= eps {
         return Err(ElementError::DegenerateGeometry(format!(
             "Hex8 Jacobian determinant must be positive at natural coordinates \
-             ({xi:.3}, {eta:.3}, {zeta:.3}), got {det:.3e}"
+             ({xi:.3}, {eta:.3}, {zeta:.3}), got {det:.3e} (eps={eps:.3e})"
         )));
     }
     Ok((d_nat, jac, det))
@@ -1421,6 +1582,42 @@ fn bernstein_octasect(b: &[[[f64; 3]; 3]; 3]) -> [[[[f64; 3]; 3]; 3]; 8] {
     cur.try_into().expect("octasection yields 8 nets")
 }
 
+/// Scale-aware Jacobian threshold `eps = 1e-12 * L^3` where `L` is the max
+/// corner distance from node 0. Refuses non-finite or collapsed coordinates.
+pub(crate) fn hex8_scale_eps(pts: &[[f64; 3]; 8]) -> Result<f64, ElementError> {
+    let mut scale = 0.0_f64;
+    for p in &pts[1..] {
+        let dx = p[0] - pts[0][0];
+        let dy = p[1] - pts[0][1];
+        let dz = p[2] - pts[0][2];
+        let d = (dx * dx + dy * dy + dz * dz).sqrt();
+        if !d.is_finite() {
+            return Err(ElementError::DegenerateGeometry(
+                "Hex8 node coordinates are not finite".into(),
+            ));
+        }
+        scale = scale.max(d);
+    }
+    if scale <= 0.0 {
+        return Err(ElementError::DegenerateGeometry(
+            "Hex8 element has zero characteristic length".into(),
+        ));
+    }
+    let eps = 1e-12 * scale * scale * scale;
+    if !eps.is_finite() || eps <= 0.0 {
+        return Err(ElementError::DegenerateGeometry(
+            "Hex8 characteristic scale underflowed or overflowed".into(),
+        ));
+    }
+    Ok(eps)
+}
+
+/// Shared crate-internal entry point for the sound Hex8 Jacobian certificate
+/// (Bernstein-27 + bounded de Casteljau octasection, scale-aware tolerance).
+pub(crate) fn hex8_certify_jacobian(pts: &[[f64; 3]; 8]) -> Result<(), ElementError> {
+    hex8_certificate(pts)
+}
+
 /// Sound Hex8 Jacobian certificate: accept only if Bernstein bounds
 /// prove det(J) > eps on every sub-box after subdivision to `depth`;
 /// refuse if any sub-box is proven non-positive or still inconclusive
@@ -1428,25 +1625,46 @@ fn bernstein_octasect(b: &[[[f64; 3]; 3]; 3]) -> [[[[f64; 3]; 3]; 3]; 8] {
 /// check admitted elements inverted between samples (det(J) is
 /// triquadratic, 27 DOF; 16 samples cannot certify it).
 fn hex8_certificate(pts: &[[f64; 3]; 8]) -> Result<(), ElementError> {
-    const EPS: f64 = 1e-15;
     const MAX_DEPTH: u32 = 4;
+    let eps = hex8_scale_eps(pts)?;
     let root = hex8_det_bernstein(pts);
     if root.iter().flatten().flatten().any(|v| !v.is_finite()) {
         return Err(ElementError::DegenerateGeometry(
-            "Hex8 Jacobian determinant is not finite".into()));
+            "Hex8 Jacobian determinant is not finite".into(),
+        ));
     }
     let mut stack = vec![(root, 0u32)];
     while let Some((net, depth)) = stack.pop() {
-        let min = net.iter().flatten().flatten().copied()
+        let min = net
+            .iter()
+            .flatten()
+            .flatten()
+            .copied()
             .fold(f64::INFINITY, f64::min);
-        if min > EPS { continue; }
-        let max = net.iter().flatten().flatten().copied()
-            .fold(f64::NEG_INFINITY, f64::max);
-        if max <= EPS || depth >= MAX_DEPTH {
-            return Err(ElementError::DegenerateGeometry(format!(
-                "Hex8 Jacobian determinant must be positive everywhere in                  the element (Bernstein certificate: sub-box bound                  [{min:.3e}, {max:.3e}] at subdivision depth {depth})")));
+        if min > eps {
+            continue;
         }
-        for sub in bernstein_octasect(&net) { stack.push((sub, depth + 1)); }
+        let max = net
+            .iter()
+            .flatten()
+            .flatten()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        if max <= eps {
+            return Err(ElementError::DegenerateGeometry(format!(
+                "Hex8 Jacobian determinant must be positive everywhere: proven non-positive in \
+                 sub-box [{min:.3e}, {max:.3e}] (eps={eps:.3e}, depth={depth})"
+            )));
+        }
+        if depth >= MAX_DEPTH {
+            return Err(ElementError::DegenerateGeometry(format!(
+                "Hex8 Jacobian determinant must be positive everywhere: inconclusive at \
+                 subdivision depth {depth}, sub-box bound [{min:.3e}, {max:.3e}] (eps={eps:.3e})"
+            )));
+        }
+        for sub in bernstein_octasect(&net) {
+            stack.push((sub, depth + 1));
+        }
     }
     Ok(())
 }
@@ -2306,5 +2524,123 @@ mod tests {
         let (w2, _v2, area2) = tri6_curved_nodal_weights(curved);
         assert!(area2 > 3.0, "curved area {area2}");
         assert!((w2.iter().sum::<f64>() - area2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn hex8_scale_matrix_accepts_micro_and_refuses_adversarial() {
+        let cube = [
+            [0., 0., 0.],
+            [1., 0., 0.],
+            [1., 1., 0.],
+            [0., 1., 0.],
+            [0., 0., 1.],
+            [1., 0., 1.],
+            [1., 1., 1.],
+            [0., 1., 1.],
+        ];
+        let adv = [
+            [-0.353, -0.509, -1.559],
+            [0.705, -1.876, -0.812],
+            [2.209, 1.928, -0.617],
+            [-0.538, 0.400, -1.235],
+            [-2.248, -0.271, 1.696],
+            [-0.277, 0.070, 1.383],
+            [1.263, -0.278, 0.356],
+            [-0.207, 0.494, 2.214],
+        ];
+        for s in [1e-9_f64, 1e-6, 1.0, 1e3, 1e6] {
+            let scaled_cube: [[f64; 3]; 8] = cube.map(|p| [p[0] * s, p[1] * s, p[2] * s]);
+            assert!(
+                hex8_certify_jacobian(&scaled_cube).is_ok(),
+                "valid cube at scale {s:.0e} must pass"
+            );
+        }
+        for s in [1e-6_f64, 1.0, 1e3] {
+            let scaled_adv: [[f64; 3]; 8] = adv.map(|p| [p[0] * s, p[1] * s, p[2] * s]);
+            assert!(
+                hex8_certify_jacobian(&scaled_adv).is_err(),
+                "adversarial Hex8 at scale {s:.0e} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn hex8_is_invariant_under_translation_and_rotation() {
+        let cube = [
+            [0., 0., 0.],
+            [1., 0., 0.],
+            [1., 1., 0.],
+            [0., 1., 0.],
+            [0., 0., 1.],
+            [1., 0., 1.],
+            [1., 1., 1.],
+            [0., 1., 1.],
+        ];
+        let theta = 0.7_f64;
+        let (ct, st) = (theta.cos(), theta.sin());
+        let xform = |p: [f64; 3]| -> [f64; 3] {
+            [
+                ct * p[0] - st * p[1] + 100.0,
+                st * p[0] + ct * p[1] - 50.0,
+                p[2] + 25.0,
+            ]
+        };
+        assert!(hex8_certify_jacobian(&cube.map(xform)).is_ok());
+    }
+
+    #[test]
+    fn tri6_curved_orientation_accepts_bowed_and_refuses_folded() {
+        let flat = [
+            [0., 0., 0.],
+            [2., 0., 0.],
+            [0., 3., 0.],
+            [1., 0., 0.],
+            [1., 1.5, 0.],
+            [0., 1.5, 0.],
+        ];
+        let mut bowed = flat;
+        bowed[4][2] = 0.4;
+        assert_eq!(
+            tri6_check_curved_orientation(bowed, [0.0, 0.0, 1.0]).expect("valid bowed Tri6"),
+            1.0
+        );
+        let mut folded = flat;
+        folded[3] = [1.0, 2.8, 0.0]; // pushes mid-edge past opposite corner -> flips Jacobian
+        assert!(
+            tri6_check_curved_orientation(folded, [0.0, 0.0, 1.0]).is_err(),
+            "folded Tri6 must be refused"
+        );
+    }
+
+    #[test]
+    fn tet10_validate_jacobian_accepts_valid_scales_and_refuses_bowed_inversion() {
+        let mid = |a: [f64; 3], b: [f64; 3]| {
+            [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])]
+        };
+        let base = |s: f64| -> [[f64; 3]; 10] {
+            let (c0, c1, c2, c3) = ([0., 0., 0.], [s, 0., 0.], [0., s, 0.], [0., 0., s]);
+            [
+                c0,
+                c1,
+                c2,
+                c3,
+                mid(c0, c1),
+                mid(c1, c2),
+                mid(c2, c0),
+                mid(c0, c3),
+                mid(c2, c3), // Gmsh etype=11 index 8 is edge (2,3)
+                mid(c1, c3), // Gmsh etype=11 index 9 is edge (1,3)
+            ]
+        };
+        for s in [1e-6_f64, 1.0, 1e3] {
+            assert!(tet10_validate_jacobian(base(s)).is_ok(), "scale {s}");
+        }
+        // Severely bow mid-edge node 4 across the opposite face -> inverted curved Tet10.
+        let mut bowed = base(1.0);
+        bowed[4] = [0.5, 0.9, 0.9];
+        assert!(
+            tet10_validate_jacobian(bowed).is_err(),
+            "bowed inverted Tet10 must be refused"
+        );
     }
 }
