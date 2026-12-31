@@ -420,6 +420,15 @@ enum Commands {
         group: Option<String>,
     },
     /// Run Phase 0 canonical and airfoil verification gates
+    /// Run all 7 roadmap analytical/reference benchmarks and emit JSON or Markdown
+    BenchmarkSuite {
+        /// Output format: json (default) or markdown
+        #[arg(long, default_value = "json")]
+        format: String,
+        /// Materials directory (default "materials" relative to repo root)
+        #[arg(long)]
+        materials_dir: Option<PathBuf>,
+    },
     Verify {
         /// Comma-separated verify groups to run (default: all groups)
         #[arg(long)]
@@ -1130,6 +1139,28 @@ enum ClusterCommands {
         #[arg(long, default_value_t = 4)]
         ranks: usize,
     },
+    /// Validate an SU2 config file and optionally parse an accompanying history.csv
+    Su2Check {
+        /// Path to SU2 .cfg file
+        config_file: PathBuf,
+        /// Optional path to SU2 history.csv residual log
+        #[arg(long)]
+        history: Option<PathBuf>,
+        /// Target rms[Rho] residual threshold
+        #[arg(long, default_value_t = 1e-6)]
+        target_rms_rho: f64,
+    },
+    /// Validate an OpenFOAM case directory and optionally parse a simpleFoam log
+    OpenfoamCheck {
+        /// Path to OpenFOAM case directory
+        case_dir: PathBuf,
+        /// Optional path to simpleFoam solver log
+        #[arg(long)]
+        log: Option<PathBuf>,
+        /// Target residual threshold
+        #[arg(long, default_value_t = 1e-4)]
+        residual_tol: f64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1590,6 +1621,43 @@ enum ResultsCommands {
     /// Summarise a stored results file: bb-workflow-results/1, a
     /// {receipt,results} run output, or a bare RunReceipt (never writes)
     Summary { file: PathBuf },
+    /// Export nodal displacements and element von Mises stresses to CSV
+    ExportCsv {
+        /// Path to a saved bb-workflow-results/1 JSON file
+        file: PathBuf,
+        /// Output CSV path
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Compare two saved bb-workflow-results/1 JSON files side-by-side
+    Compare {
+        /// Baseline results JSON file
+        baseline: PathBuf,
+        /// Candidate results JSON file
+        candidate: PathBuf,
+        /// Output format: json (default) or markdown
+        #[arg(long, default_value = "json")]
+        format: String,
+    },
+    /// Render a saved ConvergenceReport JSON as JSON, Markdown, or SVG
+    Convergence {
+        /// Path to ConvergenceReport JSON file
+        file: PathBuf,
+        /// Output format: markdown (default), svg, or json
+        #[arg(long, default_value = "markdown")]
+        format: String,
+        /// Optional output file path (prints to stdout when omitted)
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Export the deterministic reproducibility audit bundle from a results file
+    Bundle {
+        /// Path to a saved bb-workflow-results/1 JSON file
+        file: PathBuf,
+        /// Optional output file path (prints to stdout when omitted)
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2711,6 +2779,16 @@ fn dispatch(cli: Cli) -> Result<()> {
         },
         Commands::Results { action } => match action {
             ResultsCommands::Summary { file } => cmd_results_summary(&file),
+            ResultsCommands::ExportCsv { file, out } => cmd_results_export_csv(&file, &out),
+            ResultsCommands::Compare {
+                baseline,
+                candidate,
+                format,
+            } => cmd_results_compare(&baseline, &candidate, &format),
+            ResultsCommands::Convergence { file, format, out } => {
+                cmd_results_convergence(&file, &format, out.as_deref())
+            }
+            ResultsCommands::Bundle { file, out } => cmd_results_bundle(&file, out.as_deref()),
         },
         Commands::Project {
             action:
@@ -3469,6 +3547,10 @@ fn dispatch(cli: Cli) -> Result<()> {
         },
         Commands::Demo { progress, solvers } => cmd_demo(progress, solvers.as_deref()),
         Commands::Report { group } => cmd_report(group.as_deref()),
+        Commands::BenchmarkSuite {
+            format,
+            materials_dir,
+        } => cmd_benchmark_suite(&format, materials_dir.as_deref()),
         Commands::Verify { group, cases, list_groups } => {
             cmd_verify(group.as_deref(), cases.as_deref(), list_groups, &ext_flags)
         }
@@ -4377,6 +4459,68 @@ fn cmd_cluster(action: ClusterCommands) -> Result<()> {
             );
             let slabs = blackbird_cluster::partition_lbm_slabs(nx, ny, nz, ranks);
             println!("{}", serde_json::to_string_pretty(&slabs)?);
+            Ok(())
+        }
+        ClusterCommands::Su2Check {
+            config_file,
+            history,
+            target_rms_rho,
+        } => {
+            let text = read_input(&config_file, "SU2 config")?;
+            anyhow::ensure!(!text.trim().is_empty(), "SU2 config is empty");
+            let parsed_history = if let Some(hist_path) = history {
+                let htext = read_input(&hist_path, "SU2 history CSV")?;
+                Some(blackbird_cluster::su2_adapter::parse_su2_history_csv(
+                    &htext,
+                    target_rms_rho,
+                )?)
+            } else {
+                None
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "config_file": config_file,
+                    "config_bytes": text.len(),
+                    "history": parsed_history,
+                }))?
+            );
+            Ok(())
+        }
+        ClusterCommands::OpenfoamCheck {
+            case_dir,
+            log,
+            residual_tol,
+        } => {
+            let control_dict = case_dir.join("system/controlDict");
+            let fv_schemes = case_dir.join("system/fvSchemes");
+            let has_control = control_dict.is_file();
+            let has_schemes = fv_schemes.is_file();
+            anyhow::ensure!(
+                has_control && has_schemes,
+                "OpenFOAM case '{}' missing system/controlDict ({has_control}) or system/fvSchemes ({has_schemes})",
+                case_dir.display()
+            );
+            let parsed_log = if let Some(log_path) = log {
+                let ltext = read_input(&log_path, "OpenFOAM log")?;
+                let (entries, converged) =
+                    blackbird_cluster::openfoam_adapter::parse_openfoam_log_residuals(
+                        &ltext,
+                        residual_tol,
+                    )?;
+                Some(serde_json::json!({ "entries": entries, "converged": converged }))
+            } else {
+                None
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "case_dir": case_dir,
+                    "control_dict": has_control,
+                    "fv_schemes": has_schemes,
+                    "log": parsed_log,
+                }))?
+            );
             Ok(())
         }
     }
@@ -5907,6 +6051,116 @@ fn cmd_results_summary(file: &Path) -> Result<()> {
         )],
         None,
     ))
+}
+
+fn cmd_benchmark_suite(format: &str, materials_dir: Option<&Path>) -> Result<()> {
+    let mat_dir = materials_dir.unwrap_or_else(|| Path::new("materials"));
+    let project_root = Path::new(".");
+    let reports = blackbird_solvers::benchmark::run_roadmap_benchmark_suite(
+        mat_dir.is_dir().then_some(mat_dir),
+        project_root,
+    );
+    let all_green = reports
+        .iter()
+        .all(|r| r.acceptance == blackbird_solvers::benchmark::AcceptanceStatus::Passed);
+    match format {
+        "markdown" | "md" => {
+            print!("{}", blackbird_solvers::benchmark::format_benchmark_suite_markdown(&reports));
+        }
+        "json" => {
+            println!("{}", serde_json::to_string_pretty(&reports)?);
+        }
+        other => anyhow::bail!("unsupported --format '{other}' (expected json or markdown)"),
+    }
+    if !all_green {
+        anyhow::bail!("one or more roadmap benchmark gates failed");
+    }
+    Ok(())
+}
+
+fn cmd_results_export_csv(file: &Path, out: &Path) -> Result<()> {
+    let loaded = blackbird_structures::workflow::WorkflowResults::load(file)
+        .with_context(|| format!("loading workflow results {}", file.display()))?;
+    let csv = blackbird_structures::postprocess::export_results_csv(&loaded.scene.mesh, &loaded.run.results)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    std::fs::write(out, csv).with_context(|| format!("writing CSV {}", out.display()))?;
+    println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+        "input": file,
+        "output": out,
+        "nodes": loaded.scene.mesh.nodes.len(),
+        "elements": loaded.scene.mesh.elements.len(),
+    }))?);
+    Ok(())
+}
+
+fn cmd_results_compare(baseline: &Path, candidate: &Path, format: &str) -> Result<()> {
+    let base = blackbird_structures::workflow::WorkflowResults::load(baseline)
+        .with_context(|| format!("loading baseline {}", baseline.display()))?;
+    let cand = blackbird_structures::workflow::WorkflowResults::load(candidate)
+        .with_context(|| format!("loading candidate {}", candidate.display()))?;
+    let base_label = baseline.display().to_string();
+    let cand_label = candidate.display().to_string();
+    let diff = blackbird_structures::postprocess::compare_results_summary(
+        &base_label,
+        &base.run.results,
+        &cand_label,
+        &cand.run.results,
+    );
+    match format {
+        "json" => println!("{}", serde_json::to_string_pretty(&diff)?),
+        "markdown" | "md" => {
+            println!("# Blackbird Results Comparison\n");
+            println!("- **Baseline:** `{}`", baseline.display());
+            println!("- **Candidate:** `{}`", candidate.display());
+            println!("```json\n{}\n```", serde_json::to_string_pretty(&diff)?);
+        }
+        other => anyhow::bail!("unsupported --format '{other}' (expected json or markdown)"),
+    }
+    Ok(())
+}
+
+fn cmd_results_convergence(file: &Path, format: &str, out: Option<&Path>) -> Result<()> {
+    let raw = read_input(file, "convergence report")?;
+    let report: blackbird_structures::convergence::ConvergenceReport = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing ConvergenceReport {}", file.display()))?;
+    let case_name = file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("convergence");
+    let rendered = match format {
+        "markdown" | "md" => {
+            blackbird_structures::convergence::format_convergence_markdown(case_name, &report)
+        }
+        "svg" => blackbird_structures::convergence::format_convergence_svg(case_name, &report),
+        "json" => serde_json::to_string_pretty(&report)?,
+        other => anyhow::bail!("unsupported --format '{other}' (expected markdown, svg, or json)"),
+    };
+    if let Some(path) = out {
+        std::fs::write(path, &rendered)
+            .with_context(|| format!("writing convergence output {}", path.display()))?;
+    } else {
+        print!("{rendered}");
+    }
+    Ok(())
+}
+
+fn cmd_results_bundle(file: &Path, out: Option<&Path>) -> Result<()> {
+    let loaded = blackbird_structures::workflow::WorkflowResults::load(file)
+        .with_context(|| format!("loading workflow results {}", file.display()))?;
+    let prov = loaded.provenance.as_ref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "results file '{}' has no provenance block; cannot export reproducibility bundle",
+            file.display()
+        )
+    })?;
+    let bundle = serde_json::to_string_pretty(&prov.export_reproducibility_bundle())?;
+    if let Some(path) = out {
+        std::fs::write(path, &bundle)
+            .with_context(|| format!("writing reproducibility bundle {}", path.display()))?;
+    } else {
+        println!("{bundle}");
+    }
+    Ok(())
 }
 
 fn cmd_mesh_quality(
