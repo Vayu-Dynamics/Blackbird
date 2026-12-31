@@ -173,7 +173,10 @@ pub fn build_artifacts(
 /// Validates one relative bundle path.
 ///
 /// Refuses, by name: an empty path, NUL bytes, backslashes, an absolute
-/// path, a drive prefix, and any `.` or `..` segment. The check is
+/// path, a drive prefix, any `.` or `..` segment, and the segment shapes
+/// Windows rewrites on write — a colon (alternate data stream), a trailing
+/// dot or space (stripped, so `mesh.dat.` would overwrite `mesh.dat`), and
+/// reserved device names (`CON`, `NUL`, `COM1`, …). The check is
 /// deliberately stricter than "it does not escape today": bundles are
 /// written to disk unmodified only when every segment is a plain name.
 pub fn validate_bundle_path(path: &str) -> Result<(), RemoteError> {
@@ -205,6 +208,30 @@ pub fn validate_bundle_path(path: &str) -> Result<(), RemoteError> {
             "." => return refuse("path contains a `.` segment"),
             ".." => return refuse("path contains a `..` parent segment"),
             _ => {}
+        }
+        // Windows aliasing: the name written to disk would not be the name
+        // the bundle declared, so two distinct bundle paths can land on
+        // one file (or on no file at all).
+        if segment.contains(':') {
+            return refuse(&format!(
+                "segment `{segment}` contains a colon (Windows alternate data stream)"
+            ));
+        }
+        if segment.ends_with('.') || segment.ends_with(' ') {
+            return refuse(&format!(
+                "segment `{segment}` ends with a dot or space, which Windows strips"
+            ));
+        }
+        let stem = segment.split('.').next().unwrap_or(segment);
+        const RESERVED: &[&str] = &[
+            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+            "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+            "CONIN$", "CONOUT$",
+        ];
+        if RESERVED.iter().any(|name| stem.eq_ignore_ascii_case(name)) {
+            return refuse(&format!(
+                "segment `{segment}` is a reserved Windows device name"
+            ));
         }
     }
     // Reject a Windows path that `Path` would reinterpret as a prefix even
@@ -523,5 +550,66 @@ mod tests {
         let err = resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES)
             .expect_err("an exact duplicate is still refused");
         assert!(err.to_string().contains("twice"), "{err}");
+    }
+
+    #[test]
+    fn windows_alias_bundle_paths_are_refused() {
+        // Windows rewrites these names on write: trailing dots/spaces are
+        // stripped (so `mesh.dat.` overwrites `mesh.dat`), a colon opens an
+        // alternate data stream instead of a file, and reserved device
+        // names never reach the filesystem at all.
+        let refused: &[(&str, &str)] = &[
+            ("mesh.dat.", "ends with a dot or space"),
+            ("mesh.dat ", "ends with a dot or space"),
+            ("data./mesh.dat", "ends with a dot or space"),
+            ("data /mesh.dat", "ends with a dot or space"),
+            ("...", "ends with a dot or space"),
+            ("mesh.dat:hidden", "alternate data stream"),
+            ("data/mesh.dat:$DATA", "alternate data stream"),
+            ("CON", "reserved Windows device name"),
+            ("con.dat", "reserved Windows device name"),
+            ("aux/mesh.dat", "reserved Windows device name"),
+            ("NUL.txt", "reserved Windows device name"),
+            ("com1.dat", "reserved Windows device name"),
+            ("LPT9", "reserved Windows device name"),
+            ("prn", "reserved Windows device name"),
+            ("CONOUT$", "reserved Windows device name"),
+        ];
+        for (path, reason) in refused {
+            let err = validate_bundle_path(path)
+                .expect_err("a Windows-alias path is refused, not rewritten on write");
+            let text = err.to_string();
+            assert!(
+                text.contains(&format!("`{path}`")),
+                "must name path: {text}"
+            );
+            assert!(text.contains(reason), "must name reason class: {text}");
+        }
+
+        // The aliasing pairs refuse at resolve time even with valid hashes.
+        for alias in ["mesh.dat.", "mesh.dat:ads"] {
+            let bundle = bundle_with(vec![("mesh.dat", b"first"), (alias, b"second")]);
+            let err = resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES)
+                .expect_err("an aliasing second file is refused, not overwritten");
+            assert!(
+                err.to_string().contains(&format!("`{alias}`")),
+                "must name the alias path: {err}"
+            );
+        }
+
+        // Controls: plain names that merely resemble the refused classes.
+        for path in [
+            "meshes/wing.txt",
+            "data.v2/mesh-1.dat",
+            "com10.dat",
+            "console.dat",
+            "auxiliary/mesh.dat",
+            "a.con",
+            "my mesh.dat",
+            ".hidden.dat",
+            "café.dat",
+        ] {
+            validate_bundle_path(path).expect("a plain relative name stays valid");
+        }
     }
 }
