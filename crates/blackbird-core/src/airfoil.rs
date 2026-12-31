@@ -328,6 +328,11 @@ impl Airfoil {
     /// must declare whole counts of at least 3 per surface that exactly
     /// account for the body points; fractional, undersized, oversized, or
     /// mismatched counts are refused rather than rounded or truncated.
+    /// Geometry points must sit in the normalized range (x/c in [0, 1]
+    /// within a 1%-of-chord tolerance for the small leading-edge dip
+    /// surface-offset generators emit, |z/c| at most 1); a point far
+    /// outside it is a wrong-unit or corrupt file and is refused by
+    /// value rather than solved as a section it is not.
     pub fn from_uiuc_dat(content: &str) -> Result<Self, AirfoilError> {
         let mut name: Option<String> = None;
         let mut coords = Vec::<[f64; 2]>::new();
@@ -405,6 +410,24 @@ impl Airfoil {
         } else {
             coords
         };
+
+        // Normalized range: x/c spans [0, 1] and no real section is a
+        // full chord thick, so |z/c| stays under 1. The 1%-of-chord
+        // x tolerance covers rounding and the small negative leading-edge
+        // dip of surface-offset coordinates (the NACA generator's own
+        // upper surface dips ~1e-4 below 0); anything farther out is a
+        // wrong-unit (percent, millimetre) or corrupt file that used to
+        // parse and solve as a section it is not.
+        const X_TOLERANCE: f64 = 0.01;
+        for point in &points {
+            let (x, z) = (point[0], point[1]);
+            if !(-X_TOLERANCE..=1.0 + X_TOLERANCE).contains(&x) || z.abs() > 1.0 {
+                return Err(AirfoilError::InvalidDatFormat(format!(
+                    "coordinate ({x}, {z}) is outside the normalized airfoil \
+                     range x/c in [0, 1], |z/c| <= 1"
+                )));
+            }
+        }
 
         let cst = CstAirfoil::fit_from_points(&points, 6).ok();
         Ok(Self { name, points, cst })
@@ -574,5 +597,37 @@ mod tests {
         assert!(Airfoil::from_uiuc_dat(&format!("Test Lednicer\nNaN 3.\n{body6}")).is_err());
         let selig = "Test Selig\n1.0 0.0\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n0.8 -0.02\n";
         assert_eq!(Airfoil::from_uiuc_dat(selig).unwrap().points.len(), 6);
+    }
+
+    #[test]
+    fn uiuc_dat_out_of_range_coordinates_are_refused() {
+        // Coordinates are normalized by chord, so a point far outside
+        // x/c in [0, 1] (or |z/c| above 1) is a wrong-unit or corrupt
+        // file, not a section; it used to parse and solve as-is.
+        let body = "Test Selig\n1.0 0.0\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n0.8 -0.02\n";
+        for poison in ["1.5 -0.01", "-0.5 -0.01", "0.9 5.0", "0.9 -5.0"] {
+            let content = format!("{body}{poison}\n");
+            let err = Airfoil::from_uiuc_dat(&content)
+                .expect_err("an out-of-range coordinate is refused, not solved");
+            assert!(
+                matches!(err, AirfoilError::InvalidDatFormat(_)),
+                "{poison}: {err}"
+            );
+            assert!(
+                err.to_string().contains("normalized"),
+                "must name the range: {err}"
+            );
+        }
+
+        // The Lednicer body is held to the same range.
+        let lednicer =
+            "Test Lednicer\n3. 3.\n0.0 0.0\n0.5 0.05\n1.5 0.0\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n";
+        assert!(Airfoil::from_uiuc_dat(lednicer).is_err());
+
+        // Controls: the valid body parses, and the small leading-edge dip
+        // below x = 0 that surface-offset generators emit stays accepted.
+        assert_eq!(Airfoil::from_uiuc_dat(body).unwrap().points.len(), 6);
+        let dipped = format!("{body}-0.0001 0.001\n");
+        assert_eq!(Airfoil::from_uiuc_dat(&dipped).unwrap().points.len(), 7);
     }
 }
