@@ -323,7 +323,11 @@ impl Airfoil {
     /// must start with two finite coordinates (extra trailing tokens are
     /// ignored). A malformed or non-finite coordinate line is refused by
     /// line number rather than silently dropped, so the parsed geometry is
-    /// always the file's geometry.
+    /// always the file's geometry. A Lednicer point-count header (either
+    /// value above 2.0, since normalized Selig coordinates stay near 1)
+    /// must declare whole counts of at least 3 per surface that exactly
+    /// account for the body points; fractional, undersized, oversized, or
+    /// mismatched counts are refused rather than rounded or truncated.
     pub fn from_uiuc_dat(content: &str) -> Result<Self, AirfoilError> {
         let mut name: Option<String> = None;
         let mut coords = Vec::<[f64; 2]>::new();
@@ -361,15 +365,34 @@ impl Airfoil {
             ));
         }
 
-        // Lednicer files begin with a point-count header line where both values > 2.0.
-        let points = if coords[0][0] > 2.0 && coords[0][1] > 2.0 {
-            let n_up = coords[0][0].round() as usize;
-            let n_lo = coords[0][1].round() as usize;
+        // Lednicer files begin with a point-count header line. Either value
+        // above 2.0 marks a header: normalized Selig coordinates stay near
+        // 1, and requiring both let a one-sided header (e.g. `30. -5.`)
+        // fall through to Selig, turning the header into geometry.
+        let points = if coords[0][0] > 2.0 || coords[0][1] > 2.0 {
             let body = &coords[1..];
-            if body.len() < n_up + n_lo {
-                return Err(AirfoilError::InvalidDatFormat(
-                    "Lednicer point count exceeds file length".into(),
-                ));
+            let (raw_up, raw_lo) = (coords[0][0], coords[0][1]);
+            // Validate before casting: `.round() as usize` silently rounded
+            // fractional counts, bypassed the per-surface floor, and
+            // saturated on huge counts so the sum could overflow.
+            let valid_count =
+                |count: f64| count.fract() == 0.0 && count >= 3.0 && count <= body.len() as f64;
+            if !valid_count(raw_up) || !valid_count(raw_lo) {
+                return Err(AirfoilError::InvalidDatFormat(format!(
+                    "Lednicer point counts ({raw_up}, {raw_lo}) must be whole numbers \
+                     of at least 3 and no more than the {} body points",
+                    body.len()
+                )));
+            }
+            let n_up = raw_up as usize;
+            let n_lo = raw_lo as usize;
+            if body.len() != n_up + n_lo {
+                return Err(AirfoilError::InvalidDatFormat(format!(
+                    "Lednicer point counts declare {n_up} + {n_lo} = {} body points \
+                     but the file has {}",
+                    n_up + n_lo,
+                    body.len()
+                )));
             }
             let mut out = Vec::with_capacity(n_up + n_lo);
             for pt in body[..n_up].iter().rev() {
@@ -510,5 +533,46 @@ mod tests {
         let trailing = Airfoil::from_uiuc_dat(&format!("{body}0.9 -0.01 trailing\n")).unwrap();
         assert_eq!(trailing.points.len(), plain.points.len() + 1);
         assert_eq!(&trailing.points[..plain.points.len()], &plain.points[..]);
+    }
+
+    #[test]
+    fn uiuc_lednicer_malformed_point_counts_are_refused() {
+        // The Lednicer header used to be rounded and truncated to fit:
+        // fractional counts were silently rounded, extra body points were
+        // dropped, huge counts overflowed, and a one-sided header fell
+        // through to Selig so the header became geometry.
+        let body6 = "0.0 0.0\n0.5 0.05\n1.0 0.0\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n";
+        for (header, body) in [
+            ("3.4 3.4", body6),
+            ("2.4 2.4", body6),
+            ("30. -5.", body6),
+            ("3. 2.", "0.0 0.0\n0.5 0.05\n1.0 0.0\n0.0 0.0\n0.5 -0.05\n"),
+            ("9e18 9e18", body6),
+        ] {
+            let content = format!("Test Lednicer\n{header}\n{body}");
+            let err = Airfoil::from_uiuc_dat(&content)
+                .expect_err("a malformed Lednicer count is refused, not rounded or dropped");
+            assert!(
+                matches!(err, AirfoilError::InvalidDatFormat(_)),
+                "{header}: {err}"
+            );
+        }
+
+        // Extra body points past the declared counts are refused, not dropped.
+        let extra = format!("Test Lednicer\n3. 3.\n{body6}0.8 -0.02\n");
+        let err = Airfoil::from_uiuc_dat(&extra)
+            .expect_err("extra Lednicer body points are refused, not dropped");
+        assert!(matches!(err, AirfoilError::InvalidDatFormat(_)), "{err}");
+        assert!(err.to_string().contains('6'), "must name declared: {err}");
+        assert!(err.to_string().contains('7'), "must name actual: {err}");
+
+        // Regression: an exact header parses, a short body and a non-finite
+        // header refuse, and Selig input is unchanged.
+        let exact = Airfoil::from_uiuc_dat(&format!("Test Lednicer\n3. 3.\n{body6}")).unwrap();
+        assert_eq!(exact.points.len(), 5);
+        assert!(Airfoil::from_uiuc_dat(&format!("Test Lednicer\n4. 3.\n{body6}")).is_err());
+        assert!(Airfoil::from_uiuc_dat(&format!("Test Lednicer\nNaN 3.\n{body6}")).is_err());
+        let selig = "Test Selig\n1.0 0.0\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n0.8 -0.02\n";
+        assert_eq!(Airfoil::from_uiuc_dat(selig).unwrap().points.len(), 6);
     }
 }
