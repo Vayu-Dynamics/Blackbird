@@ -1,0 +1,13 @@
+[package]
+name = "blackbird-optics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Geometric ray-tracing optics and 2D Yee-cell FDTD photonic waveguide simulation for Project Blackbird."
+
+[dependencies]
+blackbird-core = { path = "../blackbird-core" }
+serde.workspace = true
+thiserror.workspace = true
