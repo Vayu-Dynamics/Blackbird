@@ -255,6 +255,16 @@ pub enum SceneError {
     UnknownFutureVersion(String),
     #[error("missing schema_version field")]
     MissingSchemaVersion,
+    #[error(
+        "duplicate JSON key `{key}` at line {line}, column {column}: \
+         serde keeps only the last occurrence, so the earlier `{key}` \
+         would be silently dropped; keep exactly one `{key}` per object"
+    )]
+    DuplicateJsonKey {
+        key: String,
+        line: usize,
+        column: usize,
+    },
     #[error("{0}")]
     Validation(String),
 }
@@ -1849,6 +1859,12 @@ impl CaseScene {
     /// Parses a scene JSON string, migrating known older versions and rejecting unknown future ones.
     pub fn from_json_str(raw: &str) -> Result<Self, SceneError> {
         let mut val: serde_json::Value = serde_json::from_str(raw)?;
+        // The Value parse above already dropped any earlier duplicate
+        // key silently; refuse the raw text instead of solving a scene
+        // the author did not write.
+        if let Some((key, line, column)) = blackbird_ext_abi::manifest::duplicate_json_key(raw) {
+            return Err(SceneError::DuplicateJsonKey { key, line, column });
+        }
         let version = val
             .get("schema_version")
             .and_then(|v| v.as_str())
@@ -2789,6 +2805,65 @@ mod tests {
             sha256_hex(&serde_json::to_vec(&results_back).unwrap()),
             receipt.results_hash,
             "results_hash must still verify after a persist/reload cycle"
+        );
+    }
+
+    #[test]
+    fn duplicate_json_keys_in_a_scene_are_refused() {
+        // serde keeps the last duplicate silently: a second
+        // `angle_of_attack_deg` would quietly replace the first, so the
+        // raw text is refused naming the key and where it repeats.
+        let nested = r#"{
+            "schema_version": "0.1.0", "case_name": "dup",
+            "airfoil": {"kind": "naca4", "code": "0012"},
+            "operating_point": {"angle_of_attack_deg": 2.0,
+                "angle_of_attack_deg": 9.0, "reynolds_number": 1000000.0}}"#;
+        let err = CaseScene::from_json_str(nested).unwrap_err();
+        assert!(matches!(err, SceneError::DuplicateJsonKey { .. }), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("duplicate JSON key"), "{msg}");
+        assert!(msg.contains("`angle_of_attack_deg`"), "{msg}");
+        assert!(msg.contains("line 5, column 17"), "{msg}");
+
+        // Top-level duplicate.
+        let top = r#"{"schema_version":"0.1.0","case_name":"a","case_name":"b",
+            "airfoil":{"kind":"naca4","code":"0012"},
+            "operating_point":{"angle_of_attack_deg":2.0,"reynolds_number":1000000.0}}"#;
+        let err = CaseScene::from_json_str(top).unwrap_err().to_string();
+        assert!(err.contains("duplicate JSON key `case_name`"), "{err}");
+
+        // An escaped spelling of the same key still collides.
+        let escaped = r#"{"schema_version":"0.1.0","case_name":"a","case_\u006eame":"b",
+            "airfoil":{"kind":"naca4","code":"0012"},
+            "operating_point":{"angle_of_attack_deg":2.0,"reynolds_number":1000000.0}}"#;
+        let err = CaseScene::from_json_str(escaped).unwrap_err().to_string();
+        assert!(err.contains("duplicate JSON key `case_name`"), "{err}");
+
+        // Legal controls: the same key in sibling objects (`kind` in
+        // `airfoil` and `solver`) and in each object of an array
+        // (`id`/`version` per extension pin) is not a duplicate, and
+        // duplicate-looking text inside a string value is just text.
+        let legal = r#"{"schema_version":"0.1.0",
+            "case_name":"{\"a\":1,\"a\":2}",
+            "airfoil":{"kind":"naca4","code":"0012"},
+            "solver":{"kind":"panel2d"},
+            "operating_point":{"angle_of_attack_deg":2.0,"reynolds_number":1000000.0},
+            "extensions":[{"id":"user.one","version":"0.1.0"},
+                          {"id":"user.two","version":"0.2.0"}]}"#;
+        let s = CaseScene::from_json_str(legal).expect("legal same-name keys parse");
+        assert_eq!(s.extensions.len(), 2);
+
+        // A clean 0.0.1 scene still migrates, and a round trip keeps
+        // the canonical hash.
+        let old = r#"{"schema_version":"0.0.1","case_name":"naca0012",
+            "airfoil":{"kind":"naca4","code":"0012"},
+            "operating_point":{"angle_of_attack_deg":2.0,"reynolds_number":1000000.0}}"#;
+        let migrated = CaseScene::from_json_str(old).expect("clean 0.0.1 scene migrates");
+        let out = serde_json::to_string(&migrated).unwrap();
+        let again = CaseScene::from_json_str(&out).unwrap();
+        assert_eq!(
+            migrated.canonical_hash().unwrap(),
+            again.canonical_hash().unwrap()
         );
     }
 }

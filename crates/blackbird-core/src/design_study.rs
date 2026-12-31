@@ -391,6 +391,16 @@ pub enum DesignStudyError {
     UnsupportedSchemaVersion(String),
     #[error("design-study document has no schema_version field")]
     MissingSchemaVersion,
+    #[error(
+        "duplicate JSON key `{key}` at line {line}, column {column}: \
+         serde keeps only the last occurrence, so the earlier `{key}` \
+         would be silently dropped; keep exactly one `{key}` per object"
+    )]
+    DuplicateJsonKey {
+        key: String,
+        line: usize,
+        column: usize,
+    },
 }
 
 /// A design-study document (v2.md B1).
@@ -426,6 +436,12 @@ impl DesignStudy {
     /// before deserializing the body.
     pub fn from_json_str(raw: &str) -> Result<Self, DesignStudyError> {
         let val: serde_json::Value = serde_json::from_str(raw)?;
+        // The Value parse above already dropped any earlier duplicate
+        // key silently; refuse the raw text instead of running a study
+        // the author did not write.
+        if let Some((key, line, column)) = blackbird_ext_abi::manifest::duplicate_json_key(raw) {
+            return Err(DesignStudyError::DuplicateJsonKey { key, line, column });
+        }
         let version = val
             .get("schema_version")
             .and_then(|v| v.as_str())
@@ -1594,5 +1610,42 @@ mod tests {
             *span_m = f64::NAN;
         }
         assert!(broken.wing_derived_geometry().is_none());
+    }
+
+    #[test]
+    fn duplicate_json_keys_in_a_design_study_are_refused() {
+        // serde keeps the last duplicate silently: a second `seed`
+        // would quietly replace the first, so the raw text is refused
+        // naming the key and where it repeats.
+        let dup = r#"{"schema_version":"0.1.0","name":"span_sweep",
+            "base_scene":"scene.json",
+            "variables":[{"name":"span","component":"main_wing","field":"span_m",
+                "unit":"m","bounds":[8.0,12.0],"baseline":10.0}],
+            "sampling":{"kind":"sweep","levels":3},
+            "seed":1,"seed":2}"#;
+        let err = DesignStudy::from_json_str(dup).unwrap_err();
+        assert!(
+            matches!(err, DesignStudyError::DuplicateJsonKey { .. }),
+            "{err}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("duplicate JSON key `seed`"), "{msg}");
+        assert!(msg.contains("line 6, column 22"), "{msg}");
+
+        // Legal controls: the same keys in each object of the
+        // `variables` array are not duplicates, and duplicate-looking
+        // text inside a string value is just text.
+        let legal = r#"{"schema_version":"0.1.0","name":"{\"a\":1,\"a\":2}",
+            "base_scene":"scene.json",
+            "variables":[
+                {"name":"span","component":"main_wing","field":"span_m",
+                 "unit":"m","bounds":[8.0,12.0],"baseline":10.0},
+                {"name":"chord","component":"main_wing","field":"root_chord_m",
+                 "unit":"m","bounds":[1.0,2.0],"baseline":1.5}],
+            "sampling":{"kind":"sweep","levels":3},
+            "seed":7}"#;
+        let study = DesignStudy::from_json_str(legal).expect("legal same-name keys parse");
+        assert_eq!(study.variables.len(), 2);
+        assert_eq!(study.seed, 7);
     }
 }
