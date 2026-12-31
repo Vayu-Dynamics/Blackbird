@@ -1561,10 +1561,26 @@ impl ExtensionRegistry {
                     ),
                 });
             };
-            let args = serde_json::from_slice::<serde_json::Value>(args_json)
-                .unwrap_or(serde_json::Value::Null);
-            let inner_value = serde_json::from_slice::<serde_json::Value>(&inner)
-                .unwrap_or(serde_json::Value::Null);
+            let args = if args_json.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::from_slice::<serde_json::Value>(args_json).map_err(|e| {
+                    ExtHostError::Invoke {
+                        address: address.to_string(),
+                        reason: format!(
+                            "`{ext_id}` wraps this capability, so the arguments must be JSON to hand them to the wrapper as `args`: {e}"
+                        ),
+                    }
+                })?
+            };
+            let inner_value = serde_json::from_slice::<serde_json::Value>(&inner).map_err(|e| {
+                ExtHostError::Invoke {
+                    address: address.to_string(),
+                    reason: format!(
+                        "`{ext_id}` wraps this capability, but the wrapped call `{decl_id}` answered with bytes that are not JSON: {e}"
+                    ),
+                }
+            })?;
             let wrapped = serde_json::to_vec(&serde_json::json!({
                 "args": args,
                 "inner": inner_value,
@@ -2023,6 +2039,101 @@ mod tests {
         let err = registry.invoke("data_connector:user.busy.missing", b"{}", &cancel);
         assert!(err.is_err(), "unknown capability must error");
         assert_eq!(registry.active_calls(&id), 0, "error must release the lease");
+        registry.unload(&id).expect("unload after calls");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+
+    /// A declarative extension that wraps `solver:builtin.vlm`.
+    fn wrap_fixture(name: &str) -> (PathBuf, String) {
+        let root = std::env::temp_dir().join(format!(
+            "blackbird_ext_wrap_{}_{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let id = "user.wrap";
+        let dir = root.join("extensions").join(id);
+        std::fs::create_dir_all(&dir).expect("create extension dir");
+        let manifest = format!(
+            r#"{{
+  "schema_version": "0.1.0",
+  "abi_version": 1,
+  "id": "{id}",
+  "name": "{id}",
+  "version": "0.1.0",
+  "description": "wrap-guard fixture",
+  "backend": "declarative",
+  "entry": "pack.json",
+  "capabilities": [ {{"kind":"solver","id":"{id}.main","mode":"wrap",
+                     "target":"solver:builtin.vlm","priority":0,
+                     "description":"wrap fixture"}} ],
+  "license": "MIT OR Apache-2.0"
+}}"#
+        );
+        std::fs::write(dir.join("extension.json"), manifest).expect("write manifest");
+        std::fs::write(
+            dir.join("pack.json"),
+            format!(r#"{{"capabilities":{{"{id}.main": {{"seen": "$args"}}}}}}"#),
+        )
+        .expect("write pack");
+        (root, id.to_string())
+    }
+
+    /// Gate: a wrap refuses non-JSON arguments and a non-JSON inner answer by
+    /// name instead of turning either into `null`.
+    ///
+    /// The builtin invoker deliberately answers bytes that are not JSON: the
+    /// old `unwrap_or(Value::Null)` handed the wrapper `{"args": ..., "inner":
+    /// null}`, so the wrapper could not tell a refused inner call from an
+    /// inner call that legitimately returned `null`.
+    #[test]
+    fn a_wrap_refuses_non_json_arguments_and_a_non_json_inner_answer() {
+        let (root, id) = wrap_fixture("guards");
+        let mut registry = ExtensionRegistry::new(&root);
+        registry.set_profile(BootProfile::CoreOnly);
+        registry.register_builtin_core();
+        registry.discover();
+        registry.load(&id).expect("wrap fixture loads");
+        let cancel = CancelToken::never();
+        let address = "solver:builtin.vlm";
+
+        // The wrapped call answers non-JSON: refused, naming the wrapper and
+        // the inner capability.
+        registry.set_builtin_invoker(Box::new(|_addr, _args| Ok(b"not json".to_vec())));
+        let err = registry
+            .invoke(address, b"{}", &cancel)
+            .expect_err("a non-JSON inner answer must be refused")
+            .to_string();
+        assert!(err.contains("user.wrap"), "{err}");
+        assert!(err.contains("user.wrap.main"), "{err}");
+        assert!(err.contains("not JSON"), "{err}");
+
+        // The wrapped call answers JSON, but the caller's arguments are not
+        // JSON: still refused rather than wrapped as `null`.
+        registry.set_builtin_invoker(Box::new(|_addr, _args| Ok(br#"{"ok":true}"#.to_vec())));
+        let err = registry
+            .invoke(address, b"{not json", &cancel)
+            .expect_err("malformed wrap arguments must be refused")
+            .to_string();
+        assert!(err.contains("user.wrap"), "{err}");
+        assert!(err.contains("solver:builtin.vlm"), "{err}");
+        assert!(err.contains("arguments must be JSON"), "{err}");
+
+        // Empty arguments mean `null`, and valid arguments reach the wrapper.
+        let out = registry
+            .invoke(address, b"", &cancel)
+            .expect("empty arguments answer");
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["seen"]["args"], serde_json::Value::Null);
+        assert_eq!(value["seen"]["inner"], serde_json::json!({"ok": true}));
+
+        let out = registry
+            .invoke(address, br#"{"alpha_deg": 4.0}"#, &cancel)
+            .expect("valid arguments answer");
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["seen"]["args"], serde_json::json!({"alpha_deg": 4.0}));
+        assert_eq!(value["seen"]["inner"], serde_json::json!({"ok": true}));
+
         registry.unload(&id).expect("unload after calls");
         let _ = std::fs::remove_dir_all(&root);
     }
