@@ -7277,6 +7277,25 @@ fn load_document(path: &Path) -> Result<LoadedDocument> {
             )
             .into());
         }
+        // That parse already dropped any earlier duplicate key
+        // silently (part parameters and topological-name anchors are
+        // maps, so a second entry replaced the first); refuse the
+        // raw text instead of loading a document the author did not
+        // unambiguously state.
+        if let Some((key, line, column)) = blackbird_ext_host::duplicate_json_key(&text) {
+            return Err(CliError::input(
+                "input_invalid",
+                format!(
+                    "document {} contains duplicate JSON key `{key}` \
+                     at line {line}, column {column}: serde keeps only the last \
+                     occurrence, so the earlier `{key}` would be silently dropped; \
+                     keep exactly one `{key}` per object",
+                    path.display()
+                ),
+                path,
+            )
+            .into());
+        }
     }
     let doc = blackbird_cad::document::CadDocument::load_json(&text).map_err(|e| {
         CliError::input(

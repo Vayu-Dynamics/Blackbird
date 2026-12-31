@@ -8527,6 +8527,74 @@ fn results_files_refuse_duplicate_json_keys() {
     assert_eq!(v["data"]["status"], "fresh", "{v}");
 }
 
+/// Duplicate keys in a CAD document are refused by `document
+/// validate`: serde keeps only the last, so a repeated part
+/// parameter or face anchor would silently bind to the surviving
+/// value instead of the one first stated.
+#[test]
+fn document_refuses_duplicate_json_keys() {
+    let dir = temp_dir("document-dup-keys");
+
+    // A repeated part parameter is refused naming the file and key,
+    // exit 3, stdout empty.
+    let dup_param = write(
+        &dir,
+        "dup_param.bbdoc.json",
+        r#"{"schema_version":"0.1.0","name":"fixture","parts":[{"id":"part-0001","name":"body","parameters":{"L":1.0,"L":2.0},"features":[]}],"next_serial":2}"#,
+    );
+    let out = run(
+        &dir,
+        &["document", "validate", dup_param.to_str().unwrap()],
+    );
+    assert_exit(&out, 3, "validate duplicate parameter");
+    let err = stderr(&out);
+    assert!(err.contains("dup_param.bbdoc.json"), "stderr: {err}");
+    assert!(err.contains("duplicate JSON key `L`"), "stderr: {err}");
+    assert!(stdout(&out).trim().is_empty(), "stdout: {}", stdout(&out));
+
+    // A repeated face anchor with a different centroid is refused
+    // too: the surviving anchor would bind a fixed/loaded face to
+    // the wrong signature.
+    let dup_anchor = write(
+        &dir,
+        "dup_anchor.bbdoc.json",
+        r#"{"schema_version":"0.1.0","name":"fixture","parts":[],"topological_names":{"anchors":{"bottom":{"name":"bottom","area_m2":0.01,"centroid_m":[0.0,0.0,0.0],"normal":[0.0,0.0,-1.0],"adjacent_faces":4},"bottom":{"name":"bottom","area_m2":0.01,"centroid_m":[1.0,0.0,0.0],"normal":[0.0,0.0,-1.0],"adjacent_faces":4}}},"next_serial":1}"#,
+    );
+    let out = run(
+        &dir,
+        &["document", "validate", dup_anchor.to_str().unwrap()],
+    );
+    assert_exit(&out, 3, "validate duplicate anchor");
+    let err = stderr(&out);
+    assert!(err.contains("dup_anchor.bbdoc.json"), "stderr: {err}");
+    assert!(
+        err.contains("duplicate JSON key `bottom`"),
+        "stderr: {err}"
+    );
+    assert!(stdout(&out).trim().is_empty(), "stdout: {}", stdout(&out));
+
+    // Controls: the same parameter name in two parts and
+    // duplicate-looking text inside a name string validate fine,
+    // and so does the plain minimal document.
+    let legal = write(
+        &dir,
+        "legal.bbdoc.json",
+        r#"{"schema_version":"0.1.0","name":"{\"L\":1.0,\"L\":2.0}","parts":[{"id":"part-0001","name":"body","parameters":{"L":1.0},"features":[]},{"id":"part-0002","name":"lid","parameters":{"L":2.0},"features":[]}],"next_serial":3}"#,
+    );
+    let v = assert_ok(
+        &run(&dir, &["document", "validate", legal.to_str().unwrap()]),
+        "validate same parameter name in two parts",
+    );
+    assert_eq!(v["data"]["valid"], true);
+
+    let minimal = write(&dir, "minimal.bbdoc.json", DOC_MINIMAL);
+    let v = assert_ok(
+        &run(&dir, &["document", "validate", minimal.to_str().unwrap()]),
+        "validate minimal document",
+    );
+    assert_eq!(v["data"]["valid"], true);
+}
+
 #[test]
 fn mesh_quality_pass_budget_and_study_summary() {
     let dir = temp_dir("mesh-quality");
