@@ -628,3 +628,75 @@ fn generated_colab_notebook_is_valid_json_credential_free_and_invokes_documented
     bad["cells"][0]["source"] = serde_json::json!(["Authorization: Bearer abc"]);
     assert!(validate_notebook(&bad).is_err());
 }
+
+// ---------------------------------------------------------------------------
+// 8. Worker restart continues job ids past existing sandboxes.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn worker_restart_continues_job_ids_past_existing_sandboxes() {
+    let work = fresh_dir("restart_job_ids_work");
+    let token = "restart-secret";
+    let scene_path = write_panel_scene(&work);
+    let bundle = CaseBundle::from_scene_file(&scene_path).unwrap();
+
+    // Fresh root: first job is job-1.
+    let worker = small_worker(&work, token);
+    let client = WorkerClient::new(worker.url(), token);
+    let first = client.submit(&bundle).expect("first submit");
+    assert_eq!(first, "job-1");
+    let status = wait_for_done(&client, &first, Duration::from_secs(60));
+    assert_eq!(status["status"], "done", "{status}");
+    worker.shutdown();
+
+    // Plant a stale file in the surviving sandbox, as a previous run's
+    // materials would: a reused sandbox would let the solver read it.
+    let stale = work
+        .join("jobs")
+        .join("job-1")
+        .join("materials")
+        .join("stale.json");
+    std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    std::fs::write(&stale, "{}").unwrap();
+
+    // Restart on the same root/token: the old job is unknown (404), and the
+    // next submit must not reissue job-1 or reuse its sandbox.
+    let worker = small_worker(&work, token);
+    let client = WorkerClient::new(worker.url(), token);
+    match client.status("job-1") {
+        Err(RemoteError::HttpStatus { status: 404, .. }) => {}
+        other => panic!("old job-1 must 404 after restart, got {other:?}"),
+    }
+    let second = client.submit(&bundle).expect("submit after restart");
+    assert_eq!(second, "job-2", "restart must not reissue job-1");
+    assert!(
+        !work
+            .join("jobs")
+            .join("job-2")
+            .join("materials")
+            .join("stale.json")
+            .exists(),
+        "stale sandbox file leaked into the new job"
+    );
+    let status = wait_for_done(&client, &second, Duration::from_secs(60));
+    assert_eq!(status["status"], "done", "{status}");
+    let (result, _raw) = client.result(&second).expect("fetch job-2 result");
+    assert_eq!(result.receipt.run_id, "job-2");
+    worker.shutdown();
+
+    // A pre-created job-3 sandbox alone seeds the first submit to job-4.
+    let work2 = fresh_dir("restart_job_ids_seed_work");
+    let scene2 = write_panel_scene(&work2);
+    let bundle2 = CaseBundle::from_scene_file(&scene2).unwrap();
+    std::fs::create_dir_all(work2.join("jobs").join("job-3")).unwrap();
+    let worker = small_worker(&work2, token);
+    let client = WorkerClient::new(worker.url(), token);
+    let seeded = client.submit(&bundle2).expect("seeded submit");
+    assert_eq!(seeded, "job-4", "pre-existing job-3 must seed past itself");
+    let status = wait_for_done(&client, &seeded, Duration::from_secs(60));
+    assert_eq!(status["status"], "done", "{status}");
+    worker.shutdown();
+
+    let _ = std::fs::remove_dir_all(&work);
+    let _ = std::fs::remove_dir_all(&work2);
+}

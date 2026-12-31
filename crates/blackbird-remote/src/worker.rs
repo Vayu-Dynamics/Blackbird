@@ -278,6 +278,7 @@ pub fn start_worker(config: WorkerConfig) -> Result<WorkerHandle, RemoteError> {
         .map(|g| g.name)
         .unwrap_or_else(|_| "CPU-only / no wgpu adapter".to_string());
 
+    let next_job = seed_next_job(&config)?;
     let pending = VecDeque::new();
     let state = Arc::new(WorkerState {
         config,
@@ -290,7 +291,7 @@ pub fn start_worker(config: WorkerConfig) -> Result<WorkerHandle, RemoteError> {
             pending,
         }),
         wake: Condvar::new(),
-        next_job: AtomicU64::new(1),
+        next_job: AtomicU64::new(next_job),
         stop: AtomicBool::new(false),
     });
 
@@ -1075,17 +1076,88 @@ fn route(state: &WorkerState, method: &str, path: &str, body: &[u8]) -> (u16, &'
     }
 }
 
+/// Where job sandboxes live for this worker.
+fn work_root(config: &WorkerConfig) -> PathBuf {
+    config.work_dir.clone().unwrap_or_else(|| {
+        config
+            .project_root
+            .join(".blackbird")
+            .join("remote")
+            .join("jobs")
+    })
+}
+
+/// First job sequence for a starting worker: one past the highest existing
+/// `job-<seq>` sandbox, so a restart never reissues an id whose sandbox
+/// (and any stale files in it) still exists. A missing work root is a fresh
+/// worker and starts at 1; any other failure to read it fails startup
+/// loudly rather than risking id reuse.
+fn seed_next_job(config: &WorkerConfig) -> Result<u64, RemoteError> {
+    let root = work_root(config);
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(1),
+        Err(e) => {
+            return Err(RemoteError::Io(format!(
+                "reading job sandbox directory {} to seed job ids: {e}",
+                root.display()
+            )))
+        }
+    };
+    let mut highest: u64 = 0;
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            RemoteError::Io(format!(
+                "reading job sandbox directory {} to seed job ids: {e}",
+                root.display()
+            ))
+        })?;
+        let name = entry.file_name();
+        let Some(seq) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("job-"))
+            .filter(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|rest| rest.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        highest = highest.max(seq);
+    }
+    highest.checked_add(1).ok_or_else(|| {
+        RemoteError::Io(format!(
+            "job sandbox directory {} already holds job-{}; no job id remains",
+            root.display(),
+            u64::MAX
+        ))
+    })
+}
+
 fn submit_job(state: &WorkerState, bundle: ResolvedBundle) -> Result<String, RemoteError> {
-    let seq = state.next_job.fetch_add(1, Ordering::SeqCst);
-    let job_id = format!("job-{seq}");
-    let work_root = state
-        .config
-        .work_dir
-        .clone()
-        .unwrap_or_else(|| state.config.project_root.join(".blackbird").join("remote").join("jobs"));
-    let sandbox = work_root.join(&job_id);
-    std::fs::create_dir_all(&sandbox)
-        .map_err(|e| RemoteError::Io(format!("creating sandbox {}: {e}", sandbox.display())))?;
+    let work_root = work_root(&state.config);
+    std::fs::create_dir_all(&work_root).map_err(|e| {
+        RemoteError::Io(format!(
+            "creating job sandbox directory {}: {e}",
+            work_root.display()
+        ))
+    })?;
+    // Claim the sandbox atomically: `create_dir` refuses a pre-existing
+    // directory, file, or symlink, so a planted or raced `job-<seq>` is
+    // skipped instead of reused with its stale contents.
+    let (job_id, sandbox) = loop {
+        let seq = state.next_job.fetch_add(1, Ordering::SeqCst);
+        let job_id = format!("job-{seq}");
+        let sandbox = work_root.join(&job_id);
+        match std::fs::create_dir(&sandbox) {
+            Ok(()) => break (job_id, sandbox),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(RemoteError::Io(format!(
+                    "creating sandbox {}: {e}",
+                    sandbox.display()
+                )))
+            }
+        }
+    };
 
     // Every path was validated by `resolve_bundle` before this point; this
     // write is the only place bundle bytes touch disk.
