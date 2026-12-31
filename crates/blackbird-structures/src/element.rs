@@ -1137,6 +1137,103 @@ pub fn tri6_consistent_nodal_weights(area_m2: f64) -> [f64; 6] {
     [0.0, 0.0, 0.0, mid, mid, mid]
 }
 
+/// Keast (1986) 11-point degree-4 symmetric quadrature rule on the reference
+/// tetrahedron (`sum(w) = 1/6`). Exact for `Tet10` consistent mass matrices
+/// whose integrand `N_a * N_b` is degree 4.
+pub fn tet10_keast11_points() -> [([f64; 3], f64); 11] {
+    let w1 = -74.0 / 5625.0;
+    let b = 11.0 / 14.0;
+    let c = 1.0 / 14.0;
+    let w2 = 343.0 / 45000.0;
+    let d = (1.0 + (5.0 / 14.0_f64).sqrt()) / 4.0;
+    let e = (1.0 - (5.0 / 14.0_f64).sqrt()) / 4.0;
+    let w3 = 56.0 / 2250.0;
+    [
+        ([0.25, 0.25, 0.25], w1),
+        ([b, c, c], w2),
+        ([c, b, c], w2),
+        ([c, c, b], w2),
+        ([c, c, c], w2),
+        ([d, d, e], w3),
+        ([d, e, d], w3),
+        ([d, e, e], w3),
+        ([e, d, d], w3),
+        ([e, d, e], w3),
+        ([e, e, d], w3),
+    ]
+}
+
+/// Quadratic `Tet10` shape functions `N_a(r, s, t)` in Gmsh `.msh` v2
+/// (`etype=11`) node ordering (`8=(2,3)`, `9=(1,3)`).
+pub fn tet10_shape_ref(r: f64, s: f64, t: f64) -> [f64; 10] {
+    let l1 = r;
+    let l2 = s;
+    let l3 = t;
+    let l0 = 1.0 - r - s - t;
+    [
+        l0 * (2.0 * l0 - 1.0), // 0
+        l1 * (2.0 * l1 - 1.0), // 1
+        l2 * (2.0 * l2 - 1.0), // 2
+        l3 * (2.0 * l3 - 1.0), // 3
+        4.0 * l0 * l1,         // 4: (0,1)
+        4.0 * l1 * l2,         // 5: (1,2)
+        4.0 * l2 * l0,         // 6: (2,0)
+        4.0 * l0 * l3,         // 7: (0,3)
+        4.0 * l2 * l3,         // 8: (2,3) [Gmsh]
+        4.0 * l1 * l3,         // 9: (1,3) [Gmsh]
+    ]
+}
+
+/// Consistent `30x30` mass matrix for a `Tet10` solid element using Keast's
+/// 11-point degree-4 quadrature rule (exact on straight-sided elements).
+pub fn tet10_mass_3d(
+    pts: [[f64; 3]; 10],
+    rho_kg_m3: f64,
+) -> Result<([[f64; 30]; 30], f64), ElementError> {
+    if !rho_kg_m3.is_finite() || rho_kg_m3 <= 0.0 {
+        return Err(ElementError::InvalidProperty(format!(
+            "Tet10 density must be finite and positive, got {rho_kg_m3}"
+        )));
+    }
+    let mut me = [[0.0_f64; 30]; 30];
+    let mut vol = 0.0;
+    for ([r, s, t], w) in tet10_keast11_points() {
+        let d_xi = tet10_dshape_ref(r, s, t);
+        let mut j = [[0.0_f64; 3]; 3];
+        for a in 0..10 {
+            for coord in 0..3 {
+                j[coord][0] += pts[a][coord] * d_xi[a][0];
+                j[coord][1] += pts[a][coord] * d_xi[a][1];
+                j[coord][2] += pts[a][coord] * d_xi[a][2];
+            }
+        }
+        let det = det3(j);
+        if !det.is_finite() || det <= 1e-15 {
+            return Err(ElementError::DegenerateGeometry(format!(
+                "Tet10 Jacobian determinant must be positive, got {det:.3e}"
+            )));
+        }
+        let dv = det * w;
+        vol += dv;
+        let n = tet10_shape_ref(r, s, t);
+        let factor = rho_kg_m3 * dv;
+        for a in 0..10 {
+            for b in a..10 {
+                let mab = factor * n[a] * n[b];
+                for d in 0..3 {
+                    let i = a * 3 + d;
+                    let j_idx = b * 3 + d;
+                    me[i][j_idx] += mab;
+                    if a != b {
+                        me[j_idx][i] += mab;
+                    }
+                }
+            }
+        }
+    }
+    Ok((me, vol))
+}
+
 const HEX_SIGNS: [[f64; 3]; 8] = [
     [-1.0, -1.0, -1.0],
     [1.0, -1.0, -1.0],
