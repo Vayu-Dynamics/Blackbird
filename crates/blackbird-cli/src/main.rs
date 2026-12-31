@@ -9934,6 +9934,20 @@ fn cmd_struct_thermal(scene_file: &Path) -> Result<()> {
         .with_context(|| format!("reading thermal scene {}", scene_file.display()))?;
     let scene: ThermalScene = serde_json::from_str(&raw)
         .with_context(|| format!("parsing thermal scene {}", scene_file.display()))?;
+    // That parse already dropped any earlier duplicate key in the
+    // mesh set maps silently (HashMaps keep the last occurrence);
+    // refuse the raw text instead of solving a scene the file did
+    // not unambiguously describe, matching the structures scene
+    // duplicate-key policy.
+    if let Some((key, line, column)) = blackbird_ext_host::duplicate_json_key(&raw) {
+        anyhow::bail!(
+            "thermal scene file {} contains duplicate JSON key `{key}` \
+             at line {line}, column {column}: serde keeps only the last \
+             occurrence, so the earlier `{key}` would be silently dropped; \
+             keep exactly one `{key}` per object",
+            scene_file.display()
+        );
+    }
     let res = run_thermal_analysis(&scene, Some(Path::new("materials")))?;
     println!("{}", serde_json::to_string_pretty(&res)?);
     Ok(())

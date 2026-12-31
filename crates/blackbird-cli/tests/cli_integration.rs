@@ -8596,6 +8596,77 @@ fn document_refuses_duplicate_json_keys() {
 }
 
 #[test]
+fn struct_thermal_refuses_duplicate_json_keys() {
+    let dir = temp_dir("thermal-dup-keys");
+    let repo = repo_path(&[]);
+    // Based on the valid thermal fixture above; the mesh set maps
+    // are HashMaps, so a repeated set name would silently keep
+    // only the last definition.
+    let scene = |sets: &str| {
+        format!(
+            r#"{{"case_name":"cli_thermal","material":"Steel 4340","area_m2":0.001,"mesh":{{"nodes":[[0,0,0],[0.1,0,0],[0.2,0,0]],"elements":[{{"id":0,"kind":"bar2","nodes":[0,1]}},{{"id":1,"kind":"bar2","nodes":[1,2]}}]{sets}}},"fixed_temperatures":[{{"node":0,"temperature_k":400.0}},{{"node":2,"temperature_k":300.0}}]}}"#
+        )
+    };
+
+    for (name, sets, key) in [
+        (
+            "dup_node_sets.json",
+            r#","node_sets":{"hot":[0],"hot":[2]}"#,
+            "hot",
+        ),
+        (
+            "dup_element_sets.json",
+            r#","element_sets":{"bar":[0],"bar":[1]}"#,
+            "bar",
+        ),
+        // An escaped spelling of the same set name collides too.
+        (
+            "dup_escaped.json",
+            r#","node_sets":{"hot":[0],"h\u006ft":[2]}"#,
+            "hot",
+        ),
+    ] {
+        let file = write(&dir, name, &scene(sets));
+        let err = assert_fails(
+            &run(&repo, &["struct", "thermal", file.to_str().unwrap()]),
+            "struct thermal duplicate key",
+        );
+        assert!(err.contains(name), "stderr: {err}");
+        assert!(
+            err.contains(&format!("duplicate JSON key `{key}`")),
+            "stderr: {err}"
+        );
+    }
+
+    // Controls: the same set name in both maps, repeated keys
+    // across fixed_temperatures array objects (already in the
+    // fixture), and duplicate-looking text in case_name all run.
+    let legal = write(
+        &dir,
+        "legal_thermal.json",
+        &scene(r#","node_sets":{"hot":[0]},"element_sets":{"hot":[0]}"#),
+    );
+    let v = assert_ok(
+        &run(&repo, &["struct", "thermal", legal.to_str().unwrap()]),
+        "struct thermal same name in both set maps",
+    );
+    assert!(
+        (v["nodal_temperatures_k"][1].as_f64().unwrap() - 350.0).abs() < 0.01,
+        "{v}"
+    );
+
+    let quoted = write(
+        &dir,
+        "quoted_thermal.json",
+        &scene("").replace("\"cli_thermal\"", r#""{\"hot\":[0],\"hot\":[2]}""#),
+    );
+    assert_ok(
+        &run(&repo, &["struct", "thermal", quoted.to_str().unwrap()]),
+        "struct thermal duplicate-looking case_name",
+    );
+}
+
+#[test]
 fn mesh_quality_pass_budget_and_study_summary() {
     let dir = temp_dir("mesh-quality");
     let msh = write(&dir, "plate.msh", MSH_SAMPLE);
