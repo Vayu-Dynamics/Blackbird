@@ -735,6 +735,8 @@ pub struct MeshControls {
     pub growth_rate: Option<f64>,
     /// Gmsh `Mesh.MeshSizeFromCurvature` when true.
     pub curvature_refinement: bool,
+    /// Gmsh mesh element order (`1` = Tet4/Tri3, `2` = Tet10/Tri6). Defaults to `1`.
+    pub element_order: u8,
     pub local_refinements: Vec<LocalGroupRefinement>,
     pub limits: MeshResourceLimits,
 }
@@ -750,6 +752,7 @@ impl MeshControls {
             max_size_m: None,
             growth_rate: None,
             curvature_refinement: false,
+            element_order: 1,
             local_refinements: Vec::new(),
             limits: MeshResourceLimits::default(),
         }
@@ -807,6 +810,12 @@ impl MeshControls {
                     ),
                 ));
             }
+        }
+        if !matches!(self.element_order, 1 | 2) {
+            return Err(bad(
+                "element_order",
+                format!("must be 1 or 2, got {}", self.element_order),
+            ));
         }
         if let Some(growth) = self.growth_rate {
             if !growth.is_finite() || growth <= 1.0 || growth > MESH_GROWTH_RATE_MAX {
@@ -965,6 +974,7 @@ pub fn generate_volume_mesh_from_step_with_controls(
         "max_size_m": max_size_m,
         "growth_rate": controls.growth_rate,
         "curvature_refinement": controls.curvature_refinement,
+        "element_order": controls.element_order,
         "local_refinements": controls.local_refinements.iter().map(|r| serde_json::json!({
             "group_name": r.group_name,
             "target_size_m": r.target_size_m,
@@ -2729,5 +2739,27 @@ $EndElements
             SurfaceLoad::TotalForce([1.0, 0.0, 0.0]),
         )
         .is_err());
+    }
+
+    #[test]
+    fn mesh_controls_validates_element_order() {
+        let def = MeshControls::new(0.01);
+        assert_eq!(def.element_order, 1);
+        assert!(def.validate().is_ok());
+
+        let order2 = MeshControls {
+            element_order: 2,
+            ..MeshControls::new(0.01)
+        };
+        assert!(order2.validate().is_ok());
+
+        for bad_order in [0u8, 3u8, 4u8] {
+            let bad = MeshControls {
+                element_order: bad_order,
+                ..MeshControls::new(0.01)
+            };
+            let err = bad.validate().expect_err("invalid element_order must fail");
+            assert!(err.to_string().contains("element_order"), "got: {err}");
+        }
     }
 }

@@ -2188,6 +2188,7 @@ fn mesh_controls_for_workflow(mesh_settings: &MeshSettings) -> Result<MeshContro
         max_size_m: mesh_settings.max_size_m,
         growth_rate: mesh_settings.growth_rate,
         curvature_refinement: mesh_settings.curvature_refinement,
+        element_order: 1,
         local_refinements: Vec::new(),
         limits: MeshResourceLimits::with_overrides(
             mesh_settings.max_elements,
