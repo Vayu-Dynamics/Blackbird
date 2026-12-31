@@ -8405,6 +8405,128 @@ fn results_summary_three_shapes_and_unknown() {
     assert!(stderr(&out).contains("not a recognised results file"));
 }
 
+/// Duplicate keys in a results file are refused by `results
+/// summary` and make `document freshness` unknown, never fresh:
+/// serde would keep only the last, so the provenance summarised or
+/// trusted would not be the one the file first stated.
+#[test]
+fn results_files_refuse_duplicate_json_keys() {
+    let dir = temp_dir("results-dup-keys");
+
+    // Summary: a repeated provenance results_hash is refused naming
+    // the file and key, exit 3.
+    let dup_hash = write(
+        &dir,
+        "results_dup_hash.json",
+        r#"{"schema_version":"bb-workflow-results/1","provenance":{"run_id":"r1","results_hash":"forged","results_hash":"abc"}}"#,
+    );
+    let out = run(&dir, &["results", "summary", dup_hash.to_str().unwrap()]);
+    assert_exit(&out, 3, "summary duplicate results_hash");
+    let err = stderr(&out);
+    assert!(err.contains("results_dup_hash.json"), "stderr: {err}");
+    assert!(
+        err.contains("duplicate JSON key `results_hash`"),
+        "stderr: {err}"
+    );
+    assert!(stdout(&out).trim().is_empty(), "stdout: {}", stdout(&out));
+
+    // Summary: a repeated receipt run_id in the run-output shape too.
+    let dup_run = write(
+        &dir,
+        "run_dup.json",
+        r#"{"receipt":{"run_id":"forged","run_id":"r2","results_hash":"def"},"results":{}}"#,
+    );
+    let out = run(&dir, &["results", "summary", dup_run.to_str().unwrap()]);
+    assert_exit(&out, 3, "summary duplicate receipt run_id");
+    assert!(
+        stderr(&out).contains("duplicate JSON key `run_id`"),
+        "stderr: {}",
+        stderr(&out)
+    );
+
+    // Controls: the same key names in sibling objects and a string
+    // value that merely looks like a duplicate key summarise fine.
+    let clean = write(
+        &dir,
+        "results_clean.json",
+        r#"{"schema_version":"bb-workflow-results/1","note":"\"results_hash\": \"x\", \"results_hash\": \"y\"","provenance":{"run_id":"r1","results_hash":"abc"},"run":{"receipt":{"run_id":"r1","results_hash":"abc"}}}"#,
+    );
+    let v = assert_ok(
+        &run(&dir, &["results", "summary", clean.to_str().unwrap()]),
+        "summary sibling keys",
+    );
+    assert_eq!(v["data"]["results_hash"], "abc");
+
+    // Freshness: bound record + provenance whose document_hash is
+    // stated twice (mismatch first, matching last) must not read
+    // fresh off the surviving value.
+    let mut doc: Value = serde_json::from_str(DOC_WITH_RECORD).unwrap();
+    let record = doc["engineering"]["last_analysis"].take();
+    let doc_path = write(&dir, "doc.bbdoc.json", &doc.to_string());
+    let doc_arg = doc_path.to_str().unwrap();
+    let v = assert_ok(&run(&dir, &["document", "validate", doc_arg]), "validate");
+    let doc_hash = v["input"]["document_hash"].as_str().unwrap().to_string();
+    let mut bound = record;
+    bound["binding"] = serde_json::json!({
+        "document_hash": doc_hash,
+        "part_id": "part-0001",
+        "solver_scene_hash": "scene1",
+        "results_hash": "abc123",
+    });
+    doc["engineering"]["last_analysis"] = bound;
+    write(&dir, "doc.bbdoc.json", &doc.to_string());
+    let provenance_tail = r#""part_id":"part-0001","solver_scene_hash":"scene1","run_id":"run-1","results_hash":"abc123"}}"#;
+    write(
+        &dir,
+        "results.json",
+        &format!(
+            r#"{{"schema_version":"bb-workflow-results/1","provenance":{{"document_hash":"deadbeef","document_hash":"{doc_hash}",{provenance_tail}"#
+        ),
+    );
+    let out = run(&dir, &["document", "freshness", doc_arg]);
+    assert_exit(&out, 1, "freshness duplicate document_hash");
+    let v = stdout_json(&out);
+    assert_eq!(v["data"]["status"], "unknown", "{v}");
+    assert!(
+        v["data"]["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "results_duplicate_json_key"),
+        "{v}"
+    );
+    assert!(
+        v["data"]["results_file"]["results_hash_matches_record"].is_null(),
+        "{v}"
+    );
+    assert!(
+        v["data"]["results_file"]["binding_matches_provenance"].is_null(),
+        "{v}"
+    );
+    assert!(
+        v["diagnostics"].as_array().unwrap().iter().any(|d| {
+            d["code"] == "results_duplicate_json_key"
+                && d["severity"] == "blocker"
+                && d["message"].as_str().unwrap().contains("document_hash")
+        }),
+        "{v}"
+    );
+
+    // Clean control: the same provenance stated once still reads fresh.
+    write(
+        &dir,
+        "results.json",
+        &format!(
+            r#"{{"schema_version":"bb-workflow-results/1","provenance":{{"document_hash":"{doc_hash}",{provenance_tail}"#
+        ),
+    );
+    let v = assert_ok(
+        &run(&dir, &["document", "freshness", doc_arg]),
+        "freshness clean",
+    );
+    assert_eq!(v["data"]["status"], "fresh", "{v}");
+}
+
 #[test]
 fn mesh_quality_pass_budget_and_study_summary() {
     let dir = temp_dir("mesh-quality");

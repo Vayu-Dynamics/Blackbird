@@ -7505,6 +7505,28 @@ fn document_freshness(
                 results_file["sha256"] = serde_json::json!(sha256_hex(&bytes));
                 let value: Option<serde_json::Value> =
                     serde_json::from_slice(&bytes).ok();
+                // A duplicate key means that parse already dropped an
+                // earlier occurrence silently, so the provenance it
+                // kept cannot be trusted: freshness stays unknown,
+                // never fresh, and no match field is derived from it.
+                let duplicate = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(blackbird_ext_host::duplicate_json_key);
+                if let Some((key, line, column)) = &duplicate {
+                    reasons.push("results_duplicate_json_key");
+                    diagnostics.push(diagnostic(
+                        "results_duplicate_json_key",
+                        "blocker",
+                        format!(
+                            "results file {} contains duplicate JSON key `{key}` \
+                             at line {line}, column {column}: serde keeps only the \
+                             last occurrence, so its provenance cannot be trusted; \
+                             freshness is unknown, never fresh",
+                            path.display()
+                        ),
+                        Some("engineering.last_analysis.results_path"),
+                    ));
+                }
                 let provenance = value
                     .as_ref()
                     .and_then(|v| v.get("provenance"))
@@ -7516,11 +7538,16 @@ fn document_freshness(
                         .and_then(|h| h.as_str())
                         .map(str::to_string)
                 });
-                if let Some(hash) = &file_results_hash {
-                    results_file["results_hash_matches_record"] =
-                        serde_json::json!(hash == &record.results_hash);
+                if duplicate.is_none() {
+                    if let Some(hash) = &file_results_hash {
+                        results_file["results_hash_matches_record"] =
+                            serde_json::json!(hash == &record.results_hash);
+                    }
                 }
                 match provenance {
+                    // Duplicate key already reported above; provenance
+                    // is not consulted and match fields stay null.
+                    _ if duplicate.is_some() => {}
                     None => {
                         reasons.push("legacy_results_no_provenance");
                         diagnostics.push(diagnostic(
@@ -7752,6 +7779,26 @@ fn cmd_results_summary(file: &Path) -> Result<()> {
             file,
         )
     })?;
+    // That parse already dropped any earlier duplicate key silently;
+    // refuse the raw text instead of summarising results the file
+    // did not unambiguously state.
+    if let Some((key, line, column)) = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(blackbird_ext_host::duplicate_json_key)
+    {
+        return Err(CliError::input(
+            "input_invalid",
+            format!(
+                "results file {} contains duplicate JSON key `{key}` \
+                 at line {line}, column {column}: serde keeps only the last \
+                 occurrence, so the earlier `{key}` would be silently dropped; \
+                 keep exactly one `{key}` per object",
+                file.display()
+            ),
+            file,
+        )
+        .into());
+    }
     let schema = value
         .get("schema_version")
         .and_then(|v| v.as_str())
