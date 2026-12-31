@@ -1050,6 +1050,58 @@ enum MultiphysicsCommands {
         #[arg(long, default_value_t = 20)]
         steps: usize,
     },
+    /// Run 2D WCSPH free-surface dam-break simulation (clean-room Wendland C2)
+    Sph {
+        #[arg(long, default_value_t = 40)]
+        steps: usize,
+        #[arg(long, default_value_t = 0.04)]
+        spacing: f64,
+    },
+    /// Run Additive Manufacturing (AM) inherent-strain cantilever distortion
+    Am {
+        #[arg(long, default_value_t = 10)]
+        layers: usize,
+        #[arg(long, default_value_t = 0.1)]
+        length_m: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = -0.004)]
+        strain_xx: f64,
+    },
+    /// Run Directed Energy Deposition (DED) Goldak laser toolpath integration
+    Ded {
+        #[arg(long, default_value_t = 1500.0)]
+        power_w: f64,
+        #[arg(long, default_value_t = 0.4)]
+        absorptivity: f64,
+    },
+    /// Run thick-lens focal length + Brewster angle optical calculation
+    OpticsRay {
+        #[arg(long, default_value_t = 1.5)]
+        n_lens: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0.1)]
+        r1: f64,
+        #[arg(long, allow_negative_numbers = true, default_value_t = -0.1)]
+        r2: f64,
+        #[arg(long, default_value_t = 0.0)]
+        thickness: f64,
+    },
+    /// Evaluate moist-air psychrometric state & equilibrium condensation
+    MoistAir {
+        #[arg(long, default_value_t = 293.15)]
+        temp_k: f64,
+        #[arg(long, default_value_t = 101325.0)]
+        pressure_pa: f64,
+        #[arg(long, default_value_t = 0.6)]
+        rh: f64,
+    },
+    /// Solve a DC resistor divider circuit via MNA (`blackbird-circuit`)
+    CircuitDivider {
+        #[arg(long, default_value_t = 5.0)]
+        v_in: f64,
+        #[arg(long, default_value_t = 1000.0)]
+        r1: f64,
+        #[arg(long, default_value_t = 1000.0)]
+        r2: f64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -4128,6 +4180,123 @@ fn cmd_multiphysics(action: MultiphysicsCommands) -> Result<()> {
                 "built-in typical-section aeroelastic config; --velocity is the sweep maximum, --steps the number of speeds sampled"
             );
             println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        MultiphysicsCommands::Sph { steps, spacing } => {
+            use blackbird_solvers::sph::{SphConfig, build_dam_break_2d, run_sph_2d};
+            let domain = [0.0, 0.8, 0.0, 0.6];
+            let parts = build_dam_break_2d(0.20, 0.28, spacing, domain, 1000.0);
+            let cfg = SphConfig {
+                smoothing_length_m: 1.3 * spacing,
+                rest_density_kg_m3: 1000.0,
+                sound_speed_mps: 15.0,
+                eos_gamma: 7.0,
+                art_visc_alpha: 0.15,
+                gravity: [0.0, -9.81],
+                dt_s: 0.0008,
+                steps,
+                domain,
+                slosh_accel: None,
+            };
+            let res = run_sph_2d(parts, &cfg).map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                "steps_run": res.steps_run,
+                "initial_fluid_mass_kg": res.initial_fluid_mass_kg,
+                "final_fluid_mass_kg": res.final_fluid_mass_kg,
+                "max_speed_mps": res.max_speed_mps,
+                "max_front_x_m": res.max_front_x_m,
+            }))?);
+            Ok(())
+        }
+        MultiphysicsCommands::Am {
+            layers,
+            length_m,
+            strain_xx,
+        } => {
+            use blackbird_process::{AmCantileverConfig, simulate_am_cantilever_distortion};
+            let res = simulate_am_cantilever_distortion(&AmCantileverConfig {
+                length_m,
+                width_m: 0.01,
+                substrate_thickness_m: 0.005,
+                layer_thickness_m: 0.0005,
+                num_layers: layers,
+                e_substrate_pa: 110.0e9,
+                e_part_pa: 110.0e9,
+                inherent_strain_xx: strain_xx,
+            })
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        MultiphysicsCommands::Ded {
+            power_w,
+            absorptivity,
+        } => {
+            use blackbird_process::{
+                DedConfig, DedWaypoint, GoldakParams, simulate_ded_toolpath,
+            };
+            let res = simulate_ded_toolpath(&DedConfig {
+                goldak: GoldakParams {
+                    power_w,
+                    absorptivity,
+                    a_front_m: 0.001,
+                    a_rear_m: 0.003,
+                    b_half_width_m: 0.0015,
+                    c_depth_m: 0.001,
+                    f_front: 0.6,
+                    f_rear: 1.4,
+                },
+                rho_kg_m3: 4430.0,
+                k_w_mk: 6.7,
+                cp_j_kgk: 526.0,
+                t_ambient_k: 293.15,
+                waypoints: vec![
+                    DedWaypoint { t_s: 0.0, pos_m: [0.0, 0.0, 0.0], laser_on: false, bead_area_m2: 1e-6 },
+                    DedWaypoint { t_s: 5.0, pos_m: [0.05, 0.0, 0.0], laser_on: true, bead_area_m2: 1e-6 },
+                ],
+            })
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        MultiphysicsCommands::OpticsRay {
+            n_lens,
+            r1,
+            r2,
+            thickness,
+        } => {
+            use blackbird_optics::{brewster_angle_rad, thick_lens_focal_length_m};
+            let f = thick_lens_focal_length_m(n_lens, r1, r2, thickness)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let tb = brewster_angle_rad(1.0, n_lens).map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                "focal_length_m": f,
+                "brewster_angle_deg": tb.to_degrees(),
+            }))?);
+            Ok(())
+        }
+        MultiphysicsCommands::MoistAir {
+            temp_k,
+            pressure_pa,
+            rh,
+        } => {
+            use blackbird_solvers::moist_air::evaluate_moist_air;
+            let state = evaluate_moist_air(temp_k, pressure_pa, rh)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{}", serde_json::to_string_pretty(&state)?);
+            Ok(())
+        }
+        MultiphysicsCommands::CircuitDivider { v_in, r1, r2 } => {
+            use blackbird_circuit::{Circuit, Element, GND, SourceWave};
+            let mut c = Circuit::new(3);
+            c.add(Element::VoltageSource { a: 1, b: GND, dc_v: v_in, wave: SourceWave::Dc, ac_v: 0.0 });
+            c.add(Element::Resistor { a: 1, b: 2, ohms: r1 });
+            c.add(Element::Resistor { a: 2, b: GND, ohms: r2 });
+            let sol = c.dc_operating_point().map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                "v_in": sol[0],
+                "v_out": sol[1],
+            }))?);
             Ok(())
         }
     }
