@@ -294,6 +294,92 @@ pub fn assess_convergence(
     })
 }
 
+/// Renders a deterministic Markdown convergence summary with per-quantity
+/// verdicts, observed orders, and simple ASCII progress bars. Never alters
+/// the report's measured verdict.
+pub fn format_convergence_markdown(case_name: &str, report: &ConvergenceReport) -> String {
+    let status_label = |s: ConvergenceStatus| match s {
+        ConvergenceStatus::Converged => "Converged",
+        ConvergenceStatus::NotConverged => "NotConverged",
+    };
+    let bar = |pct: f64, tol: f64| -> String {
+        let ratio = if tol > 0.0 {
+            (pct / tol).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let filled = (ratio * 10.0).round() as usize;
+        format!("[{}{}]", "#".repeat(filled), "-".repeat(10 - filled))
+    };
+    let ord = |o: Option<f64>| match o {
+        Some(p) => format!("{p:.2}"),
+        None => "n/a".to_string(),
+    };
+    format!(
+        "### Mesh Convergence Report — `{case_name}`\n\n\
+         - **Levels:** {} (finest: `{}`)\n\
+         - **Criterion:** {:.3}%\n\
+         - **Overall status:** **{}**\n\n\
+         | Quantity | Finest Δ (%) | Criterion bar | Observed order | Status |\n\
+         |---|---:|---|---:|---|\n\
+         | Displacement | {:.3}% | `{}` | {} | {} |\n\
+         | Peak stress | {:.3}% | `{}` | {} | {} |\n\n\
+         Note: {}\n",
+        report.levels,
+        report.finest_label,
+        report.criterion_percent,
+        status_label(report.status),
+        report.displacement_change_percent,
+        bar(report.displacement_change_percent, report.criterion_percent),
+        ord(report.observed_order_displacement),
+        status_label(report.displacement_status),
+        report.stress_change_percent,
+        bar(report.stress_change_percent, report.criterion_percent),
+        ord(report.observed_order_stress),
+        status_label(report.stress_status),
+        report.note,
+    )
+}
+
+/// Renders a minimal, self-contained SVG convergence chart plotting
+/// displacement and peak-stress percent change against the acceptance criterion.
+pub fn format_convergence_svg(case_name: &str, report: &ConvergenceReport) -> String {
+    let max_val = report
+        .displacement_change_percent
+        .max(report.stress_change_percent)
+        .max(report.criterion_percent)
+        .max(1.0);
+    let w = 420.0_f64;
+    let bar_max = 260.0_f64;
+    let scale = bar_max / max_val;
+    let u_w = (report.displacement_change_percent * scale).clamp(0.0, bar_max);
+    let s_w = (report.stress_change_percent * scale).clamp(0.0, bar_max);
+    let crit_x = 130.0 + (report.criterion_percent * scale).clamp(0.0, bar_max);
+    let u_col = if report.displacement_status == ConvergenceStatus::Converged {
+        "#2ea44f"
+    } else {
+        "#cf222e"
+    };
+    let s_col = if report.stress_status == ConvergenceStatus::Converged {
+        "#2ea44f"
+    } else {
+        "#cf222e"
+    };
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"120\" viewBox=\"0 0 {w} 120\">\
+         <rect width=\"{w}\" height=\"120\" fill=\"#0d1117\"/>\
+         <text x=\"12\" y=\"22\" fill=\"#e6edf3\" font-family=\"monospace\" font-size=\"12\">{case_name} (tol {tol:.2}%)</text>\
+         <text x=\"12\" y=\"52\" fill=\"#c9d1d9\" font-family=\"monospace\" font-size=\"11\">Displacement</text>\
+         <rect x=\"130\" y=\"40\" width=\"{u_w:.1}\" height=\"16\" fill=\"{u_col}\"/>\
+         <text x=\"130\" y=\"84\" fill=\"#c9d1d9\" font-family=\"monospace\" font-size=\"11\"></text>\
+         <text x=\"12\" y=\"86\" fill=\"#c9d1d9\" font-family=\"monospace\" font-size=\"11\">Peak stress</text>\
+         <rect x=\"130\" y=\"74\" width=\"{s_w:.1}\" height=\"16\" fill=\"{s_col}\"/>\
+         <line x1=\"{crit_x:.1}\" y1=\"34\" x2=\"{crit_x:.1}\" y2=\"100\" stroke=\"#f0883e\" stroke-width=\"2\" stroke-dasharray=\"4,2\"/>\
+         </svg>",
+        tol = report.criterion_percent
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,5 +651,24 @@ mod tests {
         assert!(value["observed_order_displacement"].is_null());
         let back: ConvergenceReport = serde_json::from_str(&json).unwrap();
         assert_eq!(back, report);
+    }
+
+    #[test]
+    fn convergence_markdown_report_contains_verdicts_and_ascii_bars() {
+        let levels = vec![
+            sample("coarse", 1_000, 99.0, 180.0),
+            sample("mid", 4_000, 99.6, 192.0),
+            sample("fine", 16_000, 99.8, 210.0),
+        ];
+        let report = assess_convergence(&levels, 2.0).unwrap();
+        let md = format_convergence_markdown("test_case", &report);
+        assert!(md.contains("test_case"));
+        assert!(md.contains("Converged"));
+        assert!(md.contains("NotConverged"));
+        assert!(md.contains("Displacement"));
+        assert!(md.contains("Peak stress"));
+        let svg = format_convergence_svg("test_case", &report);
+        assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>"));
+        assert!(svg.contains("#2ea44f") && svg.contains("#cf222e"));
     }
 }
