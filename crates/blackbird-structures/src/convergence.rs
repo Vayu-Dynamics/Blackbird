@@ -439,6 +439,55 @@ mod tests {
     }
 
     #[test]
+    fn measured_tet10_series_keeps_peak_stress_not_converged_beside_converged_displacement() {
+        // Measured Tet10 + CalculiX 2.24 C3D10 series, 80x40x10 mm cantilever
+        // (evidence-2026-12-30/tet10_convergence.log, 2027-01-01 re-run):
+        // h = 20 / 14 / 10 mm. Displacement settles at 0.349 % while the
+        // clamped-edge peak von Mises jumps 6.159 %; the labels must not be
+        // coupled, and the overall verdict must stay NotConverged.
+        let unfilleted = vec![
+            sample("h=20mm", 104, 1.964107e-5, 2.2998e7),
+            sample("h=14mm", 212, 1.979057e-5, 2.4596e7),
+            sample("h=10mm", 346, 1.985990e-5, 2.6211e7),
+        ];
+        let at_two = assess_convergence(&unfilleted, 2.0).unwrap();
+        // The log prints 0.349 % / 6.159 % from full-precision peaks; the
+        // rounded values above give 0.3491 % / 6.1615 % on the same formula.
+        assert!((at_two.displacement_change_percent - 0.3491).abs() < 0.001);
+        assert!((at_two.stress_change_percent - 6.1615).abs() < 0.001);
+        assert_eq!(at_two.displacement_status, ConvergenceStatus::Converged);
+        assert_eq!(at_two.stress_status, ConvergenceStatus::NotConverged);
+        assert_eq!(at_two.status, ConvergenceStatus::NotConverged);
+        assert!(at_two.note.contains("singularities"), "{}", at_two.note);
+
+        let at_five = assess_convergence(&unfilleted, 5.0).unwrap();
+        assert_eq!(at_five.displacement_status, ConvergenceStatus::Converged);
+        assert_eq!(at_five.stress_status, ConvergenceStatus::NotConverged);
+        assert_eq!(at_five.status, ConvergenceStatus::NotConverged);
+
+        // Filleted bracket (R = 3 mm, evidence-2026-12-30/tet10_filleted_convergence.log):
+        // h = 16 / 12 / 9 mm. Peak stress change drops to 2.236 %, inside the
+        // 5 % stress tolerance, so both quantities converge there but the
+        // stress label still fails a 2 % tolerance.
+        let filleted = vec![
+            sample("h=16mm", 272, 2.383894e-5, 3.3028e7),
+            sample("h=12mm", 491, 2.396595e-5, 3.4014e7),
+            sample("h=9mm", 730, 2.400541e-5, 3.4792e7),
+        ];
+        let five = assess_convergence(&filleted, 5.0).unwrap();
+        assert!((five.displacement_change_percent - 0.1644).abs() < 0.001);
+        assert!((five.stress_change_percent - 2.2361).abs() < 0.001);
+        assert_eq!(five.displacement_status, ConvergenceStatus::Converged);
+        assert_eq!(five.stress_status, ConvergenceStatus::Converged);
+        assert_eq!(five.status, ConvergenceStatus::Converged);
+
+        let two = assess_convergence(&filleted, 2.0).unwrap();
+        assert_eq!(two.displacement_status, ConvergenceStatus::Converged);
+        assert_eq!(two.stress_status, ConvergenceStatus::NotConverged);
+        assert_eq!(two.status, ConvergenceStatus::NotConverged);
+    }
+
+    #[test]
     fn invalid_inputs_are_refused_naming_level_and_field() {
         let good = sample("ok", 1_000, 1.0, 1.0);
         assert_eq!(

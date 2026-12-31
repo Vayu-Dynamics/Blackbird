@@ -327,7 +327,45 @@ verdict; S2/S3/S4 above remain as measured.
 | Surface traction integration | Implemented, locally tested, analytically checked | Workflow integrator: `step_mesh.rs` uniform-pressure/traction resultant + moment tests. Assembly path: `numerical_benchmarks::tri3_face_pressure_resultant_and_moment_are_exact` (resultant `p*A*n`, equal thirds, centroid moment, winding sign pinned) |
 | Simple cantilever | Implemented, locally tested, analytically checked | `cantilever_benchmark.rs` vs Euler–Bernoulli with documented limitations (shear, clamped-face and load representation, Hex8 locking/discretisation, 3D effects); a sanity/convergence check, not exactness proof |
 | Result field mapping | Implemented, locally tested | `postprocess.rs` exact element binding under both averaging policies (duplicate/unknown/missing refused by id, shuffled order accepted), workflow tampered-results refusals, `validate_struct_results` derived-field recomputation |
-| External comparison (CalculiX / Gmsh / OCCT) | Not run (this slice) | `calculix_hex8.rs` fixture exists and skips explicitly without `ccx`; no `ccx`/`gmsh` was on PATH for this slice, so no external validation is claimed from it |
+| External comparison (CalculiX / Gmsh / OCCT) | Not run in the 2026-12-28 slice; Tet10/Tri6 CalculiX 2.24 C3D10 comparison measured 2027-01-01 | 2026-12-28: `calculix_hex8.rs` fixture exists and skips explicitly without `ccx`; no `ccx`/`gmsh` was on PATH for that slice. 2027-01-01: see the Tet10 section below |
+
+
+### Structures — Tet10 second-order parity and mesh-convergence series (2027-01-01)
+
+Status labels: **Implemented / locally tested / externally compared (CalculiX 2.24
+C3D10, OCP/gmsh 4.12.1 external processes)** for the items below. This does not
+change any S2/S3/S4 verdict (all three remain RED) and no new gate is claimed
+green beyond the commands quoted.
+
+Commands run on the Dell host (logs under `SESSION/55_60/evidence/`, UTF-16
+PowerShell redirection, `EXIT=0` appended by the runner):
+
+- Active parity tests: `cargo-msvc.ps1 test --package blackbird-structures --test tet10_parity --offline --locked -j 2` -> **PASS**, 3 passed, 0 failed, 2 ignored (`taskC_tet10_parity_active.log`): `tet10_uniform_strain_patch_test`, `tri6_consistent_nodal_weights_preserve_force_and_moment`, `tet10_calculix_c3d10_single_element_parity` (external `ccx` C3D10).
+- Convergence tables: built test binary run directly with `--ignored --nocapture` and env `BLACKBIRD_GMSH_PYTHON=F:\Blackbird\.tools\venv\Scripts\python.exe`, `BLACKBIRD_CCX=ccx` (the PowerShell wrapper drops the `--` separator) -> **PASS**, 2 passed, 0 failed, 3 filtered out, exit 0 (`taskD_tet10_convergence_ignored.log`).
+
+Unfilleted cantilever (80 x 40 x 10 mm, steel E = 210 GPa, nu = 0.30, fixed x = 0, Fy = -1000 N on the x = 80 mm Tri6 face; order-2 Gmsh Tet10 + Tri6; CalculiX 2.24 C3D10):
+
+| h (mm) | Nodes | Tet10 | Tri6 | DOFs | BB max \|U\| (m) | CCX max \|U\| (m) | \|U\| rel err | Peak VM (Pa) | p95 VM (Pa) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 20.0 | 245 | 104 | 92 | 735 | 1.964107e-5 | 1.964107e-5 | 9.269e-8 | 2.2998e7 | 2.0254e7 |
+| 14.0 | 473 | 212 | 172 | 1419 | 1.979057e-5 | 1.979057e-5 | 1.528e-8 | 2.4596e7 | 2.0820e7 |
+| 10.0 | 751 | 346 | 268 | 2253 | 1.985990e-5 | 1.985990e-5 | 1.369e-7 | 2.6211e7 | 2.1801e7 |
+
+Finest pair (14.0 -> 10.0 mm): \|U\| change **0.349 %** (displacement < 2.0 % -> **Converged**), peak von Mises change **6.159 %** (peak stress > 5.0 % -> **NotConverged**; clamped-face corner singularity), p95 von Mises change **4.500 %** (< 5.0 % -> **Converged**). Overall verdict **NotConverged** because the peak stress label is not converged; the per-quantity labels stay decoupled (`assess_convergence` and `cad_rows::mesh_study_convergence_rows`).
+
+Filleted bracket (R = 3 mm root fillet, OCP B-rep + Gmsh order-2 + CalculiX C3D10):
+
+| h (mm) | Nodes | Tet10 | DOFs | BB max \|U\| (m) | CCX max \|U\| (m) | \|U\| rel err | Peak VM (Pa) | p95 VM (Pa) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 16.0 | 611 | 272 | 1833 | 2.383894e-5 | 2.383894e-5 | 5.093e-8 | 3.3028e7 | 2.1397e7 |
+| 12.0 | 1064 | 491 | 3192 | 2.396595e-5 | 2.396595e-5 | 1.696e-7 | 3.4014e7 | 2.2367e7 |
+| 9.0 | 1576 | 730 | 4728 | 2.400541e-5 | 2.400541e-5 | 2.477e-8 | 3.4792e7 | 2.2213e7 |
+
+Finest pair (12.0 -> 9.0 mm): \|U\| change **0.164 %** -> **Converged**, peak VM change **2.236 %** (< 5.0 % -> **Converged** at the 5 % stress tolerance; **NotConverged** at a 2 % tolerance), p95 VM change **0.694 %** -> **Converged**. Overall **Converged** at the 5 % stress / 2 % displacement tolerances.
+
+Truthful-labelling test pinning these measured series: `convergence::tests::measured_tet10_series_keeps_peak_stress_not_converged_beside_converged_displacement` (run via `cargo-msvc.ps1 test --package blackbird-structures --lib convergence --offline --locked -j 2`, log `taskD_convergence_labelling.log`).
+
+Honest limits: the unfilleted peak stress is at the clamped-face corner and does not converge at 5 %; the filleted series converges at 5 % only. The convergence table tests are `#[ignore]`d because they need external Gmsh Python (with OCP) and CalculiX; they are not part of `blackbird verify`.
 
 ### Structures — honesty notes added in this cycle
 - **Modal mass basis**: `hex8_mass_3d`, `tri3_shell_mass` and
