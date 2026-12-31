@@ -783,7 +783,20 @@ fn run_lbm_gpu_bench_impl(
 
     };
 
-    let report = probe_gpu()?;
+    let report = {
+        if cancel.is_cancelled() {
+            return Err(GpuError::Cancelled(
+                "GPU LBM bench cancelled during adapter setup before any step was submitted".to_string(),
+            ));
+        }
+        let report = probe_gpu()?;
+        if cancel.is_cancelled() {
+            return Err(GpuError::Cancelled(
+                "GPU LBM bench cancelled during adapter setup before any step was submitted".to_string(),
+            ));
+        }
+        report
+    };
 
     let use_f16 = report.supports_f16 && !force_fp32;
 
@@ -1508,7 +1521,20 @@ pub fn run_lbm_case_from_checkpoint_cancellable(
         LbmCollision::Trt => trt_omega_minus(case.omega)
             .map_err(|e| GpuError::DeviceRequest(format!("TRT setup: {e}")))?,
     };
-    let report = probe_gpu()?;
+    let report = {
+        if cancel.is_cancelled() {
+            return Err(GpuError::Cancelled(
+                "GPU LBM case cancelled during adapter setup before any step was submitted".to_string(),
+            ));
+        }
+        let report = probe_gpu()?;
+        if cancel.is_cancelled() {
+            return Err(GpuError::Cancelled(
+                "GPU LBM case cancelled during adapter setup before any step was submitted".to_string(),
+            ));
+        }
+        report
+    };
     let use_f16 = report.supports_f16 && !case.force_fp32;
     let bytes_per_cell: u64 = if use_f16 { 55 } else { 96 };
     let _plan = validate_lattice_budget(case.nx as u64, case.ny as u64, case.nz as u64, bytes_per_cell)?;
@@ -1957,7 +1983,20 @@ fn run_checkpointed_inner(
         LbmCollision::Trt => trt_omega_minus(case.omega)
             .map_err(|e| GpuError::DeviceRequest(format!("TRT setup: {e}")))?,
     };
-    let report = probe_gpu()?;
+    let report = {
+        if cancel.is_cancelled() {
+            return Err(GpuError::Cancelled(
+                "GPU LBM case cancelled during adapter setup before any step was submitted".to_string(),
+            ));
+        }
+        let report = probe_gpu()?;
+        if cancel.is_cancelled() {
+            return Err(GpuError::Cancelled(
+                "GPU LBM case cancelled during adapter setup before any step was submitted".to_string(),
+            ));
+        }
+        report
+    };
     let use_f16 = report.supports_f16 && !case.force_fp32;
     let bytes_per_cell: u64 = if use_f16 { 55 } else { 96 };
     let _plan = validate_lattice_budget(case.nx as u64, case.ny as u64, case.nz as u64, bytes_per_cell)?;

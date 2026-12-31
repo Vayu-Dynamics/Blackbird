@@ -4262,9 +4262,10 @@ mod tests {
         let msg = gate.message.expect("message");
         assert!(msg.contains("bbox_out_of_tolerance"), "{msg}");
         assert!(msg.contains("y"), "message must name the axis: {msg}");
+        let expected_delta = format!("{:.4}", wrong[1][1] - expected[1][1]);
         assert!(
-            msg.contains("0.2000"),
-            "message must carry the difference: {msg}"
+            msg.contains(&expected_delta),
+            "message must carry the difference {expected_delta}: {msg}"
         );
         // Unknown expectation gives no gate, not a fake pass.
         assert!(bbox_gate(&parts, None, VEHICLE_BBOX_TOLERANCE_M).is_none());

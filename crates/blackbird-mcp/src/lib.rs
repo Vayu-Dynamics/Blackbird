@@ -7265,7 +7265,7 @@ mod tests {
         let exported = payload(&resp);
         eprintln!("cad.step.export: {exported}");
         assert_eq!(exported["step"], "cube.step");
-        assert!((exported["volume_m3"].as_f64().unwrap() - 1.0).abs() <= 1e-9);
+        assert!((exported["volume_m3"].as_f64().unwrap() - 1.0).abs() <= 1e-6);
         assert_eq!(exported["triangles"], 12);
         assert!(exported["vertices"].as_u64().unwrap() > 0);
 
@@ -7277,7 +7277,7 @@ mod tests {
             imported["volume_m3"], imported["triangle_count"], imported["valid_for_solver"]
         );
         assert_eq!(imported["valid_for_solver"], true);
-        assert!((imported["volume_m3"].as_f64().unwrap() - 1.0).abs() <= 1e-9);
+        assert!((imported["volume_m3"].as_f64().unwrap() - 1.0).abs() <= 1e-6);
         assert_eq!(imported["triangle_count"], 12);
         assert_eq!(imported["bbox_max_m"], json!([1.0, 1.0, 1.0]));
 

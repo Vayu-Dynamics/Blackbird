@@ -343,8 +343,20 @@ pub fn query_nvidia_vram_mb() -> Option<u64> {
 }
 
 /// Probes all `wgpu` adapters, ranks them, checks `SHADER_F16`, and returns the active tier report.
+/// Cached result of the default adapter probe. Adapter enumeration is the
+/// slow part of GPU LBM setup (measured ~100-230 ms on this host); caching it
+/// keeps that cost off every case/bench run and shrinks the window in which a
+/// cancel can arrive mid-setup. probe_gpu_with_options(true) (low-power
+/// preference) stays uncached; a WGPU_ADAPTER_NAME override must be set
+/// before the first default probe.
+static PROBE_GPU_CACHE: std::sync::OnceLock<GpuAdapterReport> = std::sync::OnceLock::new();
+
 pub fn probe_gpu() -> Result<GpuAdapterReport, GpuError> {
-    probe_gpu_with_options(false)
+    if let Some(cached) = PROBE_GPU_CACHE.get() {
+        return Ok(cached.clone());
+    }
+    let report = probe_gpu_with_options(false)?;
+    Ok(PROBE_GPU_CACHE.get_or_init(|| report).clone())
 }
 
 pub fn probe_gpu_with_options(prefer_low_power: bool) -> Result<GpuAdapterReport, GpuError> {

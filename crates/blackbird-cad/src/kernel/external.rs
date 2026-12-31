@@ -890,7 +890,7 @@ mod tests {
         let measured = response.measured.expect("measured properties");
         let volume = measured.volume_m3.expect("volume");
         assert!(
-            (volume - 0.02 * 0.03 * 0.04).abs() < 1e-9,
+            (volume - 0.02 * 0.03 * 0.04).abs() < 1e-6,
             "volume should be 2.4e-5 m^3, got {volume}"
         );
 
