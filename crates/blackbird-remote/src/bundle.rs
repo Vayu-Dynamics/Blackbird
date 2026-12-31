@@ -336,7 +336,13 @@ pub fn resolve_bundle(bundle: &CaseBundle, max_bytes: usize) -> Result<ResolvedB
                 pin.id
             )));
         }
-        let ok_id = !pin.id.trim().is_empty()
+        // The id must be one a manifest and a scene pin can carry:
+        // namespaced (`<namespace>.<name>`, as `SceneExtensionPin`
+        // requires) with no empty segment (as the manifest id rules
+        // require). Anything else names no extension that could ever
+        // be loaded, so the pin could never be satisfied.
+        let ok_id = pin.id.contains('.')
+            && pin.id.split('.').all(|segment| !segment.is_empty())
             && pin
                 .id
                 .chars()
@@ -642,6 +648,49 @@ mod tests {
         let resolved =
             resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES).expect("distinct pin ids resolve");
         assert_eq!(resolved.extension_pins.len(), 3);
+    }
+
+    #[test]
+    fn malformed_extension_pin_ids_are_refused() {
+        // A pin id must be one a manifest and a scene pin can carry:
+        // namespaced (`<namespace>.<name>`, as `SceneExtensionPin`
+        // requires) with no empty segment (as the manifest id rules
+        // require). The bundle check used to accept any non-blank
+        // string of id characters, so `plasma`, `.demo`, `user.` and
+        // `user..demo` resolved as pins no extension could ever match.
+        let hash = "a".repeat(64);
+        for id in ["plasma", ".demo", "user.", "user..demo", ".", ".."] {
+            let mut bundle = bundle_with(Vec::new());
+            bundle.extension_pins = vec![BundleExtensionPin {
+                id: id.to_string(),
+                sha256: hash.clone(),
+            }];
+            let err = resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES)
+                .expect_err("a malformed extension pin id is refused");
+            let text = err.to_string();
+            assert!(
+                text.contains(&format!("`{id}`")),
+                "must name the id: {text}"
+            );
+            assert!(
+                text.contains("not a valid extension id"),
+                "must name the shape: {text}"
+            );
+        }
+
+        // Controls: namespaced ids resolve, including extra segments
+        // and the `-`/`_` characters manifests allow.
+        let mut bundle = bundle_with(Vec::new());
+        bundle.extension_pins = ["user.demo", "user.team.plasma-vlm_2"]
+            .iter()
+            .map(|id| BundleExtensionPin {
+                id: id.to_string(),
+                sha256: hash.clone(),
+            })
+            .collect();
+        let resolved =
+            resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES).expect("valid pin ids resolve");
+        assert_eq!(resolved.extension_pins.len(), 2);
     }
 
     #[test]
