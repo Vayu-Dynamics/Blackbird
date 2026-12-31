@@ -99,6 +99,11 @@ pub use scene::{sha256_hex, AirfoilSource};
 // what edited a run's numbers without taking a dependency on the ABI crate
 // themselves. `blackbird-solvers` builds the receipt and uses these names.
 pub use blackbird_ext_abi::{AppliedCapability, AppliedExtension};
+// The raw-text duplicate-key scan, re-exported for the same reason:
+// `blackbird-solvers` validates extension answers and must refuse a
+// duplicate key before serde's last-wins parse erases the first value,
+// without taking its own dependency on the ABI crate.
+pub use blackbird_ext_abi::manifest::duplicate_json_key;
 pub use scene::{
     CaseScene, ChtParams, GateNote, HeadlineCoefficients, JournalEntry, LbmParams, MeshPhysicalGroup,
     MeshSizeField, LightingSpec, MeshSpec, OperatingPoint, PropellerParams, RansGeometry,

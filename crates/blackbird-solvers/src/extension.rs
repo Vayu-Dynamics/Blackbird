@@ -27,7 +27,10 @@
 //! live in `blackbird-core` and the ABI refuses an `override`/`wrap` that
 //! names one before a single capability installs.
 
-use blackbird_core::{AppliedExtension, CancelToken, CaseScene, HeadlineCoefficients, SolverChoice};
+use blackbird_core::{
+    duplicate_json_key, AppliedExtension, CancelToken, CaseScene, HeadlineCoefficients,
+    SolverChoice,
+};
 
 use crate::SceneRunError;
 
@@ -161,6 +164,24 @@ pub fn parse_solver_answer(
     // smuggles in.
     let value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| out(format!("it is not JSON: {e}")))?;
+    // Duplicate keys anywhere in the answer, `data` included: the parse
+    // above already kept only the last occurrence, so an answer like
+    // `{"cl":0.44,...,"cl":9.99}` would set the headline from the survivor
+    // and erase the contradicted first value before the typed schema, the
+    // receipt, or anyone reading `data` could see it. Scan the raw text
+    // (only now that it is known-valid JSON) and refuse naming the key,
+    // without echoing the answer. This covers every backend, native and
+    // WASM included, not just the process child's guarded line.
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        if let Some((key, line, column)) = duplicate_json_key(text) {
+            return Err(out(format!(
+                "it carries duplicate JSON key `{key}` at line {line}, column {column}: \
+                 serde keeps only the last occurrence, so the earlier `{key}` would be \
+                 silently dropped from the headline coefficients and the receipt; keep \
+                 exactly one `{key}` per object"
+            )));
+        }
+    }
     // Explicitly, because serde will happily deserialize a two-element array
     // into a seven-field struct positionally, and a mod that answered a list
     // deserves to be told it answered a list.
@@ -359,5 +380,64 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("`null` for `residual`"), "{err}");
+    }
+
+    /// Gate: an answer carrying a duplicate JSON key is refused naming the
+    /// solver address and the key. The answer is parsed into a `Value`
+    /// before the typed schema sees it, so without a raw scan serde's
+    /// last-wins survivor would set the headline coefficients and the
+    /// contradicted first value would be erased with no error — in `data`
+    /// too, which reaches the results file as parsed.
+    #[test]
+    fn duplicate_keys_in_a_solver_answer_are_refused() {
+        let err = parse_solver_answer(
+            "solver:user.x",
+            br#"{"cl":0.44,"cd":0.02,"cm":0.0,"cl":9.99}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("solver:user.x"), "{err}");
+        assert!(err.contains("duplicate JSON key `cl`"), "{err}");
+        assert!(err.contains("line 1, column 31"), "{err}");
+        assert!(
+            !err.contains("9.99"),
+            "must not echo the answer: {err}"
+        );
+
+        // An escaped spelling of the same key collides too.
+        let err = parse_solver_answer(
+            "solver:user.x",
+            br#"{"cl":0.44,"cd":0.02,"cm":0.0,"c\u006c":9.99}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("duplicate JSON key `cl`"), "{err}");
+
+        // A duplicate inside `data` is refused naming that key.
+        let err = parse_solver_answer(
+            "solver:user.x",
+            br#"{"cl":0.5,"cd":0.02,"cm":0.0,"data":{"span":1,"span":2}}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("duplicate JSON key `span`"), "{err}");
+
+        // Controls: an ordinary answer, the same key at headline and in
+        // `data` (different objects), and duplicate-looking text inside a
+        // note string all parse.
+        let out = parse_solver_answer(
+            "solver:user.x",
+            br#"{"cl":0.5,"cd":0.02,"cm":0.0,"data":{"cl":9.99}}"#,
+        )
+        .expect("the same key in a nested object is not a duplicate");
+        assert_eq!(out.cl, 0.5);
+        assert_eq!(out.data["cl"], 9.99);
+
+        let out = parse_solver_answer(
+            "solver:user.x",
+            br#"{"cl":0.5,"cd":0.02,"cm":0.0,"note":"\"cl\":1,\"cl\":2"}"#,
+        )
+        .expect("duplicate-looking text in a string value is legal");
+        assert_eq!(out.cl, 0.5);
     }
 }
