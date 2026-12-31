@@ -830,13 +830,165 @@ pub(crate) fn tet4_volume(pts: [[f64; 3]; 4]) -> Result<f64, ElementError> {
             pts[3][2] - pts[0][2],
         ],
     ];
+    let eps = tet4_scale_eps(&pts)?;
     let vol = det3(j) / 6.0;
-    if !vol.is_finite() || vol <= 1e-15 {
+    if !vol.is_finite() || vol <= eps {
         return Err(ElementError::DegenerateGeometry(format!(
-            "Tet4 volume must be positive, got {vol:.3e}"
+            "Tet4 volume must be positive, got {vol:.3e} (eps={eps:.3e})"
         )));
     }
     Ok(vol)
+}
+
+/// Scale-aware minimum volume threshold for a `Tet4` element (`1e-12 * L^3`).
+fn tet4_scale_eps(pts: &[[f64; 3]; 4]) -> Result<f64, ElementError> {
+    let mut scale = 0.0_f64;
+    for p in &pts[1..] {
+        let dx = p[0] - pts[0][0];
+        let dy = p[1] - pts[0][1];
+        let dz = p[2] - pts[0][2];
+        let d = (dx * dx + dy * dy + dz * dz).sqrt();
+        if !d.is_finite() {
+            return Err(ElementError::DegenerateGeometry(
+                "Tet4 node coordinates are not finite".into(),
+            ));
+        }
+        scale = scale.max(d);
+    }
+    if scale <= 0.0 {
+        return Err(ElementError::DegenerateGeometry(
+            "Tet4 element has zero characteristic length".into(),
+        ));
+    }
+    Ok(1e-12 * scale * scale * scale)
+}
+
+/// Frobenius condition number `||J||_F * ||J^-1||_F` of a 3x3 Jacobian matrix
+/// (`>= 3.0`, equal to `3.0` for scaled orthogonal matrices). Returns `None`
+/// for singular or non-finite Jacobians.
+pub fn jacobian_condition_3x3(j: [[f64; 3]; 3]) -> Option<f64> {
+    let det = det3(j);
+    if !det.is_finite() || det.abs() <= 0.0 {
+        return None;
+    }
+    let inv = inv3(j, det);
+    let nf: f64 = j.iter().flatten().map(|v| v * v).sum::<f64>().sqrt();
+    let ninv: f64 = inv.iter().flatten().map(|v| v * v).sum::<f64>().sqrt();
+    let cond = nf * ninv;
+    cond.is_finite().then_some(cond)
+}
+
+/// Corner/mid-edge/Gauss minimum scaled Jacobian in `[-1, 1]` for a `Tet10`
+/// element (normalized by the product of the three Jacobian column norms).
+pub fn tet10_scaled_jacobian_min(pts: [[f64; 3]; 10]) -> Option<f64> {
+    let mut min_sj = f64::INFINITY;
+    let samples: [[f64; 3]; 10] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.5, 0.0, 0.0],
+        [0.5, 0.5, 0.0],
+        [0.0, 0.5, 0.0],
+        [0.0, 0.0, 0.5],
+        [0.5, 0.0, 0.5],
+        [0.0, 0.5, 0.5],
+    ];
+    for [r, s, t] in samples
+        .into_iter()
+        .chain(tet10_gauss_points().into_iter().map(|(p, _)| p))
+    {
+        let d_xi = tet10_dshape_ref(r, s, t);
+        let mut j = [[0.0_f64; 3]; 3];
+        for a in 0..10 {
+            for coord in 0..3 {
+                j[coord][0] += pts[a][coord] * d_xi[a][0];
+                j[coord][1] += pts[a][coord] * d_xi[a][1];
+                j[coord][2] += pts[a][coord] * d_xi[a][2];
+            }
+        }
+        let n0 = (j[0][0] * j[0][0] + j[1][0] * j[1][0] + j[2][0] * j[2][0]).sqrt();
+        let n1 = (j[0][1] * j[0][1] + j[1][1] * j[1][1] + j[2][1] * j[2][1]).sqrt();
+        let n2 = (j[0][2] * j[0][2] + j[1][2] * j[1][2] + j[2][2] * j[2][2]).sqrt();
+        let denom = n0 * n1 * n2;
+        if !denom.is_finite() || denom <= 0.0 {
+            return Some(0.0);
+        }
+        let sj = det3(j) / denom;
+        if !sj.is_finite() {
+            return None;
+        }
+        min_sj = min_sj.min(sj);
+    }
+    min_sj.is_finite().then_some(min_sj)
+}
+
+/// Frobenius Jacobian condition number of a `Tet4` element (constant inside).
+pub fn tet4_jacobian_condition(pts: [[f64; 3]; 4]) -> Option<f64> {
+    let j = [
+        [
+            pts[1][0] - pts[0][0],
+            pts[2][0] - pts[0][0],
+            pts[3][0] - pts[0][0],
+        ],
+        [
+            pts[1][1] - pts[0][1],
+            pts[2][1] - pts[0][1],
+            pts[3][1] - pts[0][1],
+        ],
+        [
+            pts[1][2] - pts[0][2],
+            pts[2][2] - pts[0][2],
+            pts[3][2] - pts[0][2],
+        ],
+    ];
+    jacobian_condition_3x3(j)
+}
+
+/// Maximum Frobenius Jacobian condition number across a `Hex8`'s 8 Gauss points.
+pub fn hex8_jacobian_condition(pts: [[f64; 3]; 8]) -> Option<f64> {
+    let g = 1.0 / 3.0_f64.sqrt();
+    let mut worst = 0.0_f64;
+    for sx in [-g, g] {
+        for sy in [-g, g] {
+            for sz in [-g, g] {
+                let mut jac = [[0.0_f64; 3]; 3];
+                for a in 0..8 {
+                    let [ax, ay, az] = HEX_SIGNS[a];
+                    let d = [
+                        0.125 * ax * (1.0 + ay * sy) * (1.0 + az * sz),
+                        0.125 * ay * (1.0 + ax * sx) * (1.0 + az * sz),
+                        0.125 * az * (1.0 + ax * sx) * (1.0 + ay * sy),
+                    ];
+                    for r in 0..3 {
+                        for c in 0..3 {
+                            jac[r][c] += d[r] * pts[a][c];
+                        }
+                    }
+                }
+                worst = worst.max(jacobian_condition_3x3(jac)?);
+            }
+        }
+    }
+    (worst > 0.0 && worst.is_finite()).then_some(worst)
+}
+
+/// Maximum Frobenius Jacobian condition number across a `Tet10`'s 4 Gauss points.
+pub fn tet10_jacobian_condition(pts: [[f64; 3]; 10]) -> Option<f64> {
+    let mut worst = 0.0_f64;
+    for ([r, s, t], _) in tet10_gauss_points() {
+        let d_xi = tet10_dshape_ref(r, s, t);
+        let mut j = [[0.0_f64; 3]; 3];
+        for a in 0..10 {
+            for coord in 0..3 {
+                j[coord][0] += pts[a][coord] * d_xi[a][0];
+                j[coord][1] += pts[a][coord] * d_xi[a][1];
+                j[coord][2] += pts[a][coord] * d_xi[a][2];
+            }
+        }
+        worst = worst.max(jacobian_condition_3x3(j)?);
+    }
+    (worst > 0.0 && worst.is_finite()).then_some(worst)
 }
 
 /// 30x30 stiffness matrix and volume for a 10-node quadratic tetrahedron (`Tet10`).
@@ -2050,9 +2202,12 @@ pub fn tet4_mass_3d(pts: [[f64; 3]; 4], rho_kg_m3: f64) -> Result<[[f64; 12]; 12
             pts[3][2] - pts[0][2],
         ],
     ];
+    let eps = tet4_scale_eps(&pts)?;
     let vol = det3(j) / 6.0;
-    if !vol.is_finite() || vol <= 1e-15 {
-        return Err(ElementError::DegenerateGeometry("degenerate Tet4".into()));
+    if !vol.is_finite() || vol <= eps {
+        return Err(ElementError::DegenerateGeometry(format!(
+            "degenerate Tet4 (vol={vol:.3e}, eps={eps:.3e})"
+        )));
     }
     let m_fac = rho_kg_m3 * vol / 20.0;
     let mut me = [[0.0_f64; 12]; 12];
@@ -2642,5 +2797,21 @@ mod tests {
             tet10_validate_jacobian(bowed).is_err(),
             "bowed inverted Tet10 must be refused"
         );
+        assert!(
+            tet10_scaled_jacobian_min(bowed).is_some_and(|v| v <= 0.0),
+            "bowed Tet10 scaled Jacobian must drop <= 0"
+        );
+    }
+
+    #[test]
+    fn tet4_metamorphic_scale_invariance() {
+        for s in [1e-6_f64, 1.0, 1e3] {
+            let pts = [[0., 0., 0.], [s, 0., 0.], [0., s, 0.], [0., 0., s]];
+            assert!(tet4_volume(pts).is_ok(), "tet4_volume scale {s}");
+            assert!(tet4_stiffness_and_b(pts, 210e9, 0.3).is_ok(), "tet4_stiffness scale {s}");
+            assert!(tet4_mass_3d(pts, 7850.0).is_ok(), "tet4_mass scale {s}");
+            let cond = tet4_jacobian_condition(pts).expect("cond");
+            assert!((cond - 3.0).abs() < 1e-12, "scaled orthogonal tet4 cond={cond}");
+        }
     }
 }
