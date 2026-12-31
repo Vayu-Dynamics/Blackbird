@@ -278,7 +278,7 @@ pub enum CadJobOutput {
         snapshot: JobSnapshot,
         results_path: PathBuf,
         results: Box<WorkflowResults>,
-        record: Option<blackbird_cad::document_kernel::AnalysisRecord>,
+        record: Option<Box<blackbird_cad::document_kernel::AnalysisRecord>>,
     },
     MeshStudy {
         snapshot: JobSnapshot,
@@ -519,7 +519,7 @@ impl CadJobHandle {
                             snapshot: worker_snapshot,
                             results_path: report.results_path,
                             results: Box::new(results),
-                            record,
+                            record: record.map(Box::new),
                         })
                     }
                     Err(e) => Err(JobFailure::failed(format!(

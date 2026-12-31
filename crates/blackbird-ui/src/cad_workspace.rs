@@ -199,13 +199,11 @@ impl AnalysisStatus {
                 geometry_hash: bound_g,
                 setup_hash: bound_s,
                 ..
-            } => {
-                if bound_g == geometry_hash && bound_s == setup_hash {
-                    *self = Self::Current {
-                        geometry_hash: geometry_hash.to_string(),
-                        setup_hash: setup_hash.to_string(),
-                    };
-                }
+            } if bound_g == geometry_hash && bound_s == setup_hash => {
+                *self = Self::Current {
+                    geometry_hash: geometry_hash.to_string(),
+                    setup_hash: setup_hash.to_string(),
+                };
             }
             _ => {}
         }

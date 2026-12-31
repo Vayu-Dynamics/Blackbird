@@ -1220,7 +1220,7 @@ impl CadPanelState {
                 // last_analysis-normalised and stays stable.
                 if let Some(record) = record {
                     if let Some(engineering) = self.doc.engineering.as_mut() {
-                        engineering.last_analysis = Some(record);
+                        engineering.last_analysis = Some(*record);
                         self.is_dirty = true;
                     }
                 }
@@ -4133,8 +4133,18 @@ mod tests {
         use blackbird_cad::document_kernel::{
             AnalysisBinding, AnalysisRecord, EngineeringModel, ENGINEERING_SCHEMA_VERSION,
         };
+        use blackbird_structures::failure::{FailureCriterion, FailureReport};
+        use blackbird_structures::mesh::StructMesh;
+        use blackbird_structures::recover::{
+            LoadPathSummary, StructAnalysisKind, StructReceipt, StructResults, StructRunOutput,
+            StructScene,
+        };
+        use blackbird_structures::step_mesh::FaceMeshBinding;
+        use blackbird_structures::workflow::WORKFLOW_RESULTS_SCHEMA;
         let mut panel = CadPanelState::new();
-        let record = |doc: &CadDocument, binding: Option<AnalysisBinding>| AnalysisRecord {
+        let record = |doc: &CadDocument,
+                      binding: Option<AnalysisBinding>,
+                      results_path: Option<&str>| AnalysisRecord {
             run_id: "run-1".into(),
             solver: "linear_static".into(),
             material: "Al".into(),
@@ -4147,7 +4157,7 @@ mod tests {
             reaction_sum_n: [0.0; 3],
             applied_load_sum_n: [0.0; 3],
             results_hash: "results-hash".into(),
-            results_path: None,
+            results_path: results_path.map(str::to_string),
             binding: binding.map(|mut b| {
                 b.document_hash = AnalysisRecord::document_hash_for(doc);
                 b
@@ -4163,29 +4173,133 @@ mod tests {
         };
         let dir = save_test_dir("record-binding-open");
         let path = dir.join("doc.bbdoc.json");
-        let install = |panel: &mut CadPanelState, binding: Option<AnalysisBinding>| {
-            panel.doc.engineering = Some(EngineeringModel {
-                schema_version: ENGINEERING_SCHEMA_VERSION.into(),
-                material: Some("Al".into()),
-                mesh: None,
-                structural: None,
-                last_analysis: None,
-            });
-            let rec = record(&panel.doc.clone(), binding);
-            panel.doc.engineering.as_mut().unwrap().last_analysis = Some(rec);
-            panel.save_document(&path).unwrap();
-        };
+        // A real saved results file whose receipt run_id/results_hash agree
+        // with the record, so the bound+matching document reopens Current
+        // only because its numbers were genuinely restored.
+        let results_file = dir.join("results.json");
+        WorkflowResults {
+            schema_version: WORKFLOW_RESULTS_SCHEMA.into(),
+            scene: StructScene {
+                schema_version: blackbird_core::scene::CURRENT_SCHEMA_VERSION.into(),
+                case_name: "record-binding-open".into(),
+                seed: 0,
+                analysis: StructAnalysisKind::default(),
+                material: "Al 7075-T6".into(),
+                bar_area_m2: 1.0e-4,
+                sections: Default::default(),
+                mesh: StructMesh {
+                    nodes: vec![[0.0, 0.0, 0.0]],
+                    elements: Vec::new(),
+                    node_sets: [("face_1".to_string(), vec![0])].into_iter().collect(),
+                    element_sets: Default::default(),
+                },
+                dirichlet_bcs: Vec::new(),
+                constraint_presets: Vec::new(),
+                point_loads: Vec::new(),
+                beam_loads: Vec::new(),
+                face_pressures: Vec::new(),
+                aero_field: None,
+                gravity_mps2: None,
+                centrifugal: None,
+            },
+            run: StructRunOutput {
+                receipt: StructReceipt {
+                    run_id: "run-1".into(),
+                    scene_hash: String::new(),
+                    material_name: String::new(),
+                    material_hash: String::new(),
+                    input_hash: String::new(),
+                    solver: "truss_linear_static".into(),
+                    solver_version: "test".into(),
+                    seed: 0,
+                    status: "completed".into(),
+                    results_hash: "results-hash".into(),
+                    max_displacement_m: 0.0,
+                    max_abs_axial_stress_pa: 0.0,
+                    max_von_mises_pa: 0.0,
+                },
+                results: StructResults {
+                    max_displacement_m: 0.0,
+                    max_abs_axial_stress_pa: 0.0,
+                    max_von_mises_pa: 0.0,
+                    min_safety_factor_yield: None,
+                    reaction_sum_n: [0.0; 3],
+                    applied_load_sum_n: [0.0; 3],
+                    reaction_moment_sum_nm: [0.0; 3],
+                    applied_load_moment_sum_nm: [0.0; 3],
+                    nodal_displacements_m: vec![[0.0, 0.0, 0.0]],
+                    element_stresses: Vec::new(),
+                    load_path: LoadPathSummary {
+                        top_element_ids: Vec::new(),
+                        peak_von_mises_pa: 0.0,
+                        summary: "peak von Mises 0.000 MPa; primary load path carried by elements []"
+                            .into(),
+                    },
+                },
+            },
+            failure: FailureReport {
+                criterion: FailureCriterion::VonMisesYield,
+                elements: Vec::new(),
+                min_safety_factor: None,
+                all_accepted: None,
+                required_safety_factor: None,
+            },
+            face_bindings: vec![FaceMeshBinding {
+                kernel_face_id: 1,
+                surface_group: "face_1".into(),
+                node_count: 1,
+                area_rel_error: 0.0,
+                centroid_error_m: 0.0,
+                confidence: 1.0,
+                score_margin: None,
+                candidates_considered: 1,
+                tolerance: None,
+            }],
+            equilibrium: None,
+            provenance: None,
+            mesh_provenance: None,
+        }
+        .save(&results_file)
+        .unwrap();
+        let install =
+            |panel: &mut CadPanelState, binding: Option<AnalysisBinding>, results_path: Option<&str>| {
+                panel.doc.engineering = Some(EngineeringModel {
+                    schema_version: ENGINEERING_SCHEMA_VERSION.into(),
+                    material: Some("Al".into()),
+                    mesh: None,
+                    structural: None,
+                    last_analysis: None,
+                });
+                let rec = record(&panel.doc.clone(), binding, results_path);
+                panel.doc.engineering.as_mut().unwrap().last_analysis = Some(rec);
+                panel.save_document(&path).unwrap();
+            };
 
-        // Bound record matching the saved document reopens Current.
-        install(&mut panel, Some(binding.clone()));
+        // Bound record matching the saved document reopens Current, and the
+        // saved numbers are restored from the relative results path.
+        install(&mut panel, Some(binding.clone()), Some("results.json"));
         panel.open_document(&path).unwrap();
         assert!(matches!(
             panel.analysis_status,
             AnalysisStatus::Current { .. }
         ));
+        assert!(panel.loaded_results.is_some());
+        assert_eq!(panel.results_path_text, results_file.display().to_string());
+
+        // Bound+matching record with no results_path fails closed: never
+        // Current without numbers; the reason names the missing field.
+        install(&mut panel, Some(binding.clone()), None);
+        panel.open_document(&path).unwrap();
+        match &panel.analysis_status {
+            AnalysisStatus::Stale { reason } => {
+                assert!(reason.contains("results_path"), "{reason}")
+            }
+            other => panic!("expected Stale, got {other:?}"),
+        }
+        assert!(panel.loaded_results.is_none());
 
         // Legacy unbound record reopens Unverified, never Current.
-        install(&mut panel, None);
+        install(&mut panel, None, Some("results.json"));
         panel.open_document(&path).unwrap();
         assert!(matches!(
             panel.analysis_status,
@@ -4193,7 +4307,7 @@ mod tests {
         ));
 
         // Bound record whose document moved after the run reopens Stale.
-        install(&mut panel, Some(binding));
+        install(&mut panel, Some(binding), Some("results.json"));
         panel.doc.name = "edited-after-run".into();
         panel.save_document(&path).unwrap();
         panel.open_document(&path).unwrap();
