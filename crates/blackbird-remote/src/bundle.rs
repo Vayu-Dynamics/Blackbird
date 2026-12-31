@@ -321,7 +321,21 @@ pub fn resolve_bundle(bundle: &CaseBundle, max_bytes: usize) -> Result<ResolvedB
     }
     bundle.resource.validate()?;
 
-    for pin in &bundle.extension_pins {
+    for (index, pin) in bundle.extension_pins.iter().enumerate() {
+        // One pin per extension id: two pins for the same id name two
+        // manifests (or the same one twice), so which manifest the job
+        // requires is ambiguous. Ids are matched exactly downstream
+        // (`ExtensionRegistry::inspect`), so only an exact repeat is a
+        // duplicate; a case variant is a different extension.
+        if bundle.extension_pins[..index]
+            .iter()
+            .any(|earlier| earlier.id == pin.id)
+        {
+            return Err(RemoteError::InvalidBundle(format!(
+                "bundle pins extension `{}` twice: one pin per extension id",
+                pin.id
+            )));
+        }
         let ok_id = !pin.id.trim().is_empty()
             && pin
                 .id
@@ -589,6 +603,45 @@ mod tests {
         let err = resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES)
             .expect_err("an exact duplicate is still refused");
         assert!(err.to_string().contains("twice"), "{err}");
+    }
+
+    #[test]
+    fn duplicate_extension_pin_ids_are_refused() {
+        // Two pins for one extension id are contradictory when their
+        // hashes differ and redundant when they agree; either way the
+        // bundle does not name one manifest per extension, so resolving
+        // must refuse instead of passing both pins to the worker.
+        let pin = |id: &str, sha: &str| BundleExtensionPin {
+            id: id.to_string(),
+            sha256: sha.to_string(),
+        };
+        let hash_a = "a".repeat(64);
+        let hash_b = "b".repeat(64);
+        for pins in [
+            vec![pin("user.demo", &hash_a), pin("user.demo", &hash_b)],
+            vec![pin("user.demo", &hash_a), pin("user.demo", &hash_a)],
+        ] {
+            let mut bundle = bundle_with(Vec::new());
+            bundle.extension_pins = pins;
+            let err = resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES)
+                .expect_err("duplicate extension pin ids are refused");
+            let text = err.to_string();
+            assert!(text.contains("`user.demo`"), "must name the id: {text}");
+            assert!(text.contains("twice"), "must name the duplication: {text}");
+        }
+
+        // Controls: distinct ids resolve, and ids differing only by case
+        // are distinct extensions everywhere downstream (`inspect` looks
+        // ids up exactly), so they are not duplicates here either.
+        let mut bundle = bundle_with(Vec::new());
+        bundle.extension_pins = vec![
+            pin("user.demo", &hash_a),
+            pin("user.other", &hash_b),
+            pin("User.Demo", &hash_b),
+        ];
+        let resolved =
+            resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES).expect("distinct pin ids resolve");
+        assert_eq!(resolved.extension_pins.len(), 3);
     }
 
     #[test]
