@@ -370,6 +370,11 @@ pub fn run_modal_analysis(
                     }
                 }
             }
+            ElementKind::Tri6 => {
+                return Err(ThermalError::Assemble(AssembleError::UnsupportedElement(
+                    ElementKind::Tri6,
+                )));
+            }
         }
     }
 

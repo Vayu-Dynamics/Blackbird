@@ -134,6 +134,7 @@ pub enum ElementKind {
     Bar2,
     Beam2,
     Tri3,
+    Tri6,
     Quad4,
     Tet4,
     Tet10,
@@ -145,6 +146,7 @@ impl ElementKind {
         match self {
             Self::Bar2 | Self::Beam2 => 2,
             Self::Tri3 => 3,
+            Self::Tri6 => 6,
             Self::Quad4 | Self::Tet4 => 4,
             Self::Tet10 => 10,
             Self::Hex8 => 8,
@@ -742,7 +744,7 @@ impl StructMesh {
                     let b = self.nodes[el.nodes[1]];
                     ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt()
                 }
-                ElementKind::Tri3 => {
+                ElementKind::Tri3 | ElementKind::Tri6 => {
                     let a = self.nodes[el.nodes[0]];
                     let b = self.nodes[el.nodes[1]];
                     let c = self.nodes[el.nodes[2]];
@@ -970,7 +972,10 @@ impl StructMesh {
                     report.total_positive_volume_m3 += measure;
                 }
                 volumes.push(measure);
-            } else if matches!(el.kind, ElementKind::Tri3 | ElementKind::Quad4) {
+            } else if matches!(
+                el.kind,
+                ElementKind::Tri3 | ElementKind::Tri6 | ElementKind::Quad4
+            ) {
                 report.surface_element_count += 1;
                 areas.push(measure);
             } else if matches!(el.kind, ElementKind::Bar2 | ElementKind::Beam2) {
@@ -1410,6 +1415,7 @@ fn element_kind_key(kind: ElementKind) -> &'static str {
         ElementKind::Bar2 => "bar2",
         ElementKind::Beam2 => "beam2",
         ElementKind::Tri3 => "tri3",
+        ElementKind::Tri6 => "tri6",
         ElementKind::Quad4 => "quad4",
         ElementKind::Tet4 => "tet4",
         ElementKind::Tet10 => "tet10",
@@ -1446,7 +1452,9 @@ fn tet_signed_volume(pts: &[[f64; 3]]) -> f64 {
 fn element_measure(kind: ElementKind, pts: &[[f64; 3]]) -> f64 {
     match kind {
         ElementKind::Bar2 | ElementKind::Beam2 => norm(sub(pts[1], pts[0])),
-        ElementKind::Tri3 => 0.5 * norm(cross(sub(pts[1], pts[0]), sub(pts[2], pts[0]))),
+        ElementKind::Tri3 | ElementKind::Tri6 => {
+            0.5 * norm(cross(sub(pts[1], pts[0]), sub(pts[2], pts[0])))
+        }
         ElementKind::Quad4 => 0.5 * norm(cross(sub(pts[2], pts[0]), sub(pts[3], pts[1]))),
         ElementKind::Tet4 | ElementKind::Tet10 => tet_signed_volume(&pts[..4]),
         ElementKind::Hex8 => hex8_approx_volume_points(pts),
@@ -1458,7 +1466,7 @@ fn element_measure(kind: ElementKind, pts: &[[f64; 3]]) -> f64 {
 fn element_edge_lengths(kind: ElementKind, pts: &[[f64; 3]]) -> Vec<f64> {
     let pairs: &[(usize, usize)] = match kind {
         ElementKind::Bar2 | ElementKind::Beam2 => &[],
-        ElementKind::Tri3 => &[(0, 1), (1, 2), (2, 0)],
+        ElementKind::Tri3 | ElementKind::Tri6 => &[(0, 1), (1, 2), (2, 0)],
         ElementKind::Quad4 => &[(0, 1), (1, 2), (2, 3), (3, 0)],
         ElementKind::Tet4 | ElementKind::Tet10 => &[(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)],
         ElementKind::Hex8 => &[
@@ -1545,7 +1553,12 @@ fn boundary_face_coverage(mesh: &StructMesh) -> (usize, usize, usize, usize) {
     let surface_sets: HashSet<Vec<usize>> = mesh
         .elements
         .iter()
-        .filter(|el| matches!(el.kind, ElementKind::Tri3 | ElementKind::Quad4))
+        .filter(|el| {
+            matches!(
+                el.kind,
+                ElementKind::Tri3 | ElementKind::Tri6 | ElementKind::Quad4
+            )
+        })
         .filter(|el| well_formed(el))
         .map(|el| sorted_set(&el.nodes))
         .collect();
@@ -2048,7 +2061,7 @@ pub fn parse_gmsh_msh2(raw: &str) -> Result<StructMesh, MeshError> {
                         3 => ElementKind::Quad4,
                         4 => ElementKind::Tet4,
                         5 => ElementKind::Hex8,
-                        9 => continue, // Tri6 boundary face (ingested when surface loads use quadratic faces)
+                        9 => ElementKind::Tri6,
                         11 => ElementKind::Tet10,
                         15 => continue, // point node marker
                         other => {

@@ -317,6 +317,7 @@ fn element_volume(
             pts[0], pts[1], pts[2], pts[3], pts[4], pts[5], pts[6], pts[7],
         ])?),
         ElementKind::Quad4 => Err(AssembleError::UnsupportedElement(ElementKind::Quad4)),
+        ElementKind::Tri6 => Err(AssembleError::UnsupportedElement(ElementKind::Tri6)),
     }
 }
 
@@ -547,6 +548,9 @@ pub fn assemble_static_system(
             }
             ElementKind::Quad4 => {
                 return Err(AssembleError::UnsupportedElement(ElementKind::Quad4))
+            }
+            ElementKind::Tri6 => {
+                return Err(AssembleError::UnsupportedElement(ElementKind::Tri6))
             }
         }
     }

@@ -3092,6 +3092,7 @@ mod tests {
             gmsh_version: "synthetic".into(),
             surface_groups,
             surface_triangles,
+            surface_tri6: BTreeMap::new(),
             surface_quads: BTreeMap::new(),
             msh_path: PathBuf::from("synthetic.msh"),
         };

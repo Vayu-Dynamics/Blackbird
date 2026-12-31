@@ -231,6 +231,7 @@ fn element_kind_key(kind: ElementKind) -> &'static str {
         ElementKind::Bar2 => "bar2",
         ElementKind::Beam2 => "beam2",
         ElementKind::Tri3 => "tri3",
+        ElementKind::Tri6 => "tri6",
         ElementKind::Quad4 => "quad4",
         ElementKind::Tet4 => "tet4",
         ElementKind::Tet10 => "tet10",
@@ -239,7 +240,10 @@ fn element_kind_key(kind: ElementKind) -> &'static str {
 }
 
 fn is_boundary(kind: ElementKind) -> bool {
-    matches!(kind, ElementKind::Tri3 | ElementKind::Quad4)
+    matches!(
+        kind,
+        ElementKind::Tri3 | ElementKind::Tri6 | ElementKind::Quad4
+    )
 }
 
 fn check_identity_field(

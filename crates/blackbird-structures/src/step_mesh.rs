@@ -76,6 +76,11 @@ pub struct StepVolumeMesh {
     /// quad along its (0,2) diagonal into two Tri3 contributions so the total
     /// area and centroid are preserved.
     pub surface_quads: BTreeMap<String, Vec<[usize; 4]>>,
+    /// Boundary Tri6 (order-2 quadratic triangle, Gmsh MSH2 type 9)
+    /// connectivity per physical surface group. Consistent nodal loads use
+    /// `element::tri6_consistent_nodal_weights` (0 at corners, A/3 at
+    /// mid-edge nodes) for uniform traction/pressure on flat faces.
+    pub surface_tri6: BTreeMap<String, Vec<[usize; 6]>>,
     pub msh_path: PathBuf,
 }
 
@@ -296,6 +301,154 @@ fn nodal_from_traction(areas: &BTreeMap<usize, f64>, traction: [f64; 3]) -> Vec<
             )
         })
         .collect()
+}
+
+/// Integrates one [SurfaceLoad] consistently over quadratic `Tri6` surface
+/// elements (Gmsh MSH2 type 9) using `crate::element::tri6_consistent_nodal_weights`
+/// (`0` at corner nodes `0..3`, `A/3` at mid-edge nodes `3..6`). Invalid inputs
+/// (empty set, out-of-range node index, degenerate area, non-finite load, or
+/// mixed orientation against the pressure normal hint) fail loudly.
+pub fn integrate_tri6_surface_load(
+    nodes: &[[f64; 3]],
+    tri6: &[[usize; 6]],
+    load: SurfaceLoad,
+) -> Result<Vec<(usize, [f64; 3])>, MeshError> {
+    if tri6.is_empty() {
+        return Err(MeshError::InvalidMesh(
+            "surface load face has no Tri6 elements to integrate over".into(),
+        ));
+    }
+    let mut elem_areas: Vec<([usize; 6], [f64; 3], f64)> = Vec::with_capacity(tri6.len());
+    for (ti, t) in tri6.iter().enumerate() {
+        for &nid in t {
+            if nid >= nodes.len() {
+                return Err(MeshError::InvalidMesh(format!(
+                    "surface Tri6 {ti} references out-of-range node {nid} (node count {})",
+                    nodes.len()
+                )));
+            }
+        }
+        let label = format!("surface Tri6 {ti}");
+        let nv = tri_area_vector(nodes, [t[0], t[1], t[2]], &label)?;
+        let area = (nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]).sqrt();
+        if !area.is_finite() || area <= 0.0 {
+            return Err(MeshError::InvalidMesh(format!(
+                "{label} has degenerate area {area:.3e} m^2"
+            )));
+        }
+        elem_areas.push((*t, nv, area));
+    }
+    let mut forces: BTreeMap<usize, [f64; 3]> = BTreeMap::new();
+    match load {
+        SurfaceLoad::TotalForce(total) => {
+            if total.iter().any(|v| !v.is_finite()) {
+                return Err(MeshError::InvalidMesh(format!(
+                    "total force load must be finite, got {total:?}"
+                )));
+            }
+            let total_area: f64 = elem_areas.iter().map(|(_, _, a)| *a).sum();
+            if !total_area.is_finite() || total_area <= 0.0 {
+                return Err(MeshError::InvalidMesh(format!(
+                    "Tri6 surface load face has non-positive total area {total_area:.3e} m^2"
+                )));
+            }
+            for (t, _, area) in elem_areas {
+                let w = crate::element::tri6_consistent_nodal_weights(area);
+                for local in 0..6 {
+                    let frac = w[local] / total_area;
+                    if frac == 0.0 {
+                        continue;
+                    }
+                    let f = forces.entry(t[local]).or_insert([0.0; 3]);
+                    for d in 0..3 {
+                        f[d] += total[d] * frac;
+                    }
+                }
+            }
+        }
+        SurfaceLoad::UniformPressure {
+            pressure_pa,
+            outward_normal,
+        } => {
+            if !pressure_pa.is_finite() {
+                return Err(MeshError::InvalidMesh(format!(
+                    "uniform pressure must be finite, got {pressure_pa}"
+                )));
+            }
+            if outward_normal.iter().any(|v| !v.is_finite()) {
+                return Err(MeshError::InvalidMesh(format!(
+                    "outward normal must be finite, got {outward_normal:?}"
+                )));
+            }
+            let nlen = (outward_normal[0] * outward_normal[0]
+                + outward_normal[1] * outward_normal[1]
+                + outward_normal[2] * outward_normal[2])
+                .sqrt();
+            if !nlen.is_finite() || nlen <= 0.0 {
+                return Err(MeshError::InvalidMesh(
+                    "outward normal for a uniform pressure load must be non-zero".into(),
+                ));
+            }
+            let hint = [
+                outward_normal[0] / nlen,
+                outward_normal[1] / nlen,
+                outward_normal[2] / nlen,
+            ];
+            let mut hint_sign: Option<f64> = None;
+            for (ti, (_, nv, _)) in elem_areas.iter().enumerate() {
+                let dot = nv[0] * hint[0] + nv[1] * hint[1] + nv[2] * hint[2];
+                if dot == 0.0 {
+                    return Err(MeshError::InvalidMesh(format!(
+                        "surface Tri6 {ti} is perpendicular to the outward normal hint"
+                    )));
+                }
+                let sign = dot.signum();
+                match hint_sign {
+                    None => hint_sign = Some(sign),
+                    Some(first) if first != sign => {
+                        return Err(MeshError::InvalidMesh(format!(
+                            "surface Tri6 {ti} has mixed sign against the outward normal hint"
+                        )));
+                    }
+                    Some(_) => {}
+                }
+            }
+            let flip = if hint_sign == Some(-1.0) { -1.0 } else { 1.0 };
+            for (t, nv, area) in elem_areas {
+                let unit_n = [flip * nv[0] / area, flip * nv[1] / area, flip * nv[2] / area];
+                let w = crate::element::tri6_consistent_nodal_weights(area);
+                for local in 0..6 {
+                    if w[local] == 0.0 {
+                        continue;
+                    }
+                    let f = forces.entry(t[local]).or_insert([0.0; 3]);
+                    for d in 0..3 {
+                        f[d] += -pressure_pa * unit_n[d] * w[local];
+                    }
+                }
+            }
+        }
+        SurfaceLoad::Traction(traction) => {
+            if traction.iter().any(|v| !v.is_finite()) {
+                return Err(MeshError::InvalidMesh(format!(
+                    "surface traction must be finite, got {traction:?}"
+                )));
+            }
+            for (t, _, area) in elem_areas {
+                let w = crate::element::tri6_consistent_nodal_weights(area);
+                for local in 0..6 {
+                    if w[local] == 0.0 {
+                        continue;
+                    }
+                    let f = forces.entry(t[local]).or_insert([0.0; 3]);
+                    for d in 0..3 {
+                        f[d] += traction[d] * w[local];
+                    }
+                }
+            }
+        }
+    }
+    Ok(forces.into_iter().collect())
 }
 
 /// Integrates one [SurfaceLoad] consistently over Tri3/Quad4 surface elements
@@ -879,15 +1032,16 @@ pub fn generate_volume_mesh_from_step_with_controls(
     })?;
     let parsed = parse_gmsh_msh2(&raw)?;
 
-    // Split the mixed Gmsh output: Tet4 -> volume elements, Tri3 -> node sets
-    // named by their physical surface group.
+    // Split the mixed Gmsh output: Tet4/Tet10 -> volume elements,
+    // Tri3/Quad4/Tri6 -> node sets named by their physical surface group.
     let mut volume_elements: Vec<ElementRecord> = Vec::new();
     let mut surface_nodes: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut surface_triangles: BTreeMap<String, Vec<[usize; 3]>> = BTreeMap::new();
     let mut surface_quads: BTreeMap<String, Vec<[usize; 4]>> = BTreeMap::new();
+    let mut surface_tri6: BTreeMap<String, Vec<[usize; 6]>> = BTreeMap::new();
     for element in parsed.elements {
         match element.kind {
-            ElementKind::Tet4 => {
+            ElementKind::Tet4 | ElementKind::Tet10 => {
                 let mut e = element;
                 e.id = volume_elements.len();
                 volume_elements.push(e);
@@ -907,6 +1061,26 @@ pub fn generate_volume_mesh_from_step_with_controls(
                     element.nodes[0],
                     element.nodes[1],
                     element.nodes[2],
+                ]);
+            }
+            ElementKind::Tri6 => {
+                let group = element
+                    .physical_tag
+                    .clone()
+                    .unwrap_or_else(|| "surface".to_string());
+                let entry = surface_nodes.entry(group.clone()).or_default();
+                for node in &element.nodes {
+                    if !entry.contains(node) {
+                        entry.push(*node);
+                    }
+                }
+                surface_tri6.entry(group).or_default().push([
+                    element.nodes[0],
+                    element.nodes[1],
+                    element.nodes[2],
+                    element.nodes[3],
+                    element.nodes[4],
+                    element.nodes[5],
                 ]);
             }
             ElementKind::Quad4 => {
@@ -929,14 +1103,14 @@ pub fn generate_volume_mesh_from_step_with_controls(
             }
             other => {
                 return Err(MeshError::InvalidMesh(format!(
-                    "Gmsh volume mesh contains unsupported element kind {other:?}; only Tet4 volume elements and Tri3/Quad4 boundary surfaces are accepted"
+                    "Gmsh volume mesh contains unsupported element kind {other:?}; only Tet4/Tet10 volume elements and Tri3/Tri6/Quad4 boundary surfaces are accepted"
                 )));
             }
         }
     }
     if volume_elements.is_empty() {
         return Err(MeshError::InvalidMesh(
-            "Gmsh produced no Tet4 volume elements for the STEP solid".into(),
+            "Gmsh produced no Tet4/Tet10 volume elements for the STEP solid".into(),
         ));
     }
     // §10.6: enforce the resource caps on the actual counts (all nodes,
@@ -971,6 +1145,7 @@ pub fn generate_volume_mesh_from_step_with_controls(
         surface_groups: response.surface_groups,
         surface_triangles,
         surface_quads,
+        surface_tri6,
         msh_path: out_msh.to_path_buf(),
     })
 }
@@ -1220,9 +1395,18 @@ impl FaceMeshMapping {
             .get(&binding.surface_group)
             .cloned()
             .unwrap_or_default();
+        let mut tri6 = volume
+            .surface_tri6
+            .get(&binding.surface_group)
+            .cloned()
+            .unwrap_or_default();
+        if !tri6.is_empty() && tris.is_empty() && quads.is_empty() {
+            tri6.sort_unstable();
+            return integrate_tri6_surface_load(&volume.mesh.nodes, &tri6, load);
+        }
         if tris.is_empty() && quads.is_empty() {
             return Err(MeshError::InvalidMesh(format!(
-                "bound surface group '{}' for CAD face {kernel_face_id} has no Tri3/Quad4 connectivity to integrate over",
+                "bound surface group '{}' for CAD face {kernel_face_id} has no Tri3/Tri6/Quad4 connectivity to integrate over",
                 binding.surface_group
             )));
         }
@@ -2133,6 +2317,7 @@ mod tests {
             surface_groups,
             surface_triangles: BTreeMap::new(),
             surface_quads: BTreeMap::new(),
+            surface_tri6: BTreeMap::new(),
             msh_path: PathBuf::from("test.msh"),
         }
     }
@@ -2451,5 +2636,98 @@ mod tests {
         assert!(mapping
             .integrate_bound_load(9, &volume, SurfaceLoad::TotalForce([1.0, 0.0, 0.0]))
             .is_err());
+    }
+
+    #[test]
+    fn tri6_msh2_parsing_preserves_physical_surface_groups() {
+        let msh = "\
+$MeshFormat
+2.2 0 8
+$EndMeshFormat
+$PhysicalNames
+1
+2 7 \"face_top\"
+$EndPhysicalNames
+$Nodes
+6
+1 0 0 0
+2 2 0 0
+3 0 3 0
+4 1 0 0
+5 1 1.5 0
+6 0 1.5 0
+$EndNodes
+$Elements
+1
+1 9 2 7 1 1 2 3 4 5 6
+$EndElements
+";
+        let parsed = parse_gmsh_msh2(msh).expect("parse Tri6 MSH2");
+        assert_eq!(parsed.elements.len(), 1);
+        assert_eq!(parsed.elements[0].kind, ElementKind::Tri6);
+        assert_eq!(parsed.elements[0].nodes, vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(parsed.elements[0].physical_tag.as_deref(), Some("face_top"));
+    }
+
+    #[test]
+    fn tri6_uniform_pressure_conserves_resultant_force() {
+        let nodes = vec![
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [0.0, 3.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.5, 0.0],
+            [0.0, 1.5, 0.0],
+        ];
+        let tri6 = vec![[0, 1, 2, 3, 4, 5]];
+        let pressure_pa = 100.0;
+        let loads = integrate_tri6_surface_load(
+            &nodes,
+            &tri6,
+            SurfaceLoad::UniformPressure {
+                pressure_pa,
+                outward_normal: [0.0, 0.0, 1.0],
+            },
+        )
+        .expect("integrate Tri6 uniform pressure");
+        // Area = 0.5 * 2 * 3 = 3.0 m^2 -> resultant Fz = -300.0 N, all at mid-edge nodes 3,4,5 (-100 N each).
+        assert_eq!(loads.len(), 3);
+        let mut sum_fz = 0.0;
+        for (nid, f) in loads {
+            assert!((3..=5).contains(&nid), "unexpected corner load on node {nid}");
+            assert!((f[2] - (-100.0)).abs() < 1e-12);
+            sum_fz += f[2];
+        }
+        assert!((sum_fz - (-300.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn tri6_rejects_degenerate_or_oob_element() {
+        let nodes = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [0.5, 0.0, 0.0],
+            [1.5, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+        ];
+        assert!(integrate_tri6_surface_load(
+            &nodes,
+            &[[0, 1, 2, 3, 4, 5]],
+            SurfaceLoad::TotalForce([1.0, 0.0, 0.0]),
+        )
+        .is_err());
+        assert!(integrate_tri6_surface_load(
+            &nodes,
+            &[[0, 1, 2, 3, 4, 99]],
+            SurfaceLoad::TotalForce([1.0, 0.0, 0.0]),
+        )
+        .is_err());
+        assert!(integrate_tri6_surface_load(
+            &nodes,
+            &[],
+            SurfaceLoad::TotalForce([1.0, 0.0, 0.0]),
+        )
+        .is_err());
     }
 }

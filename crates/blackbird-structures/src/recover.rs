@@ -680,6 +680,11 @@ pub fn run_struct_scene_with_material(
                     ElementKind::Quad4,
                 )));
             }
+            ElementKind::Tri6 => {
+                return Err(RecoverError::Assemble(AssembleError::UnsupportedElement(
+                    ElementKind::Tri6,
+                )));
+            }
         }
     }
 
@@ -833,6 +838,7 @@ pub fn export_struct_vtk_legacy(mesh: &StructMesh, results: &StructResults, titl
         let vtk_type = match e.kind {
             ElementKind::Bar2 | ElementKind::Beam2 => 3,
             ElementKind::Tri3 => 5,
+            ElementKind::Tri6 => 22,
             ElementKind::Quad4 => 9,
             ElementKind::Tet4 => 10,
             ElementKind::Tet10 => 24,
