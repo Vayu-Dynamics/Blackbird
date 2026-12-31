@@ -2007,6 +2007,7 @@ pub fn verify_dem_wall_contact() -> StructGateResult {
     let bounce = DemParticle {
         pos_m: [0.0, 0.0, r + 1e-6],
         vel_mps: [0.0, 0.0, -v_in],
+        omega_rps: [0.0; 3],
         radius_m: r,
         mass_kg: m,
     };
@@ -2032,6 +2033,7 @@ pub fn verify_dem_wall_contact() -> StructGateResult {
     let slide = DemParticle {
         pos_m: [0.0, 0.0, r - pen],
         vel_mps: [v_t, 0.0, -0.2],
+        omega_rps: [0.0; 3],
         radius_m: r,
         mass_kg: m,
     };

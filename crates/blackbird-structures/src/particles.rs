@@ -23,6 +23,8 @@ pub enum ParticleError {
 pub struct DemParticle {
     pub pos_m: [f64; 3],
     pub vel_mps: [f64; 3],
+    #[serde(default)]
+    pub omega_rps: [f64; 3],
     pub radius_m: f64,
     pub mass_kg: f64,
 }
@@ -33,6 +35,320 @@ pub struct DemWallResult {
     pub cumulative_wear_volume_m3: f64,
     pub max_contact_force_n: f64,
     pub results_hash: String,
+}
+
+    /// Closest point on triangle `(a, b, c)` to point `p` (Ericson, *Real-Time
+/// Collision Detection*, §5.1.5).
+pub fn closest_point_on_triangle(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
+    let sub = |u: [f64; 3], v: [f64; 3]| [u[0] - v[0], u[1] - v[1], u[2] - v[2]];
+    let dot = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    let ab = sub(b, a);
+    let ac = sub(c, a);
+    let ap = sub(p, a);
+    let d1 = dot(ab, ap);
+    let d2 = dot(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = sub(p, b);
+    let d3 = dot(ab, bp);
+    let d4 = dot(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return [a[0] + v * ab[0], a[1] + v * ab[1], a[2] + v * ab[2]];
+    }
+    let cp = sub(p, c);
+    let d5 = dot(ab, cp);
+    let d6 = dot(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return [a[0] + w * ac[0], a[1] + w * ac[1], a[2] + w * ac[2]];
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return [
+            b[0] + w * (c[0] - b[0]),
+            b[1] + w * (c[1] - b[1]),
+            b[2] + w * (c[2] - b[2]),
+        ];
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    [
+        a[0] + ab[0] * v + ac[0] * w,
+        a[1] + ab[1] * v + ac[1] * w,
+        a[2] + ab[2] * v + ac[2] * w,
+    ]
+}
+
+/// O(N) spatial-hash cell-linked list returning unique candidate pairs `(i, j)`
+/// with `i < j` whose bounding spheres could overlap (`cell_size = 2 * max_r`).
+pub fn spatial_hash_pairs(particles: &[DemParticle]) -> Vec<(usize, usize)> {
+    use std::collections::HashMap;
+    if particles.len() < 2 {
+        return Vec::new();
+    }
+    let max_r = particles
+        .iter()
+        .map(|p| p.radius_m)
+        .fold(0.0_f64, f64::max);
+    let cell_size = (2.0 * max_r).max(1e-12);
+    let inv = 1.0 / cell_size;
+    let key_of = |pos: [f64; 3]| -> (i64, i64, i64) {
+        (
+            (pos[0] * inv).floor() as i64,
+            (pos[1] * inv).floor() as i64,
+            (pos[2] * inv).floor() as i64,
+        )
+    };
+    let mut grid: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
+    for (i, p) in particles.iter().enumerate() {
+        grid.entry(key_of(p.pos_m)).or_default().push(i);
+    }
+    let mut pairs = Vec::new();
+    for (i, pi) in particles.iter().enumerate() {
+        let (cx, cy, cz) = key_of(pi.pos_m);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                        for &j in bucket {
+                            if j <= i {
+                                continue;
+                            }
+                            let pj = &particles[j];
+                            let rx = pj.pos_m[0] - pi.pos_m[0];
+                            let ry = pj.pos_m[1] - pi.pos_m[1];
+                            let rz = pj.pos_m[2] - pi.pos_m[2];
+                            let rsum = pi.radius_m + pj.radius_m;
+                            if rx * rx + ry * ry + rz * rz <= rsum * rsum {
+                                pairs.push((i, j));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pairs.sort_unstable();
+    pairs
+}
+
+/// Configuration for the multi-particle DEM system solver.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DemSystemConfig {
+    pub k_n: f64,
+    pub c_n: f64,
+    pub mu_slide: f64,
+    pub mu_roll: f64,
+    pub gravity: [f64; 3],
+    pub dt_s: f64,
+    pub steps: usize,
+}
+
+/// Multi-particle DEM simulation with O(N) spatial-hash particle-particle
+/// contact, Coulomb sliding friction (no sign flip), rolling resistance torque,
+/// and optional rigid triangle-mesh wall contact.
+pub fn run_dem_system(
+    mut particles: Vec<DemParticle>,
+    wall_triangles: &[[[f64; 3]; 3]],
+    cfg: &DemSystemConfig,
+) -> Result<DemWallResult, ParticleError> {
+    if particles.is_empty() || !cfg.dt_s.is_finite() || cfg.dt_s <= 0.0 {
+        return Err(ParticleError::InvalidParam(
+            "particles non-empty and finite dt_s > 0 required".into(),
+        ));
+    }
+    for (name, val) in [
+        ("k_n", cfg.k_n),
+        ("c_n", cfg.c_n),
+        ("mu_slide", cfg.mu_slide),
+        ("mu_roll", cfg.mu_roll),
+    ] {
+        if !val.is_finite() || val < 0.0 {
+            return Err(ParticleError::InvalidParam(format!(
+                "{name} = {val} must be finite and >= 0"
+            )));
+        }
+    }
+    let mut min_period = f64::INFINITY;
+    for (i, p) in particles.iter().enumerate() {
+        if !(p.mass_kg.is_finite() && p.mass_kg > 0.0)
+            || !(p.radius_m.is_finite() && p.radius_m > 0.0)
+        {
+            return Err(ParticleError::InvalidParam(format!(
+                "particle {i} must have finite positive mass and radius"
+            )));
+        }
+        if cfg.k_n > 0.0 {
+            min_period = min_period.min(std::f64::consts::TAU * (p.mass_kg / cfg.k_n).sqrt());
+        }
+    }
+    if min_period.is_finite() && cfg.dt_s > 0.1 * min_period {
+        return Err(ParticleError::InvalidParam(format!(
+            "dt_s = {:.3e} s exceeds explicit stability limit {:.3e} s",
+            cfg.dt_s,
+            0.1 * min_period
+        )));
+    }
+
+    let n = particles.len();
+    let mut max_fn = 0.0_f64;
+    let dt = cfg.dt_s;
+
+    for _ in 0..cfg.steps {
+        let mut forces: Vec<[f64; 3]> = particles
+            .iter()
+            .map(|p| {
+                [
+                    p.mass_kg * cfg.gravity[0],
+                    p.mass_kg * cfg.gravity[1],
+                    p.mass_kg * cfg.gravity[2],
+                ]
+            })
+            .collect();
+        let mut torques: Vec<[f64; 3]> = vec![[0.0; 3]; n];
+
+        // Particle-particle contacts via O(N) spatial hash.
+        for (i, j) in spatial_hash_pairs(&particles) {
+            let pi = &particles[i];
+            let pj = &particles[j];
+            let dx = pj.pos_m[0] - pi.pos_m[0];
+            let dy = pj.pos_m[1] - pi.pos_m[1];
+            let dz = pj.pos_m[2] - pi.pos_m[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            if dist <= 1e-15 {
+                continue;
+            }
+            let pen = (pi.radius_m + pj.radius_m) - dist;
+            if pen <= 0.0 {
+                continue;
+            }
+            let nx = dx / dist;
+            let ny = dy / dist;
+            let nz = dz / dist;
+            // Relative velocity of j w.r.t. i.
+            let rvx = pj.vel_mps[0] - pi.vel_mps[0];
+            let rvy = pj.vel_mps[1] - pi.vel_mps[1];
+            let rvz = pj.vel_mps[2] - pi.vel_mps[2];
+            let vn = rvx * nx + rvy * ny + rvz * nz;
+            let fn_val = (cfg.k_n * pen - cfg.c_n * vn).max(0.0);
+            max_fn = max_fn.max(fn_val);
+            let fx = fn_val * nx;
+            let fy = fn_val * ny;
+            let fz = fn_val * nz;
+            forces[i][0] -= fx;
+            forces[i][1] -= fy;
+            forces[i][2] -= fz;
+            forces[j][0] += fx;
+            forces[j][1] += fy;
+            forces[j][2] += fz;
+
+            // Coulomb sliding friction (clamped to avoid reversing relative slip).
+            let tvx = rvx - vn * nx;
+            let tvy = rvy - vn * ny;
+            let tvz = rvz - vn * nz;
+            let vt = (tvx * tvx + tvy * tvy + tvz * tvz).sqrt();
+            if vt > 1e-12 && cfg.mu_slide > 0.0 {
+                let m_eff = (pi.mass_kg * pj.mass_kg) / (pi.mass_kg + pj.mass_kg);
+                let ft = (cfg.mu_slide * fn_val).min(m_eff * vt / dt);
+                let tx = ft * tvx / vt;
+                let ty = ft * tvy / vt;
+                let tz = ft * tvz / vt;
+                forces[i][0] += tx;
+                forces[i][1] += ty;
+                forces[i][2] += tz;
+                forces[j][0] -= tx;
+                forces[j][1] -= ty;
+                forces[j][2] -= tz;
+            }
+
+            // Rolling friction torque resisting relative spin.
+            if cfg.mu_roll > 0.0 {
+                let r_eff = (pi.radius_m * pj.radius_m) / (pi.radius_m + pj.radius_m);
+                for (idx, p) in [(i, pi), (j, pj)] {
+                    let wmag = (p.omega_rps[0] * p.omega_rps[0]
+                        + p.omega_rps[1] * p.omega_rps[1]
+                        + p.omega_rps[2] * p.omega_rps[2])
+                        .sqrt();
+                    if wmag > 1e-12 {
+                        let inertia = 0.4 * p.mass_kg * p.radius_m * p.radius_m;
+                        let tau_r = (cfg.mu_roll * r_eff * fn_val).min(inertia * wmag / dt);
+                        for (d, td) in torques[idx].iter_mut().enumerate() {
+                            *td -= tau_r * p.omega_rps[d] / wmag;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Rigid triangle-mesh wall contacts.
+        for (i, p) in particles.iter().enumerate() {
+            for tri in wall_triangles {
+                let cp = closest_point_on_triangle(p.pos_m, tri[0], tri[1], tri[2]);
+                let dx = p.pos_m[0] - cp[0];
+                let dy = p.pos_m[1] - cp[1];
+                let dz = p.pos_m[2] - cp[2];
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                let pen = p.radius_m - dist;
+                if pen <= 0.0 || dist <= 1e-15 {
+                    continue;
+                }
+                let nx = dx / dist;
+                let ny = dy / dist;
+                let nz = dz / dist;
+                let vn = p.vel_mps[0] * nx + p.vel_mps[1] * ny + p.vel_mps[2] * nz;
+                let fn_val = (cfg.k_n * pen - cfg.c_n * vn).max(0.0);
+                max_fn = max_fn.max(fn_val);
+                forces[i][0] += fn_val * nx;
+                forces[i][1] += fn_val * ny;
+                forces[i][2] += fn_val * nz;
+                // Rolling resistance on wall.
+                if cfg.mu_roll > 0.0 {
+                    let wmag = (p.omega_rps[0] * p.omega_rps[0]
+                        + p.omega_rps[1] * p.omega_rps[1]
+                        + p.omega_rps[2] * p.omega_rps[2])
+                        .sqrt();
+                    if wmag > 1e-12 {
+                        let inertia = 0.4 * p.mass_kg * p.radius_m * p.radius_m;
+                        let tau_r = (cfg.mu_roll * p.radius_m * fn_val).min(inertia * wmag / dt);
+                        for (d, td) in torques[i].iter_mut().enumerate() {
+                            *td -= tau_r * p.omega_rps[d] / wmag;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Symplectic Euler update for linear and rotational states.
+        for (i, p) in particles.iter_mut().enumerate() {
+            let inertia = 0.4 * p.mass_kg * p.radius_m * p.radius_m;
+            for d in 0..3 {
+                p.vel_mps[d] += (forces[i][d] / p.mass_kg) * dt;
+                p.pos_m[d] += p.vel_mps[d] * dt;
+                p.omega_rps[d] += (torques[i][d] / inertia) * dt;
+            }
+        }
+    }
+
+    let results_hash = sha256_hex(&serde_json::to_vec(&max_fn)?);
+    Ok(DemWallResult {
+        final_particles: particles,
+        cumulative_wear_volume_m3: 0.0,
+        max_contact_force_n: max_fn,
+        results_hash,
+    })
 }
 
 /// Runs DEM granular particles against a rigid `z = 0` wall with linear spring-dashpot
@@ -231,6 +547,7 @@ mod tests {
         DemParticle {
             pos_m: [0.0, 0.0, z],
             vel_mps: [0.0, 0.0, vz],
+            omega_rps: [0.0; 3],
             radius_m: r,
             mass_kg: m,
         }
@@ -285,6 +602,7 @@ mod tests {
         let make = || DemParticle {
             pos_m: [0.0, 0.0, r - 1e-4],
             vel_mps: [v0, 0.0, -0.2],
+            omega_rps: [0.0; 3],
             radius_m: r,
             mass_kg: m,
         };
@@ -349,6 +667,7 @@ mod tests {
         let p = DemParticle {
             pos_m: [0.0, 0.0, r - 1e-4],
             vel_mps: [0.05, 0.0, 0.0],
+            omega_rps: [0.0; 3],
             radius_m: r,
             mass_kg: m,
         };
@@ -373,6 +692,7 @@ mod tests {
         let bad_mass = DemParticle {
             pos_m: [0.0; 3],
             vel_mps: [0.0; 3],
+            omega_rps: [0.0; 3],
             radius_m: 0.001,
             mass_kg: 0.0,
         };
@@ -380,6 +700,7 @@ mod tests {
         let bad_radius = DemParticle {
             pos_m: [0.0; 3],
             vel_mps: [0.0; 3],
+            omega_rps: [0.0; 3],
             radius_m: -1.0,
             mass_kg: 1e-3,
         };
@@ -428,5 +749,95 @@ mod tests {
         .unwrap();
         // Already at terminal velocity: the state must not drift.
         assert!((res.final_vel_mps[2] - v_t).abs() < 1e-12);
+    }
+
+    #[test]
+    fn dem_two_particle_head_on_conserves_momentum() {
+        let p0 = DemParticle {
+            pos_m: [-0.045, 0.0, 0.0],
+            vel_mps: [1.0, 0.0, 0.0],
+            omega_rps: [0.0; 3],
+            radius_m: 0.05,
+            mass_kg: 1.0,
+        };
+        let p1 = DemParticle {
+            pos_m: [0.045, 0.0, 0.0],
+            vel_mps: [-0.5, 0.0, 0.0],
+            omega_rps: [0.0; 3],
+            radius_m: 0.05,
+            mass_kg: 2.0,
+        };
+        let px_before = p0.mass_kg * p0.vel_mps[0] + p1.mass_kg * p1.vel_mps[0];
+        let cfg = DemSystemConfig {
+            k_n: 1.0e4,
+            c_n: 0.0,
+            mu_slide: 0.0,
+            mu_roll: 0.0,
+            gravity: [0.0; 3],
+            dt_s: 1.0e-4,
+            steps: 200,
+        };
+        let res = run_dem_system(vec![p0, p1], &[], &cfg).expect("head-on DEM");
+        assert!(res.max_contact_force_n > 0.0);
+        let px_after = res.final_particles[0].mass_kg * res.final_particles[0].vel_mps[0]
+            + res.final_particles[1].mass_kg * res.final_particles[1].vel_mps[0];
+        assert!((px_after - px_before).abs() < 1e-10, "px {px_before} -> {px_after}");
+    }
+
+    #[test]
+    fn dem_spatial_hash_matches_brute_force_pairs() {
+        let mut pts = Vec::new();
+        for i in 0..40 {
+            let t = i as f64;
+            pts.push(DemParticle {
+                pos_m: [(t * 0.031).sin() * 0.2, (t * 0.073).cos() * 0.2, (t * 0.051).sin() * 0.1],
+                vel_mps: [0.0; 3],
+                omega_rps: [0.0; 3],
+                radius_m: 0.04,
+                mass_kg: 1.0,
+            });
+        }
+        let hashed = spatial_hash_pairs(&pts);
+        let mut brute = Vec::new();
+        for i in 0..pts.len() {
+            for j in (i + 1)..pts.len() {
+                let dx = pts[j].pos_m[0] - pts[i].pos_m[0];
+                let dy = pts[j].pos_m[1] - pts[i].pos_m[1];
+                let dz = pts[j].pos_m[2] - pts[i].pos_m[2];
+                let rsum = pts[i].radius_m + pts[j].radius_m;
+                if dx * dx + dy * dy + dz * dz <= rsum * rsum {
+                    brute.push((i, j));
+                }
+            }
+        }
+        assert_eq!(hashed, brute);
+    }
+
+    #[test]
+    fn dem_rolling_friction_damps_rotation_without_sign_flip() {
+        let floor = [
+            [-1.0, -1.0, 0.0],
+            [1.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        let p = DemParticle {
+            pos_m: [0.0, 0.0, 0.045],
+            vel_mps: [0.0; 3],
+            omega_rps: [0.0, 0.0, 5.0],
+            radius_m: 0.05,
+            mass_kg: 1.0,
+        };
+        let cfg = DemSystemConfig {
+            k_n: 1.0e4,
+            c_n: 10.0,
+            mu_slide: 0.2,
+            mu_roll: 0.5,
+            gravity: [0.0, 0.0, -9.81],
+            dt_s: 1.0e-4,
+            steps: 500,
+        };
+        let res = run_dem_system(vec![p], &[floor], &cfg).expect("rolling DEM");
+        let wz = res.final_particles[0].omega_rps[2];
+        assert!((0.0..5.0).contains(&wz), "omega_z should damp without flipping sign, got {wz}");
     }
 }
