@@ -205,6 +205,7 @@ mod tests {
                 local_refinements: vec![],
                 max_elements: None,
                 max_nodes: None,
+                element_order: 1,
             }),
             structural: Some(StructuralSetup {
                 fixed_face_names: vec!["bottom".into()],

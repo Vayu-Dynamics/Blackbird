@@ -1717,6 +1717,7 @@ pub fn build_l_bracket_document_preview(
             local_refinements: Vec::new(),
             max_elements: None,
             max_nodes: None,
+            element_order: 1,
         }),
         structural: Some(StructuralSetup {
             fixed_face_names: vec!["FixedSupport_01".into()],
@@ -1860,6 +1861,7 @@ pub fn build_bracket_document(
             local_refinements: Vec::new(),
             max_elements: None,
             max_nodes: None,
+            element_order: 1,
         }),
         structural: Some(StructuralSetup {
             fixed_face_names: vec!["fixed_end".into()],
@@ -2214,7 +2216,7 @@ fn mesh_controls_for_workflow(mesh_settings: &MeshSettings) -> Result<MeshContro
         max_size_m: mesh_settings.max_size_m,
         growth_rate: mesh_settings.growth_rate,
         curvature_refinement: mesh_settings.curvature_refinement,
-        element_order: 1,
+        element_order: mesh_settings.element_order,
         local_refinements: Vec::new(),
         limits: MeshResourceLimits::with_overrides(
             mesh_settings.max_elements,
@@ -3178,6 +3180,7 @@ mod tests {
                 local_refinements: Vec::new(),
                 max_elements: None,
                 max_nodes: None,
+                element_order: 1,
             }),
             structural: Some(structural),
             last_analysis: None,
@@ -3234,6 +3237,7 @@ mod tests {
                 local_refinements: Vec::new(),
                 max_elements: None,
                 max_nodes: None,
+                element_order: 1,
             },
             structural.clone(),
             exact,
@@ -3339,6 +3343,7 @@ mod tests {
             local_refinements: Vec::new(),
             max_elements: None,
             max_nodes: None,
+            element_order: 1,
         };
 
         // Missing value for a declared kind (hand-built spec bypassing validate).
@@ -3440,6 +3445,7 @@ mod tests {
             local_refinements: Vec::new(),
             max_elements: None,
             max_nodes: None,
+            element_order: 1,
         };
         let load_setup = StructuralSetup {
             fixed_face_names: vec!["FixedSupport_01".into()],
@@ -3652,6 +3658,7 @@ mod tests {
             local_refinements: Vec::new(),
             max_elements: None,
             max_nodes: None,
+            element_order: 1,
         };
         let setup = StructuralSetup {
             fixed_face_names: vec!["FixedSupport_01".into()],
@@ -3714,6 +3721,7 @@ mod tests {
                 local_refinements: Vec::new(),
                 max_elements: None,
                 max_nodes: None,
+                element_order: 1,
             }),
             structural: Some(StructuralSetup {
                 fixed_face_names: vec!["FixedSupport_01".into()],
@@ -3760,6 +3768,7 @@ mod tests {
             local_refinements: Vec::new(),
             max_elements: None,
             max_nodes: None,
+            element_order: 1,
         }
     }
 
@@ -3771,9 +3780,11 @@ mod tests {
         settings.growth_rate = Some(1.3);
         settings.curvature_refinement = true;
         settings.max_elements = Some(90_000);
+        settings.element_order = 2;
         let controls = mesh_controls_for_workflow(&settings).unwrap();
         assert_eq!(controls.growth_rate, Some(1.3));
         assert!(controls.curvature_refinement);
+        assert_eq!(controls.element_order, 2, "Tet10 order must reach Gmsh controls");
         assert_eq!(controls.limits.max_elements, 90_000);
         // Unset node cap keeps the documented §10.6 default.
         assert_eq!(
@@ -4116,6 +4127,7 @@ mod tests {
                 local_refinements: Vec::new(),
                 max_elements: None,
                 max_nodes: None,
+                element_order: 1,
             }),
             structural: Some(structural),
             last_analysis: None,
@@ -4490,6 +4502,7 @@ mod tests {
                 local_refinements: Vec::new(),
                 max_elements: None,
                 max_nodes: None,
+                element_order: 1,
             },
             structural,
             exact,
@@ -5132,6 +5145,7 @@ mod tests {
             local_refinements: Vec::new(),
             max_elements: None,
             max_nodes: None,
+            element_order: 1,
         };
         // Authored config carries the alias; the record is canonical.
         let mut engineering = fixture_engineering(structural.clone());

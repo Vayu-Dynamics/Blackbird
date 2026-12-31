@@ -93,11 +93,19 @@ pub struct MeshSettings {
     /// `max_elements`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_nodes: Option<usize>,
+    /// Element order: 1 = linear (Tet4), 2 = quadratic (Tet10 + Tri6
+    /// boundary). Additive: absent in older documents means 1, and 1 is
+    /// not serialized, so old documents stay byte-clean.
+    #[serde(default = "default_element_order", skip_serializing_if = "is_element_order_one")]
+    pub element_order: u8,
 }
 
 fn is_false(value: &bool) -> bool {
     !*value
 }
+
+fn default_element_order() -> u8 { 1 }
+fn is_element_order_one(v: &u8) -> bool { *v == 1 }
 
 fn default_element_family() -> String {
     "tet4".to_string()
@@ -123,6 +131,12 @@ impl MeshSettings {
                     ));
                 }
             }
+        }
+        if !matches!(self.element_order, 1 | 2) {
+            return Err(engineering_err(
+                "mesh.element_order",
+                format!("must be 1 or 2, got {}", self.element_order),
+            ));
         }
         if let (Some(min), Some(max)) = (self.min_size_m, self.max_size_m) {
             if min > max {
@@ -1871,6 +1885,7 @@ mod tests {
             local_refinements: Vec::new(),
             max_elements: None,
             max_nodes: None,
+            element_order: 1,
         }
     }
 

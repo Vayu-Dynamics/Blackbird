@@ -1209,6 +1209,7 @@ mod tests {
                 local_refinements: Vec::new(),
                 max_elements: None,
                 max_nodes: None,
+                element_order: 1,
             }),
             structural: Some(StructuralSetup {
                 fixed_face_names: vec!["FixedSupport_01".into()],

@@ -203,6 +203,7 @@ fn exact_bracket_workflow_end_to_end() {
             local_refinements: Vec::new(),
             max_elements: None,
             max_nodes: None,
+            element_order: 1,
         }),
         structural: Some(StructuralSetup {
             fixed_face_names: vec!["fixed_end".into()],
@@ -616,6 +617,7 @@ fn plate_engineering_model(global_size_m: f64) -> EngineeringModel {
             local_refinements: Vec::new(),
             max_elements: None,
             max_nodes: None,
+            element_order: 1,
         }),
         structural: Some(StructuralSetup {
             fixed_face_names: vec!["fixed_end".into()],
