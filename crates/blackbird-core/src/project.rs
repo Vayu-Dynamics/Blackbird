@@ -84,6 +84,16 @@ pub enum ProjectError {
     UnknownSchemaVersion(String),
     #[error("missing schema_version field")]
     MissingSchemaVersion,
+    #[error(
+        "duplicate JSON key `{key}` at line {line}, column {column}: \
+         serde keeps only the last occurrence, so the earlier `{key}` \
+         would be silently dropped; keep exactly one `{key}` per object"
+    )]
+    DuplicateJsonKey {
+        key: String,
+        line: usize,
+        column: usize,
+    },
     #[error("project_name must not be empty")]
     EmptyProjectName,
     #[error("scene fails preflight: {code}: {message}")]
@@ -320,6 +330,15 @@ impl Project {
     pub fn load(path: &Path) -> Result<ProjectLoadReport, ProjectError> {
         let contents = std::fs::read_to_string(path)?;
         let value: serde_json::Value = serde_json::from_str(&contents)?;
+        // The Value parse above already dropped any earlier duplicate
+        // key silently (including inside the embedded scene, which never
+        // passes through `CaseScene::from_json_str`); refuse the raw text
+        // instead of loading a project the author did not write.
+        if let Some((key, line, column)) =
+            blackbird_ext_abi::manifest::duplicate_json_key(&contents)
+        {
+            return Err(ProjectError::DuplicateJsonKey { key, line, column });
+        }
         let version_value = value
             .get("schema_version")
             .ok_or(ProjectError::MissingSchemaVersion)?;
@@ -1023,6 +1042,32 @@ mod tests {
             report.missing_runs,
             vec!["runs/dir.json".to_string(), "runs/empty.json".to_string()],
             "a directory and a 0-byte file must count as missing, a real file as present"
+        );
+        std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn duplicate_json_keys_rejected_on_load() {
+        let dir = run_ref_test_dir("duplicate_json_keys_rejected_on_load");
+        let project = project_with_runs(vec![]);
+        let control = write_project_json(&dir, "control.blackbird.json", &project);
+        Project::load(&control).expect("unmodified project loads");
+
+        // Splice a shadow `project_name` before the real one: serde would
+        // keep only the last, silently dropping the shadow.
+        let text = std::fs::read_to_string(&control).expect("read control");
+        let dup = text.replacen(
+            "\"project_name\": \"first-flight\"",
+            "\"project_name\": \"shadow\",\n  \"project_name\": \"first-flight\"",
+            1,
+        );
+        assert_ne!(dup, text, "splice must apply");
+        let path = dir.join("dup_key.blackbird.json");
+        std::fs::write(&path, dup).expect("write duplicate-key project");
+        let err = Project::load(&path).expect_err("duplicate JSON key must be rejected on load");
+        assert!(
+            matches!(&err, ProjectError::DuplicateJsonKey { key, .. } if key == "project_name"),
+            "error must name the duplicate key: {err}"
         );
         std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
     }
