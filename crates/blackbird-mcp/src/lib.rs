@@ -2362,6 +2362,27 @@ impl McpServer {
                 }));
             }
         };
+        // The parse above already dropped any earlier duplicate key
+        // silently (serde keeps only the last occurrence), anywhere
+        // in the line: a duplicated `method` dispatched whichever
+        // came last and a scene with two `angle_of_attack_deg`
+        // values solved at the second, with nothing saying so. This
+        // is the funnel for both stdio and HTTP, so refuse the raw
+        // line here, before id/method extraction — as a parse error
+        // with a null id even for a notification, since the request
+        // itself never arrived intact. Malformed JSON keeps the
+        // parse error above.
+        if let Some((key, line_no, column)) = blackbird_ext_host::duplicate_json_key(line) {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": format!(
+                    "parse error: duplicate JSON key `{key}` at line {line_no}, column {column}: \
+                     serde keeps only the last occurrence, so the earlier `{key}` \
+                     would be silently dropped; keep exactly one `{key}` per object"
+                ) }
+            }));
+        }
         let id = req.get("id").cloned();
         let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -5769,6 +5790,105 @@ mod tests {
             resp["id"].is_null(),
             "parse error carries a null id: {resp}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A duplicate key anywhere in the raw request line used to be
+    /// dropped silently by the `Value` parse (serde keeps the last
+    /// occurrence): a scene carrying two `angle_of_attack_deg` values
+    /// solved at whichever came second, and a duplicated `method`
+    /// dispatched whichever came last, with nothing saying so. The
+    /// raw line is now refused as a parse error naming the key,
+    /// before any id/method extraction — including for a
+    /// notification, which still gets the -32700 reply rather than
+    /// silence, since the request itself never arrived intact.
+    #[test]
+    fn jsonrpc_line_refuses_duplicate_json_keys() {
+        let dir = std::env::temp_dir().join("blackbird_mcp_jsonrpc_dup_keys");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let srv = McpServer::new(dir.clone()).unwrap();
+
+        // (1) Duplicate nested in a submitted scene: refused, no task.
+        let resp = srv
+            .handle_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run.submit","arguments":{"scene":{"schema_version":"0.1.0","case_name":"dup","airfoil":{"kind":"naca4","code":"0012"},"operating_point":{"angle_of_attack_deg":4.0,"angle_of_attack_deg":9.0,"reynolds_number":1000000.0}}}}}"#,
+            )
+            .unwrap();
+        assert_eq!(resp["error"]["code"], -32700, "response: {resp}");
+        assert!(
+            resp["id"].is_null(),
+            "dup-key error carries a null id: {resp}"
+        );
+        let err = resp["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            err.contains("angle_of_attack_deg"),
+            "error must name the duplicate key: {err}"
+        );
+        assert!(
+            !resp.to_string().contains("task_id"),
+            "no task may be issued for a refused line: {resp}"
+        );
+
+        // (2) Duplicate top-level `method`.
+        let resp = srv
+            .handle_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":2,"method":"initialize","method":"tools/list"}"#,
+            )
+            .unwrap();
+        assert_eq!(resp["error"]["code"], -32700, "response: {resp}");
+        let err = resp["error"]["message"].as_str().unwrap_or("");
+        assert!(err.contains("`method`"), "error must name `method`: {err}");
+
+        // (3) Duplicate `arguments.task_id`.
+        let resp = srv
+            .handle_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run.cancel","arguments":{"task_id":"task-a","task_id":"task-b"}}}"#,
+            )
+            .unwrap();
+        assert_eq!(resp["error"]["code"], -32700, "response: {resp}");
+        let err = resp["error"]["message"].as_str().unwrap_or("");
+        assert!(err.contains("task_id"), "error must name task_id: {err}");
+
+        // (4) A notification (no id) with a duplicate still gets the
+        // -32700 reply, not silence.
+        let resp = srv
+            .handle_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized","method":"notifications/cancelled"}"#,
+            )
+            .expect("duplicate-key notification must still be answered");
+        assert_eq!(resp["error"]["code"], -32700, "response: {resp}");
+        assert!(resp["id"].is_null(), "response: {resp}");
+
+        // Controls: the same key in sibling objects is legal JSON
+        // with no duplicate, duplicate-looking text inside a string
+        // value is not a key, and a clean initialize still answers.
+        let resp = srv
+            .handle_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":4,"method":"initialize","params":{"a":{"x":1},"b":{"x":2}}}"#,
+            )
+            .unwrap();
+        assert!(
+            resp.get("error").is_none(),
+            "same key in sibling objects must stay legal: {resp}"
+        );
+        let resp = srv
+            .handle_jsonrpc_line(
+                r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"script.check","arguments":{"kind":"text","source":"pub fn main() {} // {\"x\":1,\"x\":2}"}}}"#,
+            )
+            .unwrap();
+        assert!(
+            resp.get("error").is_none(),
+            "duplicate-looking text inside a string must stay legal: {resp}"
+        );
+        let resp = srv
+            .handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":6,"method":"initialize"}"#)
+            .unwrap();
+        assert!(
+            resp.get("error").is_none(),
+            "clean initialize must stay legal: {resp}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
