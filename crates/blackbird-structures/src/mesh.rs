@@ -551,6 +551,36 @@ pub struct MeshQualityReport {
     /// (first on ties).
     #[serde(default)]
     pub worst_hex8_jacobian_det_element_id: Option<usize>,
+    /// Tet10 elements that contributed a sampled minimum scaled Jacobian.
+    #[serde(default)]
+    pub tet10_scaled_jacobian_measured_count: usize,
+    #[serde(default)]
+    pub tet10_scaled_jacobian_min: Option<f64>,
+    #[serde(default)]
+    pub tet10_scaled_jacobian_mean: Option<f64>,
+    #[serde(default)]
+    pub worst_tet10_scaled_jacobian_element_id: Option<usize>,
+    /// Tet10 elements with scaled Jacobian below [`MESH_QUALITY_HEX8_SCALED_JACOBIAN_WARN`].
+    #[serde(default)]
+    pub poor_tet10_scaled_jacobian_count: usize,
+    /// Frobenius Jacobian condition number (`||J||_F * ||J^-1||_F >= 3.0`)
+    /// aggregated across measured `Tet4`, `Tet10`, and `Hex8` elements.
+    #[serde(default)]
+    pub jacobian_condition_measured_count: usize,
+    #[serde(default)]
+    pub jacobian_condition_max: Option<f64>,
+    #[serde(default)]
+    pub jacobian_condition_mean: Option<f64>,
+    #[serde(default)]
+    pub worst_condition_element_id: Option<usize>,
+    /// Fixed-bin histogram of scaled Jacobians across measured `Hex8`/`Tet10`/`Quad4`:
+    /// `[< 0.0, 0.0..0.2, 0.2..0.5, 0.5..0.8, >= 0.8]`.
+    #[serde(default)]
+    pub scaled_jacobian_histogram: [usize; 5],
+    /// Fixed-bin histogram of aspect ratios across measured elements:
+    /// `[< 2.0, 2.0..5.0, 5.0..10.0, 10.0..50.0, >= 50.0]`.
+    #[serde(default)]
+    pub aspect_ratio_histogram: [usize; 5],
     /// Measured (well-formed, finite) Bar2/Beam2 elements, including
     /// degenerate zero-length lines (length 0).
     #[serde(default)]
@@ -872,6 +902,8 @@ impl StructMesh {
         let mut aspects = StatAccum::default();
         let mut tet_q = StatAccum::default();
         let mut hex8_sj = StatAccum::default();
+        let mut tet10_sj = StatAccum::default();
+        let mut jac_cond = StatAccum::default();
         let mut tri_q = StatAccum::default();
         let mut quad4_sj = StatAccum::default();
         let mut tri_skew = StatAccum::default();
@@ -1030,6 +1062,18 @@ impl StructMesh {
                     }
                     aspects.push(aspect);
                     report.aspect_ratio_max = aspects.max();
+                    let bin = if aspect < 2.0 {
+                        0
+                    } else if aspect < 5.0 {
+                        1
+                    } else if aspect < 10.0 {
+                        2
+                    } else if aspect < 50.0 {
+                        3
+                    } else {
+                        4
+                    };
+                    report.aspect_ratio_histogram[bin] += 1;
                     if aspect > MESH_QUALITY_ASPECT_RATIO_WARN {
                         report.poor_aspect_count += 1;
                     }
@@ -1066,9 +1110,85 @@ impl StructMesh {
                     }
                     hex8_sj.push(scaled_jacobian);
                     report.hex8_scaled_jacobian_min = hex8_sj.min();
+                    let bin = if scaled_jacobian < 0.0 {
+                        0
+                    } else if scaled_jacobian < 0.2 {
+                        1
+                    } else if scaled_jacobian < 0.5 {
+                        2
+                    } else if scaled_jacobian < 0.8 {
+                        3
+                    } else {
+                        4
+                    };
+                    report.scaled_jacobian_histogram[bin] += 1;
                     if scaled_jacobian < MESH_QUALITY_HEX8_SCALED_JACOBIAN_WARN {
                         report.poor_hex8_scaled_jacobian_count += 1;
                     }
+                }
+                let arr: [[f64; 3]; 8] = std::array::from_fn(|i| pts[i]);
+                if let Some(cond) = crate::element::hex8_jacobian_condition(arr) {
+                    if report
+                        .jacobian_condition_max
+                        .is_none_or(|current_max| cond > current_max)
+                    {
+                        report.worst_condition_element_id = Some(el.id);
+                    }
+                    jac_cond.push(cond);
+                    report.jacobian_condition_max = jac_cond.max();
+                }
+            }
+
+            if el.kind == ElementKind::Tet10 {
+                let arr: [[f64; 3]; 10] = std::array::from_fn(|i| pts[i]);
+                if let Some(scaled_jacobian) = crate::element::tet10_scaled_jacobian_min(arr) {
+                    if report
+                        .tet10_scaled_jacobian_min
+                        .is_none_or(|current_min| scaled_jacobian < current_min)
+                    {
+                        report.worst_tet10_scaled_jacobian_element_id = Some(el.id);
+                    }
+                    tet10_sj.push(scaled_jacobian);
+                    report.tet10_scaled_jacobian_min = tet10_sj.min();
+                    let bin = if scaled_jacobian < 0.0 {
+                        0
+                    } else if scaled_jacobian < 0.2 {
+                        1
+                    } else if scaled_jacobian < 0.5 {
+                        2
+                    } else if scaled_jacobian < 0.8 {
+                        3
+                    } else {
+                        4
+                    };
+                    report.scaled_jacobian_histogram[bin] += 1;
+                    if scaled_jacobian < MESH_QUALITY_HEX8_SCALED_JACOBIAN_WARN {
+                        report.poor_tet10_scaled_jacobian_count += 1;
+                    }
+                }
+                if let Some(cond) = crate::element::tet10_jacobian_condition(arr) {
+                    if report
+                        .jacobian_condition_max
+                        .is_none_or(|current_max| cond > current_max)
+                    {
+                        report.worst_condition_element_id = Some(el.id);
+                    }
+                    jac_cond.push(cond);
+                    report.jacobian_condition_max = jac_cond.max();
+                }
+            }
+
+            if el.kind == ElementKind::Tet4 {
+                let arr: [[f64; 3]; 4] = std::array::from_fn(|i| pts[i]);
+                if let Some(cond) = crate::element::tet4_jacobian_condition(arr) {
+                    if report
+                        .jacobian_condition_max
+                        .is_none_or(|current_max| cond > current_max)
+                    {
+                        report.worst_condition_element_id = Some(el.id);
+                    }
+                    jac_cond.push(cond);
+                    report.jacobian_condition_max = jac_cond.max();
                 }
             }
 
@@ -1200,6 +1320,12 @@ impl StructMesh {
         report.hex8_scaled_jacobian_measured_count = hex8_sj.count;
         report.hex8_scaled_jacobian_min = hex8_sj.min();
         report.hex8_scaled_jacobian_mean = hex8_sj.mean();
+        report.tet10_scaled_jacobian_measured_count = tet10_sj.count;
+        report.tet10_scaled_jacobian_min = tet10_sj.min();
+        report.tet10_scaled_jacobian_mean = tet10_sj.mean();
+        report.jacobian_condition_measured_count = jac_cond.count;
+        report.jacobian_condition_max = jac_cond.max();
+        report.jacobian_condition_mean = jac_cond.mean();
         report.tri_quality_measured_count = tri_q.count;
         report.tri_quality_min = tri_q.min();
         report.tri_quality_mean = tri_q.mean();
@@ -3084,6 +3210,49 @@ $EndElements
         assert!(rep.errors.iter().any(|e| e.contains("Hex8")), "{:?}", rep.errors);
         let quality = mesh.quality_report();
         assert_eq!(quality.inverted_count, 1);
+    }
+
+    #[test]
+    fn quality_report_tracks_tet10_scaled_jacobian_condition_and_histograms() {
+        let mid = |a: [f64; 3], b: [f64; 3]| {
+            [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])]
+        };
+        let (c0, c1, c2, c3) = ([0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]);
+        let nodes = vec![
+            c0,
+            c1,
+            c2,
+            c3,
+            mid(c0, c1),
+            mid(c1, c2),
+            mid(c2, c0),
+            mid(c0, c3),
+            mid(c2, c3),
+            mid(c1, c3),
+        ];
+        let mesh = StructMesh {
+            nodes,
+            elements: vec![ElementRecord {
+                id: 7,
+                kind: ElementKind::Tet10,
+                nodes: (0..10).collect(),
+                physical_tag: None,
+            }],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        let q = mesh.quality_report();
+        assert_eq!(q.tet10_scaled_jacobian_measured_count, 1);
+        assert!(q.tet10_scaled_jacobian_min.unwrap() > 0.5);
+        assert_eq!(q.worst_tet10_scaled_jacobian_element_id, Some(7));
+        assert_eq!(q.jacobian_condition_measured_count, 1);
+        assert!((q.jacobian_condition_max.unwrap() - 3.0).abs() < 1e-10);
+        assert_eq!(q.scaled_jacobian_histogram.iter().sum::<usize>(), 1);
+        assert_eq!(q.aspect_ratio_histogram.iter().sum::<usize>(), 1);
+
+        let hex_q = hex8_mesh(unit_hex8_nodes()).quality_report();
+        assert!((hex_q.jacobian_condition_max.unwrap() - 3.0).abs() < 1e-10);
+        assert_eq!(hex_q.scaled_jacobian_histogram[4], 1);
     }
 
     #[test]
