@@ -1,0 +1,35 @@
+{
+  "schema_version": "0.1.0",
+  "case_name": "high_speed_swept_wing_base",
+  "description": "Base scene for high-speed swept wing planform study. Transonic transport-class wing: 12 m span, NACA 0012 airfoil, sweep and dihedral varied by the design study.",
+  "seed": 2026,
+  "airfoil": {
+    "kind": "naca4",
+    "code": "0012"
+  },
+  "operating_point": {
+    "angle_of_attack_deg": 4.0,
+    "reynolds_number": 50000000.0,
+    "mach": 0.75,
+    "n_crit": 9.0
+  },
+  "atmosphere": {
+    "geometric_altitude_m": 11000.0,
+    "pressure_altitude_m": 11000.0,
+    "temperature_offset_k": 0.0
+  },
+  "solver": {
+    "kind": "vlm",
+    "wing": {
+      "kind": "wing",
+      "root_chord_m": 2.0,
+      "tip_chord_m": 1.0,
+      "span_m": 12.0,
+      "span_stations": 24,
+      "chord_points": 8,
+      "thickness_ratio": 0.12,
+      "sweep_deg": 25.0,
+      "dihedral_deg": 5.0
+    }
+  }
+}

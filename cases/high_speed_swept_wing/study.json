@@ -1,0 +1,30 @@
+{
+  "schema_version": "0.1.0",
+  "name": "high_speed_swept_wing_planform_study",
+  "description": "Sweep-angle trade study for a transonic transport-class wing. VLM with mirror ground effect; sweep 5-35 deg, Mach 0.0-0.75. Demonstrates the sweep/dihedral VLM lattice and induced-drag penalty of sweep at transonic-relevant speeds.",
+  "base_scene": "scene.json",
+  "variables": [
+    {
+      "name": "sweep_deg",
+      "component": "main_wing",
+      "field": "sweep_deg",
+      "unit": "deg",
+      "bounds": [5.0, 35.0],
+      "baseline": 25.0
+    },
+    {
+      "name": "dihedral_deg",
+      "component": "main_wing",
+      "field": "dihedral_deg",
+      "unit": "deg",
+      "bounds": [0.0, 10.0],
+      "baseline": 5.0
+    }
+  ],
+  "sampling": {
+    "kind": "sweep",
+    "levels": 7
+  },
+  "seed": 2026,
+  "outputs": ["cl", "cdi", "cm_le", "aspect_ratio", "planform_note"]
+}

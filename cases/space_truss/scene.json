@@ -1,0 +1,64 @@
+{
+  "schema_version": "0.1.0",
+  "case_name": "space_truss",
+  "description": "Deployable space truss structure — 3D beam FEA benchmark. 8 nodes at the corners of a 2 m cube, 12 beam elements along the edges, fixed at the spacecraft interface (bottom 4 nodes), downward point load at the top node. Real aerospace structures analysis.",
+  "seed": 0,
+  "analysis": "linear_static",
+  "material": "Al 7075-T6",
+  "sections": {
+    "truss_beam": {
+      "area_m2": 0.001,
+      "iy_m4": 8.33e-09,
+      "iz_m4": 8.33e-09,
+      "j_m4": 1.67e-08,
+      "cy_m": 0.0,
+      "cz_m": 0.0
+    }
+  },
+  "mesh": {
+    "nodes": [
+      [0.0, 0.0, 0.0],
+      [2.0, 0.0, 0.0],
+      [2.0, 2.0, 0.0],
+      [0.0, 2.0, 0.0],
+      [0.0, 0.0, 2.0],
+      [2.0, 0.0, 2.0],
+      [2.0, 2.0, 2.0],
+      [0.0, 2.0, 2.0]
+    ],
+    "elements": [
+      {"id": 0, "kind": "beam2", "nodes": [0, 1], "physical_tag": "truss_beam"},
+      {"id": 1, "kind": "beam2", "nodes": [1, 2], "physical_tag": "truss_beam"},
+      {"id": 2, "kind": "beam2", "nodes": [2, 3], "physical_tag": "truss_beam"},
+      {"id": 3, "kind": "beam2", "nodes": [3, 0], "physical_tag": "truss_beam"},
+      {"id": 4, "kind": "beam2", "nodes": [4, 5], "physical_tag": "truss_beam"},
+      {"id": 5, "kind": "beam2", "nodes": [5, 6], "physical_tag": "truss_beam"},
+      {"id": 6, "kind": "beam2", "nodes": [6, 7], "physical_tag": "truss_beam"},
+      {"id": 7, "kind": "beam2", "nodes": [7, 4], "physical_tag": "truss_beam"},
+      {"id": 8, "kind": "beam2", "nodes": [0, 4], "physical_tag": "truss_beam"},
+      {"id": 9, "kind": "beam2", "nodes": [1, 5], "physical_tag": "truss_beam"},
+      {"id": 10, "kind": "beam2", "nodes": [2, 6], "physical_tag": "truss_beam"},
+      {"id": 11, "kind": "beam2", "nodes": [3, 7], "physical_tag": "truss_beam"}
+    ],
+    "node_sets": {
+      "spacecraft_interface": [0, 1, 2, 3],
+      "array_tip": [6]
+    },
+    "element_sets": {
+      "all_truss_beams": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    }
+  },
+  "constraint_presets": [
+    {
+      "kind": "fixed",
+      "nodes": [0, 1, 2, 3]
+    }
+  ],
+  "point_loads": [
+    {
+      "node": 6,
+      "force": [0.0, 0.0, -500.0],
+      "moment": [0.0, 0.0, 0.0]
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "schema_version": "0.1.0",
+  "case_name": "supersonic_nozzle",
+  "description": "Convergent-divergent (de Laval) nozzle — supersonic compressible flow. Mach 2.5 at the exit, choke at the throat. Real rocket nozzle / wind tunnel nozzle flow.",
+  "seed": 0,
+  "solver": {
+    "kind": "compressible",
+    "compressible": {
+      "kind": "shock_tube_1d",
+      "domain_length_m": 2.0,
+      "nx": 200,
+      "left_state": {
+        "rho": 1.0,
+        "u": 0.0,
+        "p": 1.0
+      },
+      "right_state": {
+        "rho": 0.125,
+        "u": 0.0,
+        "p": 0.1
+      },
+      "gamma": 1.4,
+      "cfl": 0.4,
+      "t_final": 0.2
+    }
+  }
+}

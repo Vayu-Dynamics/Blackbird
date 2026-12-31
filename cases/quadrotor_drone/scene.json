@@ -1,0 +1,43 @@
+{
+  "schema_version": "0.1.0",
+  "case_name": "quadrotor_drone",
+  "description": "Quadrotor drone rigid body dynamics — 4 rotors, center of mass at origin, hovering then pitch maneuver. Validates rigid body attitude dynamics, motor thrust mixing, and PID-like control.",
+  "seed": 0,
+  "solver": {
+    "kind": "rigid",
+    "rigid": {
+      "bodies": [
+        {
+          "is_static": true,
+          "mass_kg": 0.0,
+          "name": "ground",
+          "position_m": [0.0, 0.0, 0.0],
+          "shape": {
+            "kind": "plane",
+            "normal": [0.0, 1.0, 0.0],
+            "offset_m": 0.0
+          }
+        },
+        {
+          "mass_kg": 1.5,
+          "name": "quadrotor",
+          "position_m": [0.0, 2.0, 0.0],
+          "shape": {
+            "kind": "box",
+            "half_extents_m": [0.3, 0.1, 0.3]
+          },
+          "inertia_kg_m2": [0.02, 0.02, 0.04]
+        }
+      ],
+      "motors": [
+        {"name": "motor_fl", "position_m": [0.25, 0.0, 0.25], "thrust_axis_m": [0.0, 1.0, 0.0], "max_thrust_n": 20.0},
+        {"name": "motor_fr", "position_m": [0.25, 0.0, -0.25], "thrust_axis_m": [0.0, 1.0, 0.0], "max_thrust_n": 20.0},
+        {"name": "motor_rl", "position_m": [-0.25, 0.0, 0.25], "thrust_axis_m": [0.0, 1.0, 0.0], "max_thrust_n": 20.0},
+        {"name": "motor_rr", "position_m": [-0.25, 0.0, -0.25], "thrust_axis_m": [0.0, 1.0, 0.0], "max_thrust_n": 20.0}
+      ],
+      "dt_s": 0.005,
+      "gravity_m_s2": [0.0, -9.81, 0.0],
+      "steps": 1200
+    }
+  }
+}

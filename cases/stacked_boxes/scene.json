@@ -1,0 +1,72 @@
+{
+  "schema_version": "0.1.0",
+  "case_name": "stacked_boxes",
+  "description": "Stacked rigid boxes — contact dynamics benchmark. Ground plane plus 5 boxes stacked vertically, settling under gravity. Validates rigid body contact, warm-started manifolds, and island sleep.",
+  "seed": 0,
+  "solver": {
+    "kind": "rigid",
+    "rigid": {
+      "bodies": [
+        {
+          "is_static": true,
+          "mass_kg": 0.0,
+          "name": "ground",
+          "position_m": [0.0, 0.0, 0.0],
+          "shape": {
+            "kind": "plane",
+            "normal": [0.0, 1.0, 0.0],
+            "offset_m": 0.0
+          }
+        },
+        {
+          "mass_kg": 1.0,
+          "name": "box_0",
+          "position_m": [0.0, 0.5, 0.0],
+          "shape": {
+            "kind": "box",
+            "half_extents_m": [0.5, 0.5, 0.5]
+          }
+        },
+        {
+          "mass_kg": 1.0,
+          "name": "box_1",
+          "position_m": [0.0, 1.5, 0.0],
+          "shape": {
+            "kind": "box",
+            "half_extents_m": [0.5, 0.5, 0.5]
+          }
+        },
+        {
+          "mass_kg": 1.0,
+          "name": "box_2",
+          "position_m": [0.0, 2.5, 0.0],
+          "shape": {
+            "kind": "box",
+            "half_extents_m": [0.5, 0.5, 0.5]
+          }
+        },
+        {
+          "mass_kg": 1.0,
+          "name": "box_3",
+          "position_m": [0.0, 3.5, 0.0],
+          "shape": {
+            "kind": "box",
+            "half_extents_m": [0.5, 0.5, 0.5]
+          }
+        },
+        {
+          "mass_kg": 1.0,
+          "name": "box_4",
+          "position_m": [0.0, 4.5, 0.0],
+          "shape": {
+            "kind": "box",
+            "half_extents_m": [0.5, 0.5, 0.5]
+          }
+        }
+      ],
+      "dt_s": 0.01,
+      "gravity_m_s2": [0.0, -9.81, 0.0],
+      "steps": 600
+    }
+  }
+}
