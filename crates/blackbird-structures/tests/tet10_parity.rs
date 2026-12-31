@@ -245,36 +245,26 @@ fn tet10_calculix_c3d10_single_element_parity() {
     );
 
     let dat = std::fs::read_to_string(dir.join("job.dat")).expect("read job.dat");
-    let mut in_disp = false;
-    let mut ccx_max_u = 0.0_f64;
-    let mut ccx_u3 = [0.0_f64; 3];
-    for line in dat.lines() {
-        let t = line.trim();
-        if t.starts_with("displacements") {
-            in_disp = true;
-            continue;
-        }
-        if t.is_empty() && in_disp && ccx_max_u > 0.0 {
-            break;
-        }
-        if in_disp {
-            let parts: Vec<&str> = t.split_whitespace().collect();
-            if parts.len() == 4 {
-                if let (Ok(id), Ok(ux), Ok(uy), Ok(uz)) = (
-                    parts[0].parse::<usize>(),
-                    parts[1].parse::<f64>(),
-                    parts[2].parse::<f64>(),
-                    parts[3].parse::<f64>(),
-                ) {
-                    let mag = (ux * ux + uy * uy + uz * uz).sqrt();
-                    ccx_max_u = ccx_max_u.max(mag);
-                    if id == 4 {
-                        ccx_u3 = [ux, uy, uz];
-                    }
-                }
-            }
-        }
+    let parsed_dat = blackbird_structures::calculix::parse_calculix_dat(&dat, 10)
+        .expect("parse CalculiX C3D10 .dat");
+    let ccx_max_u = parsed_dat.max_displacement_m;
+    let ccx_u3 = parsed_dat.nodal_displacements_m[3];
+    if let Some(fsum) = parsed_dat.force_sum_n {
+        let fmag = (fsum[0] * fsum[0] + fsum[1] * fsum[1] + fsum[2] * fsum[2]).sqrt();
+        // CalculiX `.dat` prints 7 significant digits (`%.6E`), so against a
+        // [120, -80, 200] N applied load (~246.6 N) the rounding floor is ~1e-4 N.
+        let load_mag = (120.0_f64.powi(2) + 80.0_f64.powi(2) + 200.0_f64.powi(2)).sqrt();
+        let rel = fmag / load_mag;
+        assert!(
+            rel < 1e-5,
+            "CalculiX C3D10 reaction equilibrium residual = {fmag:.3e} N ({rel:.3e} rel)"
+        );
     }
+    assert!(
+        parsed_dat.max_von_mises_pa.is_none_or(|v| v.is_finite() && v >= 0.0),
+        "invalid CalculiX von Mises stress: {:?}",
+        parsed_dat.max_von_mises_pa
+    );
     let bb_u3 = bb.results.nodal_displacements_m[3];
     let bb_max_u = bb.results.max_displacement_m;
     let rel_max = (bb_max_u - ccx_max_u).abs() / ccx_max_u.max(1e-30);
