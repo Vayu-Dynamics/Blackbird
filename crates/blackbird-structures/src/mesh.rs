@@ -785,7 +785,14 @@ impl StructMesh {
                 }
                 ElementKind::Hex8 => hex8_approx_volume(&self.nodes, &el.nodes),
             };
-            if !measure.is_finite() || measure <= MESH_QUALITY_DEGENERATE_MEASURE_EPS {
+            // For Hex8 and Tet10, let the scale-aware Jacobian certificates
+            // (`1e-12 * L^3`) decide micro-scale positivity instead of the
+            // absolute `1e-15 m^3` floor so valid `1e-6 m` solids pass.
+            let measure_eps = match el.kind {
+                ElementKind::Hex8 | ElementKind::Tet10 => 0.0,
+                _ => MESH_QUALITY_DEGENERATE_MEASURE_EPS,
+            };
+            if !measure.is_finite() || measure <= measure_eps {
                 errors.push(format!(
                     "element {} ({:?}) is degenerate or inverted (measure={measure:.3e})",
                     el.id, el.kind
@@ -809,19 +816,22 @@ impl StructMesh {
                         el.id
                     ));
                 }
-            } else if el.kind == ElementKind::Hex8 {
-                // The 5-tet approximate volume can stay positive for a
-                // locally inverted Hex8 (negative Jacobian determinant at
-                // a corner/Gauss point), so sample the determinant too —
-                // the same refusal assembly applies at its Gauss points.
-                // Only reached when the measure passed, so an element
-                // never earns both errors.
-                let pts: Vec<[f64; 3]> = el.nodes.iter().map(|&i| self.nodes[i]).collect();
-                let min_det = hex8_min_sampled_jacobian_det(&pts);
-                if !min_det.is_finite() || min_det <= MESH_QUALITY_DEGENERATE_MEASURE_EPS {
+            } else if el.kind == ElementKind::Tet10 {
+                let pts: [[f64; 3]; 10] = std::array::from_fn(|i| self.nodes[el.nodes[i]]);
+                if let Err(err) = crate::element::tet10_validate_jacobian(pts) {
                     errors.push(format!(
-                        "element {} is a locally inverted or degenerate Hex8 \
-                         (min sampled Jacobian determinant={min_det:.3e})",
+                        "element {} is a locally inverted or degenerate Tet10 ({err})",
+                        el.id
+                    ));
+                }
+            } else if el.kind == ElementKind::Hex8 {
+                // Use the exact same sound Bernstein-27 + octasection certificate
+                // as element assembly/volume/mass so StructMesh::validate() and
+                // solver paths can never disagree on interior-inverted Hex8s.
+                let pts: [[f64; 3]; 8] = std::array::from_fn(|i| self.nodes[el.nodes[i]]);
+                if let Err(err) = crate::element::hex8_certify_jacobian(&pts) {
+                    errors.push(format!(
+                        "element {} is a locally inverted or degenerate Hex8 ({err})",
                         el.id
                     ));
                 }
@@ -943,8 +953,12 @@ impl StructMesh {
             // reported minimum can never disagree on the sample set.
             let hex8_min_det =
                 (el.kind == ElementKind::Hex8).then(|| hex8_min_sampled_jacobian_det(&pts));
-            let locally_inverted_hex8 =
-                hex8_min_det.is_some_and(|min_det| min_det <= MESH_QUALITY_DEGENERATE_MEASURE_EPS);
+            let hex8_cert_failed = el.kind == ElementKind::Hex8 && {
+                let arr: [[f64; 3]; 8] = std::array::from_fn(|i| pts[i]);
+                crate::element::hex8_certify_jacobian(&arr).is_err()
+            };
+            let locally_inverted_hex8 = hex8_cert_failed
+                || hex8_min_det.is_some_and(|min_det| min_det <= MESH_QUALITY_DEGENERATE_MEASURE_EPS);
             // A Quad4 bowtie/concave corner keeps a positive
             // diagonal-cross area while its sampled signed Jacobian
             // flips sign; count it inverted once, matching validate.
@@ -3048,6 +3062,67 @@ $EndElements
         assert_eq!(quality.inverted_count, 1);
         assert_eq!(quality.degenerate_count, 0);
         assert!(quality.warnings.iter().any(|w| w.contains("inverted")));
+    }
+
+    #[test]
+    fn seed42_interior_inverted_hex8_is_refused_by_validate_and_quality() {
+        let nodes = vec![
+            [-0.353, -0.509, -1.559],
+            [0.705, -1.876, -0.812],
+            [2.209, 1.928, -0.617],
+            [-0.538, 0.400, -1.235],
+            [-2.248, -0.271, 1.696],
+            [-0.277, 0.070, 1.383],
+            [1.263, -0.278, 0.356],
+            [-0.207, 0.494, 2.214],
+        ];
+        // Confirm the old 16-sample check passes it.
+        assert!(hex8_min_sampled_jacobian_det(&nodes) > 0.09);
+        let mesh = hex8_mesh(nodes);
+        let rep = mesh.validate();
+        assert!(!rep.valid, "seed-42 interior-inverted Hex8 must fail validate()");
+        assert!(rep.errors.iter().any(|e| e.contains("Hex8")), "{:?}", rep.errors);
+        let quality = mesh.quality_report();
+        assert_eq!(quality.inverted_count, 1);
+    }
+
+    #[test]
+    fn hex8_metamorphic_parity_across_validate_volume_stiffness_mass() {
+        let base = unit_hex8_nodes();
+        let adv = [
+            [-0.353, -0.509, -1.559],
+            [0.705, -1.876, -0.812],
+            [2.209, 1.928, -0.617],
+            [-0.538, 0.400, -1.235],
+            [-2.248, -0.271, 1.696],
+            [-0.277, 0.070, 1.383],
+            [1.263, -0.278, 0.356],
+            [-0.207, 0.494, 2.214],
+        ];
+        let theta = 0.63_f64;
+        let (ct, st) = (theta.cos(), theta.sin());
+        for s in [1e-6_f64, 1.0, 1e3] {
+            let xform = |p: [f64; 3]| -> [f64; 3] {
+                [
+                    (ct * p[0] - st * p[1]) * s + 12.0 * s,
+                    (st * p[0] + ct * p[1]) * s - 4.0 * s,
+                    p[2] * s + 7.0 * s,
+                ]
+            };
+            let ok_nodes: Vec<[f64; 3]> = base.iter().copied().map(xform).collect();
+            let ok_arr: [[f64; 3]; 8] = std::array::from_fn(|i| ok_nodes[i]);
+            assert!(hex8_mesh(ok_nodes).validate().valid);
+            assert!(crate::element::hex8_volume(ok_arr).is_ok());
+            assert!(crate::element::hex8_stiffness_3d(ok_arr, 210e9, 0.3).is_ok());
+            assert!(crate::element::hex8_mass_3d(ok_arr, 7850.0).is_ok());
+
+            let bad_nodes: Vec<[f64; 3]> = adv.iter().copied().map(xform).collect();
+            let bad_arr: [[f64; 3]; 8] = std::array::from_fn(|i| bad_nodes[i]);
+            assert!(!hex8_mesh(bad_nodes).validate().valid);
+            assert!(crate::element::hex8_volume(bad_arr).is_err());
+            assert!(crate::element::hex8_stiffness_3d(bad_arr, 210e9, 0.3).is_err());
+            assert!(crate::element::hex8_mass_3d(bad_arr, 7850.0).is_err());
+        }
     }
 
     #[test]
