@@ -3921,6 +3921,12 @@ pub struct BlockGridStudyResult {
     pub cl_values: [f64; 3],
     pub rel_change_coarse_to_mid: f64,
     pub rel_change_mid_to_fine: f64,
+    /// Observed convergence order `p` from the three-grid Cd sequence (when monotone).
+    #[serde(default)]
+    pub observed_order: Option<f64>,
+    /// Roache fine-grid Grid Convergence Index (GCI, safety factor `Fs = 1.25`).
+    #[serde(default)]
+    pub gci_fine: Option<f64>,
     pub passed: bool,
 }
 
@@ -3965,6 +3971,30 @@ pub fn run_block_grid_study(
         .iter()
         .zip(cds.iter())
         .all(|(cl, cd)| *cd > 0.0 && cl.abs() <= 0.05 * cd.abs());
+    let observed_order = {
+        let e21 = cds[1] - cds[0];
+        let e32 = cds[2] - cds[1];
+        if e21.abs() > 1e-12 && e32.abs() > 1e-12 && e21.signum() == e32.signum() {
+            let ratio = (e21 / e32).abs();
+            if ratio > 1.0 {
+                let r = (counts[2] as f64 / counts[1] as f64).sqrt();
+                Some(ratio.ln() / r.ln())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    let gci_fine = observed_order.map(|p| {
+        let r = (counts[2] as f64 / counts[1] as f64).sqrt();
+        let denom = r.powf(p) - 1.0;
+        if denom > 1e-9 {
+            1.25 * c2 / denom
+        } else {
+            f64::INFINITY
+        }
+    });
     Ok(BlockGridStudyResult {
         cell_counts: counts,
         cd_values: cds,
@@ -3972,6 +4002,8 @@ pub fn run_block_grid_study(
         cl_values: cls,
         rel_change_coarse_to_mid: c1,
         rel_change_mid_to_fine: c2,
+        observed_order,
+        gci_fine,
         passed: counts_grow
             && cds.iter().all(|v| v.is_finite() && *v > 0.0)
             && cdps.iter().all(|v| v.is_finite() && *v > 0.0)
@@ -3981,6 +4013,83 @@ pub fn run_block_grid_study(
             // A flat sequence (nothing changed on any refinement) is not a
             // convergence study; see `grid_study_verdict`.
             && (c1 > 0.0 || c2 > 0.0),
+    })
+}
+
+/// Refined S3 block-in-channel grid study using `[(32, 16), (64, 32), (96, 48)]`,
+/// opt-in second-order convection, and tighter residual tolerance (`1e-6`).
+pub fn run_block_grid_study_refined(
+    cfg: &UnstructuredRansConfig,
+) -> Result<BlockGridStudyResult, UnstructuredRansError> {
+    cfg.validate()?;
+    let sizes = [(32usize, 16usize), (64, 32), (96, 48)];
+    let mut counts = [0usize; 3];
+    let mut cds = [0.0_f64; 3];
+    let mut cdps = [0.0_f64; 3];
+    let mut cls = [0.0_f64; 3];
+    let mut grid_cfg = cfg.clone();
+    grid_cfg.ref_area = 0.25;
+    grid_cfg.ref_chord = 0.25;
+    grid_cfg.use_second_order_convection = true;
+    grid_cfg.momentum_residual_tol = 1e-6;
+    if grid_cfg.max_iterations < grid_cfg.iterations.max(250) {
+        grid_cfg.max_iterations = grid_cfg.iterations.max(250);
+    }
+    for (idx, &(nx, ny)) in sizes.iter().enumerate() {
+        let mesh = UnstructuredFluidMesh::from_gmsh_msh2(
+            &UnstructuredFluidMesh::block_channel_msh2(nx, ny),
+        )?;
+        let res = solve_unstructured_rans(&mesh, &grid_cfg)?;
+        counts[idx] = res.cell_count;
+        cds[idx] = res.cd;
+        cdps[idx] = res.cd_pressure;
+        cls[idx] = res.cl;
+    }
+    let c1 = relative_gap(cds[0], cds[1]);
+    let c2 = relative_gap(cds[1], cds[2]);
+    let counts_grow = counts[0] < counts[1] && counts[1] < counts[2];
+    let symmetric = cls
+        .iter()
+        .zip(cds.iter())
+        .all(|(cl, cd)| *cd > 0.0 && cl.abs() <= 0.05 * cd.abs());
+    let observed_order = {
+        let e21 = cds[1] - cds[0];
+        let e32 = cds[2] - cds[1];
+        if e21.abs() > 1e-12 && e32.abs() > 1e-12 && e21.signum() == e32.signum() {
+            let ratio = (e21 / e32).abs();
+            if ratio > 1.0 {
+                let r = (counts[2] as f64 / counts[1] as f64).sqrt();
+                Some(ratio.ln() / r.ln())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    let gci_fine = observed_order.map(|p| {
+        let r = (counts[2] as f64 / counts[1] as f64).sqrt();
+        let denom = r.powf(p) - 1.0;
+        if denom > 1e-9 {
+            1.25 * c2 / denom
+        } else {
+            f64::INFINITY
+        }
+    });
+    Ok(BlockGridStudyResult {
+        cell_counts: counts,
+        cd_values: cds,
+        cd_pressure_values: cdps,
+        cl_values: cls,
+        rel_change_coarse_to_mid: c1,
+        rel_change_mid_to_fine: c2,
+        observed_order,
+        gci_fine,
+        passed: counts_grow
+            && cds.iter().all(|v| v.is_finite() && *v > 0.0)
+            && cdps.iter().all(|v| v.is_finite() && *v > 0.0)
+            && symmetric
+            && c2 < 0.03,
     })
 }
 

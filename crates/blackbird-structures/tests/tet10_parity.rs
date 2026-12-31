@@ -344,7 +344,8 @@ fn tet10_multilevel_convergence_table() {
 
     let mat = test_steel();
     let sizes_mm = [20.0_f64, 14.0, 10.0];
-    let mut rows: Vec<(f64, usize, usize, usize, usize, f64, f64, f64, f64, f64)> = Vec::new();
+    type ConvRow = (f64, usize, usize, usize, usize, f64, f64, f64, f64, f64);
+    let mut rows: Vec<ConvRow> = Vec::new();
 
     for (idx, &h_mm) in sizes_mm.iter().enumerate() {
         let h_m = h_mm * 1e-3;
@@ -519,5 +520,249 @@ fn tet10_multilevel_convergence_table() {
     std::fs::create_dir_all(&ev_dir).unwrap();
     let out_file = ev_dir.join("tet10_convergence.log");
     std::fs::write(&out_file, &log).expect("write tet10_convergence.log");
+    println!("{log}");
+}
+
+/// Live 3-level convergence study on a **filleted** steel bracket (R = 3 mm
+/// internal root fillet generated via OCP `BRepFilletAPI_MakeFillet` to remove
+/// the mathematical 90° corner stress singularity). Verifies displacement
+/// parity against CalculiX 2.24 `C3D10` and writes results to
+/// `F:\Blackbird\evidence-2026-12-30\tet10_filleted_convergence.log`.
+#[test]
+#[ignore]
+fn tet10_filleted_bracket_convergence_table() {
+    use blackbird_core::cancel::CancelToken;
+    use blackbird_structures::step_mesh::{
+        generate_volume_mesh_from_step_with_controls, integrate_tri6_surface_load, MeshControls,
+        SurfaceLoad,
+    };
+
+    let ccx_path = std::env::var("BLACKBIRD_CCX")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("ccx"));
+    assert!(
+        Command::new(&ccx_path).arg("-v").output().is_ok(),
+        "BLACKBIRD_CCX not found"
+    );
+    let python = std::env::var("BLACKBIRD_GMSH_PYTHON")
+        .unwrap_or_else(|_| r"F:\Blackbird\.tools\venv\Scripts\python.exe".into());
+
+    let dir = std::env::temp_dir().join("bb_tet10_fillet_study");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let step_path = dir.join("filleted_bracket.step");
+
+    // 80x40x10 mm beam fused with a 10x40x24 mm mounting flange + R=3 mm root fillet.
+    let gen_step = format!(
+        r#"from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
+from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet
+from OCP.TopExp import TopExp_Explorer
+from OCP.TopAbs import TopAbs_EDGE
+from OCP.TopoDS import TopoDS
+from OCP.BRepAdaptor import BRepAdaptor_Curve
+from OCP.STEPControl import STEPControl_Writer, STEPControl_AsIs
+from OCP.gp import gp_Pnt
+beam = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), gp_Pnt(0.08, 0.04, 0.01)).Shape()
+flange = BRepPrimAPI_MakeBox(gp_Pnt(-0.01, 0.0, -0.008), gp_Pnt(0.0, 0.04, 0.018)).Shape()
+fused = BRepAlgoAPI_Fuse(beam, flange).Shape()
+fillet = BRepFilletAPI_MakeFillet(fused)
+exp = TopExp_Explorer(fused, TopAbs_EDGE)
+added = 0
+while exp.More():
+    edge = TopoDS.Edge_s(exp.Current())
+    c = BRepAdaptor_Curve(edge)
+    p0 = c.Value(c.FirstParameter())
+    p1 = c.Value(c.LastParameter())
+    if abs(p0.X()) < 1e-5 and abs(p1.X()) < 1e-5 and (abs(p0.Z()-0.01) < 1e-5 or abs(p0.Z()) < 1e-5):
+        if abs(p0.Y() - p1.Y()) > 0.02:
+            fillet.Add(0.003, edge)
+            added += 1
+    exp.Next()
+shape = fillet.Shape() if added > 0 else fused
+w = STEPControl_Writer()
+w.Transfer(shape, STEPControl_AsIs)
+w.Write(r'{}')
+print('filleted_edges', added)
+"#,
+        step_path.display()
+    );
+    let py_out = Command::new(&python)
+        .args(["-c", &gen_step])
+        .output()
+        .expect("generate filleted STEP via OCP");
+    assert!(
+        py_out.status.success(),
+        "OCP filleted STEP failed: {}",
+        String::from_utf8_lossy(&py_out.stderr)
+    );
+
+    let mat = test_steel();
+    let sizes_mm = [16.0_f64, 12.0, 9.0];
+    type FilletRow = (f64, usize, usize, usize, f64, f64, f64, f64, f64);
+    let mut rows: Vec<FilletRow> = Vec::new();
+
+    for (idx, &h_mm) in sizes_mm.iter().enumerate() {
+        let h_m = h_mm * 1e-3;
+        let msh_path = dir.join(format!("fillet_l{idx}.msh"));
+        let controls = MeshControls {
+            element_order: 2,
+            ..MeshControls::new(h_m)
+        };
+        let vol = generate_volume_mesh_from_step_with_controls(
+            &step_path,
+            &msh_path,
+            &controls,
+            &CancelToken::never(),
+            None,
+        )
+        .expect("order-2 filleted Gmsh mesh");
+
+        let nodes = &vol.mesh.nodes;
+        let fixed_nodes: Vec<usize> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| (p[0] - (-0.01)).abs() < 1e-5)
+            .map(|(i, _)| i)
+            .collect();
+        let mut load_tri6: Vec<[usize; 6]> = Vec::new();
+        for tris in vol.surface_tri6.values() {
+            for t in tris {
+                if (0..3).all(|k| (nodes[t[k]][0] - 0.08).abs() < 1e-5) {
+                    load_tri6.push(*t);
+                }
+            }
+        }
+        assert!(!fixed_nodes.is_empty(), "no fixed flange nodes");
+        assert!(!load_tri6.is_empty(), "no loaded Tri6 elements");
+
+        let nodal_loads = integrate_tri6_surface_load(
+            nodes,
+            &load_tri6,
+            SurfaceLoad::TotalForce([0.0, -1000.0, 0.0]),
+        )
+        .expect("integrate Tri6 load");
+        let point_loads: Vec<PointLoad> = nodal_loads
+            .into_iter()
+            .map(|(node, force)| PointLoad {
+                node,
+                force,
+                moment: [0.0; 3],
+            })
+            .collect();
+
+        let scene = StructScene {
+            schema_version: "0.1.0".into(),
+            case_name: format!("tet10_fillet_l{idx}"),
+            seed: 0,
+            analysis: StructAnalysisKind::LinearStatic,
+            material: mat.name.clone(),
+            bar_area_m2: 1.0e-4,
+            sections: SectionConfig::default(),
+            mesh: vol.mesh.clone(),
+            dirichlet_bcs: Vec::new(),
+            constraint_presets: vec![ConstraintPreset::Fixed { nodes: fixed_nodes }],
+            point_loads,
+            beam_loads: Vec::new(),
+            face_pressures: Vec::new(),
+            aero_field: None,
+            gravity_mps2: None,
+            centrifugal: None,
+        };
+
+        let bb = run_struct_scene_with_material(&scene, &mat).expect("Blackbird Tet10 solve");
+        let deck = render_calculix_deck(&scene, &mat).expect("CalculiX C3D10 deck");
+        let ccx_dir = dir.join(format!("ccx_fillet_l{idx}"));
+        std::fs::create_dir_all(&ccx_dir).unwrap();
+        std::fs::write(ccx_dir.join("job.inp"), &deck).unwrap();
+        let ccx_out = Command::new(&ccx_path)
+            .current_dir(&ccx_dir)
+            .args(["-i", "job"])
+            .output()
+            .expect("run ccx");
+        assert!(
+            ccx_out.status.success(),
+            "ccx failed:\n{}\n{}",
+            String::from_utf8_lossy(&ccx_out.stdout),
+            String::from_utf8_lossy(&ccx_out.stderr)
+        );
+        let dat = std::fs::read_to_string(ccx_dir.join("job.dat")).expect("read job.dat");
+        let mut in_disp = false;
+        let mut ccx_max_u = 0.0_f64;
+        for line in dat.lines() {
+            let t = line.trim();
+            if t.starts_with("displacements") {
+                in_disp = true;
+                continue;
+            }
+            if t.is_empty() && in_disp && ccx_max_u > 0.0 {
+                break;
+            }
+            if in_disp {
+                let parts: Vec<&str> = t.split_whitespace().collect();
+                if parts.len() == 4 {
+                    if let (Ok(_id), Ok(ux), Ok(uy), Ok(uz)) = (
+                        parts[0].parse::<usize>(),
+                        parts[1].parse::<f64>(),
+                        parts[2].parse::<f64>(),
+                        parts[3].parse::<f64>(),
+                    ) {
+                        ccx_max_u = ccx_max_u.max((ux * ux + uy * uy + uz * uz).sqrt());
+                    }
+                }
+            }
+        }
+
+        let mut vms: Vec<f64> = bb
+            .results
+            .element_stresses
+            .iter()
+            .map(|s| s.von_mises_pa)
+            .collect();
+        vms.sort_by(|a, b| a.total_cmp(b));
+        let peak_vm = vms.last().copied().unwrap_or(0.0);
+        let p95_vm = vms[((vms.len() as f64) * 0.95) as usize % vms.len().max(1)];
+        let u_rel = (bb.results.max_displacement_m - ccx_max_u).abs() / ccx_max_u.max(1e-30);
+        rows.push((
+            h_mm,
+            nodes.len(),
+            vol.mesh.elements.len(),
+            nodes.len() * 3,
+            bb.results.max_displacement_m,
+            ccx_max_u,
+            u_rel,
+            peak_vm,
+            p95_vm,
+        ));
+    }
+
+    let mut log = String::new();
+    log.push_str("# Live Order-2 Filleted Tet10 + Tri6 Convergence Study (R = 3 mm root fillet)\n\n");
+    log.push_str("| h (mm) | Nodes | Tet10 | DOFs | BB max |U| (m) | CCX max |U| (m) | |U| rel err | Peak VM (Pa) | p95 VM (Pa) |\n");
+    log.push_str("|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+    for r in &rows {
+        log.push_str(&format!(
+            "| {:.1} | {} | {} | {} | {:.6e} | {:.6e} | {:.3e} | {:.4e} | {:.4e} |\n",
+            r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8
+        ));
+    }
+    if rows.len() >= 2 {
+        let prev = &rows[rows.len() - 2];
+        let fine = &rows[rows.len() - 1];
+        let u_chg = (fine.4 - prev.4).abs() / fine.4.max(1e-30) * 100.0;
+        let peak_chg = (fine.7 - prev.7).abs() / fine.7.max(1e-30) * 100.0;
+        let p95_chg = (fine.8 - prev.8).abs() / fine.8.max(1e-30) * 100.0;
+        log.push_str(&format!(
+            "\nFinest pair ({:.1} -> {:.1} mm): |U| change = {:.3}%, Peak VM change = {:.3}%, p95 VM change = {:.3}%\n",
+            prev.0, fine.0, u_chg, peak_chg, p95_chg
+        ));
+    }
+
+    let ev_dir = PathBuf::from(r"F:\Blackbird\evidence-2026-12-30");
+    std::fs::create_dir_all(&ev_dir).unwrap();
+    std::fs::write(ev_dir.join("tet10_filleted_convergence.log"), &log)
+        .expect("write tet10_filleted_convergence.log");
     println!("{log}");
 }
