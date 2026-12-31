@@ -1284,25 +1284,117 @@ fn hex8_jacobian_det(
     Ok((d_nat, jac, det))
 }
 
-/// Refuses a Hex8 whose Jacobian determinant is non-positive at any of
-/// the 8 corners or the 2x2x2 Gauss points — the same 16 sample points
-/// `StructMesh::validate` refuses on. The stiffness/mass integration only
-/// evaluates the Gauss points, and a corner can be locally inverted while
-/// every Gauss determinant stays positive (unit cube with node 6 pulled
-/// to its centre: Gauss minimum ~+8.4e-3, corner determinant -0.0625), so
-/// without this check the formulation assembled an element `validate`
-/// calls inverted on every path that never calls `validate` (modal,
-/// buckling and recovery assemble directly). This is a *sampled*
-/// guarantee only: positivity at these 16 points does not prove
-/// positivity at every interior point of the trilinear map.
-fn hex8_validate_sampled_jacobian(pts: &[[f64; 3]; 8]) -> Result<(), ElementError> {
-    let gp = 1.0 / 3.0_f64.sqrt();
-    for scale in [1.0, gp] {
-        for [sx, sy, sz] in HEX_SIGNS {
-            hex8_jacobian_det(pts, scale * sx, scale * sy, scale * sz)?;
+/// Raw Hex8 Jacobian determinant (no positivity refusal).
+fn hex8_det_raw(pts: &[[f64; 3]; 8], xi: f64, eta: f64, zeta: f64) -> f64 {
+    let mut jac = [[0.0_f64; 3]; 3];
+    for a in 0..8 {
+        let [sx, sy, sz] = HEX_SIGNS[a];
+        let d = [
+            0.125 * sx * (1.0 + sy * eta) * (1.0 + sz * zeta),
+            0.125 * sy * (1.0 + sx * xi) * (1.0 + sz * zeta),
+            0.125 * sz * (1.0 + sx * xi) * (1.0 + sy * eta),
+        ];
+        for r in 0..3 { for c in 0..3 { jac[r][c] += d[r] * pts[a][c]; } }
+    }
+    det3(jac)
+}
+
+/// Bernstein coefficients (27) of det(J), a triquadratic polynomial on
+/// [-1,1]^3. Exact conversion from values on the {-1,0,1}^3 grid:
+/// per dimension b0=p(-1), b2=p(1), b1=2p(0)-(p(-1)+p(1))/2.
+/// Convex-hull property: min coefficient > 0 certifies det(J) > 0
+/// everywhere in the box (sufficient, not necessary).
+#[allow(clippy::needless_range_loop)]
+fn hex8_det_bernstein(pts: &[[f64; 3]; 8]) -> [[[f64; 3]; 3]; 3] {
+    let g = [-1.0, 0.0, 1.0];
+    let mut v = [[[0.0; 3]; 3]; 3];
+    for i in 0..3 { for j in 0..3 { for k in 0..3 {
+        v[i][j][k] = hex8_det_raw(pts, g[i], g[j], g[k]);
+    } } }
+    // Apply 1D conversion along each axis in turn.
+    for axis in 0..3 {
+        let src = v;
+        for i in 0..3 { for j in 0..3 { for k in 0..3 {
+            let idx = [i, j, k];
+            let get = |t: usize| { let mut q = idx; q[axis] = t; src[q[0]][q[1]][q[2]] };
+            v[i][j][k] = match idx[axis] {
+                0 => get(0),
+                2 => get(2),
+                _ => 2.0 * get(1) - 0.5 * (get(0) + get(2)),
+            };
+        } } }
+    }
+    v
+}
+
+/// de Casteljau split of a Bernstein net at the midpoint of every axis,
+/// yielding the 8 sub-box nets (octasection).
+#[allow(clippy::needless_range_loop)]
+fn bernstein_octasect(b: &[[[f64; 3]; 3]; 3]) -> [[[[f64; 3]; 3]; 3]; 8] {
+    // Split along one axis: quadratic [b0,b1,b2] at t=1/2 ->
+    // left [b0,(b0+b1)/2,(b0+2b1+b2)/4], right [mid,(b1+b2)/2,b2].
+    let mut cur = vec![*b];
+    for axis in 0..3 {
+        let mut next = Vec::with_capacity(cur.len() * 2);
+        for net in &cur {
+            for side in 0..2 {
+                let mut out = [[[0.0; 3]; 3]; 3];
+                for i in 0..3 { for j in 0..3 { for k in 0..3 {
+                    let idx = [i, j, k];
+                    let get = |t: usize| { let mut q = idx; q[axis] = t; net[q[0]][q[1]][q[2]] };
+                    out[i][j][k] = match (side, idx[axis]) {
+                        (0, 0) => get(0),
+                        (0, 1) => 0.5 * (get(0) + get(1)),
+                        (0, _) => 0.25 * (get(0) + 2.0 * get(1) + get(2)),
+                        (_, 0) => 0.25 * (get(0) + 2.0 * get(1) + get(2)),
+                        (_, 1) => 0.5 * (get(1) + get(2)),
+                        _ => get(2),
+                    };
+                } } }
+                next.push(out);
+            }
         }
+        cur = next;
+    }
+    cur.try_into().expect("octasection yields 8 nets")
+}
+
+/// Sound Hex8 Jacobian certificate: accept only if Bernstein bounds
+/// prove det(J) > eps on every sub-box after subdivision to `depth`;
+/// refuse if any sub-box is proven non-positive or still inconclusive
+/// at max depth. Never accepts an inverted element. The old 16-sample
+/// check admitted elements inverted between samples (det(J) is
+/// triquadratic, 27 DOF; 16 samples cannot certify it).
+fn hex8_certificate(pts: &[[f64; 3]; 8]) -> Result<(), ElementError> {
+    const EPS: f64 = 1e-15;
+    const MAX_DEPTH: u32 = 4;
+    let root = hex8_det_bernstein(pts);
+    if root.iter().flatten().flatten().any(|v| !v.is_finite()) {
+        return Err(ElementError::DegenerateGeometry(
+            "Hex8 Jacobian determinant is not finite".into()));
+    }
+    let mut stack = vec![(root, 0u32)];
+    while let Some((net, depth)) = stack.pop() {
+        let min = net.iter().flatten().flatten().copied()
+            .fold(f64::INFINITY, f64::min);
+        if min > EPS { continue; }
+        let max = net.iter().flatten().flatten().copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        if max <= EPS || depth >= MAX_DEPTH {
+            return Err(ElementError::DegenerateGeometry(format!(
+                "Hex8 Jacobian determinant must be positive everywhere in                  the element (Bernstein certificate: sub-box bound                  [{min:.3e}, {max:.3e}] at subdivision depth {depth})")));
+        }
+        for sub in bernstein_octasect(&net) { stack.push((sub, depth + 1)); }
     }
     Ok(())
+}
+
+/// Refuses a Hex8 whose Jacobian determinant is not certified positive
+/// everywhere in the element (Bernstein-27 + octasection, see
+/// `hex8_certificate`). Supersedes the former 16-sample check, which
+/// admitted interior-inverted elements.
+fn hex8_validate_sampled_jacobian(pts: &[[f64; 3]; 8]) -> Result<(), ElementError> {
+    hex8_certificate(pts)
 }
 
 /// Hex8 volume exactly as `hex8_stiffness_3d` accumulates it: the sum of
@@ -2120,5 +2212,23 @@ mod tests {
             [1.0, 0.0, 0.0],
         ];
         assert!(quad4_shell_mass(clockwise, 7850.0, 0.002).is_ok());
+    }
+
+    #[test]
+    fn hex8_interior_inversion_between_samples_is_refused() {
+        // Adversarial element (Gemini audit 2027-01-01): det(J) > 0 at all
+        // 16 corner/Gauss samples (min ~+0.0994) yet det(J)(0,-1,1) ~ -0.072.
+        let pts = [
+            [-0.353, -0.509, -1.559], [0.705, -1.876, -0.812],
+            [2.209, 1.928, -0.617], [-0.538, 0.400, -1.235],
+            [-2.248, -0.271, 1.696], [-0.277, 0.070, 1.383],
+            [1.263, -0.278, 0.356], [-0.207, 0.494, 2.214],
+        ];
+        assert!(hex8_validate_sampled_jacobian(&pts).is_err(),
+            "interior-inverted Hex8 must be refused");
+        // Valid skewed cube still accepted.
+        let cube = [[0.,0.,0.],[1.,0.1,0.],[1.1,1.,0.],[0.,1.,0.1],
+                    [0.,0.,1.],[1.,0.,1.1],[1.,1.,1.],[0.1,1.,1.]];
+        assert!(hex8_validate_sampled_jacobian(&cube).is_ok());
     }
 }
