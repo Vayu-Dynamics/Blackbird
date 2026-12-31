@@ -718,6 +718,29 @@ fn load_lbm_external_task_store(
                     None => return Err(bad("is completed but carries no result")),
                     Some(text) => {
                         let parsed: Result<Value, _> = serde_json::from_str(text);
+                        // Duplicate keys inside the result string:
+                        // the outer store scan treats `result` as
+                        // an opaque string, and the shape check
+                        // below judges only serde's last-wins
+                        // survivor, while `lbm_results` splices
+                        // the stored text verbatim — so a crafted
+                        // result could carry a contradicted first
+                        // `cd`/`cd_status` onto the wire unchecked.
+                        if parsed.is_ok() {
+                            if let Some((key, line, column)) =
+                                blackbird_ext_host::duplicate_json_key(text)
+                            {
+                                return Err(bad(&format!(
+                                    "is completed but its result carries duplicate JSON key \
+                                     `{key}` at line {line}, column {column} of the result \
+                                     string: serde keeps only the last occurrence when \
+                                     shape-checking, while the stored text is spliced \
+                                     verbatim into run.results, so the earlier `{key}` \
+                                     would reach the wire unchecked; keep exactly one \
+                                     `{key}` per object"
+                                )));
+                            }
+                        }
                         match parsed {
                             // Shape, not just objectness (cycle 9):
                             // a completed payload this server wrote
@@ -7549,6 +7572,83 @@ mod tests {
         assert_eq!(load_script_task_store(&path).unwrap().0.len(), 0);
         std::fs::write(&lbm_path, "  \n").unwrap();
         assert_eq!(load_lbm_external_task_store(&lbm_path).unwrap().0.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The stored LBM `result` is raw JSON text spliced verbatim
+    /// into run.results, so duplicate keys inside it must refuse
+    /// at load: serde last-wins would shape-check only the
+    /// surviving values while the wire carried the contradictions.
+    #[test]
+    fn lbm_result_refuses_duplicate_json_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "bb-mcp-lbm-result-dup-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lbm_external_tasks.json");
+        let write_result = |result_text: &str| {
+            let store = json!({
+                "version": 1,
+                "next_seq": 1,
+                "tasks": {
+                    "task-lbm-external-0": {
+                        "status": "completed",
+                        "result": result_text,
+                    }
+                }
+            });
+            std::fs::write(&path, store.to_string()).unwrap();
+        };
+
+        // Top-level duplicates whose last values pass the shape
+        // check (cd 0.5, settled_window) over a first cd of 1e12
+        // and an invented status label.
+        write_result(
+            r#"{"cd":1e12,"cd_status":"totally_validated","cd":0.5,"cd_status":"settled_window","cd_convergence":{"status":"unconverged","status":"settled_window"}}"#,
+        );
+        let err = load_lbm_external_task_store(&path)
+            .expect_err("duplicate keys in stored LBM result must refuse");
+        assert!(err.contains("corrupt"), "{err}");
+        assert!(err.contains("task-lbm-external-0"), "{err}");
+        assert!(err.contains("duplicate JSON key `cd`"), "{err}");
+
+        // Nested duplicate: cd_convergence.status last-wins to the
+        // value that agrees with cd_status.
+        write_result(
+            r#"{"cd":0.5,"cd_status":"settled_window","cd_convergence":{"status":"unconverged","status":"settled_window"}}"#,
+        );
+        let err = load_lbm_external_task_store(&path)
+            .expect_err("nested duplicate key in stored LBM result must refuse");
+        assert!(err.contains("corrupt"), "{err}");
+        assert!(err.contains("task-lbm-external-0"), "{err}");
+        assert!(err.contains("duplicate JSON key `status`"), "{err}");
+
+        // Escaped spelling of `cd` collides with the plain key.
+        write_result(r#"{"cd":1e12,"\u0063d":0.5,"cd_status":"settled_window"}"#);
+        let err = load_lbm_external_task_store(&path)
+            .expect_err("escaped duplicate cd in stored LBM result must refuse");
+        assert!(err.contains("corrupt"), "{err}");
+        assert!(err.contains("task-lbm-external-0"), "{err}");
+        assert!(err.contains("duplicate JSON key `cd`"), "{err}");
+
+        // Controls: a clean completed result loads byte-identical,
+        // the same key in sibling objects loads, and
+        // duplicate-looking text inside a string field loads.
+        let clean = r#"{"cd":0.5,"cd_status":"settled_window","cd_convergence":{"status":"settled_window"}}"#;
+        write_result(clean);
+        let (tasks, next_seq) = load_lbm_external_task_store(&path).unwrap();
+        assert_eq!(next_seq, 1);
+        assert_eq!(tasks["task-lbm-external-0"].result.as_deref(), Some(clean));
+        write_result(
+            r#"{"cd":0.5,"cd_status":"settled_window","cd_convergence":{"status":"settled_window"},"history":{"status":"unconverged"}}"#,
+        );
+        assert_eq!(load_lbm_external_task_store(&path).unwrap().0.len(), 1);
+        write_result(r#"{"cd":0.5,"cd_status":"unconverged","note":"{\"cd\":1e12,\"cd\":0.5}"}"#);
+        assert_eq!(load_lbm_external_task_store(&path).unwrap().0.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
