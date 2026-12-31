@@ -383,6 +383,23 @@ impl PersistentJobQueue {
                     state: state_file.display().to_string(),
                     detail: format!("the store does not parse as JSON: {e}"),
                 })?;
+                // The parse above already dropped any earlier
+                // duplicate key silently (the jobs map keeps the
+                // last occurrence); a duplicated job id would lose
+                // a record and the next persist would make that
+                // loss permanent, so refuse the raw text as corrupt.
+                if let Some((key, line, column)) =
+                    blackbird_ext_abi::manifest::duplicate_json_key(&raw)
+                {
+                    return Err(DaemonError::CorruptStore {
+                        state: state_file.display().to_string(),
+                        detail: format!(
+                            "duplicate JSON key `{key}` at line {line}, column {column}: \
+                             serde keeps only the last occurrence, so the earlier `{key}` \
+                             would be silently dropped; keep exactly one `{key}` per object"
+                        ),
+                    });
+                }
             }
         }
         validate_job_store(&state_file, &jobs)?;
@@ -1856,6 +1873,109 @@ mod tests {
             write_and_open(rec, &job_id),
             Err(DaemonError::CorruptStore { .. })
         ));
+    }
+
+    /// A duplicated job id in the store used to load keeping only
+    /// the last record (the store is a HashMap), silently losing
+    /// the earlier job; the next persist made that loss permanent.
+    /// The raw text is refused as corrupt, naming the key.
+    #[test]
+    fn job_store_refuses_duplicate_json_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "bb-daemon-dup-keys-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("jobs.json");
+        let scene_json = r#"{"schema_version":"0.1.0","case_name":"store","airfoil":{"kind":"naca4","code":"0012"},"operating_point":{"angle_of_attack_deg":2.0,"reynolds_number":500000.0}}"#;
+        let scene = CaseScene::from_json_str(scene_json).unwrap();
+        let hash = scene.canonical_hash().unwrap();
+        let job_id = format!("job-{}", &hash[..12]);
+        let cancelled = JobRecord {
+            job_id: job_id.clone(),
+            scene: scene.clone(),
+            scene_hash: hash.clone(),
+            status: JobStatus::Cancelled,
+            progress: 0.0,
+            residuals: Vec::new(),
+            receipt: None,
+            results: None,
+            error: Some("cancelled while queued".to_string()),
+        };
+        let mut failed = cancelled.clone();
+        failed.status = JobStatus::Failed;
+        failed.error = Some("solver diverged".to_string());
+        let cancelled_json = serde_json::to_string(&cancelled).unwrap();
+        let failed_json = serde_json::to_string(&failed).unwrap();
+        let open_detail = |raw: &str| -> String {
+            std::fs::write(&state, raw).unwrap();
+            match PersistentJobQueue::open(state.clone(), dir.clone()) {
+                Ok(_) => panic!("duplicate keys must refuse to open: {raw}"),
+                Err(DaemonError::CorruptStore { detail, .. }) => detail,
+                Err(e) => panic!("expected CorruptStore, got: {e}"),
+            }
+        };
+
+        // Same job id twice: the cancelled record would be dropped.
+        let detail = open_detail(&format!(
+            r#"{{"{job_id}":{cancelled_json},"{job_id}":{failed_json}}}"#
+        ));
+        assert!(
+            detail.contains(&format!("duplicate JSON key `{job_id}`")),
+            "{detail}"
+        );
+
+        // Escaped spelling of the same id collides too.
+        let detail = open_detail(&format!(
+            r#"{{"{job_id}":{cancelled_json},"job\u002d{}":{failed_json}}}"#,
+            &hash[..12]
+        ));
+        assert!(
+            detail.contains(&format!("duplicate JSON key `{job_id}`")),
+            "{detail}"
+        );
+
+        // Nested duplicate inside the free-form results Value.
+        let nested =
+            cancelled_json.replacen("\"results\":null", r#""results":{"cl":0.5,"cl":999.0}"#, 1);
+        assert_ne!(nested, cancelled_json, "fixture must carry results:null");
+        let detail = open_detail(&format!(r#"{{"{job_id}":{nested}}}"#));
+        assert!(detail.contains("duplicate JSON key `cl`"), "{detail}");
+
+        // Legal: two distinct ids (same field names in sibling
+        // records) and duplicate-looking text inside an error
+        // string both load.
+        let other_scene = CaseScene::from_json_str(
+            r#"{"schema_version":"0.1.0","case_name":"other","airfoil":{"kind":"naca4","code":"2412"},"operating_point":{"angle_of_attack_deg":2.0,"reynolds_number":500000.0}}"#,
+        )
+        .unwrap();
+        let other_hash = other_scene.canonical_hash().unwrap();
+        let other_id = format!("job-{}", &other_hash[..12]);
+        let mut other = cancelled.clone();
+        other.job_id = other_id.clone();
+        other.scene = other_scene;
+        other.scene_hash = other_hash;
+        other.error = Some(r#"{"job-x":1,"job-x":2}"#.to_string());
+        let other_json = serde_json::to_string(&other).unwrap();
+        std::fs::write(
+            &state,
+            format!(r#"{{"{job_id}":{cancelled_json},"{other_id}":{other_json}}}"#),
+        )
+        .unwrap();
+        let q = PersistentJobQueue::open(state.clone(), dir.clone()).unwrap();
+        assert_eq!(q.get(&job_id).unwrap().status, JobStatus::Cancelled);
+        assert_eq!(q.get(&other_id).unwrap().status, JobStatus::Cancelled);
+        drop(q);
+
+        // Empty and missing stores still open empty.
+        std::fs::write(&state, "  \n").unwrap();
+        assert!(PersistentJobQueue::open(state.clone(), dir.clone()).is_ok());
+        std::fs::remove_file(&state).unwrap();
+        assert!(PersistentJobQueue::open(state.clone(), dir.clone()).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The live queue is a resource budget: each submit spawns a

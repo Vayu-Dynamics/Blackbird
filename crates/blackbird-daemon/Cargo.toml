@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 blackbird-core = { path = "../blackbird-core" }
+blackbird-ext-abi = { path = "../blackbird-ext-abi" }
 blackbird-gpu = { path = "../blackbird-gpu" }
 blackbird-solvers = { path = "../blackbird-solvers" }
 serde.workspace = true
