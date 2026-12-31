@@ -129,6 +129,8 @@ pub fn parse_su2_history_csv(
 
 /// Executes an external `SU2_CFD` binary as a managed subprocess with timeout
 /// and process-tree cancellation. Fails loudly if `su2_bin` fails or times out.
+/// Live SU2 execution is host-gated where the external binary is not installed;
+/// unit tests exercise this path via cross-platform mock subprocesses.
 pub fn run_su2_managed(
     job_id: &str,
     su2_bin: &Path,
@@ -161,5 +163,88 @@ mod tests {
         assert!(!unconverged.converged);
 
         assert!(parse_su2_history_csv("\"Inner_Iter\",\"rms[Rho]\"\n0,nan\n", 1e-6).is_err());
+    }
+
+    #[test]
+    fn su2_managed_runner_handles_mock_success_crash_and_timeout() {
+        use blackbird_core::job_runner::{JobState, JobWorkspace};
+        let mut ws = JobWorkspace::create("su2-mock-ok").unwrap();
+        let cfg = ws.path.join("case.cfg");
+        std::fs::write(&cfg, "SOLVER=RANS\n").unwrap();
+        let hist = ws.path.join("history.csv");
+        std::fs::write(
+            &hist,
+            "\"Inner_Iter\",\"rms[Rho]\",\"CL\",\"CD\"\n0,-1.0,0.0,0.02\n50,-6.5,0.5,0.009\n",
+        )
+        .unwrap();
+        let cancel = CancelToken::never();
+        #[cfg(windows)]
+        let (ok_bin, ok_cfg) = {
+            let s = ws.path.join("mock_su2_ok.cmd");
+            std::fs::write(&s, "@echo off\r\necho SU2_OK %1\r\nexit /b 0\r\n").unwrap();
+            (s, cfg.clone())
+        };
+        #[cfg(unix)]
+        let (ok_bin, ok_cfg) = (PathBuf::from("true"), cfg.clone());
+        let ok = run_su2_managed(
+            "su2-ok",
+            &ok_bin,
+            &ok_cfg,
+            &ws.path,
+            &cancel,
+            Some(std::time::Duration::from_secs(5)),
+        )
+        .expect("mock SU2 success");
+        assert_eq!(ok.state, JobState::Completed);
+        assert!(!ok.workdir_preserved);
+        assert!(parse_su2_history_csv(&std::fs::read_to_string(&hist).unwrap(), 1e-6)
+            .unwrap()
+            .converged);
+
+        // Non-zero exit preserves crash diagnostics & workdir flag.
+        #[cfg(windows)]
+        let (fail_bin, fail_cfg) = {
+            let s = ws.path.join("mock_su2_fail.cmd");
+            std::fs::write(&s, "@echo off\r\necho SU2_CRASH 1>&2\r\nexit /b 3\r\n").unwrap();
+            (s, cfg.clone())
+        };
+        #[cfg(unix)]
+        let (fail_bin, fail_cfg) = (PathBuf::from("false"), cfg.clone());
+        let fail = run_su2_managed(
+            "su2-fail",
+            &fail_bin,
+            &fail_cfg,
+            &ws.path,
+            &cancel,
+            Some(std::time::Duration::from_secs(5)),
+        )
+        .expect("returns failed JobOutcome");
+        assert_eq!(fail.state, JobState::Failed);
+        assert!(fail.workdir_preserved);
+
+        // Timeout terminates cleanly.
+        #[cfg(windows)]
+        let (slow_bin, slow_cfg) = {
+            let s = ws.path.join("mock_su2_slow.cmd");
+            std::fs::write(&s, "@echo off\r\nping -n 10 127.0.0.1 >nul\r\n").unwrap();
+            (s, cfg.clone())
+        };
+        #[cfg(unix)]
+        let (slow_bin, slow_cfg) = {
+            let s = ws.path.join("mock_su2_slow.sh");
+            std::fs::write(&s, "#!/bin/sh\nsleep 10\n").unwrap();
+            (s, cfg.clone())
+        };
+        assert!(run_su2_managed(
+            "su2-slow",
+            &slow_bin,
+            &slow_cfg,
+            &ws.path,
+            &cancel,
+            Some(std::time::Duration::from_millis(200)),
+        )
+        .is_err());
+        ws.preserve();
+        let _ = std::fs::remove_dir_all(&ws.path);
     }
 }
