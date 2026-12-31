@@ -61,6 +61,7 @@ pub mod ccd;
 pub mod colliders;
 pub mod error;
 pub mod evolution;
+pub mod flex;
 pub mod geometry;
 pub mod island;
 pub mod joint;
