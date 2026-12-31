@@ -15,8 +15,12 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command};
+#[cfg(test)]
+use std::process::{Child, ExitStatus, Stdio};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 use blackbird_cad::document_kernel::MESH_GROWTH_RATE_MAX;
 use blackbird_cad::KernelFace;
@@ -35,6 +39,7 @@ pub const MESH_PROTOCOL: &str = "bb-mesh/1";
 pub const DEFAULT_MESH_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Poll interval for the worker's `try_wait` loop.
+#[cfg(test)]
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -604,6 +609,7 @@ pub fn integrate_surface_load(
 /// Waits for a spawned worker with cooperative cancellation and a wall-clock
 /// timeout. On either stop condition the child is killed and reaped before the
 /// named error is returned; no orphan worker is left running.
+#[cfg(test)]
 fn wait_for_worker(
     child: &mut Child,
     cancel: &CancelToken,
@@ -989,25 +995,37 @@ pub fn generate_volume_mesh_from_step_with_controls(
             path: input_step.display().to_string(),
         });
     }
-    let mut command = Command::new(&python);
-    command
-        .arg(&worker)
-        .arg(&request_path)
-        .arg(&response_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    let started = Instant::now();
-    let mut child = command.spawn().map_err(|e| {
-        MeshError::GmshUnavailable(format!("could not start Gmsh worker '{python}': {e}"))
+    let worker_workdir = out_msh
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let args = vec![
+        worker.display().to_string(),
+        request_path.display().to_string(),
+        response_path.display().to_string(),
+    ];
+    let outcome = blackbird_core::job_runner::run_subprocess_managed(
+        "gmsh-worker",
+        Path::new(&python),
+        &args,
+        worker_workdir,
+        cancel,
+        timeout,
+    )
+    .map_err(|err| match err {
+        blackbird_core::job_runner::JobRunnerError::Cancelled { .. } => MeshError::GmshCancelled {
+            path: input_step.display().to_string(),
+        },
+        blackbird_core::job_runner::JobRunnerError::TimedOut { timeout_ms, .. } => {
+            MeshError::GmshTimeout {
+                path: input_step.display().to_string(),
+                timeout_s: timeout_ms as f64 / 1000.0,
+            }
+        }
+        other => MeshError::GmshUnavailable(format!(
+            "could not run Gmsh worker '{python}': {other}"
+        )),
     })?;
-    let status = wait_for_worker(&mut child, cancel, timeout, input_step, started)?;
     let response_text = std::fs::read_to_string(&response_path).map_err(|e| MeshError::Io {
         path: response_path.display().to_string(),
         source: e,
@@ -1027,7 +1045,7 @@ pub fn generate_volume_mesh_from_step_with_controls(
             .unwrap_or_else(|| "worker reported failure".into());
         let stderr_tail = response.traceback.clone().unwrap_or_default();
         return Err(MeshError::GmshFailed {
-            code: status.code().unwrap_or(-1),
+            code: outcome.exit_code.unwrap_or(-1),
             stderr: format!("{detail}\n{stderr_tail}"),
         });
     }
