@@ -239,6 +239,20 @@ impl JobStatus {
             JobStatus::Failed => "failed",
         }
     }
+
+    /// Maps the daemon wire status onto the canonical shared
+    /// [`blackbird_core::job_runner::JobState`] lifecycle state.
+    pub fn canonical_state(&self) -> blackbird_core::job_runner::JobState {
+        use blackbird_core::job_runner::JobState;
+        match self {
+            JobStatus::Queued => JobState::Queued,
+            JobStatus::Running => JobState::Running,
+            JobStatus::Cancelling => JobState::Validating,
+            JobStatus::Completed => JobState::Completed,
+            JobStatus::Cancelled => JobState::Cancelled,
+            JobStatus::Failed => JobState::Failed,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
