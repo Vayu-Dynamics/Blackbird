@@ -9,6 +9,8 @@
 pub mod comm;
 pub mod esri_grid;
 pub mod export;
+pub mod openfoam_adapter;
+pub mod su2_adapter;
 pub mod job9;
 pub mod partition;
 pub mod tcp_transport;
@@ -16,6 +18,10 @@ pub mod truth;
 
 pub use comm::{MultiGpuInventory, RankCommunicator, ThreadRankTeam, probe_multi_gpu_inventory};
 pub use export::{export_su2_case, export_su2_case_with_temperature};
+pub use openfoam_adapter::{
+    parse_openfoam_log_residuals, write_openfoam_case_dicts, FoamResidual, OpenFoamCaseSpec,
+};
+pub use su2_adapter::{parse_su2_history_csv, Su2HistorySummary, Su2ResidualRow};
 pub use esri_grid::{ESRI_DEFAULT_NODATA, EsriGrid, parse_esri_grid};
 pub use job9::{
     Job9Report, SlabDiffusionResult, VtkFileInfo, export_field_vtk, parse_field_vtk_scalars,
