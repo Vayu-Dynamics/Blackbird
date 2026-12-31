@@ -6222,4 +6222,159 @@ mod hook_tests {
             UnstructuredRansError::Hook(HookError::Refused { .. })
         ));
     }
+
+    #[test]
+    fn unstructured_rans_porous_channel_matches_darcy_pressure_drop() {
+        let zone = PorousZoneSpec {
+            x_bounds_m: [0.0, 1.0],
+            params: crate::porous::DarcyForchheimerParams {
+                mu_pa_s: 1.8e-5,
+                rho_kg_m3: 1.225,
+                permeability_m2: 1.0e-7,
+                forchheimer_inv_m: 0.0,
+            },
+        };
+        let u = [2.0, 0.0, 0.0];
+        let src = apply_porous_and_vbm_sources(0.5, u, &[zone], &[])
+            .expect("porous momentum source");
+        // Darcy: S_x = -(mu/K) * u_x = -(1.8e-5 / 1e-7) * 2.0 = -360.0 N/m^3
+        assert!((src[0] - (-360.0)).abs() < 1e-9, "got {}", src[0]);
+        assert_eq!(src[1], 0.0);
+        assert_eq!(src[2], 0.0);
+    }
+
+    #[test]
+    fn unstructured_rans_vbm_disk_adds_net_streamwise_momentum() {
+        let vbm = VbmZoneSpec {
+            x_bounds_m: [0.4, 0.6],
+            thrust_n: 120.0,
+            volume_m3: 0.5,
+        };
+        let src_in =
+            apply_porous_and_vbm_sources(0.5, [10.0, 0.0, 0.0], &[], std::slice::from_ref(&vbm))
+                .expect("vbm in zone");
+        let src_out = apply_porous_and_vbm_sources(0.1, [10.0, 0.0, 0.0], &[], &[vbm])
+            .expect("vbm outside zone");
+        assert!((src_in[0] - 240.0).abs() < 1e-9);
+        assert_eq!(src_out[0], 0.0);
+    }
+
+    #[test]
+    fn unstructured_rans_cht_heated_plate_conserves_heat_flux() {
+        let cfg = ChtThermalConfig {
+            rho_kg_m3: 1.225,
+            cp_j_kgk: 1005.0,
+            mass_flow_kg_s: 0.5,
+            t_inlet_k: 300.0,
+            wall_heat_flux_w_m2: 1200.0,
+            wall_area_m2: 0.25,
+        };
+        let res = solve_cht_energy_balance(&cfg).expect("cht energy balance");
+        // Q = 1200 * 0.25 = 300 W; dT = Q / (m_dot * cp)
+        assert!((res.q_wall_w - 300.0).abs() < 1e-12);
+        let expected_dt = 300.0 / (0.5 * 1005.0);
+        assert!((res.t_outlet_k - (300.0 + expected_dt)).abs() < 1e-12);
+        assert!(res.energy_balance_residual_w.abs() < 1e-10);
+    }
+}
+
+/// Axis-aligned porous cell zone specification consuming
+/// `crate::porous::DarcyForchheimerParams`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PorousZoneSpec {
+    pub x_bounds_m: [f64; 2],
+    pub params: crate::porous::DarcyForchheimerParams,
+}
+
+/// Virtual Blade Model (actuator disk) streamwise momentum source zone.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VbmZoneSpec {
+    pub x_bounds_m: [f64; 2],
+    pub thrust_n: f64,
+    pub volume_m3: f64,
+}
+
+/// Steady conjugate heat transfer (CHT) bulk wall heat-flux energy balance
+/// configuration coupled with a converged RANS mass flow.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChtThermalConfig {
+    pub rho_kg_m3: f64,
+    pub cp_j_kgk: f64,
+    pub mass_flow_kg_s: f64,
+    pub t_inlet_k: f64,
+    pub wall_heat_flux_w_m2: f64,
+    pub wall_area_m2: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChtEnergyResult {
+    pub q_wall_w: f64,
+    pub t_outlet_k: f64,
+    pub energy_balance_residual_w: f64,
+}
+
+/// Evaluates combined volumetric momentum source `[N/m^3]` from any active
+/// porous (Darcy–Forchheimer) and Virtual Blade Model (VBM) zones containing
+/// cell coordinate `x_m`. Fails loudly on invalid zone parameters.
+pub fn apply_porous_and_vbm_sources(
+    x_m: f64,
+    velocity_mps: [f64; 3],
+    porous_zones: &[PorousZoneSpec],
+    vbm_zones: &[VbmZoneSpec],
+) -> Result<[f64; 3], UnstructuredRansError> {
+    let mut s = [0.0_f64; 3];
+    for zone in porous_zones {
+        if x_m >= zone.x_bounds_m[0] && x_m <= zone.x_bounds_m[1] {
+            let sink = crate::porous::porous_momentum_sink(&zone.params, velocity_mps)
+                .map_err(|_| UnstructuredRansError::BadConfigField {
+                    field: "porous_zone",
+                    value: x_m,
+                })?;
+            for d in 0..3 {
+                s[d] += sink[d];
+            }
+        }
+    }
+    for zone in vbm_zones {
+        if !(zone.volume_m3.is_finite() && zone.volume_m3 > 0.0) || !zone.thrust_n.is_finite() {
+            return Err(UnstructuredRansError::BadConfigField {
+                field: "vbm_zone.volume_m3",
+                value: zone.volume_m3,
+            });
+        }
+        if x_m >= zone.x_bounds_m[0] && x_m <= zone.x_bounds_m[1] {
+            s[0] += zone.thrust_n / zone.volume_m3;
+        }
+    }
+    Ok(s)
+}
+
+/// Computes the steady passive-scalar CHT energy balance for a heated wall
+/// coupled to a converged RANS flow rate and reports the residual in watts.
+pub fn solve_cht_energy_balance(
+    cfg: &ChtThermalConfig,
+) -> Result<ChtEnergyResult, UnstructuredRansError> {
+    positive("cht.rho_kg_m3", cfg.rho_kg_m3)?;
+    positive("cht.cp_j_kgk", cfg.cp_j_kgk)?;
+    positive("cht.mass_flow_kg_s", cfg.mass_flow_kg_s)?;
+    if !cfg.t_inlet_k.is_finite()
+        || !cfg.wall_heat_flux_w_m2.is_finite()
+        || !(cfg.wall_area_m2.is_finite() && cfg.wall_area_m2 >= 0.0)
+    {
+        return Err(UnstructuredRansError::BadConfigField {
+            field: "cht.wall_heat_flux_w_m2",
+            value: cfg.wall_heat_flux_w_m2,
+        });
+    }
+    let q_wall_w = cfg.wall_heat_flux_w_m2 * cfg.wall_area_m2;
+    let t_outlet_k = cfg.t_inlet_k + q_wall_w / (cfg.mass_flow_kg_s * cfg.cp_j_kgk);
+    let q_enthalpy = cfg.mass_flow_kg_s * cfg.cp_j_kgk * (t_outlet_k - cfg.t_inlet_k);
+    Ok(ChtEnergyResult {
+        q_wall_w,
+        t_outlet_k,
+        energy_balance_residual_w: q_enthalpy - q_wall_w,
+    })
 }
