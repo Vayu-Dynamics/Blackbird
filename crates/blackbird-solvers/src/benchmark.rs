@@ -150,6 +150,95 @@ impl BenchmarkReport {
     }
 }
 
+/// Returns honesty-first [`BenchmarkReport`] skeletons for the 7 core
+/// roadmap benchmarks (`AcceptanceStatus::NotRun` until measured by a run).
+pub fn roadmap_benchmark_skeletons() -> Vec<BenchmarkReport> {
+    let entries: [(&str, &str, &str, VerificationLevel); 7] = [
+        (
+            "cantilever_beam",
+            "blackbird-structures",
+            "Euler-Bernoulli beam theory: delta = P*L^3 / (3*E*I), sigma_max = M*c / I",
+            VerificationLevel::AnalyticalValidation,
+        ),
+        (
+            "tension_bar",
+            "blackbird-structures",
+            "Uniaxial bar theory: sigma = F / A, delta = F*L / (E*A), R + F = 0",
+            VerificationLevel::AnalyticalValidation,
+        ),
+        (
+            "plate_with_hole",
+            "blackbird-structures",
+            "Kirsch infinite-plate solution: SCF K_t = 3.0 (finite-width corrected)",
+            VerificationLevel::AnalyticalValidation,
+        ),
+        (
+            "lid_driven_cavity",
+            "blackbird-solvers",
+            "Ghia, Ghia & Shin (1982) Re=100 centerline u(y), v(x) RMS < 0.02",
+            VerificationLevel::AnalyticalValidation,
+        ),
+        (
+            "poiseuille_flow",
+            "blackbird-solvers",
+            "Analytic parabolic profile u(y) = -(dp/dx)/(2*mu) * y*(H-y), L2 < 1e-4",
+            VerificationLevel::AnalyticalValidation,
+        ),
+        (
+            "naca_airfoil",
+            "blackbird-solvers",
+            "XFoil stored ref polar (NACA 0012 / 2412, Re=1e6, Cl <= 3%, Cd <= 10%)",
+            VerificationLevel::AnalyticalValidation,
+        ),
+        (
+            "flat_plate",
+            "blackbird-solvers",
+            "Blasius similarity solution Cf = 0.664 / sqrt(Re_x), rel err <= 3%",
+            VerificationLevel::AnalyticalValidation,
+        ),
+    ];
+    entries
+        .into_iter()
+        .map(|(id, solver, reference, level)| {
+            let mut r = BenchmarkReport::new(id, solver);
+            r.reference_data = reference.to_string();
+            r.verification_level = level;
+            r
+        })
+        .collect()
+}
+
+/// Runs the canonical CFD analytical benchmarks (`poiseuille_flow`,
+/// `flat_plate`, `lid_driven_cavity`) and populates the corresponding
+/// [`roadmap_benchmark_skeletons`] entries with real measured verdicts.
+/// Unrun benchmarks stay explicitly [`AcceptanceStatus::NotRun`].
+pub fn run_roadmap_canonical_suite() -> Vec<BenchmarkReport> {
+    let mut suite = roadmap_benchmark_skeletons();
+    let canonical = crate::verify::run_canonical_verification();
+    for case in &canonical.cases {
+        let target_id = if case.name.contains("Poiseuille") {
+            Some("poiseuille_flow")
+        } else if case.name.contains("Blasius") {
+            Some("flat_plate")
+        } else if case.name.contains("Cavity") {
+            Some("lid_driven_cavity")
+        } else {
+            None
+        };
+        if let Some(id) = target_id {
+            if let Some(slot) = suite.iter_mut().find(|r| r.benchmark_id == id) {
+                *slot = BenchmarkReport::from_case_verification(
+                    "blackbird-solvers",
+                    id,
+                    case,
+                    VerificationLevel::AnalyticalValidation,
+                );
+            }
+        }
+    }
+    suite
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,5 +302,48 @@ mod tests {
         );
         assert_eq!(r.acceptance, AcceptanceStatus::Failed);
         assert!(!r.is_green());
+    }
+
+    #[test]
+    fn roadmap_benchmark_skeletons_cover_all_seven_cases_honestly() {
+        let suite = roadmap_benchmark_skeletons();
+        assert_eq!(suite.len(), 7);
+        let ids: Vec<&str> = suite.iter().map(|b| b.benchmark_id.as_str()).collect();
+        for required in [
+            "cantilever_beam",
+            "tension_bar",
+            "plate_with_hole",
+            "lid_driven_cavity",
+            "poiseuille_flow",
+            "naca_airfoil",
+            "flat_plate",
+        ] {
+            assert!(ids.contains(&required), "missing benchmark '{required}'");
+        }
+        for b in &suite {
+            assert!(!b.reference_data.is_empty(), "empty reference in {}", b.benchmark_id);
+            assert_eq!(
+                b.acceptance,
+                AcceptanceStatus::NotRun,
+                "skeleton must never fabricate Passed"
+            );
+            let round: BenchmarkReport =
+                serde_json::from_str(&serde_json::to_string(b).unwrap()).unwrap();
+            assert_eq!(&round, b);
+        }
+    }
+
+    #[test]
+    fn canonical_suite_populates_measured_reports_and_leaves_unrun_honest() {
+        let suite = run_roadmap_canonical_suite();
+        assert_eq!(suite.len(), 7);
+        for id in ["poiseuille_flow", "flat_plate", "lid_driven_cavity"] {
+            let r = suite.iter().find(|b| b.benchmark_id == id).unwrap();
+            assert_eq!(r.acceptance, AcceptanceStatus::Passed, "case {id}: {r:?}");
+        }
+        for id in ["cantilever_beam", "tension_bar", "plate_with_hole", "naca_airfoil"] {
+            let r = suite.iter().find(|b| b.benchmark_id == id).unwrap();
+            assert_eq!(r.acceptance, AcceptanceStatus::NotRun, "case {id} must stay NotRun");
+        }
     }
 }
