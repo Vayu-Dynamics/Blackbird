@@ -396,14 +396,11 @@ pub fn integrate_tri6_surface_load(
                 outward_normal[2] / nlen,
             ];
             let mut hint_sign: Option<f64> = None;
-            for (ti, (_, nv, _, _, _)) in elem_areas.iter().enumerate() {
-                let dot = nv[0] * hint[0] + nv[1] * hint[1] + nv[2] * hint[2];
-                if dot == 0.0 {
-                    return Err(MeshError::InvalidMesh(format!(
-                        "surface Tri6 {ti} is perpendicular to the outward normal hint"
-                    )));
-                }
-                let sign = dot.signum();
+            for (ti, (t, _nv, _area, _w, _vw)) in elem_areas.iter().enumerate() {
+                let pts: [[f64; 3]; 6] = std::array::from_fn(|i| nodes[t[i]]);
+                let sign = crate::element::tri6_check_curved_orientation(pts, hint).map_err(
+                    |err| MeshError::InvalidMesh(format!("surface Tri6 {ti}: {err}")),
+                )?;
                 match hint_sign {
                     None => hint_sign = Some(sign),
                     Some(first) if first != sign => {
@@ -415,9 +412,9 @@ pub fn integrate_tri6_surface_load(
                 }
             }
             let flip = if hint_sign == Some(-1.0) { -1.0 } else { 1.0 };
-            for (t, _nv, _area, _w, vector_w) in elem_areas {
+            for (t, _nv, area, _w, vector_w) in elem_areas {
                 for local in 0..6 {
-                    if vector_w[local].iter().all(|v| v.abs() <= 1e-15 * _area.max(1.0)) {
+                    if vector_w[local].iter().all(|v| v.abs() <= 1e-15 * area) {
                         continue;
                     }
                     let f = forces.entry(t[local]).or_insert([0.0; 3]);
@@ -2759,5 +2756,61 @@ $EndElements
             let err = bad.validate().expect_err("invalid element_order must fail");
             assert!(err.to_string().contains("element_order"), "got: {err}");
         }
+    }
+
+    #[test]
+    fn tri6_micro_scale_pressure_conserves_force_and_refuses_fold() {
+        let s = 1e-6_f64;
+        let nodes = vec![
+            [0.0, 0.0, 0.0],
+            [2.0 * s, 0.0, 0.0],
+            [0.0, 3.0 * s, 0.0],
+            [s, 0.0, 0.0],
+            [s, 1.5 * s, 0.1 * s], // slight curvature on micro element
+            [0.0, 1.5 * s, 0.0],
+        ];
+        let pressure_pa = 1.0e5;
+        let loads = integrate_tri6_surface_load(
+            &nodes,
+            &[[0, 1, 2, 3, 4, 5]],
+            SurfaceLoad::UniformPressure {
+                pressure_pa,
+                outward_normal: [0.0, 0.0, 1.0],
+            },
+        )
+        .expect("micro curved Tri6 pressure");
+        let pts: [[f64; 3]; 6] = std::array::from_fn(|i| nodes[i]);
+        let (_, v_exact, _) = crate::element::tri6_curved_nodal_weights(pts);
+        let mut exact_sum = [0.0_f64; 3];
+        for vw in v_exact {
+            for d in 0..3 {
+                exact_sum[d] += -pressure_pa * vw[d];
+            }
+        }
+        let mut got_sum = [0.0_f64; 3];
+        for (_, f) in loads {
+            for d in 0..3 {
+                got_sum[d] += f[d];
+            }
+        }
+        let mag = (exact_sum[0].powi(2) + exact_sum[1].powi(2) + exact_sum[2].powi(2)).sqrt();
+        let diff = ((got_sum[0] - exact_sum[0]).powi(2)
+            + (got_sum[1] - exact_sum[1]).powi(2)
+            + (got_sum[2] - exact_sum[2]).powi(2))
+        .sqrt();
+        assert!(diff / mag < 1e-12, "micro force conservation diff/mag = {}", diff / mag);
+
+        // Folded Tri6 must be refused.
+        let mut folded = nodes;
+        folded[3] = [s, 2.8 * s, 0.0];
+        assert!(integrate_tri6_surface_load(
+            &folded,
+            &[[0, 1, 2, 3, 4, 5]],
+            SurfaceLoad::UniformPressure {
+                pressure_pa,
+                outward_normal: [0.0, 0.0, 1.0],
+            },
+        )
+        .is_err());
     }
 }
