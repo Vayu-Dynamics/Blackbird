@@ -148,6 +148,28 @@ fn parse_answer(
             refuse(address, format!("answered {what} with invalid JSON: {text}"))
         }
     })?;
+    // Duplicate keys anywhere in the answer, the opaque `state` included:
+    // the parse above already kept only the last occurrence, so an answer
+    // like `{"dt_s":0.01,...,"dt_s":9.99}` would pace the accumulator from
+    // the survivor and erase the contradicted first value before the typed
+    // schema (`deny_unknown_fields` included) or anyone reading the
+    // threaded state could see it. Scan the raw text (only now that it is
+    // known-valid JSON) and refuse naming the key, without echoing the
+    // answer. This one funnel covers describe, step and
+    // apply_parameter_update.
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        if let Some((key, line, column)) = blackbird_core::duplicate_json_key(text) {
+            return Err(refuse(
+                address,
+                format!(
+                    "answered {what} with duplicate JSON key `{key}` at line {line}, \
+                     column {column}: serde keeps only the last occurrence, so the \
+                     earlier `{key}` would be silently dropped from the answer and \
+                     the threaded state; keep exactly one `{key}` per object"
+                ),
+            ));
+        }
+    }
     if !value.is_object() {
         let kind = match &value {
             Value::Array(_) => "list",
@@ -715,6 +737,90 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("dt_s"), "{text}");
         assert!(text.contains(address), "{text}");
+    }
+
+    /// Gate: an answer carrying a duplicate JSON key is refused naming the
+    /// capability, the operation and the key, in describe, step and
+    /// apply_parameter_update alike. Every answer is parsed into a `Value`
+    /// before the typed schema sees it, so without a raw scan serde's
+    /// last-wins survivor would set `dt_s`, the monitors and the threaded
+    /// state, and the contradicted first value would be erased with no
+    /// error — `deny_unknown_fields` on the typed answers comes too late.
+    #[test]
+    fn duplicate_keys_in_a_live_stepper_answer_are_refused() {
+        let address = "live_stepper:user.fake.step";
+
+        let err = parse_describe_answer(address, br#"{"name":"x","dt_s":0.01,"dt_s":9.99}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(address), "{err}");
+        assert!(err.contains("describe"), "{err}");
+        assert!(err.contains("duplicate JSON key `dt_s`"), "{err}");
+        assert!(!err.contains("9.99"), "must not echo the answer: {err}");
+
+        // An escaped spelling of the same key collides too.
+        let err = parse_describe_answer(address, br#"{"name":"x","dt_s":0.01,"d\u0074_s":9.99}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate JSON key `dt_s`"), "{err}");
+        assert!(!err.contains("9.99"), "must not echo the answer: {err}");
+
+        // A duplicate nested in the step monitors.
+        let dup_monitor = br#"{"state":{"x":0.0},
+            "monitors":{"residual_or_error":0.0,"primary_metric":0.02,
+                        "primary_metric":9.99,"secondary_metric":0.0,
+                        "mass_or_energy":1.0},
+            "field":{"ScalarTrace":{"label":"fake","primary":0.02,"secondary":0.0}}}"#;
+        let err = parse_step_answer(address, dup_monitor)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(address), "{err}");
+        assert!(err.contains("step"), "{err}");
+        assert!(err.contains("duplicate JSON key `primary_metric`"), "{err}");
+        assert!(!err.contains("9.99"), "must not echo the answer: {err}");
+
+        // A duplicate inside the opaque state, which is threaded into the
+        // next request.
+        let dup_state = br#"{"state":{"x":0.0,"x":9.99},
+            "monitors":{"residual_or_error":0.0,"primary_metric":0.02,
+                        "secondary_metric":0.0,"mass_or_energy":1.0},
+            "field":{"ScalarTrace":{"label":"fake","primary":0.02,"secondary":0.0}}}"#;
+        let err = parse_step_answer(address, dup_state)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate JSON key `x`"), "{err}");
+        assert!(!err.contains("9.99"), "must not echo the answer: {err}");
+
+        // A duplicate in the apply_parameter_update answer.
+        let err = parse_update_answer(address, br#"{"state":{"x":0.0},"events":[],"events":[]}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(address), "{err}");
+        assert!(err.contains("apply_parameter_update"), "{err}");
+        assert!(err.contains("duplicate JSON key `events`"), "{err}");
+
+        // Controls: the good host still steps, the same key in different
+        // objects is not a duplicate, and duplicate-looking text inside a
+        // string value is legal.
+        let mut stepper = linear_stepper();
+        let out = step_or_panic(&mut stepper);
+        assert_eq!(out.monitors.primary_metric, 0.02);
+
+        let answer =
+            parse_describe_answer(address, br#"{"name":"x","dt_s":0.01,"state":{"dt_s":1}}"#)
+                .expect("the same key in a nested object is not a duplicate");
+        assert_eq!(answer.dt_s, 0.01);
+        assert_eq!(answer.state["dt_s"], 1);
+
+        let answer = parse_describe_answer(
+            address,
+            br#"{"name":"x","dt_s":0.01,"fidelity_label":"\"dt_s\":1,\"dt_s\":2"}"#,
+        )
+        .expect("duplicate-looking text in a string value is legal");
+        assert_eq!(
+            answer.fidelity_label.as_deref(),
+            Some("\"dt_s\":1,\"dt_s\":2")
+        );
     }
 
     /// A host refusal is wrapped with the capability address so the live
