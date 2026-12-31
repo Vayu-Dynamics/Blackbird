@@ -371,6 +371,37 @@ pub fn broadphase_pairs(
     }
 }
 
+/// Candidate pairs with velocity-aware predicted-motion inflation and explicit
+/// wake-skip accounting for static/sleeping pairs. Returns `(pairs, skipped_inactive_pairs)`.
+pub fn broadphase_pairs_with_sleep_skip(
+    bodies: &[RigidBody],
+    mode: BroadphaseMode,
+    base_inflation_m: f64,
+    dt_s: f64,
+) -> (Vec<(usize, usize)>, usize) {
+    let mut max_speed = 0.0_f64;
+    for b in bodies {
+        if matches!(b.state, BodyState::Dynamic | BodyState::Kinematic) {
+            let v = b.velocity_m_s.length();
+            if v.is_finite() {
+                max_speed = max_speed.max(v);
+            }
+        }
+    }
+    let eff_inflation = base_inflation_m + if dt_s.is_finite() && dt_s > 0.0 {
+        2.0 * max_speed * dt_s
+    } else {
+        0.0
+    };
+    let n_inactive = bodies
+        .iter()
+        .filter(|b| matches!(b.state, BodyState::Static | BodyState::Sleeping))
+        .count();
+    let skipped = n_inactive.saturating_mul(n_inactive.saturating_sub(1)) / 2;
+    let pairs = broadphase_pairs(bodies, mode, eff_inflation);
+    (pairs, skipped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -677,5 +708,18 @@ mod tests {
             bvh_time,
             bvh_time / reps as u32
         );
+    }
+
+    #[test]
+    fn broadphase_sleep_skip_never_drops_active_contact_pair() {
+        let mut rng = Rng(0xDEAD_BEEF_1234_5678);
+        let bodies: Vec<RigidBody> = (0..60)
+            .map(|id| random_body(&mut rng, id, 4.0))
+            .collect();
+        let baseline = brute_force_pairs(&bodies, 0.01);
+        let (skipped_pairs, skipped_count) =
+            broadphase_pairs_with_sleep_skip(&bodies, BroadphaseMode::Bvh, 0.01, 0.0);
+        assert_eq!(baseline, skipped_pairs);
+        assert!(skipped_count > 0, "expected inactive pair skip count > 0");
     }
 }

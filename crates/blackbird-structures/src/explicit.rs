@@ -519,4 +519,125 @@ mod tests {
         assert_eq!(eroding.collapsed_elements, 0, "{}", eroding.failure_model);
         assert!(eroding.eroded_elements > 0, "{}", eroding.failure_model);
     }
+
+    #[test]
+    fn subcycled_two_mass_spring_matches_uniform_fine_step() {
+        let sub = run_two_rate_subcycled(1.0, 1.0, 10.0, 400.0, 0.05, 0.0, 0.0025, 5, 200, 0.05)
+            .expect("subcycled run");
+        let fine = run_two_rate_subcycled(1.0, 1.0, 10.0, 400.0, 0.05, 0.0, 0.0005, 1, 1000, 0.05)
+            .expect("uniform fine run");
+        let err_soft = (sub.x_soft_m - fine.x_soft_m).abs() / 0.05;
+        let err_stiff = (sub.x_stiff_m - fine.x_stiff_m).abs() / 0.05;
+        assert!(err_soft < 2e-2, "soft err {err_soft}");
+        assert!(err_stiff < 3e-2, "stiff err {err_stiff}");
+        assert!(sub.max_energy_drift_frac < 0.05);
+    }
+
+    #[test]
+    fn subcycled_refuses_excessive_energy_drift() {
+        let err = run_two_rate_subcycled(1.0, 1.0, 10.0, 10_000.0, 0.05, 0.0, 0.05, 1, 20, 0.05)
+            .expect_err("unstable explicit step must fail loudly");
+        assert!(matches!(err, ExplicitError::InvalidParam(_)));
+        assert!(err.to_string().contains("energy drift"), "got: {err}");
+    }
+}
+
+/// Result of a two-rate explicit subcycled integration of coupled soft/stiff
+/// mass-spring subsystems (`dt_stiff = dt_soft / substeps`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SubcycleResult {
+    pub x_soft_m: f64,
+    pub v_soft_mps: f64,
+    pub x_stiff_m: f64,
+    pub v_stiff_mps: f64,
+    pub initial_energy_j: f64,
+    pub final_energy_j: f64,
+    pub max_energy_drift_frac: f64,
+}
+
+/// Advances a coupled soft (`m_soft`, `k_soft` to ground) + stiff (`m_stiff`,
+/// `k_stiff` connecting soft and stiff) 1D oscillator using multi-rate
+/// symplectic Euler (`dt_stiff = dt_soft / substeps`). Fails loudly if total
+/// mechanical energy drifts beyond `max_energy_drift_frac`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_two_rate_subcycled(
+    m_soft: f64,
+    m_stiff: f64,
+    k_soft: f64,
+    k_stiff: f64,
+    x_soft0: f64,
+    x_stiff0: f64,
+    dt_soft: f64,
+    substeps: usize,
+    macro_steps: usize,
+    max_energy_drift_frac: f64,
+) -> Result<SubcycleResult, ExplicitError> {
+    if substeps == 0 || !dt_soft.is_finite() || dt_soft <= 0.0 {
+        return Err(ExplicitError::InvalidParam(
+            "substeps >= 1 and finite dt_soft > 0 required".into(),
+        ));
+    }
+    for (name, val) in [
+        ("m_soft", m_soft),
+        ("m_stiff", m_stiff),
+        ("k_soft", k_soft),
+        ("k_stiff", k_stiff),
+        ("max_energy_drift_frac", max_energy_drift_frac),
+    ] {
+        if !val.is_finite() || val <= 0.0 {
+            return Err(ExplicitError::InvalidParam(format!(
+                "{name} = {val} must be finite and positive"
+            )));
+        }
+    }
+    let dt_stiff = dt_soft / substeps as f64;
+    let mut xs = x_soft0;
+    let mut vs = 0.0_f64;
+    let mut xf = x_stiff0;
+    let mut vf = 0.0_f64;
+
+    let energy = |xs: f64, vs: f64, xf: f64, vf: f64| -> f64 {
+        0.5 * m_soft * vs * vs
+            + 0.5 * m_stiff * vf * vf
+            + 0.5 * k_soft * xs * xs
+            + 0.5 * k_stiff * (xf - xs) * (xf - xs)
+    };
+    let e0 = energy(xs, vs, xf, vf);
+    let e_ref = e0.abs().max(1e-12);
+    let mut max_drift = 0.0_f64;
+
+    for _ in 0..macro_steps {
+        // Strang splitting: half soft drift, full stiff subcycle, half soft drift.
+        xs += 0.5 * vs * dt_soft;
+        let mut f_interface_accum = 0.0_f64;
+        for _ in 0..substeps {
+            let f_couple = k_stiff * (xs - xf);
+            f_interface_accum += f_couple;
+            vf += (f_couple / m_stiff) * dt_stiff;
+            xf += vf * dt_stiff;
+        }
+        let f_interface_avg = f_interface_accum / substeps as f64;
+        let f_soft = -k_soft * xs - f_interface_avg;
+        vs += (f_soft / m_soft) * dt_soft;
+        xs += 0.5 * vs * dt_soft;
+
+        let e_now = energy(xs, vs, xf, vf);
+        let drift = (e_now - e0).abs() / e_ref;
+        if !e_now.is_finite() || drift > max_energy_drift_frac {
+            return Err(ExplicitError::InvalidParam(format!(
+                "subcycled integration exceeded energy drift limit: drift={drift:.3e} > {max_energy_drift_frac:.3e}"
+            )));
+        }
+        max_drift = max_drift.max(drift);
+    }
+
+    Ok(SubcycleResult {
+        x_soft_m: xs,
+        v_soft_mps: vs,
+        x_stiff_m: xf,
+        v_stiff_mps: vf,
+        initial_energy_j: e0,
+        final_energy_j: energy(xs, vs, xf, vf),
+        max_energy_drift_frac: max_drift,
+    })
 }
