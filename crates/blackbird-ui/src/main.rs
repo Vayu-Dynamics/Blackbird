@@ -1081,6 +1081,8 @@ struct BlackbirdApp {
     project_dialog: Option<ProjectDialogMode>,
     /// The persisted preferences loaded at startup.
     preferences: Preferences,
+    /// Where preference changes persist (injectable for tests).
+    preferences_path: PathBuf,
     /// Settings window open, if any.
     settings_dialog: bool,
     /// Draft edited in the Settings window; saved on Save.
@@ -1600,6 +1602,7 @@ impl BlackbirdApp {
             project_path_text,
             project_dialog: None,
             preferences: preferences.clone(),
+            preferences_path: Preferences::path(),
             settings_dialog: false,
             settings_draft: preferences.clone(),
             materials_dialog: false,
@@ -3693,12 +3696,14 @@ impl BlackbirdApp {
                 self.preferences.theme = self.design.kind.as_pref().to_string();
                 self.design_dirty = true;
                 self.set_status_notice(format!("Theme: {}", self.design.kind.label()));
+                self.persist_preferences("Theme");
             }
             A::SetTheme(kind) => {
                 self.design.kind = kind;
                 self.preferences.theme = kind.as_pref().to_string();
                 self.design_dirty = true;
                 self.set_status_notice(format!("Theme: {}", kind.label()));
+                self.persist_preferences("Theme");
             }
             A::ZoomIn => {
                 let s = step_ui_scale(self.design.scale, 1);
@@ -3706,6 +3711,7 @@ impl BlackbirdApp {
                 self.preferences.ui_scale = s;
                 self.design_dirty = true;
                 self.set_status_notice(format!("UI scale: {}", format_ui_scale(s)));
+                self.persist_preferences("UI scale");
             }
             A::ZoomOut => {
                 let s = step_ui_scale(self.design.scale, -1);
@@ -3713,12 +3719,14 @@ impl BlackbirdApp {
                 self.preferences.ui_scale = s;
                 self.design_dirty = true;
                 self.set_status_notice(format!("UI scale: {}", format_ui_scale(s)));
+                self.persist_preferences("UI scale");
             }
             A::ZoomReset => {
                 self.design.scale = 1.0;
                 self.preferences.ui_scale = 1.0;
                 self.design_dirty = true;
                 self.set_status_notice("UI scale: 100%".to_string());
+                self.persist_preferences("UI scale");
             }
             A::SetScale(pct) => {
                 let s = (pct as f32 / 100.0).clamp(
@@ -3729,24 +3737,29 @@ impl BlackbirdApp {
                 self.preferences.ui_scale = s;
                 self.design_dirty = true;
                 self.set_status_notice(format!("UI scale: {}", format_ui_scale(s)));
+                self.persist_preferences("UI scale");
             }
             A::ToggleDensity => {
                 self.design.density = self.design.density.toggle();
                 self.preferences.density = self.design.density.as_pref().to_string();
                 self.design_dirty = true;
                 self.set_status_notice(format!("Density: {}", self.design.density.label()));
+                self.persist_preferences("Density");
             }
             A::ToggleOutliner => {
                 self.show_left_panel = !self.show_left_panel;
                 self.preferences.show_left_panel = self.show_left_panel;
+                self.persist_preferences("Panel layout");
             }
             A::ToggleInspector => {
                 self.show_right_panel = !self.show_right_panel;
                 self.preferences.show_right_panel = self.show_right_panel;
+                self.persist_preferences("Panel layout");
             }
             A::ToggleConsole => {
                 self.show_bottom_panel = !self.show_bottom_panel;
                 self.preferences.show_bottom_panel = self.show_bottom_panel;
+                self.persist_preferences("Panel layout");
             }
             A::SelectBottomTab(tab) => {
                 self.show_bottom_panel = true;
@@ -3756,6 +3769,7 @@ impl BlackbirdApp {
                 self.backdrop = b;
                 self.preferences.viewport_backdrop = b.as_pref().to_string();
                 self.set_status_notice(format!("Backdrop: {}", b.label()));
+                self.persist_preferences("Backdrop");
             }
             A::ToggleGrid => self.show_grid = !self.show_grid,
             A::ToggleWireframe => self.show_wireframe = !self.show_wireframe,
@@ -3783,6 +3797,26 @@ impl BlackbirdApp {
 
     fn set_status_notice(&mut self, msg: String) {
         self.status_notice = Some((msg, Instant::now() + Duration::from_secs(3)));
+    }
+
+    /// Persist preferences after a change made outside the Preferences
+    /// dialog (theme/zoom/density/panels/backdrop/layout). A failed save
+    /// is reported in the log and the status notice — the change then
+    /// applies to this session only, and says so instead of silently
+    /// reverting on restart. Returns whether the file was written.
+    fn persist_preferences(&mut self, what: &str) -> bool {
+        match self.preferences.save_to(&self.preferences_path) {
+            Ok(()) => true,
+            Err(e) => {
+                self.logs.push(format!(
+                    "Could not save preferences ({what}): {e}; change applies to this session only."
+                ));
+                self.set_status_notice(format!(
+                    "{what} not saved — applies to this session only"
+                ));
+                false
+            }
+        }
     }
 
     fn diagnostics_summary(&self) -> String {
@@ -3825,6 +3859,10 @@ impl BlackbirdApp {
         self.preferences.left_panel_width = 264.0;
         self.preferences.right_panel_width = 296.0;
         self.preferences.bottom_panel_height = 220.0;
+        self.preferences.show_left_panel = self.show_left_panel;
+        self.preferences.show_right_panel = self.show_right_panel;
+        self.preferences.show_bottom_panel = self.show_bottom_panel;
+        self.persist_preferences("Layout");
         self.logs.push("Layout reset: Model workspace, default panels & color grade.".to_string());
         self.set_status_notice("Layout reset".to_string());
     }
@@ -6008,22 +6046,33 @@ impl eframe::App for BlackbirdApp {
                             );
                             self.design.apply(&ctx);
                             self.backdrop = BackdropKind::from_pref(&self.preferences.viewport_backdrop);
-                            match self.preferences.save() {
+                            let saved = match self.preferences.save_to(&self.preferences_path) {
                                 Ok(()) => {
                                     self.logs.push("Saved preferences.".to_string());
                                     self.set_status_notice("Preferences saved".to_string());
+                                    true
                                 }
                                 Err(e) => {
-                                    self.logs.push(format!("Could not save preferences: {e}"));
+                                    self.logs.push(format!(
+                                        "Could not save preferences: {e}; changes apply to this session only."
+                                    ));
+                                    self.set_status_notice(
+                                        "Preferences not saved — this session only".to_string(),
+                                    );
+                                    false
                                 }
-                            }
+                            };
                             if let Some(cm) = colormap_from_project_str(&self.preferences.default_colormap) {
                                 self.colormap = cm;
                             }
                             if let Some(mode) = live_mode_from_project_str(&self.preferences.default_live_mode) {
                                 self.live_mode = mode;
                             }
-                            self.settings_dialog = false;
+                            // Keep the dialog open on a failed save so the
+                            // failure is seen, not closed over.
+                            if saved {
+                                self.settings_dialog = false;
+                            }
                         }
                         if ui_kit::secondary_button(ui, "Reset to Defaults", &t, density).clicked() {
                             self.settings_draft = Preferences::default();
@@ -6365,6 +6414,8 @@ impl eframe::App for BlackbirdApp {
                             .clicked()
                             {
                                 self.show_left_panel = false;
+                                self.preferences.show_left_panel = false;
+                                self.persist_preferences("Panel layout");
                             }
                         });
                     });
@@ -6719,6 +6770,8 @@ impl eframe::App for BlackbirdApp {
                             .clicked()
                             {
                                 self.show_right_panel = false;
+                                self.preferences.show_right_panel = false;
+                                self.persist_preferences("Panel layout");
                             }
                         });
                     });
@@ -6935,6 +6988,7 @@ impl eframe::App for BlackbirdApp {
                                         for b in BackdropKind::ALL {
                                             if ui.selectable_value(&mut self.backdrop, b, b.label()).clicked() {
                                                 self.preferences.viewport_backdrop = b.as_pref().to_string();
+                                                self.persist_preferences("Backdrop");
                                             }
                                         }
                                     });
@@ -7080,6 +7134,8 @@ impl eframe::App for BlackbirdApp {
                             .clicked()
                             {
                                 self.show_bottom_panel = false;
+                                self.preferences.show_bottom_panel = false;
+                                self.persist_preferences("Panel layout");
                             }
                         });
                     });
@@ -8302,6 +8358,10 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         project_path_text: String::new(),
         project_dialog: None,
         preferences: Preferences::default(),
+        preferences_path: std::env::temp_dir().join(format!(
+            "blackbird-ui-test-prefs-{}.json",
+            std::process::id()
+        )),
         settings_dialog: false,
         settings_draft: Preferences::default(),
         materials_dialog: false,
@@ -8433,6 +8493,40 @@ fn dispatch_switches_workspace_opens_palette_and_resets_layout() {
     assert!(app.logs.iter().any(|l| l.contains("Layout reset")));
     // FrameModel runs through the same path without panicking headlessly.
     app.dispatch_action(ActionId::FrameModel);
+}
+
+/// Preference changes outside the dialog persist immediately, and a
+/// failed save is labelled session-only instead of silently reverting.
+#[test]
+fn preference_changes_persist_and_failed_save_is_honest() {
+    use blackbird_ui::workspace::ActionId;
+    let dir = std::env::temp_dir().join(format!(
+        "blackbird-ui-prefs-persist-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("preferences.json");
+    let mut app = test_app(None, None);
+    app.preferences_path = path.clone();
+    app.dispatch_action(ActionId::ToggleTheme);
+    app.dispatch_action(ActionId::ZoomIn);
+    app.dispatch_action(ActionId::ToggleOutliner);
+    let (loaded, warn) = Preferences::load_from(&path);
+    assert!(warn.is_none());
+    assert_eq!(loaded.theme, app.preferences.theme);
+    assert_ne!(loaded.theme, Preferences::default().theme);
+    assert_eq!(loaded.ui_scale, app.preferences.ui_scale);
+    assert!(loaded.ui_scale > 1.0);
+    assert!(!loaded.show_left_panel);
+
+    // Save onto a directory fails: notice must say session-only.
+    app.preferences_path = dir.clone();
+    assert!(!app.persist_preferences("Theme"));
+    let (notice, _) = app.status_notice.clone().expect("failure notice");
+    assert!(notice.contains("not saved"), "{notice}");
+    assert!(app.logs.iter().any(|l| l.contains("session only")));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

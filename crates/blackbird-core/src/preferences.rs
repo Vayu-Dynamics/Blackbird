@@ -221,7 +221,9 @@ impl Preferences {
 
         let mut json = serde_json::to_string_pretty(self)?;
         json.push('\n');
-        std::fs::write(path, json)?;
+        // Atomic replace with the previous file kept as `.bak`: a crash or
+        // a corrupt original is never destroyed by the next save.
+        crate::io::atomic_write_bytes_with_backup(path, json.as_bytes())?;
         Ok(())
     }
 
@@ -595,6 +597,23 @@ mod tests {
         assert!(leg.show_right_panel);
         assert!(!leg.show_bottom_panel);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_is_atomic_and_keeps_previous_as_backup() {
+        let dir = test_dir("save_is_atomic_and_keeps_previous_as_backup");
+        let path = dir.join("preferences.json");
+        fs::write(&path, "{corrupt original").unwrap();
+        let mut prefs = Preferences::default();
+        prefs.set("theme", "light").unwrap();
+        prefs.save_to(&path).unwrap();
+        let (loaded, warn) = Preferences::load_from(&path);
+        assert!(warn.is_none());
+        assert_eq!(loaded.theme, "light");
+        // The corrupt original survives as .bak instead of being destroyed.
+        let bak = dir.join("preferences.json.bak");
+        assert_eq!(fs::read_to_string(&bak).unwrap(), "{corrupt original");
         let _ = fs::remove_dir_all(&dir);
     }
 }
