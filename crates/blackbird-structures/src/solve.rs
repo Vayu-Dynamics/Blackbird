@@ -198,6 +198,68 @@ pub fn solve_generalized_eigen(
         return Err(SolveError::NoFreeDofs);
     }
     if nf > DENSE_EIGEN_MAX_DOF {
+        // Automatically route large lumped-mass systems through sparse
+        // Shift-Invert Lanczos instead of hard-failing at 600 DOFs.
+        let mut is_diag = true;
+        let mut m_diag = vec![0.0_f64; nf];
+        for (li, &gi) in free_dofs.iter().enumerate() {
+            m_diag[li] = m_global[gi * n_dof + gi];
+            if m_diag[li] <= 0.0 || !m_diag[li].is_finite() {
+                is_diag = false;
+                break;
+            }
+            for (lj, &gj) in free_dofs.iter().enumerate() {
+                if li != lj && m_global[gi * n_dof + gj].abs() > 1e-14 * m_diag[li] {
+                    is_diag = false;
+                    break;
+                }
+            }
+            if !is_diag {
+                break;
+            }
+        }
+        if is_diag {
+            let mut row_ptr = Vec::with_capacity(nf + 1);
+            let mut col_idx = Vec::new();
+            let mut values = Vec::new();
+            row_ptr.push(0);
+            for &gi in &free_dofs {
+                for (lj, &gj) in free_dofs.iter().enumerate() {
+                    let v = 0.5 * (k_global[gi * n_dof + gj] + k_global[gj * n_dof + gi]);
+                    if v != 0.0 {
+                        col_idx.push(lj);
+                        values.push(v);
+                    }
+                }
+                row_ptr.push(col_idx.len());
+            }
+            let k_csr = crate::solve_opt::CsrMatrix {
+                n: nf,
+                row_ptr,
+                col_idx,
+                values,
+            };
+            let (evals, modes_f) = solve_generalized_eigen_sparse(&k_csr, &m_diag, 0.0, n_modes)?;
+            let frequencies_hz = evals
+                .iter()
+                .map(|lam| lam.sqrt() / (2.0 * std::f64::consts::PI))
+                .collect();
+            let mode_shapes = modes_f
+                .into_iter()
+                .map(|pf| {
+                    let mut full = vec![0.0_f64; n_dof];
+                    for (idx, &gi) in free_dofs.iter().enumerate() {
+                        full[gi] = pf[idx];
+                    }
+                    full
+                })
+                .collect();
+            return Ok(EigenOutput {
+                eigenvalues: evals,
+                frequencies_hz,
+                mode_shapes,
+            });
+        }
         return Err(SolveError::DenseEigenLimitExceeded(nf));
     }
 
