@@ -149,41 +149,40 @@ breadth works today"); the strict number is the honest "done" count.
 
 ## 3. What the 80%-by-June-2027 set is
 
-Today the weighted score is **81.4%** (57 DONE, 13 PARTIAL, 8 MISSING out of
-78), crossing the **≥ 80% weighted** line on 2026-12-24 via A3, C5 and F4
-(each PARTIAL→DONE is +0.64%), with C4 and B5 following on 2026-12-25. With the weighted score
-as the planning measure, the shortest honest path to **≥ 80% weighted**
+Today the weighted score is **84.6%** (58 DONE, 16 PARTIAL, 4 MISSING out of
+78; strict breadth 74.4%), crossing the **≥ 80% weighted** line on 2026-12-24
+via A3, C5 and F4 (each PARTIAL→DONE is +0.64%), with C4 and B5 following on
+2026-12-25 and the counts reconciled on 2027-01-01 (see §1). With the
+weighted score as the planning measure, the shortest honest path to **≥ 80% weighted**
 (while keeping fixed-wing + drone/mechatronics learning as the priority)
 is the following named set — in this order:
 
 1. **Close the red accuracy decisions (must be Kalpajit's call)**: either
    close or explicitly re-scope **S2** (Ladson drag: 5-count vs a named
-   coarse-grid tier), **S3** (RANS grid study), and **S4** (GPU-LBM cylinder
-   Cd: 5% vs a labelled resolution limit). A red gate stays red in every
-   document until it passes.
+   coarse-grid tier) and **S4** (GPU-LBM cylinder Cd: 5% vs a labelled
+   resolution limit). **S3** (RANS grid study) is **PASS**
+   (`c2 = 0.834% < 3%`, see C10 in §2) and is no longer a red decision.
+   A red gate stays red in every document until it passes.
 2. **Fixed-wing chain completion**: stored-reference gate for viscous VLM
    (C5), AVL wing-vs-AVL numbers comparison (C4 import is DONE; numeric
    parity vs the AVL binary remains unclaimed), and one end-to-end "aircraft
    study → polar → report" flow on the trainer aircraft (a real user path
    through existing crates).
-3. **Drone / mechatronics learning path**: circuit CLI surface for
-   `blackbird-circuit` (E4), motor/ESC scenario wired to the circuit solver,
-   and one guided `scenario motor-esc` output that a first-year student can
-   open.
-4. **Alpha that a teammate runs**: Windows zip + Linux CI artifact,
+3. **Alpha that a teammate runs**: Windows zip + Linux CI artifact,
    5-minute quickstart, crash-log path (G15), and one teammate actually
    running it (the only thing that turns G15 from PARTIAL to DONE).
-5. **Tests/gates on every PARTIAL item that is code-only** (A4–A5, B3,
-   C9–C11, C18, G5, G8–G9): each needs either a named gate
+4. **Tests/gates on every PARTIAL item that is code-only** (A4–A5, B3,
+   C9–C11, C14, C18–C19, C21, F3, G5, G8–G9): each needs either a named gate
    or an explicit "not needed for alpha" record.
-6. **Keep CI green and under 15 min** on both OS; the CI split is in
+5. **Keep CI green and under 15 min** on both OS; the CI split is in
    (`ec6454b`), evidence pending on the current run.
 
-Deliberately **not** in the 80% set before June 2027: 2D/3D compressible
-CFD (C14), mesh-coupled FSI (C19), scale-resolving RANS (C20), multiphase
-(C21), full-wave EM (E5), adjoint optimisation (F3), conforming CGNS (B4),
-completing the interactive CAD UI to DONE (A13, currently PARTIAL), crash
-simulation (D13).
+Deliberately **not** in the 80% set before June 2027: completing 2D/3D
+compressible CFD (C14), mesh-coupled FSI (C19), multiphase (C21), or adjoint
+optimisation (F3) beyond their current PARTIAL library state; scale-resolving
+RANS (C20), full-wave EM (E5), and conforming CGNS (B4), which remain
+MISSING; completing the interactive CAD UI to DONE (A13, currently PARTIAL);
+crash simulation (D13).
 
 ## 4. Reproduce the counts
 
@@ -202,7 +201,8 @@ $missing = @($rows | Where-Object { $_.Line -match '\| MISSING' }).Count
 - "DONE" is breadth, not accuracy parity with ANSYS/CATIA. The accuracy
   tiers are the ones in `docs/VALIDATION_GATES.md`: Phase 0 gates green;
   the airfoil/VLM/propwash/unsteady/RANS(1 Re)/LBM(1 Re) scene gates green;
-  S2, S3, S4 red as stated; Ladson/DPW drag counts not met.
+  S2 and S4 red as stated; S3 block-in-channel **PASS** (`0.834% < 3%`);
+  Ladson/DPW drag counts not met.
 - The S2 ~17 h run was **not** started (per instruction). Its feasibility
   (~3.9M cells, 3.9–7.8 GB host RAM) is recorded in `VALIDATION_GATES.md`.
 - No claim here has been verified by a teammate running the alpha yet.
