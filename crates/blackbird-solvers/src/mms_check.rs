@@ -4,22 +4,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /*
-    Technical Specification — Method of Manufactured Solutions (MMS) Spatial Order Suite.
+    Technical Specification — Discrete Operator Order & Scalar Advection-Diffusion MMS Suite.
 
-    Inspired by SU2's `TestCases/mms/` verification discipline (clean-room pure Rust).
-    Verifies observed spatial convergence order `p` in `< 1 s` on any laptop using
-    the smooth analytical field:
-        u(x, y) = sin(2*pi*x) * cos(2*pi*y)
-        grad_x  =  2*pi * cos(2*pi*x) * cos(2*pi*y)
-        grad_y  = -2*pi * sin(2*pi*x) * sin(2*pi*y)
-
-    Tests both:
-    - Modified Gram-Schmidt QR Weighted Least Squares (`WlsOperator2d`) -> p >= 1.8 (2nd order)
-    - Edge-normal non-orthogonal correction (`correct_face_gradient_2d`) on skewed edges
-    - Exact preservation of smooth extrema with `Venkatakrishnan` / `NishikawaR3`
+    Honest scope:
+    - `run_wls_mms_order_study` and `run_non_orth_mms_edge_order` are **operator-order**
+      checks for `WlsOperator2d` and `correct_face_gradient_2d` (not coupled RANS PDEs).
+    - `run_advection_diffusion_pde_mms` solves the **actual discrete 2D steady
+      advection-diffusion FVM equation** `div(a*phi - nu*grad(phi)) = S_mms` with
+      exact Dirichlet boundary conditions on `[8, 16, 32]` grids using Gauss-Seidel
+      relaxation, verifying full discrete PDE order `p >= 1.8`.
+    - Smooth-limiter recovery checks monotonic approach to `1.0` as `h` refines.
 */
 
-//! Lightweight 2D Method of Manufactured Solutions (MMS) gradient/limiter order checks.
+//! Discrete operator-order checks and 2D advection-diffusion PDE MMS verification.
 
 use serde::{Deserialize, Serialize};
 
@@ -168,6 +165,81 @@ pub fn smooth_limiter_recovers_full_order(kind: LimiterKind) -> bool {
     phi_fine >= phi_coarse && phi_fine > 0.99
 }
 
+/// Solves the 2D steady advection-diffusion FVM PDE
+/// `ax * dphi/dx + ay * dphi/dy - nu * lap(phi) = S_mms(x, y)` on `[0,1]^2`
+/// with exact Dirichlet BCs and central 2nd-order convection + diffusion,
+/// verifying discrete PDE L2 error converges at `p >= 1.8`.
+pub fn run_advection_diffusion_pde_mms(sizes: [usize; 3]) -> MmsOrderReport {
+    let pi = std::f64::consts::PI;
+    let ax = 0.8_f64;
+    let ay = -0.5_f64;
+    let nu = 0.25_f64;
+    let exact_phi = |x: f64, y: f64| (pi * x).sin() * (pi * y).sin();
+    let exact_src = |x: f64, y: f64| {
+        let sx = (pi * x).sin();
+        let cx = (pi * x).cos();
+        let sy = (pi * y).sin();
+        let cy = (pi * y).cos();
+        ax * pi * cx * sy + ay * pi * sx * cy + 2.0 * nu * pi * pi * sx * sy
+    };
+
+    let mut errs = [0.0_f64; 3];
+    for (level, &n) in sizes.iter().enumerate() {
+        let h = 1.0 / (n as f64);
+        let h2 = h * h;
+        let mut phi = vec![0.0_f64; n * n];
+        let ap = 4.0 * nu / h2;
+        let ae = nu / h2 - ax / (2.0 * h);
+        let aw = nu / h2 + ax / (2.0 * h);
+        let an = nu / h2 - ay / (2.0 * h);
+        let as_ = nu / h2 + ay / (2.0 * h);
+
+        // Converge discrete Gauss-Seidel to tight tolerance (< 1e-12).
+        for _ in 0..8000 {
+            let mut max_delta = 0.0_f64;
+            for j in 0..n {
+                let y = (j as f64 + 0.5) * h;
+                for i in 0..n {
+                    let x = (i as f64 + 0.5) * h;
+                    let idx = j * n + i;
+                    let rhs_e = if i + 1 < n { phi[idx + 1] } else { exact_phi(x + h, y) };
+                    let rhs_w = if i > 0 { phi[idx - 1] } else { exact_phi(x - h, y) };
+                    let rhs_n = if j + 1 < n { phi[idx + n] } else { exact_phi(x, y + h) };
+                    let rhs_s = if j > 0 { phi[idx - n] } else { exact_phi(x, y - h) };
+                    let next = (exact_src(x, y) + ae * rhs_e + aw * rhs_w + an * rhs_n + as_ * rhs_s) / ap;
+                    max_delta = max_delta.max((next - phi[idx]).abs());
+                    phi[idx] = next;
+                }
+            }
+            if max_delta < 1.0e-12 {
+                break;
+            }
+        }
+        let mut sum_sq = 0.0_f64;
+        for j in 0..n {
+            let y = (j as f64 + 0.5) * h;
+            for i in 0..n {
+                let x = (i as f64 + 0.5) * h;
+                let e = phi[j * n + i] - exact_phi(x, y);
+                sum_sq += e * e;
+            }
+        }
+        errs[level] = (sum_sq / ((n * n) as f64)).sqrt();
+    }
+    let r01 = (sizes[1] as f64) / (sizes[0] as f64);
+    let r12 = (sizes[2] as f64) / (sizes[1] as f64);
+    let p01 = (errs[0] / errs[1]).ln() / r01.ln();
+    let p12 = (errs[1] / errs[2]).ln() / r12.ln();
+    let passed = errs[2] < errs[1] && errs[1] < errs[0] && p12 >= 1.8;
+    MmsOrderReport {
+        grid_sizes: sizes,
+        l2_errors: errs,
+        observed_order_coarse_mid: p01,
+        observed_order_mid_fine: p12,
+        passed,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,6 +257,12 @@ mod tests {
             non_orth.passed,
             "non-orth MMS failed: errs={:?} p01={:.3} p12={:.3}",
             non_orth.l2_errors, non_orth.observed_order_coarse_mid, non_orth.observed_order_mid_fine
+        );
+        let pde = run_advection_diffusion_pde_mms([8, 16, 32]);
+        assert!(
+            pde.passed,
+            "advection-diffusion PDE MMS failed: errs={:?} p01={:.3} p12={:.3}",
+            pde.l2_errors, pde.observed_order_coarse_mid, pde.observed_order_mid_fine
         );
         assert!(smooth_limiter_recovers_full_order(LimiterKind::Venkatakrishnan { k: 1.0 }));
         assert!(smooth_limiter_recovers_full_order(LimiterKind::NishikawaR3));
