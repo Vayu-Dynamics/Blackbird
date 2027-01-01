@@ -51,6 +51,10 @@ pub fn freecad_capabilities() -> KernelCapabilities {
         transform: false,
         mirror: false,
         pattern: false,
+        revolve: false,
+        sweep: false,
+        loft: false,
+        draft: false,
         topology: false,
         formats: vec![
             "step_ap214".to_string(),
