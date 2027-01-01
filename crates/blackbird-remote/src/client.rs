@@ -421,7 +421,9 @@ pub fn verify_result_bundle(
         Ok(h) => h,
         Err(e) => return Err(quarantine(e)),
     };
-    if recomputed != bundle.receipt.results_hash {
+    // Hex case is spelling, not content: the recomputed digest is
+    // lowercase, but an uppercase receipt spelling is the same hash.
+    if !recomputed.eq_ignore_ascii_case(&bundle.receipt.results_hash) {
         return Err(quarantine(RemoteError::ResultsHashMismatch {
             expected: bundle.receipt.results_hash.clone(),
             actual: recomputed,
@@ -429,7 +431,9 @@ pub fn verify_result_bundle(
         }));
     }
     if let Some(stated) = bundle.results.get("results_hash").and_then(Value::as_str) {
-        if stated != bundle.receipt.results_hash {
+        // As above, hex case is spelling, not content: the stated and
+        // receipt spellings may differ in case and still agree.
+        if !stated.eq_ignore_ascii_case(&bundle.receipt.results_hash) {
             return Err(quarantine(RemoteError::ResultsHashMismatch {
                 expected: bundle.receipt.results_hash.clone(),
                 actual: stated.to_string(),
@@ -447,10 +451,12 @@ pub fn verify_result_bundle(
             Err(e) => return Err(quarantine(e)),
         };
         let actual = sha256_hex(&bytes);
-        let ok = actual == artifact.sha256;
+        // Hex case is spelling, not content: accept an uppercase
+        // declared digest, and report the canonical lowercase actual.
+        let ok = actual.eq_ignore_ascii_case(&artifact.sha256);
         checks.push(ArtifactCheck {
             path: artifact.path.clone(),
-            sha256: artifact.sha256.clone(),
+            sha256: actual.clone(),
             bytes: bytes.len(),
             ok,
         });
@@ -500,8 +506,15 @@ pub fn verify_result_bundle(
                     ))))
                 }
             };
-            if receipt.results_hash != bundle.receipt.results_hash
-                || receipt.scene_hash != bundle.receipt.scene_hash
+            // Hex case is spelling, not content: the receipt.json
+            // spellings may differ in case from the envelope's and
+            // still carry the same receipt.
+            if !receipt
+                .results_hash
+                .eq_ignore_ascii_case(&bundle.receipt.results_hash)
+                || !receipt
+                    .scene_hash
+                    .eq_ignore_ascii_case(&bundle.receipt.scene_hash)
             {
                 return Err(quarantine(RemoteError::BadResultBundle(format!(
                     "artifact `{path}` carries a different receipt than the bundle envelope"
@@ -520,7 +533,8 @@ pub fn verify_result_bundle(
 
     Ok(VerificationReport {
         verified: true,
-        results_hash: bundle.receipt.results_hash.clone(),
+        // Canonical lowercase spelling, whatever case the receipt used.
+        results_hash: recomputed,
         artifacts: checks,
     })
 }
@@ -730,6 +744,151 @@ mod tests {
         };
         let report = verify_result_bundle(&bundle, "raw", &quarantine).unwrap();
         assert!(report.verified);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uppercase_result_bundle_hashes_verify() {
+        // Find a fixture whose digests actually contain a-f letters, so
+        // the uppercase spellings below differ from the canonical ones
+        // (an all-digit digest would pass even pre-fix).
+        let has_letter = |h: &str| h.chars().any(|c| ('a'..='f').contains(&c));
+        let scene_hash = "ab".repeat(32);
+        let make_receipt = |results_hash: &str, scene_hash: &str| -> blackbird_core::RunReceipt {
+            serde_json::from_value(serde_json::json!({
+                "run_id": "r1", "scene_hash": scene_hash, "solver_version": "0",
+                "seed": 1, "host_gpu": "cpu", "status": "completed",
+                "results_hash": results_hash,
+                "headline_coefficients": { "cl": 0.5, "cd": 0.01, "cm": 0.0, "attached_flow": true }
+            }))
+            .unwrap()
+        };
+        let mut fixture = None;
+        for nonce in 0..1000 {
+            let base = serde_json::json!({ "cl": 0.5, "nonce": nonce });
+            let hash = recompute_results_hash(&base).unwrap();
+            if !has_letter(&hash) {
+                continue;
+            }
+            let mut results = base.clone();
+            results["results_hash"] = Value::String(hash.clone());
+            let receipt = make_receipt(&hash, &scene_hash);
+            let receipt_bytes = serde_json::to_vec(&receipt).unwrap();
+            let results_bytes = serde_json::to_vec(&results).unwrap();
+            if has_letter(&sha256_hex(&receipt_bytes)) && has_letter(&sha256_hex(&results_bytes)) {
+                fixture = Some((base, hash));
+                break;
+            }
+        }
+        let (base, hash) = fixture.expect("a fixture with a-f in every digest");
+        assert!(has_letter(&hash));
+
+        // Build a bundle with independent spellings at every site:
+        // envelope receipt, stated results_hash, receipt.json artifact,
+        // and the declared artifact digests (via `spell_artifact`).
+        let build = |envelope_hash: &str,
+                     envelope_scene: &str,
+                     stated: &str,
+                     receipt_json_hash: &str,
+                     receipt_json_scene: &str,
+                     spell_artifact: &dyn Fn(&str) -> String|
+         -> ResultBundle {
+            let mut results = base.clone();
+            results["results_hash"] = Value::String(stated.to_string());
+            let receipt_bytes =
+                serde_json::to_vec(&make_receipt(receipt_json_hash, receipt_json_scene)).unwrap();
+            let results_bytes = serde_json::to_vec(&results).unwrap();
+            let mut artifacts = vec![
+                Artifact::from_bytes(ARTIFACT_RECEIPT, &receipt_bytes),
+                Artifact::from_bytes(ARTIFACT_RESULTS, &results_bytes),
+            ];
+            for artifact in &mut artifacts {
+                artifact.sha256 = spell_artifact(&artifact.sha256);
+            }
+            ResultBundle {
+                job_id: "job-1".to_string(),
+                receipt: make_receipt(envelope_hash, envelope_scene),
+                results,
+                artifacts,
+            }
+        };
+        let upper = hash.to_ascii_uppercase();
+        let scene_upper = scene_hash.to_ascii_uppercase();
+        assert_ne!(upper, hash);
+        let dir = std::env::temp_dir().join("blackbird_remote_uppercase_hashes_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let quarantine = dir.join("quarantine.json");
+
+        // (a) Every spelling uppercase: verifies, echoes canonical
+        // lowercase, and quarantines nothing.
+        let bundle = build(
+            &upper,
+            &scene_upper,
+            &upper,
+            &upper,
+            &scene_upper,
+            &|h: &str| h.to_ascii_uppercase(),
+        );
+        let report = verify_result_bundle(&bundle, "raw", &quarantine).unwrap();
+        assert!(report.verified);
+        assert_eq!(report.results_hash, hash);
+        assert_eq!(report.artifacts.len(), 2);
+        for check in &report.artifacts {
+            assert!(check.ok, "{check:?}");
+            assert_eq!(check.sha256, check.sha256.to_ascii_lowercase());
+            assert!(has_letter(&check.sha256), "{check:?}");
+        }
+        assert!(!quarantine.exists());
+
+        // (b) Mixed-case cross-spellings: lowercase envelope, uppercase
+        // stated and receipt.json (scene_hash included), mixed-case
+        // declared artifact digests.
+        let mixed = |h: &str| -> String {
+            h.chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if i % 2 == 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect()
+        };
+        let bundle = build(&hash, &scene_hash, &upper, &upper, &scene_upper, &mixed);
+        let report = verify_result_bundle(&bundle, "raw", &quarantine).unwrap();
+        assert!(report.verified);
+        assert_eq!(report.results_hash, hash);
+        for check in &report.artifacts {
+            assert!(check.ok, "{check:?}");
+            assert_eq!(check.sha256, check.sha256.to_ascii_lowercase());
+        }
+        assert!(!quarantine.exists());
+
+        // (c) Controls: case-insensitivity must not become acceptance of
+        // a different, short, or non-hex hash. Each is refused and
+        // quarantined, with the stated spelling verbatim in the error.
+        let wrong = "AB".repeat(32);
+        assert!(!wrong.eq_ignore_ascii_case(&hash));
+        for bad in [wrong, "AB".repeat(31), "G".repeat(64)] {
+            let bundle = build(&bad, &scene_hash, &bad, &bad, &scene_hash, &|h: &str| {
+                h.to_string()
+            });
+            let _ = std::fs::remove_file(&quarantine);
+            let err = verify_result_bundle(&bundle, "raw", &quarantine).unwrap_err();
+            assert!(err.to_string().contains(&bad), "{err}");
+            assert!(quarantine.exists());
+        }
+        // Non-hex declared artifact digest, otherwise valid bundle.
+        let mut bundle = build(&hash, &scene_hash, &hash, &hash, &scene_hash, &|h: &str| {
+            h.to_string()
+        });
+        bundle.artifacts[0].sha256 = "G".repeat(64);
+        let _ = std::fs::remove_file(&quarantine);
+        let err = verify_result_bundle(&bundle, "raw", &quarantine).unwrap_err();
+        assert!(err.to_string().contains(&"G".repeat(64)), "{err}");
+        assert!(quarantine.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
