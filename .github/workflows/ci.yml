@@ -217,6 +217,36 @@ jobs:
             package.json
           if-no-files-found: error
 
+  validation-table:
+    # Regenerates the validation table on every run: cantilever / Kt /
+    # NACA 0012 measured live by their gates, S2/S3/S4 quoted from the
+    # recorded evidence (RED shown), NAFEMS LE10 NOT RUN. The table is
+    # written to the job summary and uploaded as an artifact; it is not
+    # committed back. The command exits non-zero only if a live row
+    # turns RED in this run.
+    name: validation table
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: validation-table
+          cache-targets: true
+      - name: Generate validation table
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run --release --locked -p blackbird-cli --bin blackbird -- validation-table --format markdown | tee validation-table.md
+          cat validation-table.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload validation table
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: validation-table
+          path: validation-table.md
+          if-no-files-found: warn
+
   summary:
     # Aggregate release gate: one job that fails when any required leg is
     # not `success`. `mod-lifecycle` is intentionally not a dependency (it
@@ -231,7 +261,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     if: always()
-    needs: [tests, clippy, verify, package]
+    needs: [tests, clippy, verify, package, validation-table]
     steps:
       - uses: actions/checkout@v4
       - name: Policy checks (do-not-take crates, no todo/unimplemented macros)
@@ -255,6 +285,7 @@ jobs:
           CLIPPY: ${{ needs.clippy.result }}
           VERIFY: ${{ needs.verify.result }}
           PACKAGE: ${{ needs.package.result }}
+          VALIDATION_TABLE: ${{ needs.validation-table.result }}
         run: |
           set -u
           status=0
@@ -264,7 +295,7 @@ jobs:
             echo "| Leg | Result |"
             echo "|---|---|"
           } >> "$GITHUB_STEP_SUMMARY"
-          for pair in "tests:$TESTS" "clippy:$CLIPPY" "verify:$VERIFY" "package:$PACKAGE"; do
+          for pair in "tests:$TESTS" "clippy:$CLIPPY" "verify:$VERIFY" "package:$PACKAGE" "validation-table:$VALIDATION_TABLE"; do
             name="${pair%%:*}"
             result="${pair#*:}"
             echo "| $name | $result |" >> "$GITHUB_STEP_SUMMARY"
