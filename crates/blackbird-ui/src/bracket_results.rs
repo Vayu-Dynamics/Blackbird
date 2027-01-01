@@ -163,15 +163,19 @@ pub enum FieldKind {
     /// Element factor of safety against yield, `yield / von_mises`,
     /// display-capped at [`FOS_DISPLAY_CAP`]. Low is critical.
     FactorOfSafety,
+    /// Element Frobenius Jacobian condition number (`>= 3.0`, ideal = `3.0`).
+    /// Higher values highlight distorted/skewed elements (hot on Turbo ramp).
+    MeshQuality,
 }
 
 impl FieldKind {
-    pub const ALL: [FieldKind; 5] = [
+    pub const ALL: [FieldKind; 6] = [
         Self::DisplacementMagnitude,
         Self::VonMises,
         Self::MaxPrincipal,
         Self::MinPrincipal,
         Self::FactorOfSafety,
+        Self::MeshQuality,
     ];
 
     pub fn index(self) -> usize {
@@ -181,6 +185,7 @@ impl FieldKind {
             Self::MaxPrincipal => 2,
             Self::MinPrincipal => 3,
             Self::FactorOfSafety => 4,
+            Self::MeshQuality => 5,
         }
     }
 
@@ -191,6 +196,7 @@ impl FieldKind {
             Self::MaxPrincipal => "Max principal stress",
             Self::MinPrincipal => "Min principal stress",
             Self::FactorOfSafety => "Factor of safety (yield / von Mises)",
+            Self::MeshQuality => "Mesh quality (Jacobian cond, ideal 3.0)",
         }
     }
 
@@ -201,6 +207,7 @@ impl FieldKind {
             Self::MaxPrincipal => "Max principal",
             Self::MinPrincipal => "Min principal",
             Self::FactorOfSafety => "Factor of safety",
+            Self::MeshQuality => "Mesh quality",
         }
     }
 
@@ -208,7 +215,7 @@ impl FieldKind {
         match self {
             Self::DisplacementMagnitude => "mm",
             Self::VonMises | Self::MaxPrincipal | Self::MinPrincipal => "MPa",
-            Self::FactorOfSafety => "unitless",
+            Self::FactorOfSafety | Self::MeshQuality => "unitless",
         }
     }
 
@@ -218,7 +225,7 @@ impl FieldKind {
         match self {
             Self::DisplacementMagnitude => si * 1.0e3,
             Self::VonMises | Self::MaxPrincipal | Self::MinPrincipal => si * 1.0e-6,
-            Self::FactorOfSafety => si,
+            Self::FactorOfSafety | Self::MeshQuality => si,
         }
     }
 
@@ -227,7 +234,7 @@ impl FieldKind {
         match self {
             Self::DisplacementMagnitude => display * 1.0e-3,
             Self::VonMises | Self::MaxPrincipal | Self::MinPrincipal => display * 1.0e6,
-            Self::FactorOfSafety => display,
+            Self::FactorOfSafety | Self::MeshQuality => display,
         }
     }
 
@@ -429,7 +436,7 @@ pub struct BracketDisplayData {
     pub elements: Vec<[usize; 4]>,
     pub element_ids: Vec<usize>,
     pub surface_triangles: Vec<SurfaceTriangle>,
-    fields: [BracketField; 5],
+    fields: [BracketField; 6],
     pub bbox_min: [f64; 3],
     pub bbox_max: [f64; 3],
     pub bbox_diagonal_m: f64,
@@ -1223,6 +1230,33 @@ impl BracketDisplayData {
             .filter(|&&vm| vm <= 0.0 || yield_strength_pa / vm >= FOS_DISPLAY_CAP)
             .count();
         let (fos_min, fos_max) = stress_range(&fos_values);
+        let quality_values: Vec<f64> = elements
+            .iter()
+            .map(|nodes| {
+                let pts = [
+                    mesh.nodes[nodes[0]],
+                    mesh.nodes[nodes[1]],
+                    mesh.nodes[nodes[2]],
+                    mesh.nodes[nodes[3]],
+                ];
+                blackbird_structures::element::tet4_jacobian_condition(pts).unwrap_or(f64::NAN)
+            })
+            .collect();
+        let (qual_min, qual_max) = {
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for &v in &quality_values {
+                if v.is_finite() {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+            }
+            if lo.is_finite() && hi.is_finite() {
+                (lo, hi)
+            } else {
+                (0.0, 0.0)
+            }
+        };
 
         let fields = [
             BracketField {
@@ -1254,6 +1288,12 @@ impl BracketDisplayData {
                 min_si: fos_min,
                 max_si: fos_max,
                 element_values: fos_values,
+            },
+            BracketField {
+                kind: FieldKind::MeshQuality,
+                min_si: qual_min,
+                max_si: qual_max,
+                element_values: quality_values,
             },
         ];
 
@@ -1382,7 +1422,7 @@ fn format_number(value: f64) -> String {
 /// Formats a display-unit value with its field unit (for example `3.5854 MPa`;
 /// factor of safety is unitless and prints as the bare number).
 pub fn format_quantity(kind: FieldKind, display_value: f64) -> String {
-    if kind == FieldKind::FactorOfSafety {
+    if matches!(kind, FieldKind::FactorOfSafety | FieldKind::MeshQuality) {
         format_number(display_value)
     } else {
         format!("{} {}", format_number(display_value), kind.unit())
@@ -2035,7 +2075,10 @@ pub struct BracketResultsState {
     shaded_cache: ShadedTriangleCache,
     pending: Option<Receiver<WorkerResult>>,
     running: bool,
-    job_label: String,
+    pub job_label: String,
+    /// Optional path to a second `results.json` for interactive side-by-side comparison.
+    pub compare_path: String,
+    pub compare_output: Option<String>,
 }
 
 impl Default for BracketResultsState {
@@ -2069,6 +2112,8 @@ impl BracketResultsState {
             pending: None,
             running: false,
             job_label: String::new(),
+            compare_path: String::new(),
+            compare_output: None,
         }
     }
 
@@ -2600,9 +2645,62 @@ impl BracketResultsState {
                 readout.fos_capped_elements,
                 format_number(FOS_DISPLAY_CAP)
             )
+        } else if choose_field == FieldKind::MeshQuality {
+            "   | Frobenius Jacobian condition (ideal 3.0; hot = distorted)".to_string()
         } else {
             String::new()
         };
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Compare results.json:").small().color(tokens.text_muted));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.compare_path)
+                    .desired_width(220.0)
+                    .hint_text("path/to/other/results.json"),
+            );
+            if ui.button("Compare").clicked() {
+                let base_p = PathBuf::from(self.document_path.trim());
+                let cand_p = PathBuf::from(self.compare_path.trim());
+                match (
+                    self.data.as_ref().and_then(|d| d.record.results_path.as_deref()),
+                    cand_p.is_file(),
+                ) {
+                    (Some(bp), true) => {
+                        let resolved = resolve_results_path(&base_p, bp);
+                        match (WorkflowResults::load(&resolved), WorkflowResults::load(&cand_p)) {
+                            (Ok(a), Ok(b)) => {
+                                self.compare_output = Some(format_results_compare_summary(&a, &b));
+                            }
+                            (Err(e), _) | (_, Err(e)) => {
+                                self.compare_output = Some(format!("compare error: {e}"));
+                            }
+                        }
+                    }
+                    (_, false) => {
+                        self.compare_output = Some(format!(
+                            "compare error: '{}' not found",
+                            cand_p.display()
+                        ));
+                    }
+                    (None, _) => {
+                        self.compare_output =
+                            Some("compare error: active document has no results_path".to_string());
+                    }
+                }
+            }
+            if self.compare_output.is_some() && ui.button("Clear").clicked() {
+                self.compare_output = None;
+            }
+        });
+        if let Some(cmp) = &self.compare_output {
+            ui.collapsing("Comparison diff", |ui| {
+                ui.label(
+                    egui::RichText::new(cmp)
+                        .monospace()
+                        .size(10.5)
+                        .color(tokens.text_secondary),
+                );
+            });
+        }
         ui.label(
             egui::RichText::new(format!(
                 "Field: {}   min {}   max {}{}   | display: {}   | deformation {} (real nodal |u|, 1 unit = {:.3} mm of display)",
@@ -3073,8 +3171,9 @@ mod tests {
         }
         assert_eq!(FieldKind::DisplacementMagnitude.unit(), "mm");
         assert_eq!(FieldKind::VonMises.unit(), "MPa");
-        assert_eq!(FieldKind::ALL.len(), 5);
+        assert_eq!(FieldKind::ALL.len(), 6);
         assert_eq!(FieldKind::FactorOfSafety.unit(), "unitless");
+        assert_eq!(FieldKind::MeshQuality.unit(), "unitless");
     }
 
     #[test]
@@ -3144,6 +3243,7 @@ mod tests {
                 BracketField { kind: FieldKind::MaxPrincipal, min_si: 2.0e6, max_si: 2.0e6, element_values: vec![2.0e6] },
                 BracketField { kind: FieldKind::MinPrincipal, min_si: -1.0e6, max_si: -1.0e6, element_values: vec![-1.0e6] },
                 BracketField { kind: FieldKind::FactorOfSafety, min_si: 2.0, max_si: 2.0, element_values: vec![2.0] },
+                BracketField { kind: FieldKind::MeshQuality, min_si: 3.0, max_si: 3.0, element_values: vec![3.0] },
             ],
             bbox_min: [0.0; 3],
             bbox_max: [0.01; 3],
@@ -3209,6 +3309,7 @@ mod tests {
                 BracketField { kind: FieldKind::MaxPrincipal, min_si: 2.0e6, max_si: 2.0e6, element_values: vec![2.0e6] },
                 BracketField { kind: FieldKind::MinPrincipal, min_si: -1.0e6, max_si: -1.0e6, element_values: vec![-1.0e6] },
                 BracketField { kind: FieldKind::FactorOfSafety, min_si: 2.0, max_si: 2.0, element_values: vec![2.0] },
+                BracketField { kind: FieldKind::MeshQuality, min_si: 3.0, max_si: 3.0, element_values: vec![3.0] },
             ],
             bbox_min: [0.0; 3],
             bbox_max: [0.01; 3],
