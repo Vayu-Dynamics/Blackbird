@@ -28,6 +28,7 @@ jobs:
   license-headers:
     name: license headers
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - run: python3 scripts/apply_license_headers.py --check
@@ -37,6 +38,7 @@ jobs:
   tests:
     name: tests (${{ matrix.os }}, ${{ matrix.group }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -85,6 +87,7 @@ jobs:
   clippy:
     name: clippy (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -104,6 +107,7 @@ jobs:
   verify:
     name: verify (${{ matrix.os }}, ${{ matrix.group }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -134,6 +138,7 @@ jobs:
     # staged binary on the example scenes, and uploads the artifact.
     name: alpha package (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -224,6 +229,7 @@ jobs:
     # collide with concurrent feature work; see docs/CI_PIPELINE.md.
     name: release gate summary
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     if: always()
     needs: [tests, clippy, verify, package]
     steps:
@@ -288,6 +294,7 @@ jobs:
       contains(github.event.pull_request.labels.*.name, 'mods') ||
       contains(github.event.head_commit.message, '[mods]')
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
