@@ -2174,6 +2174,7 @@ fn transport_sweep(
     source: &[f64],
     inlet_value: f64,
     wall_value: f64,
+    wall_values: Option<&[f64]>,
     alpha: f64,
     sweeps: usize,
     // Current scalar gradient per cell. It is used for two independent things:
@@ -2281,8 +2282,11 @@ fn transport_sweep(
                             b[own] += a * inlet_value + nonorth;
                         }
                         Some(FluidBcKind::Wall) => {
+                            let wv = wall_values
+                                .and_then(|vals| vals.get(fid).copied())
+                                .unwrap_or(wall_value);
                             ap[own] += c;
-                            b[own] += c * wall_value + nonorth;
+                            b[own] += c * wv + nonorth;
                         }
                         _ => {
                             // Zero normal gradient: the face value is the cell value.
@@ -2391,6 +2395,7 @@ fn advance_turbulence(
                 &source,
                 nu_tilde_inlet,
                 0.0,
+                None,
                 alpha,
                 sweeps,
                 &grad_sa,
@@ -2414,9 +2419,26 @@ fn advance_turbulence(
             };
             let grad_k = least_squares_gradients(mesh, cell_faces, &turb.k)?;
             let grad_w = least_squares_gradients(mesh, cell_faces, &turb.omega)?;
-            let d_min = wall_dist.iter().cloned().fold(f64::INFINITY, f64::min);
-            let omega_wall =
-                (6.0 * nu / (SST_BETA_STAR * (0.5 * d_min).powi(2))).clamp(1e-3, OMEGA_CEILING); // floor: Menter's omega far-field lower bound, not a divisor guard; d_min > 0
+            // Menter (1994) exact local wall Dirichlet BC per wall face:
+            // omega_wall(f) = 60 * nu / (beta_1 * y_1^2), using that owner
+            // cell's own wall distance rather than a global d_min that would
+            // inflate coarse wake/TE walls by 1e6x on stretched meshes.
+            let omega_wall_faces: Vec<f64> = mesh
+                .faces
+                .iter()
+                .map(|f| {
+                    if f.neighbor.is_none() && matches!(f.bc, Some(FluidBcKind::Wall)) {
+                        let y1 = wall_dist[f.owner];
+                        if y1.is_finite() && y1 > 0.0 {
+                            (60.0 * nu / (SST_BETA1 * y1 * y1)).clamp(OMEGA_FLOOR, OMEGA_CEILING)
+                        } else {
+                            OMEGA_CEILING
+                        }
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
             let cross = |i: usize, om: f64, f1: f64| {
                 2.0 * (1.0 - f1) * SST_SIGMA_W2 * dot(grad_k[i], grad_w[i]) / om
             };
@@ -2443,6 +2465,7 @@ fn advance_turbulence(
                 &source,
                 k_inlet,
                 0.0,
+                None,
                 alpha,
                 sweeps,
                 &grad_k,
@@ -2476,7 +2499,8 @@ fn advance_turbulence(
                 &sink,
                 &source,
                 omega_inlet,
-                omega_wall,
+                OMEGA_FLOOR,
+                Some(&omega_wall_faces),
                 alpha,
                 sweeps,
                 &grad_w,
@@ -3955,20 +3979,32 @@ fn solve_unstructured_rans_internal(
                 f.normal_area,
             );
             if let Some(nbr) = f.neighbor {
-                let d_f = 0.5 * (d_cell[own] + d_cell[nbr]);
                 let n_hat = [
                     f.normal_area[0] / f.area,
                     f.normal_area[1] / f.area,
                     f.normal_area[2] / f.area,
                 ];
-                let dp_dn = (p[nbr] - p[own]) / face_dist[fid];
+                // Non-orthogonal minimum-correction projection: divide by the
+                // component of the centroid-to-centroid unit vector along n_hat
+                // so skewed boundary-layer faces do not distort Rhie-Chow.
+                let d_vec = sub(mesh.cells[nbr].centroid, mesh.cells[own].centroid);
+                let cos_no = (dot(d_vec, n_hat) / face_dist[fid]).clamp(0.2, 1.0);
+                let dp_dn = (p[nbr] - p[own]) / (face_dist[fid] * cos_no);
                 let grad_p_face = [n_hat[0] * dp_dn, n_hat[1] * dp_dn, n_hat[2] * dp_dn];
+                let d_own_c = dot(sub(f.center, mesh.cells[own].centroid), n_hat).abs();
+                let d_nbr_c = dot(sub(mesh.cells[nbr].centroid, f.center), n_hat).abs();
+                let d_sum = d_own_c + d_nbr_c;
+                let w_f = if d_sum > 0.0 { d_nbr_c / d_sum } else { 0.5 };
+                let d_f = w_f * d_cell[own] + (1.0 - w_f) * d_cell[nbr];
                 let corr = [
-                    0.5 * (d_cell[own] * grad_p_cell[own][0] + d_cell[nbr] * grad_p_cell[nbr][0])
+                    (w_f * d_cell[own] * grad_p_cell[own][0]
+                        + (1.0 - w_f) * d_cell[nbr] * grad_p_cell[nbr][0])
                         - d_f * grad_p_face[0],
-                    0.5 * (d_cell[own] * grad_p_cell[own][1] + d_cell[nbr] * grad_p_cell[nbr][1])
+                    (w_f * d_cell[own] * grad_p_cell[own][1]
+                        + (1.0 - w_f) * d_cell[nbr] * grad_p_cell[nbr][1])
                         - d_f * grad_p_face[1],
-                    0.5 * (d_cell[own] * grad_p_cell[own][2] + d_cell[nbr] * grad_p_cell[nbr][2])
+                    (w_f * d_cell[own] * grad_p_cell[own][2]
+                        + (1.0 - w_f) * d_cell[nbr] * grad_p_cell[nbr][2])
                         - d_f * grad_p_face[2],
                 ];
                 flux += dot(corr, f.normal_area);
@@ -4280,15 +4316,14 @@ fn solve_unstructured_rans_internal(
                 }
             }
         }
-        if _iter + 1 >= cfg.iterations
-            && tolerance_stop_reached(
-                cfg.momentum_residual_tol,
-                velocity_change / freestream,
-                continuity / mass_scale,
-                turbulence_change,
-                &cl_history,
-                &cd_history,
-            )
+        if tolerance_stop_reached(
+            cfg.momentum_residual_tol,
+            velocity_change / freestream,
+            continuity / mass_scale,
+            turbulence_change,
+            &cl_history,
+            &cd_history,
+        )
         {
             converged_to_tolerance = true;
             break;
