@@ -278,7 +278,26 @@ impl CadTopologySelectionState {
     }
 
     /// Assign a persistent engineering name to the currently selected entity.
+    /// Fail-closed on overwrite: reusing a name that is already `Resolved`
+    /// to a *different* entity refuses instead of silently rebinding it
+    /// (use [`Self::assign_name_confirmed`] after explicit user
+    /// confirmation). Re-assigning the same entity, or re-picking a name
+    /// whose selection is `Ambiguous`/`Lost`, needs no confirmation.
     pub fn assign_name(&mut self, name: impl Into<String>) -> Result<(), String> {
+        self.assign_name_inner(name, false)
+    }
+
+    /// [`Self::assign_name`] with overwrite of a `Resolved` selection
+    /// explicitly confirmed by the user.
+    pub fn assign_name_confirmed(&mut self, name: impl Into<String>) -> Result<(), String> {
+        self.assign_name_inner(name, true)
+    }
+
+    fn assign_name_inner(
+        &mut self,
+        name: impl Into<String>,
+        overwrite_confirmed: bool,
+    ) -> Result<(), String> {
         let n = name.into();
         if n.trim().is_empty() {
             return Err("persistent selection name must not be empty".into());
@@ -286,6 +305,21 @@ impl CadTopologySelectionState {
         let Some((kind, id)) = self.active_items.first().cloned() else {
             return Err("select a topology entity before assigning a persistent name".into());
         };
+        if !overwrite_confirmed {
+            if let Some(existing) = self.named_selections.iter().find(|s| s.name == n) {
+                if existing.status == SelectionResolveStatus::Resolved
+                    && (existing.kind != kind || existing.kernel_id.as_deref() != Some(&id))
+                {
+                    return Err(format!(
+                        "selection_name_overwrite_refused: '{n}' is already Resolved to \
+                         {:?} '{}'; assigning it to {kind:?} '{id}' would silently \
+                         rebind it — confirm the overwrite explicitly",
+                        existing.kind,
+                        existing.kernel_id.as_deref().unwrap_or("none"),
+                    ));
+                }
+            }
+        }
         if let Some(existing) = self.named_selections.iter_mut().find(|s| s.name == n) {
             existing.kind = kind;
             existing.kernel_id = Some(id);
@@ -702,6 +736,31 @@ mod tests {
         assert!(sel.named_selections[0].kernel_id.is_none());
         sel.clear();
         assert!(sel.active_items.is_empty());
+    }
+
+    #[test]
+    fn assign_name_refuses_silent_overwrite_of_resolved_selection() {
+        let mut sel = CadTopologySelectionState::default();
+        sel.select(TopologyEntityKind::Face, "F7", false);
+        sel.assign_name("FixedSupport_01").unwrap();
+        // Same entity again: fine. Different entity: refused, unchanged.
+        sel.assign_name("FixedSupport_01").unwrap();
+        sel.select(TopologyEntityKind::Face, "F9", false);
+        let err = sel.assign_name("FixedSupport_01").unwrap_err();
+        assert!(err.contains("selection_name_overwrite_refused"), "{err}");
+        assert_eq!(
+            sel.named_selections[0].kernel_id.as_deref(),
+            Some("F7"),
+            "refused overwrite must not rebind"
+        );
+        // Explicit confirmation rebinds.
+        sel.assign_name_confirmed("FixedSupport_01").unwrap();
+        assert_eq!(sel.named_selections[0].kernel_id.as_deref(), Some("F9"));
+        // Re-picking a Lost name needs no confirmation.
+        assert!(sel.mark_resolution("FixedSupport_01", SelectionResolveStatus::Lost));
+        sel.select(TopologyEntityKind::Face, "F7", false);
+        sel.assign_name("FixedSupport_01").unwrap();
+        assert_eq!(sel.named_selections[0].status, SelectionResolveStatus::Resolved);
     }
 
     #[test]

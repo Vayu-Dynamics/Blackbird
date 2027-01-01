@@ -262,6 +262,10 @@ pub struct CadPanelState {
     pub last_pick: Option<FacePick>,
     pub manual_entity_id: String,
     pub new_selection_name: String,
+    /// Armed overwrite confirmation: (name, kind, kernel_id) of a refused
+    /// `assign_selection_name` attempt. Repeating the identical attempt
+    /// confirms; any other attempt re-arms or clears it.
+    pub pending_selection_overwrite: Option<(String, TopologyEntityKind, String)>,
     pub mesh_study_cfg: MeshStudyConfig,
     pub mesh_study_report: Option<MeshStudyReport>,
     pub analysis_status: AnalysisStatus,
@@ -751,6 +755,7 @@ impl CadPanelState {
             last_pick: None,
             manual_entity_id: String::new(),
             new_selection_name: "FixedSupport_01".to_string(),
+            pending_selection_overwrite: None,
             mesh_study_cfg: MeshStudyConfig::default(),
             mesh_study_report: None,
             analysis_status: AnalysisStatus::NoAnalysis,
@@ -1013,6 +1018,173 @@ impl CadPanelState {
                 "Exact recompute complete via {backend}: {face_count} kernel faces; {provenance}. {} named selection(s) need re-picking.",
                 blocking.len()
             );
+        }
+    }
+
+    /// Manual kernel-ID entry (Topology tab "Select"), fail-closed: the
+    /// typed ID is validated against the installed exact-recompute
+    /// topology before it can become the active selection, so a typed,
+    /// nonexistent entity can never be named `Resolved` and trusted by
+    /// preflight. Face IDs accept `F7` or `7`, edge IDs `E3` or `3`
+    /// (canonicalised to the pick/rebind spelling); vertex/body refuse by
+    /// name because the kernel topology reports no vertex/body IDs to
+    /// validate against. No exact report, a stale report, or a report
+    /// without topology all refuse. A refusal leaves the selection
+    /// unchanged and mirrors the reason into `last_error`.
+    pub fn select_manual_entity(&mut self) -> Result<String, String> {
+        let refuse = |panel: &mut Self, msg: String| {
+            panel.last_error = Some(msg.clone());
+            Err(msg)
+        };
+        let raw = self.manual_entity_id.trim().to_string();
+        if raw.is_empty() {
+            return refuse(
+                self,
+                "topology_manual_id_empty: enter a kernel face/edge ID (e.g. F7) \
+                 from the exact-recompute topology"
+                    .to_string(),
+            );
+        }
+        let (prefix, kind_label) = match self.selection_filter {
+            TopologyEntityKind::Face => ('F', "face"),
+            TopologyEntityKind::Edge => ('E', "edge"),
+            TopologyEntityKind::Vertex | TopologyEntityKind::Body => {
+                return refuse(
+                    self,
+                    format!(
+                        "topology_manual_unsupported_kind: manual {:?} entry is \
+                         refused — the exact kernel topology reports face/edge IDs \
+                         only, so a typed {:?} ID cannot be verified to exist",
+                        self.selection_filter, self.selection_filter
+                    ),
+                );
+            }
+        };
+        let digits = raw
+            .strip_prefix(prefix)
+            .or_else(|| raw.strip_prefix(prefix.to_ascii_lowercase()))
+            .unwrap_or(&raw);
+        let Ok(kernel_id) = digits.parse::<usize>() else {
+            return refuse(
+                self,
+                format!(
+                    "topology_manual_id_malformed: '{raw}' is not a kernel {kind_label} \
+                     ID; use {prefix}<number> as reported by exact recompute (e.g. {prefix}7)"
+                ),
+            );
+        };
+        let Some(report) = &self.exact_report else {
+            return refuse(
+                self,
+                "topology_manual_exact_report_unavailable: no exact recompute \
+                 installed; run exact recompute before entering a kernel ID \
+                 (an unverified ID will not be selected)"
+                    .to_string(),
+            );
+        };
+        let current_hash = self.geometry_hash();
+        if self.exact_report_geometry_hash.as_deref() != Some(current_hash.as_str()) {
+            return refuse(
+                self,
+                format!(
+                    "topology_manual_stale_revision: document geometry changed since \
+                     exact recompute (report geometry hash {}, current {}); run exact \
+                     recompute again before entering a kernel ID",
+                    self.exact_report_geometry_hash.as_deref().unwrap_or("none"),
+                    current_hash
+                ),
+            );
+        }
+        let Some(topology) = &report.topology else {
+            return refuse(
+                self,
+                "topology_manual_topology_unavailable: exact report carries no \
+                 kernel topology to validate the ID against; manual entry refuses \
+                 rather than guessing"
+                    .to_string(),
+            );
+        };
+        let (exists, reported) = match self.selection_filter {
+            TopologyEntityKind::Face => (
+                topology.faces.iter().any(|f| f.kernel_id == kernel_id),
+                topology.faces.len(),
+            ),
+            TopologyEntityKind::Edge => (
+                topology.edges.iter().any(|e| e.kernel_id == kernel_id),
+                topology.edges.len(),
+            ),
+            TopologyEntityKind::Vertex | TopologyEntityKind::Body => unreachable!(),
+        };
+        if !exists {
+            return refuse(
+                self,
+                format!(
+                    "topology_manual_id_not_found: kernel {kind_label} {prefix}{kernel_id} \
+                     does not exist in the exact-recompute topology ({reported} \
+                     {kind_label}(s) reported); nothing was selected"
+                ),
+            );
+        }
+        let canonical = format!("{prefix}{kernel_id}");
+        self.selection
+            .select(self.selection_filter, canonical.clone(), false);
+        self.pending_selection_overwrite = None;
+        self.last_error = None;
+        self.last_message = format!(
+            "Selected {:?} '{canonical}' (verified against exact-recompute topology).",
+            self.selection_filter
+        );
+        Ok(canonical)
+    }
+
+    /// "Assign to Selected" with explicit overwrite confirmation: the
+    /// first attempt to reuse a name already `Resolved` to a different
+    /// entity refuses and arms confirmation; repeating the identical
+    /// attempt confirms the overwrite. Any other outcome clears the arm.
+    pub fn assign_selection_name(&mut self) -> Result<(), String> {
+        let name = self.new_selection_name.trim().to_string();
+        let attempt = self
+            .selection
+            .active_items
+            .first()
+            .map(|(kind, id)| (name.clone(), *kind, id.clone()));
+        if attempt.is_some() && self.pending_selection_overwrite == attempt {
+            self.pending_selection_overwrite = None;
+            return match self.selection.assign_name_confirmed(&name) {
+                Ok(()) => {
+                    self.last_error = None;
+                    self.last_message =
+                        format!("Assigned persistent name '{name}' (overwrite confirmed).");
+                    Ok(())
+                }
+                Err(e) => {
+                    self.last_error = Some(e.clone());
+                    Err(e)
+                }
+            };
+        }
+        match self.selection.assign_name(&name) {
+            Ok(()) => {
+                self.pending_selection_overwrite = None;
+                self.last_error = None;
+                self.last_message = format!("Assigned persistent name '{name}'.");
+                Ok(())
+            }
+            Err(e) => {
+                self.pending_selection_overwrite = if e.starts_with("selection_name_overwrite_refused")
+                {
+                    attempt
+                } else {
+                    None
+                };
+                let e = if self.pending_selection_overwrite.is_some() {
+                    format!("{e}. Click Assign again to confirm.")
+                } else {
+                    e
+                };
+                self.last_error = Some(e.clone());
+                Err(e)
+            }
         }
     }
 
@@ -2583,9 +2755,26 @@ impl CadPanelState {
                     TopologyEntityKind::Vertex,
                     TopologyEntityKind::Body,
                 ] {
-                    ui.selectable_value(&mut self.selection_filter, kind, format!("{kind:?}"));
+                    // Vertex/Body: kernel topology reports no such IDs and
+                    // picking is face-only, so the filter is disabled with
+                    // the reason below instead of offering a dead path.
+                    let enabled = matches!(
+                        kind,
+                        TopologyEntityKind::Face | TopologyEntityKind::Edge
+                    );
+                    let resp = ui.add_enabled(
+                        enabled,
+                        egui::Button::selectable(
+                            self.selection_filter == kind,
+                            format!("{kind:?}"),
+                        ),
+                    );
+                    if resp.clicked() {
+                        self.selection_filter = kind;
+                    }
                 }
             });
+            ui.small("Vertex/Body selection is unavailable: exact kernel topology reports face/edge IDs only. Face picking in the viewport; edge IDs by validated manual entry.");
             ui.add_space(4.0);
             self.draw_pick_viewport(ui, t, density);
             ui.separator();
@@ -2593,20 +2782,18 @@ impl CadPanelState {
                 ui.label("Kernel ID:");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.manual_entity_id)
-                        .hint_text("e.g. Face from OCCT topology")
+                        .hint_text("e.g. F7 (face) or E3 (edge)")
                         .desired_width(180.0),
                 );
                 if ui_kit::secondary_button(ui, "Select", t, density).clicked() {
-                    let id = self.manual_entity_id.trim();
-                    if !id.is_empty() {
-                        self.selection.select(self.selection_filter, id, false);
-                        self.last_message = format!("Selected {:?} '{id}'.", self.selection_filter);
-                    }
+                    // Fail-closed: validated against exact-recompute
+                    // topology; refusal reason lands in last_error.
+                    let _ = self.select_manual_entity();
                 }
             });
             ui.separator();
             if self.selection.named_selections.is_empty() {
-                ui.small("No persistent named selections assigned yet. Pick a real B-rep entity in the viewport or enter a kernel topology ID after exact recompute.");
+                ui.small("No persistent named selections assigned yet. Pick a real B-rep face in the viewport or enter a kernel ID (F7/E3) — it is validated against the exact-recompute topology before selection.");
             } else {
                 for sel in &self.selection.named_selections {
                     let tone = match sel.status {
@@ -2632,15 +2819,9 @@ impl CadPanelState {
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.new_selection_name).desired_width(180.0));
                 if ui_kit::secondary_button(ui, "Assign to Selected", t, density).clicked() {
-                    if let Err(e) = self.selection.assign_name(self.new_selection_name.trim()) {
-                        self.last_error = Some(e);
-                    } else {
-                        self.last_error = None;
-                        self.last_message = format!(
-                            "Assigned persistent name '{}'.",
-                            self.new_selection_name.trim()
-                        );
-                    }
+                    // Overwriting a Resolved name needs a second,
+                    // identical click to confirm (see assign_selection_name).
+                    let _ = self.assign_selection_name();
                 }
                 if ui_kit::secondary_button(ui, "Clear Selection", t, density).clicked() {
                     self.selection.clear();
@@ -3397,6 +3578,104 @@ mod tests {
         assert_eq!(by_name("load").status, SelectionResolveStatus::Lost);
         assert!(by_name("load").kernel_id.is_none());
         assert!(panel.is_dirty, "rebound anchor geometry must dirty the doc");
+    }
+
+    #[test]
+    fn manual_kernel_id_entry_is_validated_against_exact_topology() {
+        use blackbird_cad::kernel::KernelEdge;
+
+        // No exact report: typed ID refuses, nothing selected/named.
+        let mut panel = CadPanelState::new();
+        panel.manual_entity_id = "F7".into();
+        let err = panel.select_manual_entity().unwrap_err();
+        assert!(err.contains("topology_manual_exact_report_unavailable"), "{err}");
+        assert!(panel.selection.active_items.is_empty());
+        assert!(panel.assign_selection_name().is_err());
+        assert!(panel.selection.named_selections.is_empty());
+
+        // Synthetic topology: faces F7/F9; add edge E5.
+        let mut panel = pick_panel(true);
+        panel
+            .exact_report
+            .as_mut()
+            .unwrap()
+            .topology
+            .as_mut()
+            .unwrap()
+            .edges
+            .push(KernelEdge {
+                kernel_id: 5,
+                curve_type: "line".into(),
+                length_m: 1.0,
+                midpoint_m: [0.0, 0.0, 0.0],
+                tangent: [1.0, 0.0, 0.0],
+                face_ids: vec![7],
+            });
+
+        // Nonexistent / malformed IDs refuse and leave selection unchanged.
+        for bad in ["F99", "Face_A", "F", "F-1", ""] {
+            panel.manual_entity_id = bad.into();
+            assert!(panel.select_manual_entity().is_err(), "{bad}");
+            assert!(panel.selection.active_items.is_empty(), "{bad}");
+        }
+        // Vertex/Body cannot be verified: refuse by name.
+        panel.selection_filter = TopologyEntityKind::Vertex;
+        panel.manual_entity_id = "V1".into();
+        let err = panel.select_manual_entity().unwrap_err();
+        assert!(err.contains("topology_manual_unsupported_kind"), "{err}");
+
+        // Existing face (bare number canonicalises) and edge select.
+        panel.selection_filter = TopologyEntityKind::Face;
+        panel.manual_entity_id = "7".into();
+        assert_eq!(panel.select_manual_entity().unwrap(), "F7");
+        panel.new_selection_name = "FixedSupport_01".into();
+        panel.assign_selection_name().unwrap();
+        assert_eq!(
+            panel.selection.named_selections[0].status,
+            SelectionResolveStatus::Resolved
+        );
+        panel.selection_filter = TopologyEntityKind::Edge;
+        panel.manual_entity_id = "E5".into();
+        assert_eq!(panel.select_manual_entity().unwrap(), "E5");
+        panel.manual_entity_id = "E6".into();
+        assert!(panel.select_manual_entity().is_err());
+        assert_eq!(
+            panel.selection.active_items,
+            vec![(TopologyEntityKind::Edge, "E5".to_string())],
+            "refusal keeps prior selection"
+        );
+
+        // Stale report refuses even a real ID.
+        panel.selection_filter = TopologyEntityKind::Face;
+        panel.manual_entity_id = "F9".into();
+        panel.exact_report_geometry_hash = Some("stale-hash".into());
+        let err = panel.select_manual_entity().unwrap_err();
+        assert!(err.contains("topology_manual_stale_revision"), "{err}");
+    }
+
+    #[test]
+    fn assign_selection_name_overwrite_needs_second_identical_click() {
+        let mut panel = pick_panel(true);
+        panel.manual_entity_id = "F7".into();
+        panel.select_manual_entity().unwrap();
+        panel.new_selection_name = "FixedSupport_01".into();
+        panel.assign_selection_name().unwrap();
+
+        panel.manual_entity_id = "F9".into();
+        panel.select_manual_entity().unwrap();
+        let err = panel.assign_selection_name().unwrap_err();
+        assert!(err.contains("Click Assign again to confirm"), "{err}");
+        assert_eq!(
+            panel.selection.named_selections[0].kernel_id.as_deref(),
+            Some("F7")
+        );
+        // Identical repeat confirms.
+        panel.assign_selection_name().unwrap();
+        assert_eq!(
+            panel.selection.named_selections[0].kernel_id.as_deref(),
+            Some("F9")
+        );
+        assert!(panel.pending_selection_overwrite.is_none());
     }
 
     #[test]
