@@ -431,6 +431,15 @@ enum Commands {
         #[arg(long)]
         materials_dir: Option<PathBuf>,
     },
+    /// Emit the validation table (live gates + recorded S2/S3/S4, RED shown)
+    ValidationTable {
+        /// Output format: markdown (default) or json
+        #[arg(long, default_value = "markdown")]
+        format: String,
+        /// Materials directory (default "materials" relative to repo root)
+        #[arg(long)]
+        materials_dir: Option<PathBuf>,
+    },
     /// Run canonical, airfoil, scene, structural, and system verification gates
     Verify {
         /// Comma-separated verify groups to run (default: all groups)
@@ -4942,6 +4951,10 @@ fn dispatch(cli: Cli) -> Result<()> {
             format,
             materials_dir,
         } => cmd_benchmark_suite(&format, materials_dir.as_deref()),
+        Commands::ValidationTable {
+            format,
+            materials_dir,
+        } => cmd_validation_table(&format, materials_dir.as_deref()),
         Commands::Verify { group, cases, list_groups } => {
             cmd_verify(group.as_deref(), cases.as_deref(), list_groups, &ext_flags)
         }
@@ -7935,6 +7948,42 @@ fn cmd_benchmark_suite(format: &str, materials_dir: Option<&Path>) -> Result<()>
     }
     if !all_green {
         anyhow::bail!("one or more roadmap benchmark gates failed");
+    }
+    Ok(())
+}
+
+fn cmd_validation_table(format: &str, materials_dir: Option<&Path>) -> Result<()> {
+    let mat_dir = materials_dir.unwrap_or_else(|| Path::new("materials"));
+    let project_root = Path::new(".");
+    let rows = blackbird_solvers::benchmark::validation_table(
+        mat_dir.is_dir().then_some(mat_dir),
+        project_root,
+    );
+    match format {
+        "markdown" | "md" => {
+            print!(
+                "{}",
+                blackbird_solvers::benchmark::format_validation_table_markdown(&rows)
+            );
+        }
+        "json" => {
+            println!("{}", serde_json::to_string_pretty(&rows)?);
+        }
+        other => anyhow::bail!("unsupported --format '{other}' (expected markdown or json)"),
+    }
+    // Recorded RED rows (S2/S4) and NOT RUN rows are reported, not a CLI
+    // failure: they are known, measured state. A live row turning RED is
+    // a regression in this run and fails the command (and CI).
+    let live_red: Vec<&str> = rows
+        .iter()
+        .filter(|r| r.verdict == "RED" && r.evidence.starts_with("live:"))
+        .map(|r| r.id.as_str())
+        .collect();
+    if !live_red.is_empty() {
+        anyhow::bail!(
+            "live validation gate(s) RED in this run: {}",
+            live_red.join(", ")
+        );
     }
     Ok(())
 }
