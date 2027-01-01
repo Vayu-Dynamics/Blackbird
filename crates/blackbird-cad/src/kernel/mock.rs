@@ -46,6 +46,10 @@ fn all_capabilities() -> KernelCapabilities {
         transform: true,
         mirror: true,
         pattern: true,
+        revolve: false,
+        sweep: false,
+        loft: false,
+        draft: false,
         topology: false,
         formats: vec!["step_ap214".into(), "stl".into()],
     }
@@ -287,7 +291,11 @@ impl GeometryKernel for MockKernel {
             | GeometryOperation::Hole { .. }
             | GeometryOperation::TransformSolid { .. }
             | GeometryOperation::MirrorSolid { .. }
-            | GeometryOperation::LinearPatternSolid { .. } => {
+            | GeometryOperation::LinearPatternSolid { .. }
+            | GeometryOperation::RevolveProfile { .. }
+            | GeometryOperation::SweepProfile { .. }
+            | GeometryOperation::LoftProfiles { .. }
+            | GeometryOperation::DraftSolid { .. } => {
                 response.output_step = request.output.step_path.clone();
             }
             GeometryOperation::Tessellate { .. } => {
