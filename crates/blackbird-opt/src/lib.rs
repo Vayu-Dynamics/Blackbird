@@ -12,6 +12,7 @@
 //! Every entry point validates its inputs and returns [`OptError`] rather than
 //! panicking on a bad matrix or an inconsistent evaluation.
 
+pub mod adjoint;
 pub mod robustness;
 pub mod rom;
 
