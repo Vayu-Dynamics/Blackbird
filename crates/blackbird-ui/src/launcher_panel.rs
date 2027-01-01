@@ -43,63 +43,13 @@ pub fn default_launcher_path() -> String {
     "launcher.json".to_string()
 }
 
-/// One external engineering tool probed lazily by the Launcher Doctor strip.
-#[derive(Debug, Clone)]
-pub struct ToolStatus {
-    pub name: &'static str,
-    pub available: bool,
-    pub hint: &'static str,
-}
+use blackbird_core::doctor::{probe_external_tools_with_kernel, ToolCheck};
 
-fn tool_on_path(bin: &str) -> bool {
-    let path_var = std::env::var_os("PATH").unwrap_or_default();
-    for dir in std::env::split_paths(&path_var) {
-        if dir.join(bin).is_file() {
-            return true;
-        }
-        #[cfg(windows)]
-        if dir.join(format!("{bin}.exe")).is_file() {
-            return true;
-        }
-    }
-    false
-}
-
-/// Lightweight, non-blocking check for external CAD/CAE binaries (runs once on
-/// Launcher construction, never per frame).
-pub fn probe_external_tools() -> Vec<ToolStatus> {
-    let has_ocp = blackbird_cad::kernel::discover_external_kernel().is_some();
-    let has_gmsh = tool_on_path("gmsh")
-        || std::path::Path::new(".tools/venv/Scripts/gmsh.exe").exists();
-    let has_ccx = tool_on_path("ccx")
-        || std::path::Path::new(".tools/calculix/ccx.exe").exists();
-    vec![
-        ToolStatus {
-            name: "OCCT/FreeCAD",
-            available: has_ocp,
-            hint: "scripts/setup-external-tools.ps1",
-        },
-        ToolStatus {
-            name: "Gmsh",
-            available: has_gmsh,
-            hint: "install Gmsh >= 4.12",
-        },
-        ToolStatus {
-            name: "CalculiX",
-            available: has_ccx,
-            hint: "install ccx >= 2.21",
-        },
-        ToolStatus {
-            name: "SU2_CFD",
-            available: tool_on_path("SU2_CFD"),
-            hint: "Linux/WSL2 external oracle",
-        },
-        ToolStatus {
-            name: "OpenFOAM",
-            available: tool_on_path("simpleFoam"),
-            hint: "Linux/WSL2 external oracle",
-        },
-    ]
+/// Runs the cross-platform external tool probe (called off the UI thread).
+pub fn probe_external_tools() -> Vec<ToolCheck> {
+    let kernel_path = blackbird_cad::kernel::discover_external_kernel()
+        .map(|k| k.config().program.clone());
+    probe_external_tools_with_kernel(kernel_path)
 }
 
 /// Launcher window state.
@@ -111,8 +61,10 @@ pub struct LauncherPanel {
     pub save_path: String,
     /// Last action result / refusal, shown in the footer.
     pub notice: String,
-    /// Lazily populated external tool probe results (cached, never polled per frame).
-    tools: Option<Vec<ToolStatus>>,
+    /// Cached external tool probe results populated on a background thread.
+    tools: Option<Vec<ToolCheck>>,
+    /// In-flight background probe receiver, if running.
+    tools_rx: Option<std::sync::mpsc::Receiver<Vec<ToolCheck>>>,
 }
 
 impl Default for LauncherPanel {
@@ -150,6 +102,24 @@ impl LauncherPanel {
             save_path: default_launcher_path(),
             notice,
             tools: None,
+            tools_rx: None,
+        }
+    }
+
+    fn start_tool_probe(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.tools_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(probe_external_tools());
+        });
+    }
+
+    fn poll_tool_probe(&mut self) {
+        if let Some(rx) = &self.tools_rx {
+            if let Ok(results) = rx.try_recv() {
+                self.tools = Some(results);
+                self.tools_rx = None;
+            }
         }
     }
 
@@ -315,7 +285,7 @@ impl LauncherPanel {
                 });
                 if self.selection.profile == LauncherProfile::Rocketry {
                     ui.label(
-                        "Rocketry is partial: 2D/3D compressible (C14) is MISSING; \
+                        "Rocketry is partial: 2D/3D compressible (C14) is PARTIAL; \
                          today it is 1D compressible + structures + rigid.",
                     );
                 }
@@ -402,20 +372,28 @@ impl LauncherPanel {
                     }
                     cols[1].separator();
                     cols[1].heading("External Tools Doctor");
-                    let tools = self.tools.get_or_insert_with(probe_external_tools);
-                    for t in tools.iter() {
-                        cols[1].horizontal(|ui| {
-                            if t.available {
-                                ui.colored_label(egui::Color32::from_rgb(76, 175, 80), "OK");
-                                ui.label(t.name);
-                            } else {
-                                ui.colored_label(egui::Color32::from_gray(150), "--");
-                                ui.label(format!("{} ({})", t.name, t.hint));
-                            }
-                        });
+                    self.poll_tool_probe();
+                    if self.tools.is_none() && self.tools_rx.is_none() {
+                        self.start_tool_probe();
+                    }
+                    if let Some(tools) = &self.tools {
+                        for t in tools.iter() {
+                            cols[1].horizontal(|ui| {
+                                if t.available {
+                                    ui.colored_label(egui::Color32::from_rgb(76, 175, 80), "OK");
+                                    ui.label(t.name);
+                                } else {
+                                    ui.colored_label(egui::Color32::from_gray(150), "--");
+                                    ui.label(format!("{} ({})", t.name, t.install_hint));
+                                }
+                            });
+                        }
+                    } else {
+                        cols[1].label("Checking external tools in background...");
                     }
                     if cols[1].small_button("Re-check tools").clicked() {
-                        self.tools = Some(probe_external_tools());
+                        self.tools = None;
+                        self.start_tool_probe();
                     }
                 });
 
@@ -443,6 +421,7 @@ mod tests {
             save_path: default_launcher_path(),
             notice: String::new(),
             tools: None,
+            tools_rx: None,
         };
         panel.toggle("C11", true);
         assert!(panel.selection.is_enabled("B1"));
@@ -464,6 +443,7 @@ mod tests {
             save_path: default_launcher_path(),
             notice: String::new(),
             tools: None,
+            tools_rx: None,
         }
     }
 
