@@ -463,6 +463,8 @@ pub struct ValidationRow {
     pub evidence: String,
 }
 
+// One argument per table column; a params struct would only rename them.
+#[allow(clippy::too_many_arguments)]
 fn row(
     id: &str,
     case: &str,
