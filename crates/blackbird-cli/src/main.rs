@@ -61,7 +61,12 @@ use cli_contract::{attach_verdict, diagnostic, envelope, CliError, EnvelopeInput
 // that is physically wrong must reach the named validation that
 // refuses it, not die in the argument parser.
 #[derive(Parser)]
-#[command(name = "blackbird", version, about = "Blackbird headless physics simulator")]
+#[command(
+    name = "blackbird",
+    version,
+    about = "Blackbird headless physics simulator",
+    after_help = "Examples:\n  blackbird doctor\n  blackbird run cases/aircraft_trainer/scene.json\n  blackbird --error-format json run cases/aircraft_trainer/scene.json"
+)]
 struct Cli {
     /// Extension boot profile: `standard` (default, load everything
     /// discovered), `core` (load nothing), or `auto` (load what a scene names)
@@ -285,6 +290,7 @@ enum Commands {
         airspeed: f64,
     },
     /// Check external CAD/CAE tools (OCCT, Gmsh, CalculiX, SU2, OpenFOAM) and GPU health
+    #[command(after_help = "Examples:\n  blackbird doctor\n  blackbird doctor --json")]
     Doctor {
         /// Emit structured JSON instead of a human-readable table
         #[arg(long)]
