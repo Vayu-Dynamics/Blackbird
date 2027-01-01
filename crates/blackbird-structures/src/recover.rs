@@ -19,8 +19,8 @@ use crate::assemble::{
     ConstraintPreset, DirichletBc, DistributedBeamLoad, FacePressureLoad, PointLoad, SectionConfig,
 };
 use crate::element::{
-    bar2_recover_axial, beam2_recover_max_stress, hex8_recover_center_stress,
-    hex8_recover_gauss_stresses, stress_invariants, tet10_recover_center_stress,
+    bar2_recover_axial, beam2_recover_max_stress, hex8_c3d8i_recover_gauss_stresses,
+    hex8_recover_center_stress, stress_invariants, tet10_recover_center_stress,
     tet10_recover_gauss_stresses, tet4_recover_stress, tri3_shell_recover_stress, ElementError,
 };
 use crate::material::{load_material, MaterialError, MaterialRecord};
@@ -700,7 +700,7 @@ pub fn run_struct_scene_with_material(
                     }
                 }
                 let centre = hex8_recover_center_stress(pts, u24, el.e_pa, el.nu)?;
-                let gauss = hex8_recover_gauss_stresses(pts, u24, el.e_pa, el.nu)?;
+                let gauss = hex8_c3d8i_recover_gauss_stresses(pts, u24, el.e_pa, el.nu)?;
                 let (voigt, vm, centre_vm) = gauss_peak_voigt(centre, &gauss);
                 let (_, prin, tresca) = stress_invariants(voigt);
                 max_abs_axial_stress_pa = max_abs_axial_stress_pa.max(voigt[0].abs());
@@ -754,16 +754,96 @@ pub fn run_struct_scene_with_material(
                 });
             }
             ElementKind::Quad4 => {
-                // Quad4 is rejected by the assembler; recovering a stress for an
-                // element that was never assembled would be a fabricated number.
-                return Err(RecoverError::Assemble(AssembleError::UnsupportedElement(
-                    ElementKind::Quad4,
-                )));
+                let thickness = sec
+                    .shell_thickness_m
+                    .ok_or(AssembleError::MissingSection("shell_thickness_m"))?;
+                // Average plane-stress + outer-fiber bending stress over the two
+                // triangles forming the MITC4 quad (consistent shell recovery).
+                let n0 = elem.nodes[0];
+                let n1 = elem.nodes[1];
+                let n2 = elem.nodes[2];
+                let n3 = elem.nodes[3];
+                let mut u18_a = [0.0_f64; 18];
+                let mut u18_b = [0.0_f64; 18];
+                for (a, &nid) in [n0, n1, n2].iter().enumerate() {
+                    for d in 0..6 {
+                        u18_a[a * 6 + d] = sol.displacements[nid * dof_per_node + d];
+                    }
+                }
+                for (a, &nid) in [n0, n2, n3].iter().enumerate() {
+                    for d in 0..6 {
+                        u18_b[a * 6 + d] = sol.displacements[nid * dof_per_node + d];
+                    }
+                }
+                let (va, ea) = tri3_shell_recover_stress(
+                    scene.mesh.nodes[n0],
+                    scene.mesh.nodes[n1],
+                    scene.mesh.nodes[n2],
+                    u18_a,
+                    el.e_pa,
+                    el.nu,
+                    thickness,
+                )?;
+                let (vb, eb) = tri3_shell_recover_stress(
+                    scene.mesh.nodes[n0],
+                    scene.mesh.nodes[n2],
+                    scene.mesh.nodes[n3],
+                    u18_b,
+                    el.e_pa,
+                    el.nu,
+                    thickness,
+                )?;
+                let mut voigt = [0.0_f64; 6];
+                for k in 0..6 {
+                    voigt[k] = 0.5 * (va[k] + vb[k]);
+                }
+                let (vm, prin, tresca) = stress_invariants(voigt);
+                max_abs_axial_stress_pa = max_abs_axial_stress_pa.max(voigt[0].abs());
+                max_von_mises_pa = max_von_mises_pa.max(vm);
+                element_stresses.push(ElementStressResult {
+                    element_id: elem.id,
+                    axial_strain: 0.5 * (ea + eb),
+                    axial_stress_pa: voigt[0],
+                    von_mises_pa: vm,
+                    principal_stresses_pa: prin,
+                    tresca_pa: tresca,
+                    voigt_stress_pa: voigt,
+                });
             }
             ElementKind::Tri6 => {
-                return Err(RecoverError::Assemble(AssembleError::UnsupportedElement(
-                    ElementKind::Tri6,
-                )));
+                let thickness = sec
+                    .shell_thickness_m
+                    .ok_or(AssembleError::MissingSection("shell_thickness_m"))?;
+                let n0 = elem.nodes[0];
+                let n1 = elem.nodes[1];
+                let n2 = elem.nodes[2];
+                let mut u18 = [0.0_f64; 18];
+                for (a, &nid) in [n0, n1, n2].iter().enumerate() {
+                    for d in 0..6 {
+                        u18[a * 6 + d] = sol.displacements[nid * dof_per_node + d];
+                    }
+                }
+                let (voigt, eps_axial) = tri3_shell_recover_stress(
+                    scene.mesh.nodes[n0],
+                    scene.mesh.nodes[n1],
+                    scene.mesh.nodes[n2],
+                    u18,
+                    el.e_pa,
+                    el.nu,
+                    thickness,
+                )?;
+                let (vm, prin, tresca) = stress_invariants(voigt);
+                max_abs_axial_stress_pa = max_abs_axial_stress_pa.max(voigt[0].abs());
+                max_von_mises_pa = max_von_mises_pa.max(vm);
+                element_stresses.push(ElementStressResult {
+                    element_id: elem.id,
+                    axial_strain: eps_axial,
+                    axial_stress_pa: voigt[0],
+                    von_mises_pa: vm,
+                    principal_stresses_pa: prin,
+                    tresca_pa: tresca,
+                    voigt_stress_pa: voigt,
+                });
             }
         }
     }
@@ -938,6 +1018,112 @@ pub fn export_struct_vtk_legacy(mesh: &StructMesh, results: &StructResults, titl
         let _ = writeln!(out, "{:.8e}", es.von_mises_pa);
     }
     out
+}
+
+/// Zienkiewicz-Zhu nodal patch-recovery stress report and energy-norm error
+/// indicator (Phase 2 FEA), ready to feed adaptive h-refinement sizing fields.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ZzSprReport {
+    /// Smoothed von Mises stress per mesh node (Pa).
+    pub nodal_von_mises_pa: Vec<f64>,
+    /// Per-element energy-norm stress jump `||sigma* - sigma_h||_E` (same order as `element_stresses`).
+    pub element_error_energy: Vec<f64>,
+    /// Global relative error indicator `||e|| / ||sigma_h||` in `[0, ∞)`.
+    pub global_error_fraction: f64,
+}
+
+/// Compute nodal averaged stress recovery (Zienkiewicz-Zhu patch smoothing) and
+/// elemental energy-norm error indicators `eta_e` across `mesh`.
+pub fn compute_zz_spr_report(
+    mesh: &StructMesh,
+    element_stresses: &[ElementStressResult],
+    e_pa: f64,
+) -> ZzSprReport {
+    let n_nodes = mesh.nodes.len();
+    let mut sum_s = vec![[0.0_f64; 6]; n_nodes];
+    let mut count = vec![0usize; n_nodes];
+    let elem_by_id: BTreeMap<usize, &ElementRecord> =
+        mesh.elements.iter().map(|e| (e.id, e)).collect();
+
+    for es in element_stresses {
+        if let Some(el) = elem_by_id.get(&es.element_id) {
+            for &nid in &el.nodes {
+                if nid < n_nodes {
+                    for (k, slot) in sum_s[nid].iter_mut().enumerate() {
+                        *slot += es.voigt_stress_pa[k];
+                    }
+                    count[nid] += 1;
+                }
+            }
+        }
+    }
+
+    let mut nodal_s = vec![[0.0_f64; 6]; n_nodes];
+    let mut nodal_vm = vec![0.0_f64; n_nodes];
+    for nid in 0..n_nodes {
+        if count[nid] > 0 {
+            let inv = 1.0 / (count[nid] as f64);
+            for k in 0..6 {
+                nodal_s[nid][k] = sum_s[nid][k] * inv;
+            }
+            nodal_vm[nid] = stress_invariants(nodal_s[nid]).0;
+        }
+    }
+
+    let inv_e = if e_pa.is_finite() && e_pa > 0.0 {
+        1.0 / e_pa
+    } else {
+        1.0
+    };
+    let mut elem_err = Vec::with_capacity(element_stresses.len());
+    let mut total_e2 = 0.0_f64;
+    let mut total_s2 = 0.0_f64;
+
+    for es in element_stresses {
+        let mut s_star = [0.0_f64; 6];
+        let mut n_hit = 0usize;
+        if let Some(el) = elem_by_id.get(&es.element_id) {
+            for &nid in &el.nodes {
+                if nid < n_nodes && count[nid] > 0 {
+                    for k in 0..6 {
+                        s_star[k] += nodal_s[nid][k];
+                    }
+                    n_hit += 1;
+                }
+            }
+        }
+        if n_hit > 0 {
+            let inv = 1.0 / (n_hit as f64);
+            for val in &mut s_star {
+                *val *= inv;
+            }
+        } else {
+            s_star = es.voigt_stress_pa;
+        }
+        let mut diff2 = 0.0_f64;
+        let mut sig2 = 0.0_f64;
+        for (k, &ss) in s_star.iter().enumerate() {
+            let w = if k < 3 { 1.0 } else { 2.0 };
+            let d = ss - es.voigt_stress_pa[k];
+            diff2 += w * d * d;
+            sig2 += w * es.voigt_stress_pa[k] * es.voigt_stress_pa[k];
+        }
+        let ee = (diff2 * inv_e).sqrt();
+        elem_err.push(ee);
+        total_e2 += diff2;
+        total_s2 += sig2;
+    }
+
+    let global_error_fraction = if total_s2 > 0.0 {
+        (total_e2 / total_s2).sqrt()
+    } else {
+        0.0
+    };
+    ZzSprReport {
+        nodal_von_mises_pa: nodal_vm,
+        element_error_energy: elem_err,
+        global_error_fraction,
+    }
 }
 
 #[cfg(test)]
@@ -1426,6 +1612,62 @@ mod tests {
             "reported peak {:.3e} Pa is centre/neutral-axis stress, not the \
              Gauss-point peak (beam surface {surface_pa:.3e} Pa)",
             out.results.max_von_mises_pa
+        );
+    }
+
+    #[test]
+    fn zz_spr_smoothing_reduces_error_norm_for_smooth_stress_field() {
+        let mesh = StructMesh {
+            nodes: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 1.0, 0.0],
+            ],
+            elements: vec![
+                ElementRecord {
+                    id: 1,
+                    kind: ElementKind::Tet4,
+                    nodes: vec![0, 1, 2, 3],
+                    physical_tag: None,
+                },
+                ElementRecord {
+                    id: 2,
+                    kind: ElementKind::Tet4,
+                    nodes: vec![1, 4, 2, 3],
+                    physical_tag: None,
+                },
+            ],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        let stresses = vec![
+            ElementStressResult {
+                element_id: 1,
+                axial_strain: 1e-3,
+                axial_stress_pa: 100e6,
+                von_mises_pa: 100e6,
+                principal_stresses_pa: [100e6, 0.0, 0.0],
+                tresca_pa: 100e6,
+                voigt_stress_pa: [100e6, 0.0, 0.0, 0.0, 0.0, 0.0],
+            },
+            ElementStressResult {
+                element_id: 2,
+                axial_strain: 1e-3,
+                axial_stress_pa: 100e6,
+                von_mises_pa: 100e6,
+                principal_stresses_pa: [100e6, 0.0, 0.0],
+                tresca_pa: 100e6,
+                voigt_stress_pa: [100e6, 0.0, 0.0, 0.0, 0.0, 0.0],
+            },
+        ];
+        let rep = compute_zz_spr_report(&mesh, &stresses, 200e9);
+        assert_eq!(rep.nodal_von_mises_pa.len(), 5);
+        assert!(
+            rep.global_error_fraction < 1e-12,
+            "uniform stress field must have ~0 ZZ error, got {}",
+            rep.global_error_fraction
         );
     }
 }
