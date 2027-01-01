@@ -1998,6 +1998,99 @@ fn quad4_skewness(pts: &[[f64; 3]]) -> Option<f64> {
     max_skew.is_finite().then(|| max_skew.clamp(0.0, 1.0))
 }
 
+/// Extrudes an arbitrary 2D quad profile mesh `(nodes_2d, quads)` along a 3D
+/// sweep vector `sweep_vec` into `n_layers` valid positive-Jacobian `Hex8`
+/// solids (enables thin-walled spars, ribs, L-sections, and hollow ducts).
+pub fn generate_hex8_swept_profile(
+    nodes_2d: &[[f64; 2]],
+    quads: &[[usize; 4]],
+    sweep_vec: [f64; 3],
+    n_layers: usize,
+) -> Result<StructMesh, MeshError> {
+    if nodes_2d.is_empty() || quads.is_empty() || n_layers == 0 {
+        return Err(MeshError::InvalidMesh(
+            "swept hex profile requires non-empty nodes, quads, and n_layers > 0".into(),
+        ));
+    }
+    let sweep_len = (sweep_vec[0] * sweep_vec[0]
+        + sweep_vec[1] * sweep_vec[1]
+        + sweep_vec[2] * sweep_vec[2])
+        .sqrt();
+    if !sweep_len.is_finite() || sweep_len <= 0.0 {
+        return Err(MeshError::InvalidMesh(
+            "sweep_vec must be finite with positive length".into(),
+        ));
+    }
+    let n_prof = nodes_2d.len();
+    let mut nodes = Vec::with_capacity(n_prof * (n_layers + 1));
+    let mut node_sets: HashMap<String, Vec<usize>> = HashMap::new();
+    for layer in 0..=n_layers {
+        let t = (layer as f64) / (n_layers as f64);
+        for &[x, y] in nodes_2d {
+            let nid = nodes.len();
+            nodes.push([
+                x + t * sweep_vec[0],
+                y + t * sweep_vec[1],
+                t * sweep_vec[2],
+            ]);
+            if layer == 0 {
+                node_sets.entry("sweep_start".into()).or_default().push(nid);
+            }
+            if layer == n_layers {
+                node_sets.entry("sweep_end".into()).or_default().push(nid);
+            }
+        }
+    }
+    let mut elements = Vec::with_capacity(quads.len() * n_layers);
+    for layer in 0..n_layers {
+        let base0 = layer * n_prof;
+        let base1 = (layer + 1) * n_prof;
+        for &[a, b, c, d] in quads {
+            if a >= n_prof || b >= n_prof || c >= n_prof || d >= n_prof {
+                return Err(MeshError::InvalidMesh(
+                    "quad index out of range in swept hex profile".into(),
+                ));
+            }
+            // Ensure CCW winding in xy so extrusion along +z gives positive Jacobian.
+            let ux = nodes_2d[b][0] - nodes_2d[a][0];
+            let uy = nodes_2d[b][1] - nodes_2d[a][1];
+            let vx = nodes_2d[c][0] - nodes_2d[a][0];
+            let vy = nodes_2d[c][1] - nodes_2d[a][1];
+            let (n0, n1, n2, n3) = if ux * vy - uy * vx >= 0.0 {
+                (a, b, c, d)
+            } else {
+                (a, d, c, b)
+            };
+            elements.push(ElementRecord {
+                id: elements.len() + 1,
+                kind: ElementKind::Hex8,
+                nodes: vec![
+                    base0 + n0,
+                    base0 + n1,
+                    base0 + n2,
+                    base0 + n3,
+                    base1 + n0,
+                    base1 + n1,
+                    base1 + n2,
+                    base1 + n3,
+                ],
+                physical_tag: Some("swept_solid".into()),
+            });
+        }
+    }
+    let mesh = StructMesh {
+        nodes,
+        elements,
+        node_sets,
+        element_sets: HashMap::new(),
+    };
+    let rep = mesh.validate();
+    if !rep.valid {
+        return Err(MeshError::InvalidMesh(rep.errors.join("; ")));
+    }
+    Ok(mesh)
+}
+
 /// Generates a structured 3D Hex8 box mesh `[0, lx] x [0, ly] x [0, lz]`.
 pub fn generate_hex8_box(
     lx: f64,
@@ -5005,6 +5098,32 @@ $EndElements
         let rep = mesh.quality_report();
         assert_eq!(rep.degenerate_count, 0, "valid 10um Tet4 must not be degenerate: {rep:?}");
         assert_eq!(rep.inverted_count, 0, "valid 10um Tet4 must not be inverted: {rep:?}");
+    }
+
+    #[test]
+    fn swept_l_section_hex8_validates_clean_with_exact_volume() {
+        // L-shaped cross-section made of 3 unit quads: area = 3.0 m^2.
+        // Swept along z = 5.0 m in 4 layers -> 12 valid Hex8 elements, exact V = 15.0 m^3.
+        let pts_2d = vec![
+            [0.0, 0.0], [1.0, 0.0], [2.0, 0.0],
+            [0.0, 1.0], [1.0, 1.0], [2.0, 1.0],
+            [0.0, 2.0], [1.0, 2.0],
+        ];
+        let quads = vec![
+            [0, 1, 4, 3],
+            [1, 2, 5, 4],
+            [3, 4, 7, 6],
+        ];
+        let mesh = generate_hex8_swept_profile(&pts_2d, &quads, [0.0, 0.0, 5.0], 4).unwrap();
+        assert_eq!(mesh.elements.len(), 12);
+        let q = mesh.quality_report();
+        assert_eq!(q.inverted_count, 0);
+        assert_eq!(q.degenerate_count, 0);
+        assert!(
+            (q.total_signed_volume_m3 - 15.0).abs() < 1e-10,
+            "vol={}",
+            q.total_signed_volume_m3
+        );
     }
 
     #[test]
