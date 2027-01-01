@@ -14,8 +14,9 @@ use crate::element::{
     tet10_volume, tet4_stiffness_and_b, tet4_volume, tri3_local_frame, tri3_shell_stiffness,
     BeamSection, ElementError,
 };
-use crate::material::{MaterialError, MaterialRecord};
-use crate::mesh::{ElementKind, StructMesh};
+use crate::material::{IsotropicElastic, MaterialError, MaterialRecord};
+use crate::mesh::{ElementKind, ElementRecord, StructMesh};
+use crate::solve_opt::CsrMatrix;
 
 #[derive(Debug, Error)]
 pub enum AssembleError {
@@ -426,133 +427,12 @@ pub fn assemble_static_system(
     let mut k_global = vec![0.0_f64; n_dof * n_dof];
     let mut f_global = vec![0.0_f64; n_dof];
 
-    for elem in mesh.elements.iter() {
-        match elem.kind {
-            ElementKind::Bar2 => {
-                let area = sections
-                    .bar_area_m2
-                    .ok_or(AssembleError::MissingSection("bar_area_m2"))?;
-                let n0 = elem.nodes[0];
-                let n1 = elem.nodes[1];
-                let (ke, _, _) = bar2_stiffness_3d(mesh.nodes[n0], mesh.nodes[n1], el.e_pa, area)?;
-                let map = [
-                    n0 * dof_per_node,
-                    n0 * dof_per_node + 1,
-                    n0 * dof_per_node + 2,
-                    n1 * dof_per_node,
-                    n1 * dof_per_node + 1,
-                    n1 * dof_per_node + 2,
-                ];
-                scatter_ke(&mut k_global, n_dof, &map, &ke);
-            }
-            ElementKind::Beam2 => {
-                let sec = sections
-                    .beam_section
-                    .ok_or(AssembleError::MissingSection("beam_section"))?;
-                let n0 = elem.nodes[0];
-                let n1 = elem.nodes[1];
-                let (ke, _, _) =
-                    beam2_stiffness_3d(mesh.nodes[n0], mesh.nodes[n1], el.e_pa, el.nu, sec)?;
-                let mut map = [0_usize; 12];
-                for d in 0..6 {
-                    map[d] = n0 * 6 + d;
-                    map[6 + d] = n1 * 6 + d;
-                }
-                scatter_ke(&mut k_global, n_dof, &map, &ke);
-            }
-            ElementKind::Tri3 => {
-                let t = sections
-                    .shell_thickness_m
-                    .ok_or(AssembleError::MissingSection("shell_thickness_m"))?;
-                let n0 = elem.nodes[0];
-                let n1 = elem.nodes[1];
-                let n2 = elem.nodes[2];
-                let (ke, _area) = tri3_shell_stiffness(
-                    mesh.nodes[n0],
-                    mesh.nodes[n1],
-                    mesh.nodes[n2],
-                    el.e_pa,
-                    el.nu,
-                    t,
-                )?;
-                let mut map = [0_usize; 18];
-                for (a, &nid) in [n0, n1, n2].iter().enumerate() {
-                    for d in 0..6 {
-                        map[a * 6 + d] = nid * 6 + d;
-                    }
-                }
-                scatter_ke(&mut k_global, n_dof, &map, &ke);
-            }
-            ElementKind::Tet4 => {
-                let pts = [
-                    mesh.nodes[elem.nodes[0]],
-                    mesh.nodes[elem.nodes[1]],
-                    mesh.nodes[elem.nodes[2]],
-                    mesh.nodes[elem.nodes[3]],
-                ];
-                let (ke, _b, _vol) =
-                    tet4_stiffness_and_b(pts, el.e_pa, el.nu).map_err(|source| {
-                        AssembleError::ElementGeometry {
-                            element_id: elem.id,
-                            kind: elem.kind,
-                            source,
-                        }
-                    })?;
-                let mut map = [0_usize; 12];
-                for (a, &nid) in elem.nodes.iter().enumerate() {
-                    for d in 0..3 {
-                        map[a * 3 + d] = nid * dof_per_node + d;
-                    }
-                }
-                scatter_ke(&mut k_global, n_dof, &map, &ke);
-            }
-            ElementKind::Tet10 => {
-                let mut pts = [[0.0_f64; 3]; 10];
-                for (a, &nid) in elem.nodes.iter().enumerate() {
-                    pts[a] = mesh.nodes[nid];
-                }
-                let (ke, _vol) = tet10_stiffness_3d(pts, el.e_pa, el.nu).map_err(|source| {
-                    AssembleError::ElementGeometry {
-                        element_id: elem.id,
-                        kind: elem.kind,
-                        source,
-                    }
-                })?;
-                let mut map = [0_usize; 30];
-                for (a, &nid) in elem.nodes.iter().enumerate() {
-                    for d in 0..3 {
-                        map[a * 3 + d] = nid * dof_per_node + d;
-                    }
-                }
-                scatter_ke(&mut k_global, n_dof, &map, &ke);
-            }
-            ElementKind::Hex8 => {
-                let mut pts = [[0.0_f64; 3]; 8];
-                for (a, &nid) in elem.nodes.iter().enumerate() {
-                    pts[a] = mesh.nodes[nid];
-                }
-                let (ke, _vol) = hex8_stiffness_3d(pts, el.e_pa, el.nu).map_err(|source| {
-                    AssembleError::ElementGeometry {
-                        element_id: elem.id,
-                        kind: elem.kind,
-                        source,
-                    }
-                })?;
-                let mut map = [0_usize; 24];
-                for (a, &nid) in elem.nodes.iter().enumerate() {
-                    for d in 0..3 {
-                        map[a * 3 + d] = nid * dof_per_node + d;
-                    }
-                }
-                scatter_ke(&mut k_global, n_dof, &map, &ke);
-            }
-            ElementKind::Quad4 => {
-                return Err(AssembleError::UnsupportedElement(ElementKind::Quad4))
-            }
-            ElementKind::Tri6 => {
-                return Err(AssembleError::UnsupportedElement(ElementKind::Tri6))
-            }
-        }
+    {
+        let mut sink = DenseSink {
+            k_global: &mut k_global,
+            n_dof,
+        };
+        assemble_element_stiffness(mesh, el, sections, dof_per_node, &mut sink)?;
     }
 
     // Point loads
@@ -774,6 +654,267 @@ pub fn assemble_static_system(
         k_global,
         f_global,
         dirichlet: all_bcs,
+    })
+}
+
+/// Destination for one element stiffness matrix `ke` and its global DOF
+/// map. The dense assembler and the direct CSR assembler share the element
+/// loop through this seam, so both scatter exactly the same `ke` values in
+/// exactly the same element order (per-entry sums are bit-identical).
+trait KeSink {
+    fn scatter<const M: usize>(&mut self, map: &[usize; M], ke: &[[f64; M]; M]);
+}
+
+struct DenseSink<'a> {
+    k_global: &'a mut [f64],
+    n_dof: usize,
+}
+
+impl KeSink for DenseSink<'_> {
+    fn scatter<const M: usize>(&mut self, map: &[usize; M], ke: &[[f64; M]; M]) {
+        scatter_ke(self.k_global, self.n_dof, map, ke);
+    }
+}
+
+struct CsrSink<'a> {
+    row_ptr: &'a [usize],
+    col_idx: &'a [usize],
+    values: &'a mut [f64],
+}
+
+impl KeSink for CsrSink<'_> {
+    fn scatter<const M: usize>(&mut self, map: &[usize; M], ke: &[[f64; M]; M]) {
+        for i in 0..M {
+            let row = map[i];
+            let cols = &self.col_idx[self.row_ptr[row]..self.row_ptr[row + 1]];
+            for j in 0..M {
+                // The symbolic pattern is built from these same maps, so
+                // every (row, col) pair has a slot; a miss is an internal
+                // invariant break, not user input, and must not be dropped.
+                let slot = cols
+                    .binary_search(&map[j])
+                    .expect("CSR symbolic pattern missing an element DOF pair");
+                self.values[self.row_ptr[row] + slot] += ke[i][j];
+            }
+        }
+    }
+}
+
+/// Global DOF map for one element: Beam2/Tri3 carry 6 DOFs per node, every
+/// other supported kind carries the 3 translational DOFs, strided by the
+/// mesh-wide `dof_per_node`. Returns the map and its live length (max
+/// Tet10: 10 nodes x 3 = 30).
+fn element_dof_map(elem: &ElementRecord, dof_per_node: usize) -> ([usize; 30], usize) {
+    let local = match elem.kind {
+        ElementKind::Beam2 | ElementKind::Tri3 => 6,
+        _ => 3,
+    };
+    let mut map = [0_usize; 30];
+    for (a, &nid) in elem.nodes.iter().enumerate() {
+        for d in 0..local {
+            map[a * local + d] = nid * dof_per_node + d;
+        }
+    }
+    (map, elem.nodes.len() * local)
+}
+
+/// Node-count and node-index validation shared by both assemblers. The
+/// dense loop used to index `mesh.nodes[nid]` / `elem.nodes[7]` directly,
+/// so a malformed mesh panicked instead of refusing by name.
+fn validate_element_nodes(mesh: &StructMesh, elem: &ElementRecord) -> Result<(), AssembleError> {
+    let expected = elem.kind.expected_node_count();
+    if elem.nodes.len() != expected {
+        return Err(AssembleError::InvalidLoad(format!(
+            "element {} ({:?}) has {} nodes, expected {expected}",
+            elem.id,
+            elem.kind,
+            elem.nodes.len()
+        )));
+    }
+    for &nid in &elem.nodes {
+        if nid >= mesh.nodes.len() {
+            return Err(AssembleError::NodeOutOfBounds(nid));
+        }
+    }
+    Ok(())
+}
+
+/// Compute every element stiffness matrix and scatter it into `sink`, in
+/// mesh element order. This is the one element loop behind both
+/// [`assemble_static_system`] (dense) and [`assemble_csr_stiffness`].
+fn assemble_element_stiffness<S: KeSink>(
+    mesh: &StructMesh,
+    el: IsotropicElastic,
+    sections: &SectionConfig,
+    dof_per_node: usize,
+    sink: &mut S,
+) -> Result<(), AssembleError> {
+    for elem in mesh.elements.iter() {
+        validate_element_nodes(mesh, elem)?;
+        let (map, _) = element_dof_map(elem, dof_per_node);
+        match elem.kind {
+            ElementKind::Bar2 => {
+                let area = sections
+                    .bar_area_m2
+                    .ok_or(AssembleError::MissingSection("bar_area_m2"))?;
+                let (ke, _, _) = bar2_stiffness_3d(
+                    mesh.nodes[elem.nodes[0]],
+                    mesh.nodes[elem.nodes[1]],
+                    el.e_pa,
+                    area,
+                )?;
+                sink.scatter(map[..6].try_into().unwrap(), &ke);
+            }
+            ElementKind::Beam2 => {
+                let sec = sections
+                    .beam_section
+                    .ok_or(AssembleError::MissingSection("beam_section"))?;
+                let (ke, _, _) = beam2_stiffness_3d(
+                    mesh.nodes[elem.nodes[0]],
+                    mesh.nodes[elem.nodes[1]],
+                    el.e_pa,
+                    el.nu,
+                    sec,
+                )?;
+                sink.scatter(map[..12].try_into().unwrap(), &ke);
+            }
+            ElementKind::Tri3 => {
+                let t = sections
+                    .shell_thickness_m
+                    .ok_or(AssembleError::MissingSection("shell_thickness_m"))?;
+                let (ke, _area) = tri3_shell_stiffness(
+                    mesh.nodes[elem.nodes[0]],
+                    mesh.nodes[elem.nodes[1]],
+                    mesh.nodes[elem.nodes[2]],
+                    el.e_pa,
+                    el.nu,
+                    t,
+                )?;
+                sink.scatter(map[..18].try_into().unwrap(), &ke);
+            }
+            ElementKind::Tet4 => {
+                let pts = [
+                    mesh.nodes[elem.nodes[0]],
+                    mesh.nodes[elem.nodes[1]],
+                    mesh.nodes[elem.nodes[2]],
+                    mesh.nodes[elem.nodes[3]],
+                ];
+                let (ke, _b, _vol) =
+                    tet4_stiffness_and_b(pts, el.e_pa, el.nu).map_err(|source| {
+                        AssembleError::ElementGeometry {
+                            element_id: elem.id,
+                            kind: elem.kind,
+                            source,
+                        }
+                    })?;
+                sink.scatter(map[..12].try_into().unwrap(), &ke);
+            }
+            ElementKind::Tet10 => {
+                let mut pts = [[0.0_f64; 3]; 10];
+                for (a, &nid) in elem.nodes.iter().enumerate() {
+                    pts[a] = mesh.nodes[nid];
+                }
+                let (ke, _vol) = tet10_stiffness_3d(pts, el.e_pa, el.nu).map_err(|source| {
+                    AssembleError::ElementGeometry {
+                        element_id: elem.id,
+                        kind: elem.kind,
+                        source,
+                    }
+                })?;
+                sink.scatter(map[..30].try_into().unwrap(), &ke);
+            }
+            ElementKind::Hex8 => {
+                let mut pts = [[0.0_f64; 3]; 8];
+                for (a, &nid) in elem.nodes.iter().enumerate() {
+                    pts[a] = mesh.nodes[nid];
+                }
+                let (ke, _vol) = hex8_stiffness_3d(pts, el.e_pa, el.nu).map_err(|source| {
+                    AssembleError::ElementGeometry {
+                        element_id: elem.id,
+                        kind: elem.kind,
+                        source,
+                    }
+                })?;
+                sink.scatter(map[..24].try_into().unwrap(), &ke);
+            }
+            ElementKind::Quad4 => {
+                return Err(AssembleError::UnsupportedElement(ElementKind::Quad4))
+            }
+            ElementKind::Tri6 => return Err(AssembleError::UnsupportedElement(ElementKind::Tri6)),
+        }
+    }
+    Ok(())
+}
+
+/// Assemble the global stiffness matrix directly into CSR, without ever
+/// materialising the dense `n_dof x n_dof` matrix that
+/// [`assemble_static_system`] builds (136 MB at 4131 DOF, 7.2 GB at
+/// 30k DOF) and that [`CsrMatrix::from_dense`] then scans in O(n_dof^2).
+///
+/// Two passes over element connectivity: a symbolic pass builds the sorted
+/// sparsity pattern from the element DOF maps, then the shared element
+/// loop scatters each `ke` into its CSR slots (binary search per entry).
+/// The pattern is structural: entries whose assembled value is exactly
+/// zero are kept, unlike `from_dense`, which drops them. Values are
+/// bit-identical to the dense `k_global` entry for entry, because both
+/// paths add the same `ke` values in the same element order.
+///
+/// Memory is O(nnz + sum over elements of map_len^2) for the transient
+/// adjacency lists; the result is O(nnz). Loads and BCs are not part of
+/// this function: it returns stiffness only, for the CSR solvers in
+/// [`crate::solve_opt`] (PCG/SSOR/ILU0, sparse direct).
+pub fn assemble_csr_stiffness(
+    mesh: &StructMesh,
+    material: &MaterialRecord,
+    sections: &SectionConfig,
+) -> Result<CsrMatrix, AssembleError> {
+    let el = material.require_isotropic_elastic()?;
+    let dof_per_node = mesh_dof_per_node(mesh);
+    let n_dof = mesh.nodes.len() * dof_per_node;
+
+    // Symbolic pass: DOF adjacency from element maps.
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_dof];
+    for elem in &mesh.elements {
+        validate_element_nodes(mesh, elem)?;
+        match elem.kind {
+            ElementKind::Quad4 => {
+                return Err(AssembleError::UnsupportedElement(ElementKind::Quad4))
+            }
+            ElementKind::Tri6 => return Err(AssembleError::UnsupportedElement(ElementKind::Tri6)),
+            _ => {}
+        }
+        let (map, m) = element_dof_map(elem, dof_per_node);
+        for &gi in &map[..m] {
+            adj[gi].extend_from_slice(&map[..m]);
+        }
+    }
+    let mut row_ptr = Vec::with_capacity(n_dof + 1);
+    let mut col_idx: Vec<usize> = Vec::new();
+    row_ptr.push(0);
+    for row in adj.iter_mut() {
+        row.sort_unstable();
+        row.dedup();
+        col_idx.extend_from_slice(row);
+        row_ptr.push(col_idx.len());
+    }
+    drop(adj);
+
+    // Numeric pass: the shared element loop into CSR slots.
+    let mut values = vec![0.0_f64; col_idx.len()];
+    {
+        let mut sink = CsrSink {
+            row_ptr: &row_ptr,
+            col_idx: &col_idx,
+            values: &mut values,
+        };
+        assemble_element_stiffness(mesh, el, sections, dof_per_node, &mut sink)?;
+    }
+
+    Ok(CsrMatrix {
+        n: n_dof,
+        row_ptr,
+        col_idx,
+        values,
     })
 }
 
@@ -1460,5 +1601,198 @@ mod tests {
             matches!(err, AssembleError::BadSymmetryAxis { axis: 3 }),
             "{err}"
         );
+    }
+
+    fn hex8_grid(nx: usize, ny: usize, nz: usize) -> StructMesh {
+        let node = |i: usize, j: usize, k: usize| (k * (ny + 1) + j) * (nx + 1) + i;
+        let mut nodes = Vec::new();
+        for k in 0..=nz {
+            for j in 0..=ny {
+                for i in 0..=nx {
+                    nodes.push([
+                        i as f64 / nx as f64,
+                        j as f64 / ny as f64,
+                        k as f64 / nz as f64,
+                    ]);
+                }
+            }
+        }
+        let mut elements = Vec::new();
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    elements.push(ElementRecord {
+                        id: elements.len(),
+                        kind: ElementKind::Hex8,
+                        nodes: vec![
+                            node(i, j, k),
+                            node(i + 1, j, k),
+                            node(i + 1, j + 1, k),
+                            node(i, j + 1, k),
+                            node(i, j, k + 1),
+                            node(i + 1, j, k + 1),
+                            node(i + 1, j + 1, k + 1),
+                            node(i, j + 1, k + 1),
+                        ],
+                        physical_tag: None,
+                    });
+                }
+            }
+        }
+        StructMesh {
+            nodes,
+            elements,
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        }
+    }
+
+    /// Direct CSR assembly must reproduce the dense `k_global` entry for
+    /// entry, bit for bit: both paths scatter the same element matrices in
+    /// the same order, so any difference is a pattern or slot bug.
+    #[test]
+    fn csr_stiffness_matches_dense_bit_for_bit_on_hex8_grid() {
+        let mesh = hex8_grid(8, 4, 4);
+        let sections = SectionConfig::default();
+        let dense = assemble_static_system(
+            &mesh,
+            &material(),
+            &sections,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let csr = assemble_csr_stiffness(&mesh, &material(), &sections).unwrap();
+        assert_eq!(csr.n, dense.n_dof);
+        // Pattern is sorted, deduplicated, and covers the diagonal.
+        let mut recon = vec![0.0_f64; dense.n_dof * dense.n_dof];
+        for i in 0..csr.n {
+            let cols = &csr.col_idx[csr.row_ptr[i]..csr.row_ptr[i + 1]];
+            assert!(cols.windows(2).all(|w| w[0] < w[1]), "row {i} not sorted");
+            assert!(cols.contains(&i), "row {i} missing diagonal");
+            for (slot, &j) in cols.iter().enumerate() {
+                recon[i * dense.n_dof + j] = csr.values[csr.row_ptr[i] + slot];
+            }
+        }
+        assert_eq!(recon, dense.k_global);
+        // And it is actually sparse: well under the dense entry count.
+        assert!(csr.nnz() * 4 < dense.n_dof * dense.n_dof);
+    }
+
+    /// Mixed 6-DOF mesh: Beam2 (6 DOF/node) beside Bar2 (translational
+    /// only, strided by 6). The Bar2 rows must not gain rotational entries.
+    #[test]
+    fn csr_stiffness_matches_dense_on_mixed_beam_bar_mesh() {
+        let mesh = StructMesh {
+            nodes: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+            elements: vec![
+                ElementRecord {
+                    id: 0,
+                    kind: ElementKind::Beam2,
+                    nodes: vec![0, 1],
+                    physical_tag: None,
+                },
+                ElementRecord {
+                    id: 1,
+                    kind: ElementKind::Bar2,
+                    nodes: vec![1, 2],
+                    physical_tag: None,
+                },
+            ],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        let sections = SectionConfig {
+            bar_area_m2: Some(1.0e-4),
+            beam_section: Some(BeamSection::rectangular(0.1, 0.1)),
+            shell_thickness_m: None,
+        };
+        let dense = assemble_static_system(
+            &mesh,
+            &material(),
+            &sections,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let csr = assemble_csr_stiffness(&mesh, &material(), &sections).unwrap();
+        assert_eq!(csr.n, 18);
+        let mut recon = vec![0.0_f64; 18 * 18];
+        for i in 0..csr.n {
+            for slot in csr.row_ptr[i]..csr.row_ptr[i + 1] {
+                recon[i * 18 + csr.col_idx[slot]] = csr.values[slot];
+            }
+        }
+        assert_eq!(recon, dense.k_global);
+    }
+
+    /// Malformed meshes refuse by name on both paths instead of panicking
+    /// on an out-of-bounds index, and unsupported kinds refuse in CSR too.
+    #[test]
+    fn csr_and_dense_assembly_refuse_bad_meshes_by_name() {
+        let sections = SectionConfig::default();
+        let oob = StructMesh {
+            nodes: vec![[0.0, 0.0, 0.0]],
+            elements: vec![ElementRecord {
+                id: 0,
+                kind: ElementKind::Tet4,
+                nodes: vec![0, 0, 0, 9],
+                physical_tag: None,
+            }],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        assert!(matches!(
+            assemble_csr_stiffness(&oob, &material(), &sections),
+            Err(AssembleError::NodeOutOfBounds(9))
+        ));
+        assert!(matches!(
+            assemble_static_system(
+                &oob,
+                &material(),
+                &sections,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                None,
+                None,
+                None,
+            ),
+            Err(AssembleError::NodeOutOfBounds(9))
+        ));
+        let quad = StructMesh {
+            nodes: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
+            elements: vec![ElementRecord {
+                id: 0,
+                kind: ElementKind::Quad4,
+                nodes: vec![0, 1, 2, 3],
+                physical_tag: None,
+            }],
+            node_sets: Default::default(),
+            element_sets: Default::default(),
+        };
+        assert!(matches!(
+            assemble_csr_stiffness(&quad, &material(), &sections),
+            Err(AssembleError::UnsupportedElement(ElementKind::Quad4))
+        ));
     }
 }
