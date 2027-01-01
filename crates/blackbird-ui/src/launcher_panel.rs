@@ -187,12 +187,14 @@ impl LauncherPanel {
         Some(notice)
     }
 
-    fn save(&mut self) {
+    /// Saves the selection; returns whether the file was written.
+    /// The notice always says what happened, success or failure.
+    fn save(&mut self) -> bool {
         if let Some(parent) = std::path::Path::new(&self.save_path).parent() {
             if !parent.as_os_str().is_empty() {
                 if let Err(e) = std::fs::create_dir_all(parent) {
                     self.notice = format!("Creating config dir {} failed: {e}", parent.display());
-                    return;
+                    return false;
                 }
             }
         }
@@ -205,8 +207,12 @@ impl LauncherPanel {
                     self.save_path,
                     blackbird_core::LAUNCHER_ENV_VAR
                 );
+                true
             }
-            Err(e) => self.notice = format!("Saving {} failed: {e}", self.save_path),
+            Err(e) => {
+                self.notice = format!("Saving {} failed: {e}", self.save_path);
+                false
+            }
         }
     }
 
@@ -358,8 +364,11 @@ impl LauncherPanel {
                     if cols[1].button("Save selection").clicked() {
                         self.save();
                     }
-                    if cols[1].button("Launch Blackbird").clicked() {
-                        self.save();
+                    if cols[1].button("Launch Blackbird").clicked() && self.save() {
+                        // Only close on a written selection: closing on a
+                        // failed save hid the failure notice inside the
+                        // closed window and reported a launch that never
+                        // persisted.
                         launched = Some(format!(
                             "Launcher: {} profile, {} modules, selection {}",
                             self.selection.profile.label(),
@@ -445,6 +454,31 @@ mod tests {
             tools: None,
             tools_rx: None,
         }
+    }
+
+    #[test]
+    fn save_reports_failure_and_success_truthfully() {
+        let mut panel = LauncherPanel {
+            selection: LauncherSelection::from_profile(LauncherProfile::KernelOnly).unwrap(),
+            proposal: None,
+            save_path: String::new(),
+            notice: String::new(),
+            tools: None,
+            tools_rx: None,
+        };
+        // Parent is a regular file: the config dir cannot be created.
+        let dir = std::env::temp_dir().join(format!("bb_launcher_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        panel.save_path = blocker.join("launcher.json").display().to_string();
+        assert!(!panel.save(), "{}", panel.notice);
+        assert!(panel.notice.contains("failed"), "{}", panel.notice);
+        panel.save_path = dir.join("launcher.json").display().to_string();
+        assert!(panel.save(), "{}", panel.notice);
+        assert!(panel.notice.contains("Saved"), "{}", panel.notice);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
