@@ -8,6 +8,7 @@
 //! (solving goes through the shared `run_scene` seam, see `solve_panel`).
 
 pub mod app_helpers;
+pub mod autosave;
 pub mod bracket_results;
 pub mod cad_jobs;
 pub mod cad_panel;

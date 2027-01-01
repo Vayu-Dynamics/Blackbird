@@ -78,6 +78,7 @@ use blackbird_ui::app_helpers::{
     named_selection_rows, pick_readout, write_rgba_png, write_verified_screenshot_png,
     SELECTIONS_EMPTY_TEXT,
 };
+use blackbird_ui::autosave::{AutosaveJournal, AutosaveOutcome};
 use blackbird_ui::edit_history::EditHistory;
 
 /// Project live-mode string for a UI `LiveSimMode`.
@@ -1078,6 +1079,15 @@ struct BlackbirdApp {
     demo_scene: CaseScene,
     /// Undo/redo and dirty-state history for inspector edits.
     edit_history: EditHistory,
+    /// Debounced autosave journal for the dirty scene (P1-2 slice).
+    autosave: AutosaveJournal,
+    /// Startup recovery offer: journal path, or a named corrupt-journal
+    /// error the user can discard. `None` once decided.
+    autosave_recovery: Option<Result<PathBuf, String>>,
+    /// Unsaved-changes close prompt is showing.
+    close_prompt: bool,
+    /// User chose Discard & close; let the next close request through.
+    allow_close: bool,
     camera: OrbitCamera,
     show_streamlines: bool,
     show_slice: bool,
@@ -1634,6 +1644,10 @@ impl BlackbirdApp {
                 .unwrap_or_default(),
             project_path_text,
             project_dialog: None,
+        autosave: AutosaveJournal::new(AutosaveJournal::default_path()),
+        autosave_recovery: None,
+        close_prompt: false,
+        allow_close: false,
             preferences: preferences.clone(),
             preferences_path: Preferences::path(),
             settings_dialog: false,
@@ -1741,6 +1755,13 @@ impl BlackbirdApp {
         app.extensions.set_job_registry(app.job_registry.clone());
         if let Some(warning) = prefs_warning {
             app.report_visible_error(warning);
+        }
+        app.autosave_recovery = app.autosave.pending_recovery();
+        if app.autosave_recovery.is_some() {
+            app.logs.push(
+                "Autosave journal found from a previous session — recover or discard it."
+                    .to_string(),
+            );
         }
 
         if let Some(path) = &run_path {
@@ -2670,6 +2691,14 @@ impl BlackbirdApp {
                         .push(format!("Project warning: run file missing: {missing}"));
                 }
                 self.project_path_text = path.display().to_string();
+                // Opening a project supersedes any autosave journal.
+                // (Recovery re-opens the journal itself, then restores
+                // dirty state; see the recovery dialog.)
+                if self.autosave_recovery.is_none() {
+                    if let Err(e) = self.autosave.clear() {
+                        self.logs.push(e);
+                    }
+                }
             }
             Err(e) => {
                 self.report_visible_error(format!(
@@ -2680,8 +2709,9 @@ impl BlackbirdApp {
         }
     }
 
-    /// Saves the current scene plus current UI state as a project file.
-    fn save_project_file(&mut self, path: &Path) {
+    /// Current scene plus UI state as a project (manual save and
+    /// autosave journal share this exact construction).
+    fn current_project(&self) -> Project {
         let mut project = Project::new(&self.demo_scene.case_name, self.demo_scene.clone());
         project.ui_state = self.current_ui_state();
         // The test selection is stored as group names; an empty vec
@@ -2706,6 +2736,12 @@ impl BlackbirdApp {
         } else {
             names
         };
+        project
+    }
+
+    /// Saves the current scene plus current UI state as a project file.
+    fn save_project_file(&mut self, path: &Path) {
+        let project = self.current_project();
         match project.save(path) {
             Ok(()) => {
                 let hash = project.scene_hash().unwrap_or_else(|_| "?".to_string());
@@ -2716,6 +2752,9 @@ impl BlackbirdApp {
                 ));
                 self.edit_history.mark_saved(&self.demo_scene);
                 self.project_path_text = path.display().to_string();
+                if let Err(e) = self.autosave.clear() {
+                    self.logs.push(e);
+                }
             }
             Err(e) => {
                 self.report_visible_error(format!(
@@ -5562,6 +5601,152 @@ impl eframe::App for BlackbirdApp {
             self.design_dirty = false;
         }
 
+        // Autosave tick (P1-2): journal the dirty scene, debounced.
+        // Skipped while a startup recovery decision is pending so the
+        // previous session's journal is never overwritten undecided.
+        if self.autosave_recovery.is_none() {
+            let dirty = self.edit_history.is_dirty(&self.demo_scene);
+            // Building the project clones the scene; only pay it when
+            // dirty (the journal itself dedupes/debounces writes).
+            if dirty {
+                let project = self.current_project();
+                match self.autosave.tick(&project, true, Instant::now()) {
+                    Ok(AutosaveOutcome::Written) => {
+                        self.logs.push(format!(
+                            "Autosaved unsaved scene to {}",
+                            self.autosave.path().display()
+                        ));
+                        ctx.request_repaint_after(
+                            blackbird_ui::autosave::AUTOSAVE_INTERVAL,
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => self.logs.push(e),
+                }
+            } else if self.autosave.wrote_this_session() {
+                // Reverted to clean: drop our stale journal.
+                if let Err(e) = self.autosave.clear() {
+                    self.logs.push(e);
+                }
+            }
+        }
+
+        // Unsaved-changes close prompt: intercept the OS close request
+        // while the scene or CAD document is dirty.
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_close
+            && (self.edit_history.is_dirty(&self.demo_scene) || self.cad_panel.is_dirty)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_prompt = true;
+        }
+        if self.close_prompt {
+            let scene_dirty = self.edit_history.is_dirty(&self.demo_scene);
+            let cad_dirty = self.cad_panel.is_dirty;
+            let mut choice: Option<&str> = None;
+            egui::Window::new("Unsaved changes")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(&ctx, |ui| {
+                    if scene_dirty {
+                        ui.label("The scene has unsaved changes (autosave journal kept).");
+                    }
+                    if cad_dirty {
+                        ui.label(
+                            "The CAD document has unsaved changes. CAD is not                              covered by autosave yet — save it in the CAD                              Workbench or discard it.",
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if scene_dirty && ui.button("Save project & close").clicked() {
+                            choice = Some("save");
+                        }
+                        if ui.button("Discard & close").clicked() {
+                            choice = Some("discard");
+                        }
+                        if ui.button("Cancel").clicked() {
+                            choice = Some("cancel");
+                        }
+                    });
+                });
+            match choice {
+                Some("save") => {
+                    let path = PathBuf::from(self.project_path_text.trim());
+                    self.save_project_file(&path);
+                    self.close_prompt = false;
+                    if !self.edit_history.is_dirty(&self.demo_scene) && !self.cad_panel.is_dirty {
+                        self.allow_close = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+                Some("discard") => {
+                    if let Err(e) = self.autosave.clear() {
+                        self.logs.push(e);
+                    }
+                    self.close_prompt = false;
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Some(_) => self.close_prompt = false,
+                None => {}
+            }
+        }
+
+        // Startup autosave recovery offer.
+        if let Some(recovery) = self.autosave_recovery.clone() {
+            let mut choice: Option<&str> = None;
+            egui::Window::new("Recover unsaved work?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(&ctx, |ui| {
+                    match &recovery {
+                        Ok(path) => {
+                            ui.label(format!(
+                                "An autosave journal from a previous session exists:\n{}",
+                                path.display()
+                            ));
+                            ui.horizontal(|ui| {
+                                if ui.button("Recover").clicked() {
+                                    choice = Some("recover");
+                                }
+                                if ui.button("Discard").clicked() {
+                                    choice = Some("discard");
+                                }
+                            });
+                        }
+                        Err(message) => {
+                            ui.label(message);
+                            if ui.button("Discard journal").clicked() {
+                                choice = Some("discard");
+                            }
+                        }
+                    }
+                });
+            match choice {
+                Some("recover") => {
+                    if let Ok(path) = recovery {
+                        let pre_recovery_scene = self.demo_scene.clone();
+                        let saved_path_text = self.project_path_text.clone();
+                        self.open_project_file(&path);
+                        // Recovered work is still unsaved: keep it dirty
+                        // against the pre-recovery baseline and keep the
+                        // journal until a manual save clears it.
+                        self.edit_history.mark_saved(&pre_recovery_scene);
+                        self.project_path_text = saved_path_text;
+                    }
+                    self.autosave_recovery = None;
+                }
+                Some(_) => {
+                    if let Err(e) = self.autosave.clear() {
+                        self.logs.push(e);
+                    }
+                    self.autosave_recovery = None;
+                }
+                None => {}
+            }
+        }
+
         // Global shortcuts (keyboard-safe: suppressed when typing in a text field,
         // except palette toggle/escape which work from anywhere).
         {
@@ -8402,6 +8587,10 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         run_path_text: String::new(),
         project_path_text: String::new(),
         project_dialog: None,
+        autosave: AutosaveJournal::new(AutosaveJournal::default_path()),
+        autosave_recovery: None,
+        close_prompt: false,
+        allow_close: false,
         preferences: Preferences::default(),
         preferences_path: std::env::temp_dir().join(format!(
             "blackbird-ui-test-prefs-{}.json",
