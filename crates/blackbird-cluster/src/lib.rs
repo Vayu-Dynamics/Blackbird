@@ -12,11 +12,14 @@ pub mod export;
 pub mod openfoam_adapter;
 pub mod su2_adapter;
 pub mod job9;
+pub mod mpi_shim;
 pub mod partition;
 pub mod tcp_transport;
 pub mod truth;
 
 pub use comm::{MultiGpuInventory, RankCommunicator, ThreadRankTeam, probe_multi_gpu_inventory};
+pub use mpi_shim::{MpiProbeReport, probe_mpi_runtime, require_mpi_runtime};
+pub use tcp_transport::TcpMeshTransport;
 pub use export::{export_su2_case, export_su2_case_with_temperature};
 pub use openfoam_adapter::{
     parse_openfoam_log_residuals, write_openfoam_case_dicts, FoamResidual, OpenFoamCaseSpec,
