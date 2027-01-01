@@ -127,56 +127,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-/// IEEE-754 binary32 to binary16 round-to-nearest-even conversion.
-pub fn f32_to_f16_bits(val: f32) -> u16 {
-    let bits = val.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let mant = bits & 0x007f_ffff;
-    if exp == 0xff {
-        return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
-    }
-    let new_exp = exp - 127 + 15;
-    if new_exp >= 0x1f {
-        return sign | 0x7c00;
-    }
-    if new_exp <= 0 {
-        if new_exp < -10 {
-            return sign;
-        }
-        let m = (mant | 0x0080_0000) >> (1 - new_exp);
-        let round = (m + 0x1000) >> 13;
-        return sign | (round as u16);
-    }
-    let mut m = mant + 0x1000;
-    let mut e = new_exp;
-    if (m & 0x0080_0000) != 0 {
-        m = 0;
-        e += 1;
-        if e >= 0x1f {
-            return sign | 0x7c00;
-        }
-    }
-    sign | ((e as u16) << 10) | ((m >> 13) as u16)
-}
+pub use blackbird_core::f16::f32_to_f16_bits;
 
 /// Packs pairs of `f32` values into IEEE-754 binary16 `u32` words
 /// (`low 16 bits = val[2i]`, `high 16 bits = val[2i+1]`), matching WGSL
 /// `unpack2x16float`.
 pub fn pack_f32_to_f16_u32(vals: &[f32]) -> Result<Vec<u32>, GpuError> {
-    if !vals.len().is_multiple_of(2) {
-        return Err(GpuError::BadInput {
-            field: "values",
-            message: format!("expected even length for f16 packing, got {}", vals.len()),
-        });
-    }
-    let mut out = Vec::with_capacity(vals.len() / 2);
-    for pair in vals.as_chunks::<2>().0 {
-        let lo = f32_to_f16_bits(pair[0]) as u32;
-        let hi = f32_to_f16_bits(pair[1]) as u32;
-        out.push(lo | (hi << 16));
-    }
-    Ok(out)
+    blackbird_core::f16::pack_f32_to_f16_u32(vals).ok_or_else(|| GpuError::BadInput {
+        field: "values",
+        message: format!("expected even length for f16 packing, got {}", vals.len()),
+    })
 }
 
 /// Validates dimensions and VRAM budget for a `4x4` block-CSR matrix.
@@ -290,113 +250,187 @@ fn cached_block_ctx() -> Result<&'static GpuBlockContext, GpuError> {
     }
 }
 
-fn dispatch_block4_spmv_raw(
-    use_f16: bool,
+/// Resident `4x4` block-CSR matrix kept in GPU VRAM across Krylov iterations.
+///
+/// Uploading `row_ptr`, `col_idx`, and `values` once avoids re-sending the
+/// entire matrix over PCIe and re-allocating 7 GPU buffers on every SpMV call.
+pub struct GpuBlockCsr4 {
     n_block_rows: usize,
-    row_ptr: &[u32],
-    col_idx: &[u32],
-    values_bytes: &[u8],
-    x: &[f32],
-) -> Result<Vec<f32>, GpuError> {
-    if n_block_rows == 0 {
-        return Ok(Vec::new());
-    }
-    let ctx = cached_block_ctx()?;
-    let device = &ctx.device;
-    let queue = &ctx.queue;
-    let pipeline = if use_f16 { &ctx.pipe_f16 } else { &ctx.pipe_f32 };
-    let params = Block4Params {
-        n_block_rows: n_block_rows as u32,
-        _pad0: 0,
-        _pad1: 0,
-        _pad2: 0,
-    };
-    let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("b4_params"),
-        contents: bytemuck::bytes_of(&params),
-        usage: wgpu::BufferUsages::UNIFORM,
-    });
-    let rp_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("b4_row_ptr"),
-        contents: bytemuck::cast_slice(row_ptr),
-        usage: wgpu::BufferUsages::STORAGE,
-    });
-    let ci_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("b4_col_idx"),
-        contents: bytemuck::cast_slice(col_idx),
-        usage: wgpu::BufferUsages::STORAGE,
-    });
-    let val_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("b4_values"),
-        contents: values_bytes,
-        usage: wgpu::BufferUsages::STORAGE,
-    });
-    let x_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("b4_x"),
-        contents: bytemuck::cast_slice(x),
-        usage: wgpu::BufferUsages::STORAGE,
-    });
-    let out_bytes = (n_block_rows * 4 * 4) as u64;
-    let y_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("b4_y"),
-        size: out_bytes,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("b4_staging"),
-        size: out_bytes,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("b4_bg"),
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: rp_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: ci_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 3, resource: val_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 4, resource: x_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 5, resource: y_buf.as_entire_binding() },
-        ],
-    });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("b4_enc"),
-    });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("b4_pass"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups((n_block_rows as u32).div_ceil(64), 1, 1);
-    }
-    encoder.copy_buffer_to_buffer(&y_buf, 0, &staging, 0, out_bytes);
-    queue.submit(Some(encoder.finish()));
+    use_f16: bool,
+    out_bytes: u64,
+    // Kept alive for the bind group's lifetime.
+    _params_buf: wgpu::Buffer,
+    _rp_buf: wgpu::Buffer,
+    _ci_buf: wgpu::Buffer,
+    _val_buf: wgpu::Buffer,
+    x_buf: wgpu::Buffer,
+    y_buf: wgpu::Buffer,
+    staging_buf: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
 
-    let slice = staging.slice(..);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |res| {
-        let _ = tx.send(res);
-    });
-    let _ = device.poll(wgpu::PollType::Wait {
-        submission_index: None,
-        timeout: None,
-    });
-    block_on_ready(async {
-        rx.recv()
-            .map_err(|e| GpuError::DeviceRequest(format!("channel closed: {e}")))?
-            .map_err(|e| GpuError::DeviceRequest(format!("{e:?}")))
-    })?;
-    let data = slice
-        .get_mapped_range()
-        .map_err(|e| GpuError::DeviceRequest(format!("map range: {e:?}")))?;
-    let out: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
-    drop(data);
-    staging.unmap();
-    Ok(out)
+impl GpuBlockCsr4 {
+    fn upload_raw(
+        use_f16: bool,
+        n_block_rows: usize,
+        row_ptr: &[u32],
+        col_idx: &[u32],
+        values_bytes: &[u8],
+    ) -> Result<Self, GpuError> {
+        let ctx = cached_block_ctx()?;
+        let device = &ctx.device;
+        let pipeline = if use_f16 { &ctx.pipe_f16 } else { &ctx.pipe_f32 };
+        let params = Block4Params {
+            n_block_rows: n_block_rows as u32,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("b4_res_params"),
+            contents: bytemuck::bytes_of(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let rp_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("b4_res_row_ptr"),
+            contents: bytemuck::cast_slice(row_ptr),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let ci_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("b4_res_col_idx"),
+            contents: bytemuck::cast_slice(col_idx),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let val_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("b4_res_values"),
+            contents: values_bytes,
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let out_bytes = (n_block_rows.max(1) * 4 * 4) as u64;
+        let x_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("b4_res_x"),
+            size: out_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let y_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("b4_res_y"),
+            size: out_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("b4_res_staging"),
+            size: out_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("b4_res_bg"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: rp_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: ci_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: val_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: x_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: y_buf.as_entire_binding() },
+            ],
+        });
+        Ok(Self {
+            n_block_rows,
+            use_f16,
+            out_bytes,
+            _params_buf: params_buf,
+            _rp_buf: rp_buf,
+            _ci_buf: ci_buf,
+            _val_buf: val_buf,
+            x_buf,
+            y_buf,
+            staging_buf,
+            bind_group,
+        })
+    }
+
+    /// Uploads an FP32 `4x4` block-CSR matrix to GPU VRAM once.
+    pub fn upload_f32(
+        n_block_rows: usize,
+        row_ptr: &[u32],
+        col_idx: &[u32],
+        values: &[f32],
+    ) -> Result<Self, GpuError> {
+        let dummy_x = vec![0.0_f32; n_block_rows * 4];
+        validate_block4_inputs(n_block_rows, row_ptr, col_idx, values.len(), 16, &dummy_x)?;
+        Self::upload_raw(false, n_block_rows, row_ptr, col_idx, bytemuck::cast_slice(values))
+    }
+
+    /// Uploads an `f16`-packed `4x4` block-CSR matrix (FP32 accumulation) to GPU VRAM once.
+    pub fn upload_f16_packed(
+        n_block_rows: usize,
+        row_ptr: &[u32],
+        col_idx: &[u32],
+        values_f32: &[f32],
+    ) -> Result<Self, GpuError> {
+        let dummy_x = vec![0.0_f32; n_block_rows * 4];
+        validate_block4_inputs(n_block_rows, row_ptr, col_idx, values_f32.len(), 16, &dummy_x)?;
+        let packed = pack_f32_to_f16_u32(values_f32)?;
+        Self::upload_raw(true, n_block_rows, row_ptr, col_idx, bytemuck::cast_slice(&packed))
+    }
+
+    /// Executes `y = A * x` reusing the resident matrix, output, staging, and bind-group buffers.
+    pub fn spmv(&self, x: &[f32]) -> Result<Vec<f32>, GpuError> {
+        if self.n_block_rows == 0 {
+            return Ok(Vec::new());
+        }
+        let expected = self.n_block_rows * 4;
+        if x.len() != expected {
+            return Err(GpuError::BadInput {
+                field: "x",
+                message: format!("expected {expected} entries, got {}", x.len()),
+            });
+        }
+        let ctx = cached_block_ctx()?;
+        let device = &ctx.device;
+        let queue = &ctx.queue;
+        let pipeline = if self.use_f16 { &ctx.pipe_f16 } else { &ctx.pipe_f32 };
+        queue.write_buffer(&self.x_buf, 0, bytemuck::cast_slice(x));
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("b4_res_enc"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("b4_res_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.dispatch_workgroups((self.n_block_rows as u32).div_ceil(64), 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&self.y_buf, 0, &self.staging_buf, 0, self.out_bytes);
+        queue.submit(Some(encoder.finish()));
+
+        let slice = self.staging_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        block_on_ready(async {
+            rx.recv()
+                .map_err(|e| GpuError::DeviceRequest(format!("channel closed: {e}")))?
+                .map_err(|e| GpuError::DeviceRequest(format!("{e:?}")))
+        })?;
+        let data = slice
+            .get_mapped_range()
+            .map_err(|e| GpuError::DeviceRequest(format!("map range: {e:?}")))?;
+        let out: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
+        drop(data);
+        self.staging_buf.unmap();
+        Ok(out)
+    }
 }
 
 /// Runs `4x4` block-CSR SpMV in FP32 on the cached `wgpu` compute device.
@@ -407,15 +441,10 @@ pub fn gpu_block4_spmv_f32(
     values: &[f32],
     x: &[f32],
 ) -> Result<Vec<f32>, GpuError> {
-    validate_block4_inputs(n_block_rows, row_ptr, col_idx, values.len(), 16, x)?;
-    dispatch_block4_spmv_raw(
-        false,
-        n_block_rows,
-        row_ptr,
-        col_idx,
-        bytemuck::cast_slice(values),
-        x,
-    )
+    if n_block_rows == 0 {
+        return Ok(Vec::new());
+    }
+    GpuBlockCsr4::upload_f32(n_block_rows, row_ptr, col_idx, values)?.spmv(x)
 }
 
 /// Runs `4x4` block-CSR SpMV with `f16`-packed matrix entries (FP32 accumulation)
@@ -427,16 +456,10 @@ pub fn gpu_block4_spmv_f16_packed(
     values_f32: &[f32],
     x: &[f32],
 ) -> Result<Vec<f32>, GpuError> {
-    validate_block4_inputs(n_block_rows, row_ptr, col_idx, values_f32.len(), 16, x)?;
-    let packed = pack_f32_to_f16_u32(values_f32)?;
-    dispatch_block4_spmv_raw(
-        true,
-        n_block_rows,
-        row_ptr,
-        col_idx,
-        bytemuck::cast_slice(&packed),
-        x,
-    )
+    if n_block_rows == 0 {
+        return Ok(Vec::new());
+    }
+    GpuBlockCsr4::upload_f16_packed(n_block_rows, row_ptr, col_idx, values_f32)?.spmv(x)
 }
 
 /// Host-preconditioned mixed-precision restarted GMRES bridge:
@@ -531,15 +554,20 @@ mod tests {
                 }
             }
         }
-        let y_f32 = match gpu_block4_spmv_f32(n_block_rows, &row_ptr, &col_idx, &values, &x) {
+        let res = GpuBlockCsr4::upload_f32(n_block_rows, &row_ptr, &col_idx, &values);
+        let mat_f32 = match res {
             Ok(v) => v,
             Err(GpuError::NoAdapter) => return,
             Err(e) => panic!("unexpected GPU error: {e}"),
         };
-        let y_f16 = gpu_block4_spmv_f16_packed(n_block_rows, &row_ptr, &col_idx, &values, &x)
-            .expect("f16 packed spmv");
+        let y_f32 = mat_f32.spmv(&x).expect("resident f32 spmv");
+        let y_f32_second = mat_f32.spmv(&x).expect("resident f32 spmv reuse");
+        let mat_f16 = GpuBlockCsr4::upload_f16_packed(n_block_rows, &row_ptr, &col_idx, &values)
+            .expect("upload f16");
+        let y_f16 = mat_f16.spmv(&x).expect("resident f16 spmv");
         for i in 0..8 {
             assert!((y_f32[i] - y_ref[i]).abs() < 1e-5, "f32 mismatch at {i}: {} vs {}", y_f32[i], y_ref[i]);
+            assert!((y_f32_second[i] - y_ref[i]).abs() < 1e-5, "f32 reuse mismatch at {i}");
             assert!((y_f16[i] - y_ref[i]).abs() < 1e-3, "f16 mismatch at {i}: {} vs {}", y_f16[i], y_ref[i]);
         }
     }
