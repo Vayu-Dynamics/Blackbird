@@ -14,15 +14,17 @@
 //! actionable [`KernelError::Unavailable`]; there is no silent fallback to a
 //! mesh.
 
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use blackbird_core::cancel::CancelToken;
 
 use super::error::KernelError;
 use super::freecad::{freecad_capabilities, freecad_driver_script, freecad_program};
-use super::occt::{occt_driver_script, OCCT_BACKEND};
+use super::occt::{occt_driver_script, occt_persistent_driver_script, OCCT_BACKEND};
 use super::protocol::{
     GeometryOperation, GeometryRequest, GeometryResponse, KernelCapabilities, PROTOCOL_ID,
 };
@@ -120,15 +122,180 @@ impl ExternalKernelConfig {
     }
 }
 
+struct PersistentOcctChild {
+    _workspace: TempWorkspace,
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl PersistentOcctChild {
+    fn spawn(config: &ExternalKernelConfig) -> Result<Self, KernelError> {
+        let workspace = super::make_temp_workspace("occt_stdio_session")?;
+        let driver_path = workspace.join("driver_persistent.py");
+        let stderr_path = workspace.join("stderr.log");
+        std::fs::write(&driver_path, occt_persistent_driver_script()).map_err(|e| {
+            KernelError::Io(format!("could not write persistent OCCT driver: {e}"))
+        })?;
+        let stderr_file = std::fs::File::create(&stderr_path).map_err(|e| {
+            KernelError::Io(format!("could not create '{}': {e}", stderr_path.display()))
+        })?;
+        let mut command = Command::new(&config.program);
+        command.args(&config.extra_args);
+        command.arg(&driver_path).arg("--stdio");
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr_file));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = command.spawn().map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => KernelError::Unavailable {
+                backend: config.backend.clone(),
+                detail: format!("executable '{}' was not found", config.program),
+                remedy: "install Python with cadquery-ocp (OCP)".into(),
+            },
+            _ => KernelError::Io(format!("could not start '{}': {e}", config.program)),
+        })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| KernelError::Io("missing stdin on persistent OCCT worker".into()))?;
+        let stdout_raw = child
+            .stdout
+            .take()
+            .ok_or_else(|| KernelError::Io("missing stdout on persistent OCCT worker".into()))?;
+        let mut stdout = BufReader::new(stdout_raw);
+        const STDIO_PREFIX: &str = "__BB_STDIO__:";
+        let ready_line = loop {
+            let mut line = String::new();
+            let n = stdout.read_line(&mut line).map_err(|e| {
+                let _ = child.kill();
+                let _ = child.wait();
+                KernelError::Io(format!("persistent OCCT worker failed before ready: {e}"))
+            })?;
+            if n == 0 {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(KernelError::Backend {
+                    code: "worker_eof".into(),
+                    message: "persistent OCCT worker exited before sending ready frame".into(),
+                    field: None,
+                });
+            }
+            if let Some(payload) = line.trim().strip_prefix(STDIO_PREFIX) {
+                break payload.to_string();
+            }
+        };
+        if !ready_line.contains("\"ready\": true") && !ready_line.contains("\"ready\":true") {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(KernelError::Backend {
+                code: "worker_startup".into(),
+                message: format!(
+                    "persistent OCCT worker sent unexpected startup banner: {}",
+                    ready_line.trim()
+                ),
+                field: None,
+            });
+        }
+        Ok(Self {
+            _workspace: workspace,
+            child,
+            stdin,
+            stdout,
+        })
+    }
+
+    fn execute(&mut self, request_path: &str, response_path: &str) -> Result<(), KernelError> {
+        let msg = serde_json::json!({
+            "request_path": request_path,
+            "response_path": response_path,
+        });
+        let line = serde_json::to_string(&msg)
+            .map_err(|e| KernelError::Protocol(format!("serialize stdio command: {e}")))?;
+        self.stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| self.stdin.write_all(b"\n"))
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| KernelError::Io(format!("send request to persistent OCCT worker: {e}")))?;
+        const STDIO_PREFIX: &str = "__BB_STDIO__:";
+        let reply = loop {
+            let mut line = String::new();
+            let n = self
+                .stdout
+                .read_line(&mut line)
+                .map_err(|e| KernelError::Io(format!("read persistent OCCT reply: {e}")))?;
+            if n == 0 {
+                return Err(KernelError::Backend {
+                    code: "worker_eof".into(),
+                    message: "persistent OCCT worker closed stdout unexpectedly".into(),
+                    field: None,
+                });
+            }
+            if let Some(payload) = line.trim().strip_prefix(STDIO_PREFIX) {
+                break payload.to_string();
+            }
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&reply).map_err(|e| {
+            KernelError::Protocol(format!("invalid persistent OCCT reply {reply:?}: {e}"))
+        })?;
+        if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(KernelError::Backend {
+                code: "worker_stdio_error".into(),
+                message: format!(
+                    "persistent OCCT worker failed: {}",
+                    parsed
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&reply)
+                ),
+                field: None,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PersistentOcctChild {
+    fn drop(&mut self) {
+        let _ = self.stdin.write_all(b"{\"cmd\":\"quit\"}\n");
+        let _ = self.stdin.flush();
+        let _ = self.child.try_wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// External process geometry kernel.
-#[derive(Debug, Clone)]
+///
+/// For `ExternalDriver::OcctPython`, clones share a lazy persistent `--stdio`
+/// worker so multi-feature `recompute_exact` calls pay Python + `OCP` import
+/// overhead only once.
+#[derive(Clone)]
 pub struct ExternalKernel {
     config: ExternalKernelConfig,
+    occt_session: Arc<Mutex<Option<PersistentOcctChild>>>,
+}
+
+impl std::fmt::Debug for ExternalKernel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalKernel")
+            .field("config", &self.config)
+            .finish()
+    }
 }
 
 impl ExternalKernel {
     pub fn new(config: ExternalKernelConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            occt_session: Arc::new(Mutex::new(None)),
+        }
     }
 
     /// FreeCAD backend using the default executable resolution.
@@ -220,6 +387,52 @@ impl ExternalKernel {
 
         let request_abs = absolute_string(&request_path)?;
         let response_abs = absolute_string(&response_path)?;
+
+        // Fast path: persistent `--stdio` OCCT worker imports OCP once across
+        // all features in a rebuild. Falls back cleanly on FreeCAD or if a
+        // cancel/error forces a worker reset.
+        if self.config.driver == ExternalDriver::OcctPython {
+            let mut guard = self
+                .occt_session
+                .lock()
+                .map_err(|_| KernelError::Io("OCCT session mutex poisoned".into()))?;
+            if guard.is_none() {
+                *guard = Some(PersistentOcctChild::spawn(&self.config)?);
+            }
+            if let Some(worker) = guard.as_mut() {
+                if let Err(err) = worker.execute(&request_abs, &response_abs) {
+                    *guard = None;
+                    return Err(err);
+                }
+            }
+            drop(guard);
+            if !response_path.exists() {
+                return Err(KernelError::Protocol(format!(
+                    "persistent OCCT worker wrote no response '{}'",
+                    response_path.display()
+                )));
+            }
+            let metadata = std::fs::metadata(&response_path).map_err(|e| {
+                KernelError::Io(format!("could not stat response '{}': {e}", response_path.display()))
+            })?;
+            if metadata.len() > request.limits.max_output_bytes.min(MAX_RESPONSE_BYTES) {
+                return Err(KernelError::Protocol(format!(
+                    "worker response exceeded size limit ({} bytes)",
+                    metadata.len()
+                )));
+            }
+            let text = std::fs::read_to_string(&response_path).map_err(|e| {
+                KernelError::Io(format!("could not read response '{}': {e}", response_path.display()))
+            })?;
+            let response: GeometryResponse = serde_json::from_str(&text)
+                .map_err(|e| KernelError::Protocol(format!("invalid worker response JSON: {e}")))?;
+            if !response.ok {
+                return Err(response.into_error(operation));
+            }
+            validate_output_files(request, &response)?;
+            return Ok(response);
+        }
+
         let driver = match self.config.driver {
             ExternalDriver::FreeCad => freecad_driver_script(&request_abs, &response_abs),
             ExternalDriver::OcctPython => occt_driver_script(&request_abs, &response_abs),
