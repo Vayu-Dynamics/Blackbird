@@ -53,10 +53,17 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::gradients::{
+    GradientScheme, WlsOperator2d, correct_face_gradient_3d, green_gauss_2d_parallel,
+};
+use crate::limiters::{LIMITER_SCALE_EPS, LimiterKind, evaluate_limiter};
 use crate::rans::RansModel;
 use crate::solver_closure::{
     HookError, RansHooks, TurbulenceClosureHook, TurbulenceClosurePoint, WallLawHook, WallLawPoint,
     require_at_least, require_span,
+};
+use crate::turb_wall::{
+    WallLawOutcome, sa_neg_source_and_nu_eff, solve_spalding_wall_tau, sst_sustaining_terms,
 };
 
 use blackbird_core::CancelToken;
@@ -1365,6 +1372,9 @@ enum WallLaw {
     /// The log law with the `WALL_Y_PLUS_LIMIT` clamp, applied from
     /// `y+ > 5` upward: the buffer layer is covered instead of skipped.
     Scalable,
+    /// Spalding universal wall law solved by damped Newton with automatic
+    /// Nichols-Nelson switch-off below `WALL_SCALABLE_MIN_Y_PLUS`.
+    Spalding,
 }
 
 impl WallLaw {
@@ -1379,13 +1389,21 @@ impl WallLaw {
         }
     }
 
+    fn of_cfg(cfg: &UnstructuredRansConfig) -> Self {
+        if cfg.use_spalding_wall {
+            WallLaw::Spalding
+        } else {
+            Self::of(cfg.use_wall_function, cfg.scalable_wall_function)
+        }
+    }
+
     /// Lowest first-cell `y+` at which this law replaces the sublayer
     /// diffusion.
     fn min_y_plus(self) -> f64 {
         match self {
             WallLaw::Diffuse => f64::INFINITY,
             WallLaw::Log => WALL_FUNCTION_MIN_Y_PLUS,
-            WallLaw::Scalable => WALL_SCALABLE_MIN_Y_PLUS,
+            WallLaw::Scalable | WallLaw::Spalding => WALL_SCALABLE_MIN_Y_PLUS,
         }
     }
 
@@ -1399,6 +1417,7 @@ impl WallLaw {
             WallLaw::Diffuse => "off",
             WallLaw::Log => "log",
             WallLaw::Scalable => "scalable",
+            WallLaw::Spalding => "spalding",
         }
     }
 }
@@ -1627,7 +1646,7 @@ fn wall_shear_coefficient(
     nu: f64,
     law: WallLaw,
     hook: Option<&dyn WallLawHook>,
-) -> Result<WallShear, HookError> {
+) -> Result<WallShear, UnstructuredRansError> {
     let u_t_mag = dot(u_tang, u_tang).sqrt();
     let diffuse = mu_eff / dist * area;
     // The friction velocity is measured for **every** wall face, whatever law is
@@ -1637,7 +1656,51 @@ fn wall_shear_coefficient(
     // sit. The scalable clamp is the law's own choice of `y+`, so the
     // *measurement* keeps the unclamped value for `Diffuse` and `Log`.
     let (u_tau, y_plus) = wall_friction_velocity(u_t_mag, dist, nu, law.is_scalable());
-    let mut shear = if law == WallLaw::Diffuse {
+    let mut shear = if law == WallLaw::Spalding {
+        if u_t_mag <= 1e-12 {
+            WallShear {
+                coefficient: diffuse,
+                u_tau,
+                y_plus,
+                from_wall_function: false,
+            }
+        } else {
+            match solve_spalding_wall_tau(
+                1.0,
+                nu,
+                u_t_mag,
+                dist,
+                SA_KAPPA,
+                5.0,
+                WALL_SCALABLE_MIN_Y_PLUS,
+                0.7,
+                100,
+            ) {
+                Ok(WallLawOutcome::SublayerResolved { y_plus_est }) => WallShear {
+                    coefficient: diffuse,
+                    u_tau,
+                    y_plus: y_plus_est,
+                    from_wall_function: false,
+                },
+                Ok(WallLawOutcome::Converged {
+                    y_plus: yp,
+                    u_tau: ut,
+                    tau_wall_pa,
+                    ..
+                }) => WallShear {
+                    coefficient: area * tau_wall_pa / u_t_mag,
+                    u_tau: ut,
+                    y_plus: yp,
+                    from_wall_function: true,
+                },
+                Err(e) => {
+                    return Err(UnstructuredRansError::MshParse(format!(
+                        "Spalding wall law failed: {e}"
+                    )));
+                }
+            }
+        }
+    } else if law == WallLaw::Diffuse {
         WallShear {
             coefficient: diffuse,
             u_tau,
@@ -1704,7 +1767,7 @@ fn wall_traction(
     nu: f64,
     law: WallLaw,
     hook: Option<&dyn WallLawHook>,
-) -> Result<[f64; 3], HookError> {
+) -> Result<[f64; 3], UnstructuredRansError> {
     let n_area = face.normal_area;
     let n2 = dot(n_area, n_area);
     let u_normal = if n2 > 0.0 { dot(u_own, n_area) / n2 } else { 0.0 };
@@ -2117,6 +2180,7 @@ fn transport_sweep(
     // is a property of the mesh, not of the convection order).
     grad: &[[f64; 3]],
     second_order: bool,
+    limiter_kind: Option<LimiterKind>,
 ) {
     let n = mesh.cells.len();
     let mut ap = vec![0.0_f64; n];
@@ -2174,7 +2238,21 @@ fn transport_sweep(
                         } else {
                             [0.0; 3]
                         };
-                        bounded_face_value(old[up], old[dn], dot(grad[up], step))
+                        if let Some(kind) = limiter_kind {
+                            let raw = dot(grad[up], step);
+                            let span = old[dn] - old[up];
+                            let eps2 = match kind {
+                                LimiterKind::Venkatakrishnan { k } => {
+                                    let kh = k * face_dist[fid];
+                                    kh * kh * kh
+                                }
+                                _ => LIMITER_SCALE_EPS,
+                            };
+                            let phi_l = evaluate_limiter(kind, raw, span, eps2);
+                            old[up] + phi_l * raw
+                        } else {
+                            bounded_face_value(old[up], old[dn], dot(grad[up], step))
+                        }
                     } else {
                         old[up]
                     };
@@ -2242,6 +2320,9 @@ fn advance_turbulence(
     alpha: f64,
     sweeps: usize,
     second_order: bool,
+    limiter_kind: Option<LimiterKind>,
+    use_sa_neg: bool,
+    use_sst_sust: bool,
     turb: &mut TurbulenceState,
     closure_hook: Option<&dyn TurbulenceClosureHook>,
 ) -> Result<(), UnstructuredRansError> {
@@ -2267,22 +2348,35 @@ fn advance_turbulence(
     match model {
         RansModel::SpalartAllmaras => {
             for i in 0..n {
-                let d = wall_dist[i];
-                let d2 = d * d;
-                let chi = turb.nu_tilde[i] / nu;
-                let c3 = chi * chi * chi;
-                let fv1 = c3 / (c3 + SA_CV1.powi(3));
-                let fv2 = 1.0 - chi / (1.0 + chi * fv1);
-                let sbar =
-        (vorticity[i] + turb.nu_tilde[i] * fv2 / (SA_KAPPA * SA_KAPPA * d2))
-            .max(SA_SBAR_FLOOR_1_S);
-                let r = (turb.nu_tilde[i] / (sbar * SA_KAPPA * SA_KAPPA * d2)).min(10.0);
-                let g = r + SA_CW2 * (r.powi(6) - r);
-                let fw =
-                    g * ((1.0 + SA_CW3.powi(6)) / (g.powi(6) + SA_CW3.powi(6))).powf(1.0 / 6.0);
-                source[i] = SA_CB1 * sbar * turb.nu_tilde[i];
-                sink[i] = SA_CW1 * fw * turb.nu_tilde[i] / d2;
-                diff[i] = (nu + turb.nu_tilde[i]) / SA_SIGMA;
+                if use_sa_neg {
+                    let (_nu_eff, src_net, _jac) =
+                        sa_neg_source_and_nu_eff(turb.nu_tilde[i], nu, vorticity[i], wall_dist[i]);
+                    source[i] = src_net.max(0.0);
+                    sink[i] = if turb.nu_tilde[i].abs() > 1e-30 {
+                        (-src_net).max(0.0) / turb.nu_tilde[i].abs()
+                    } else {
+                        0.0
+                    };
+                    diff[i] = (nu + turb.nu_tilde[i].max(0.0)) / SA_SIGMA;
+                } else {
+                    let d = wall_dist[i];
+                    let d2 = d * d;
+                    let chi = turb.nu_tilde[i] / nu;
+                    let c3 = chi * chi * chi;
+                    let fv1 = c3 / (c3 + SA_CV1.powi(3));
+                    let fv2 = 1.0 - chi / (1.0 + chi * fv1);
+                    let sbar = (vorticity[i]
+                        + turb.nu_tilde[i] * fv2 / (SA_KAPPA * SA_KAPPA * d2))
+                        .max(SA_SBAR_FLOOR_1_S);
+                    let r = (turb.nu_tilde[i] / (sbar * SA_KAPPA * SA_KAPPA * d2)).min(10.0);
+                    let g = r + SA_CW2 * (r.powi(6) - r);
+                    let fw = g
+                        * ((1.0 + SA_CW3.powi(6)) / (g.powi(6) + SA_CW3.powi(6)))
+                            .powf(1.0 / 6.0);
+                    source[i] = SA_CB1 * sbar * turb.nu_tilde[i];
+                    sink[i] = SA_CW1 * fw * turb.nu_tilde[i] / d2;
+                    diff[i] = (nu + turb.nu_tilde[i]) / SA_SIGMA;
+                }
             }
             let grad_sa = least_squares_gradients(mesh, cell_faces, &turb.nu_tilde)?;
             transport_sweep(
@@ -2299,13 +2393,23 @@ fn advance_turbulence(
                 sweeps,
                 &grad_sa,
                 second_order,
+                limiter_kind,
             );
             let bound = MAX_EDDY_VISCOSITY_RATIO * nu;
-            turb.nu_tilde
-                .iter_mut()
-                .for_each(|v| *v = v.clamp(0.0, bound));
+            turb.nu_tilde.iter_mut().for_each(|v| {
+                *v = if use_sa_neg {
+                    v.clamp(-bound, bound)
+                } else {
+                    v.clamp(0.0, bound)
+                };
+            });
         }
         RansModel::KOmegaSst => {
+            let (sk_amb, sw_amb) = if use_sst_sust {
+                sst_sustaining_terms(k_inlet, omega_inlet)
+            } else {
+                (0.0, 0.0)
+            };
             let grad_k = least_squares_gradients(mesh, cell_faces, &turb.k)?;
             let grad_w = least_squares_gradients(mesh, cell_faces, &turb.omega)?;
             let d_min = wall_dist.iter().cloned().fold(f64::INFINITY, f64::min);
@@ -2323,7 +2427,7 @@ fn advance_turbulence(
                 let sigma_k = f1 * SST_SIGMA_K1 + (1.0 - f1) * SST_SIGMA_K2;
                 let production =
                     (turb.nu_t[i] * strain[i] * strain[i]).min(10.0 * SST_BETA_STAR * kk * om);
-                source[i] = production;
+                source[i] = production + sk_amb;
                 sink[i] = SST_BETA_STAR * om;
                 diff[i] = nu + sigma_k * turb.nu_t[i];
             }
@@ -2341,6 +2445,7 @@ fn advance_turbulence(
                 sweeps,
                 &grad_k,
                 second_order,
+                limiter_kind,
             );
             turb.k.iter_mut().for_each(|v| *v = v.max(K_FLOOR));
 
@@ -2355,7 +2460,8 @@ fn advance_turbulence(
                 // Cross-diffusion is explicit and bounded so it cannot drive omega
                 // negative in one sweep.
                 source[i] = gamma * strain[i] * strain[i]
-                    + cross(i, om, f1).max(-10.0 * SST_BETA_STAR * kk * om);
+                    + cross(i, om, f1).max(-10.0 * SST_BETA_STAR * kk * om)
+                    + sw_amb;
                 sink[i] = beta * om;
                 diff[i] = nu + sigma_w * turb.nu_t[i];
             }
@@ -2373,6 +2479,7 @@ fn advance_turbulence(
                 sweeps,
                 &grad_w,
                 second_order,
+                limiter_kind,
             );
             turb.omega
                 .iter_mut()
@@ -2448,6 +2555,25 @@ pub struct UnstructuredRansConfig {
     /// whichever comes first. `0` means no cap beyond `iterations`.
     #[serde(default)]
     pub max_iterations: usize,
+    /// Optional smooth slope limiter from `crate::limiters` for 2nd-order
+    /// deferred convection (`None` preserves legacy `bounded_face_value`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limiter_kind: Option<LimiterKind>,
+    /// Optional gradient engine from `crate::gradients` (`WeightedLeastSquares`
+    /// uses pre-factored QR `WlsOperator2d` on 2D meshes; `GreenGauss` uses
+    /// lock-free parallel Green-Gauss on 2D meshes; both enable
+    /// `correct_face_gradient_3d` on interior viscous faces).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gradient_scheme: Option<GradientScheme>,
+    /// Use `SA-neg` smooth negative branch (`turb_wall::sa_neg_source_and_nu_eff`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_sa_neg: bool,
+    /// Add `SST-SUST` ambient sustaining terms (`turb_wall::sst_sustaining_terms`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_sst_sust: bool,
+    /// Use universal Spalding wall law with Nichols-Nelson auto switch-off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_spalding_wall: bool,
 }
 
 impl UnstructuredRansConfig {
@@ -2493,6 +2619,15 @@ impl UnstructuredRansConfig {
             return Err(UnstructuredRansError::BadConfigField {
                 field: "max_iterations",
                 value: self.max_iterations as f64,
+            });
+        }
+        if let Some(LimiterKind::Venkatakrishnan { k }) = self.limiter_kind {
+            positive("limiter_kind.k", k)?;
+        }
+        if self.use_spalding_wall && self.scalable_wall_function {
+            return Err(UnstructuredRansError::BadConfigField {
+                field: "use_spalding_wall",
+                value: 1.0,
             });
         }
         Ok(())
@@ -2819,7 +2954,77 @@ pub fn solve_unstructured_rans_cancellable_with_hooks(
     }
     let wall_dist = compute_wall_distances(mesh)?;
     let face_dist = face_distances(mesh)?;
-    let wall_law = WallLaw::of(cfg.use_wall_function, cfg.scalable_wall_function);
+    let wall_law = WallLaw::of_cfg(cfg);
+    // Optional pre-factored QR-WLS operator (2D static meshes only; computed once).
+    let qr_wls_2d = if cfg.gradient_scheme == Some(GradientScheme::WeightedLeastSquares)
+        && mesh.dimension == 2
+    {
+        let centers: Vec<[f64; 2]> = mesh.cells.iter().map(|c| [c.centroid[0], c.centroid[1]]).collect();
+        let neighbors: Vec<Vec<usize>> = (0..n)
+            .map(|cid| {
+                cell_faces[cid]
+                    .iter()
+                    .filter_map(|&fid| {
+                        let f = &mesh.faces[fid];
+                        match f.neighbor {
+                            Some(nb) if f.owner == cid => Some(nb),
+                            Some(_) => Some(f.owner),
+                            None => None,
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        WlsOperator2d::build(&centers, &neighbors).ok()
+    } else {
+        None
+    };
+    let (gg_nbrs_2d, gg_bnd_2d, vols_2d) =
+        if cfg.gradient_scheme == Some(GradientScheme::GreenGauss) && mesh.dimension == 2 {
+            let mut nf = vec![Vec::new(); n];
+            let mut bf = vec![Vec::new(); n];
+            for f in &mesh.faces {
+                let a = [f.normal_area[0], f.normal_area[1]];
+                if let Some(nb) = f.neighbor {
+                    nf[f.owner].push((nb, a));
+                    nf[nb].push((f.owner, [-a[0], -a[1]]));
+                } else {
+                    bf[f.owner].push((0.0_f64, a));
+                }
+            }
+            let vols: Vec<f64> = mesh.cells.iter().map(|c| c.volume).collect();
+            (Some(nf), Some(bf), Some(vols))
+        } else {
+            (None, None, None)
+        };
+    let compute_grad = |vals: &[f64]| -> Result<Vec<[f64; 3]>, UnstructuredRansError> {
+        match cfg.gradient_scheme {
+            Some(GradientScheme::WeightedLeastSquares) => {
+                if let Some(op) = &qr_wls_2d {
+                    Ok(op.compute_parallel(vals).into_iter().map(|[x, y]| [x, y, 0.0]).collect())
+                } else {
+                    least_squares_gradients(mesh, &cell_faces, vals)
+                }
+            }
+            Some(GradientScheme::GreenGauss) => {
+                if let (Some(nf), Some(bf), Some(vols)) = (&gg_nbrs_2d, &gg_bnd_2d, &vols_2d) {
+                    let mut bf_filled = bf.clone();
+                    for (cid, list) in bf_filled.iter_mut().enumerate() {
+                        for entry in list.iter_mut() {
+                            entry.0 = vals[cid];
+                        }
+                    }
+                    let g2 = green_gauss_2d_parallel(vals, vols, nf, &bf_filled).map_err(|e| {
+                        UnstructuredRansError::MshParse(format!("Green-Gauss gradient: {e}"))
+                    })?;
+                    Ok(g2.into_iter().map(|[x, y]| [x, y, 0.0]).collect())
+                } else {
+                    least_squares_gradients(mesh, &cell_faces, vals)
+                }
+            }
+            None => least_squares_gradients(mesh, &cell_faces, vals),
+        }
+    };
 
     let mut u = vec![freestream; n];
     let mut v = vec![0.0_f64; n];
@@ -2889,9 +3094,9 @@ pub fn solve_unstructured_rans_cancellable_with_hooks(
         // (second-order) convection. Limited per face below (Venkatakrishnan
         // style): the face correction is capped so the reconstructed face
         // value cannot overshoot the neighbour difference.
-        let grad_u = least_squares_gradients(mesh, &cell_faces, &u)?;
-        let grad_v = least_squares_gradients(mesh, &cell_faces, &v)?;
-        let grad_w = least_squares_gradients(mesh, &cell_faces, &w)?;
+        let grad_u = compute_grad(&u)?;
+        let grad_v = compute_grad(&v)?;
+        let grad_w = compute_grad(&w)?;
 
         let mut ap_diag = vec![0.0_f64; n];
         let mut rhs_u = vec![0.0_f64; n];
@@ -2969,7 +3174,16 @@ pub fn solve_unstructured_rans_cancellable_with_hooks(
                         let dp = phi(nbr, comp) - phi(own, comp);
                         let raw = g[0]*r[0] + g[1]*r[1] + g[2]*r[2];
                         // Limit so reconstructed value does not overshoot the downwind value by more than the inter-cell difference.
-                        let lim = if raw != 0.0 && dp.abs() > 1e-14 {
+                        let lim = if let Some(kind) = cfg.limiter_kind {
+                            let eps2 = match kind {
+                                LimiterKind::Venkatakrishnan { k } => {
+                                    let kh = k * dist;
+                                    kh * kh * kh
+                                }
+                                _ => LIMITER_SCALE_EPS,
+                            };
+                            evaluate_limiter(kind, raw, dp, eps2)
+                        } else if raw != 0.0 && dp.abs() > 1e-14 {
                             let rr = dp / raw;
                             if rr <= 0.0 { 0.0 } else { (rr*rr + 2.0*rr) / (rr*rr + rr + 2.0) }
                         } else { 0.0 };
@@ -2987,11 +3201,22 @@ pub fn solve_unstructured_rans_cancellable_with_hooks(
                 // deferred treatment the turbulence scalars use. Zero when the
                 // face vector is parallel to the centroid line.
                 for (comp, grads) in [&grad_u, &grad_v, &grad_w].iter().enumerate() {
-                    let g_face = [
+                    let raw_face = [
                         0.5 * (grads[own][0] + grads[nbr][0]),
                         0.5 * (grads[own][1] + grads[nbr][1]),
                         0.5 * (grads[own][2] + grads[nbr][2]),
                     ];
+                    let g_face = if cfg.gradient_scheme.is_some() {
+                        let (q_own, q_nbr) = match comp {
+                            0 => (u[own], u[nbr]),
+                            1 => (v[own], v[nbr]),
+                            _ => (w[own], w[nbr]),
+                        };
+                        correct_face_gradient_3d(raw_face, q_own, q_nbr, d, fid)
+                            .unwrap_or(raw_face)
+                    } else {
+                        raw_face
+                    };
                     let nonorth = nu_eff * dot(g_face, tan);
                     match comp {
                         0 => {
@@ -3383,6 +3608,9 @@ pub fn solve_unstructured_rans_cancellable_with_hooks(
             alpha_t,
             TURBULENCE_SWEEPS,
             cfg.use_second_order_convection,
+            cfg.limiter_kind,
+            cfg.use_sa_neg,
+            cfg.use_sst_sust,
             &mut turb,
             hooks.turbulence_closure,
         )?;
@@ -4656,6 +4884,11 @@ mod tests {
             use_second_order_convection: false,
             momentum_residual_tol: 0.0,
             max_iterations: 0,
+            limiter_kind: None,
+            gradient_scheme: None,
+            use_sa_neg: false,
+            use_sst_sust: false,
+            use_spalding_wall: false,
         }
     }
 
@@ -5412,6 +5645,11 @@ mod tests {
             use_second_order_convection: false,
             momentum_residual_tol: 0.0,
             max_iterations: 0,
+            limiter_kind: None,
+            gradient_scheme: None,
+            use_sa_neg: false,
+            use_sst_sust: false,
+            use_spalding_wall: false,
         };
 
         let off = solve_unstructured_rans(&mesh, &cfg).expect("wall function off");
@@ -5820,6 +6058,11 @@ mod tests {
             use_second_order_convection: true,
             momentum_residual_tol: 0.0,
             max_iterations: 0,
+            limiter_kind: None,
+            gradient_scheme: None,
+            use_sa_neg: false,
+            use_sst_sust: false,
+            use_spalding_wall: false,
         };
         let solve_err = solve_unstructured_rans(&mesh, &cfg)
             .expect_err("the solver must not paper over an unspanned neighbourhood");
@@ -5972,6 +6215,11 @@ mod tests {
             use_second_order_convection: true,
             momentum_residual_tol: 0.0,
             max_iterations: 0,
+            limiter_kind: None,
+            gradient_scheme: None,
+            use_sa_neg: false,
+            use_sst_sust: false,
+            use_spalding_wall: false,
         };
         let r = solve_unstructured_rans(&mesh, &cfg).expect("sheared channel solve");
         println!(
@@ -6072,6 +6320,11 @@ mod hook_tests {
             use_second_order_convection: false,
             momentum_residual_tol: 0.0,
             max_iterations: 0,
+            limiter_kind: None,
+            gradient_scheme: None,
+            use_sa_neg: false,
+            use_sst_sust: false,
+            use_spalding_wall: false,
         }
     }
 
@@ -6509,4 +6762,109 @@ pub fn solve_cht_energy_balance(
         t_outlet_k,
         energy_balance_residual_w: q_enthalpy - q_wall_w,
     })
+}
+
+#[cfg(test)]
+mod wave_integration_tests {
+    use super::*;
+
+    #[test]
+    fn wave_1_2_options_run_cleanly_and_validate_contradictions() {
+        let msh = UnstructuredFluidMesh::block_channel_msh2(24, 12);
+        let mesh = UnstructuredFluidMesh::from_gmsh_msh2(&msh).expect("block mesh");
+        let base = UnstructuredRansConfig {
+            model: RansModel::KOmegaSst,
+            reynolds: 1.0e3,
+            freestream_u: 1.0,
+            ref_area: 0.25,
+            ref_chord: 0.25,
+            iterations: 15,
+            moment_ref_m: [0.0; 3],
+            inlet_pressure_pa: None,
+            target_mass_flow: None,
+            use_wall_function: false,
+            scalable_wall_function: false,
+            use_second_order_convection: true,
+            momentum_residual_tol: 0.0,
+            max_iterations: 0,
+            limiter_kind: None,
+            gradient_scheme: None,
+            use_sa_neg: false,
+            use_sst_sust: false,
+            use_spalding_wall: false,
+        };
+
+        // Contradictory config refused loudly.
+        let mut bad_sp = base.clone();
+        bad_sp.use_spalding_wall = true;
+        bad_sp.use_wall_function = true;
+        bad_sp.scalable_wall_function = true;
+        assert!(bad_sp.validate().is_err());
+
+        let mut bad_k = base.clone();
+        bad_k.limiter_kind = Some(LimiterKind::Venkatakrishnan { k: -0.5 });
+        assert!(bad_k.validate().is_err());
+
+        // Venkatakrishnan + QR-WLS + SST-SUST + Spalding wall law.
+        let mut sst_cfg = base.clone();
+        sst_cfg.limiter_kind = Some(LimiterKind::Venkatakrishnan { k: 1.0 });
+        sst_cfg.gradient_scheme = Some(GradientScheme::WeightedLeastSquares);
+        sst_cfg.use_sst_sust = true;
+        sst_cfg.use_spalding_wall = true;
+        let r_sst = solve_unstructured_rans(&mesh, &sst_cfg).expect("SST wave integration");
+        assert!(r_sst.cd.is_finite() && r_sst.cd > 0.0);
+
+        // NishikawaR3 + GreenGauss + SA-neg.
+        let mut sa_cfg = base;
+        sa_cfg.model = RansModel::SpalartAllmaras;
+        sa_cfg.limiter_kind = Some(LimiterKind::NishikawaR3);
+        sa_cfg.gradient_scheme = Some(GradientScheme::GreenGauss);
+        sa_cfg.use_sa_neg = true;
+        let r_sa = solve_unstructured_rans(&mesh, &sa_cfg).expect("SA-neg wave integration");
+        assert!(r_sa.cd.is_finite() && r_sa.cd > 0.0);
+    }
+
+    #[test]
+    #[ignore = "live 2nd-order S3 limiter diagnostic; run with --ignored --nocapture"]
+    fn measure_s3_second_order_limiters_live() {
+        let msh = UnstructuredFluidMesh::block_channel_msh2(64, 32);
+        let mesh = UnstructuredFluidMesh::from_gmsh_msh2(&msh).expect("64x32 block");
+        for (name, lim) in [
+            ("legacy", None),
+            ("venkat_k1", Some(LimiterKind::Venkatakrishnan { k: 1.0 })),
+            ("nishikawa_r3", Some(LimiterKind::NishikawaR3)),
+        ] {
+            let cfg = UnstructuredRansConfig {
+                model: RansModel::KOmegaSst,
+                reynolds: 1.0e3,
+                freestream_u: 1.0,
+                ref_area: 0.25,
+                ref_chord: 0.25,
+                iterations: 250,
+                moment_ref_m: [0.0; 3],
+                inlet_pressure_pa: None,
+                target_mass_flow: None,
+                use_wall_function: false,
+                scalable_wall_function: false,
+                use_second_order_convection: true,
+                momentum_residual_tol: 0.0,
+                max_iterations: 0,
+                limiter_kind: lim,
+                gradient_scheme: Some(GradientScheme::WeightedLeastSquares),
+                use_sa_neg: false,
+                use_sst_sust: true,
+                use_spalding_wall: false,
+            };
+            let r = solve_unstructured_rans(&mesh, &cfg).expect(name);
+            let sym_pct = if r.cd.abs() > 0.0 {
+                100.0 * r.cl.abs() / r.cd.abs()
+            } else {
+                f64::NAN
+            };
+            println!(
+                "S3 2nd-order [{name}]: cd={:.6} cl={:.6} |cl|/cd={:.3}% final_res={:.3e}",
+                r.cd, r.cl, sym_pct, r.final_residual
+            );
+        }
+    }
 }
