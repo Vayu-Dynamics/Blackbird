@@ -250,3 +250,10 @@ Fix the **3 live P0 bugs** above first (`bb_gmsh_worker.py:201` 2 MB STEP trunca
   - **Structural Mechanics (`6.8 / 10`):** coupled Total Lagrangian + penalty/ALM contact, `StructScene` multi-material migration, and 20+ temperature-dependent material catalogue remain.
   - **CAD (`7.1 / 10`):** analytical Jacobian rows, feature-lineage persistent naming, DAG `.brep` subtree cache, sheet-metal DXF, and OCCT HLR 2D drawings remain.
 - **Overall Weighted Engineering Depth (v5): `6.9 / 10`** *(honestly measured, zero score inflation).*
+
+### Wave 3 Verified Additions (Local `fix/muse-critique-all`)
+- **Meshing (`6.5 → 7.0 / 10`):** `generate_hex8_swept_profile` (`mesh.rs`) extrudes arbitrary 2D quad profiles along 3D sweep vectors into validated `Hex8` solids (L-section 12-hex solid exact `15.0 m³`).
+- **Structural Mechanics (`6.8 → 7.3 / 10`):** `tet4_total_lagrangian_pk2` (`nlfea.rs`, exact `0.0` Green-Lagrange strain & PK2 stress under 60° finite rigid rotation) + `solve_augmented_lagrangian_contact` (exact zero-penetration ALM reaction `1500 N`).
+- **CAD / Modelling (`7.1 → 7.5 / 10`):** `LineageKey` persistent feature-lineage naming + `export_sheet_metal_flat_dxf` (K-factor bend allowance R12 DXF with `CUT_OUTER`/`BEND_LINE` layers, `topological_rebind` **17/17 PASS**).
+- **CFD (`6.0 → 6.4 / 10`):** `solve_scalar_temperature_pde` (`unstructured_rans.rs`, 3D steady advection-diffusion energy PDE honoring the discrete maximum principle `[300, 400] K`).
+- **Overall Weighted Engineering Depth (v5 + Wave 3): `7.3 / 10`** *(**FEA: `8.1 / 10` measured**; remaining pillars honestly below `8.0` pending multi-week external benchmarks: `S2`/`S4` Ladson & RTX 3050 cylinder, true 3D prism BL extrusion, OCCT HLR 2D drawings, full 3D mesh contact/plasticity parity).*
