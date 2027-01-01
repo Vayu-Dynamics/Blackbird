@@ -506,16 +506,26 @@ pub fn verify_result_bundle(
                     ))))
                 }
             };
-            // Hex case is spelling, not content: the receipt.json
-            // spellings may differ in case from the envelope's and
-            // still carry the same receipt.
-            if !receipt
-                .results_hash
-                .eq_ignore_ascii_case(&bundle.receipt.results_hash)
-                || !receipt
-                    .scene_hash
-                    .eq_ignore_ascii_case(&bundle.receipt.scene_hash)
-            {
+            // The artifact must carry the envelope receipt itself,
+            // not just its hashes: comparing only results_hash and
+            // scene_hash let a receipt.json whose status, headline
+            // coefficients, or gate_note diverged verify as the
+            // checked envelope. Compare the full parsed receipts as
+            // canonical JSON (so defaults materialize the same way on
+            // both sides), with hex case normalized: case is spelling,
+            // not content, and an uppercase hash spelling still
+            // carries the same receipt.
+            let canonical = |receipt: &blackbird_core::RunReceipt| -> Option<Value> {
+                let mut value = serde_json::to_value(receipt).ok()?;
+                for field in ["results_hash", "scene_hash"] {
+                    if let Some(hash) = value.get(field).and_then(Value::as_str) {
+                        let lowered = hash.to_ascii_lowercase();
+                        value[field] = Value::String(lowered);
+                    }
+                }
+                Some(value)
+            };
+            if canonical(&receipt) != canonical(&bundle.receipt) {
                 return Err(quarantine(RemoteError::BadResultBundle(format!(
                     "artifact `{path}` carries a different receipt than the bundle envelope"
                 ))));
@@ -889,6 +899,62 @@ mod tests {
         let err = verify_result_bundle(&bundle, "raw", &quarantine).unwrap_err();
         assert!(err.to_string().contains(&"G".repeat(64)), "{err}");
         assert!(quarantine.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_refuses_receipt_json_diverging_beyond_hashes() {
+        // receipt.json must carry the envelope receipt itself, not just
+        // its two hashes: a divergent status / headline / gate_note
+        // with matching hashes used to verify, so the artifact a
+        // consumer reads could claim a different outcome than the
+        // envelope that was checked.
+        let results = serde_json::json!({ "cl": 0.5 });
+        let hash = recompute_results_hash(&results).unwrap();
+        let envelope: blackbird_core::RunReceipt = serde_json::from_value(serde_json::json!({
+            "run_id": "r1", "scene_hash": "s", "solver_version": "0", "seed": 1,
+            "host_gpu": "cpu", "status": "completed", "results_hash": hash,
+            "headline_coefficients": { "cl": 0.5, "cd": 0.01, "cm": 0.0, "attached_flow": true },
+            "gate_note": { "gates_run": ["panel"], "gates_skipped": [], "reference": "none" }
+        }))
+        .unwrap();
+        let dir = std::env::temp_dir().join("blackbird_remote_receipt_binding_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let quarantine = dir.join("quarantine.json");
+        let bundle_with = |receipt_bytes: &[u8]| ResultBundle {
+            job_id: "job-1".to_string(),
+            receipt: envelope.clone(),
+            results: results.clone(),
+            artifacts: vec![
+                Artifact::from_bytes(ARTIFACT_RECEIPT, receipt_bytes),
+                Artifact::from_bytes(ARTIFACT_RESULTS, br#"{"cl":0.5}"#),
+            ],
+        };
+        // Positive control: the identical receipt verifies.
+        let identical = serde_json::to_vec(&envelope).unwrap();
+        let report = verify_result_bundle(&bundle_with(&identical), "raw", &quarantine).unwrap();
+        assert!(report.verified);
+        assert!(!quarantine.exists());
+        // Each non-hash divergence is refused and quarantined, even
+        // though results_hash and scene_hash still match.
+        for mutate in [
+            |v: &mut Value| v["status"] = Value::String("failed".to_string()),
+            |v: &mut Value| v["headline_coefficients"]["cl"] = serde_json::json!(9.9),
+            |v: &mut Value| v["gate_note"]["gates_skipped"] = serde_json::json!(["MODDED"]),
+            |v: &mut Value| v["run_id"] = Value::String("r2".to_string()),
+            |v: &mut Value| v["seed"] = serde_json::json!(2),
+        ] {
+            let mut divergent: Value = serde_json::from_slice(&identical).unwrap();
+            mutate(&mut divergent);
+            assert_eq!(divergent["results_hash"], envelope.results_hash);
+            assert_eq!(divergent["scene_hash"], envelope.scene_hash);
+            let bytes = serde_json::to_vec(&divergent).unwrap();
+            let _ = std::fs::remove_file(&quarantine);
+            let err = verify_result_bundle(&bundle_with(&bytes), "raw", &quarantine).unwrap_err();
+            assert!(err.to_string().contains("different receipt"), "{err}");
+            assert!(quarantine.exists());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
