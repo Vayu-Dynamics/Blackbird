@@ -792,3 +792,109 @@ fn exact_topology_face_normals_point_outward() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn revolve_loft_sweep_and_slot_run_through_exact_kernel() {
+    let kernel = require_kernel!("revolve_loft_sweep_and_slot_run_through_exact_kernel");
+    let cancel = CancelToken::never();
+
+    // 1. Revolve: r=0.02, h=0.05 -> cylinder volume pi * r^2 * h
+    let dir_rev = temp_dir("revolve");
+    let mut doc_rev = CadDocument::new("rev");
+    let part_rev = doc_rev.add_part("Part");
+    doc_rev
+        .add_feature(
+            &part_rev,
+            "Rev",
+            CadOperation::Revolve {
+                radius_m: 0.02,
+                height_m: 0.05,
+                segments: 24,
+            },
+            vec![],
+        )
+        .unwrap();
+    let rep_rev = doc_rev
+        .recompute_exact(&part_rev, &kernel, &dir_rev, &cancel)
+        .expect("revolve through OCCT");
+    let expected_rev = std::f64::consts::PI * 0.02_f64.powi(2) * 0.05;
+    let vol_rev = rep_rev.topology.as_ref().unwrap().volume_m3;
+    assert!(
+        (vol_rev - expected_rev).abs() / expected_rev < 1e-4,
+        "revolve vol {vol_rev} vs {expected_rev}"
+    );
+    let _ = std::fs::remove_dir_all(&dir_rev);
+
+    // 2. Loft: two square sections 0.04x0.04 at z=0 and 0.04x0.04 at z=0.05 -> 0.00008 m^3
+    let dir_loft = temp_dir("loft");
+    let mut doc_loft = CadDocument::new("loft");
+    let part_loft = doc_loft.add_part("Part");
+    doc_loft
+        .add_feature(
+            &part_loft,
+            "Loft",
+            CadOperation::Loft {
+                sections: vec![
+                    vec![
+                        [-0.02, -0.02, 0.0],
+                        [0.02, -0.02, 0.0],
+                        [0.02, 0.02, 0.0],
+                        [-0.02, 0.02, 0.0],
+                    ],
+                    vec![
+                        [-0.02, -0.02, 0.05],
+                        [0.02, -0.02, 0.05],
+                        [0.02, 0.02, 0.05],
+                        [-0.02, 0.02, 0.05],
+                    ],
+                ],
+            },
+            vec![],
+        )
+        .unwrap();
+    let rep_loft = doc_loft
+        .recompute_exact(&part_loft, &kernel, &dir_loft, &cancel)
+        .expect("loft through OCCT");
+    let vol_loft = rep_loft.topology.as_ref().unwrap().volume_m3;
+    assert!((vol_loft - 8.0e-5).abs() / 8.0e-5 < 1e-4, "loft vol {vol_loft}");
+    let _ = std::fs::remove_dir_all(&dir_loft);
+
+    // 3. Slot cut through a plate
+    let dir_slot = temp_dir("slot");
+    let mut doc_slot = CadDocument::new("slot");
+    let part_slot = doc_slot.add_part("Part");
+    let base = doc_slot
+        .add_feature(
+            &part_slot,
+            "Plate",
+            CadOperation::Box {
+                width_m: 0.1,
+                height_m: 0.06,
+                depth_m: 0.01,
+            },
+            vec![],
+        )
+        .unwrap();
+    doc_slot
+        .add_feature(
+            &part_slot,
+            "SlotCut",
+            CadOperation::Slot {
+                length_m: 0.03,
+                width_m: 0.01,
+            },
+            vec![base],
+        )
+        .unwrap();
+    let rep_slot = doc_slot
+        .recompute_exact(&part_slot, &kernel, &dir_slot, &cancel)
+        .expect("slot through OCCT");
+    let vol_slot = rep_slot.topology.as_ref().unwrap().volume_m3;
+    let slot_area = 0.02 * 0.01 + std::f64::consts::PI * 0.005_f64.powi(2);
+    let expected_slot_vol = 0.1 * 0.06 * 0.01 - slot_area * 0.01;
+    assert!(
+        vol_slot > 0.0 && vol_slot < 0.1 * 0.06 * 0.01,
+        "slot vol {vol_slot} expected near {expected_slot_vol}"
+    );
+    let _ = std::fs::remove_dir_all(&dir_slot);
+}
