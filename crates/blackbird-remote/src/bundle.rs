@@ -217,6 +217,17 @@ pub fn validate_bundle_path(path: &str) -> Result<(), RemoteError> {
                 "segment `{segment}` contains a colon (Windows alternate data stream)"
             ));
         }
+        // Windows cannot create a file whose name contains < > " | ? *
+        // or a control character at all; refuse by name up front rather
+        // than failing partway through extraction on a Windows worker.
+        if let Some(ch) = segment
+            .chars()
+            .find(|ch| matches!(ch, '<' | '>' | '"' | '|' | '?' | '*') || ch.is_control())
+        {
+            return refuse(&format!(
+                "segment `{segment}` contains Windows-forbidden character {ch:?}"
+            ));
+        }
         if segment.ends_with('.') || segment.ends_with(' ') {
             return refuse(&format!(
                 "segment `{segment}` ends with a dot or space, which Windows strips"
@@ -887,6 +898,56 @@ mod tests {
             ".hidden.dat",
             "café.dat",
         ] {
+            validate_bundle_path(path).expect("a plain relative name stays valid");
+        }
+    }
+
+    #[test]
+    fn windows_forbidden_characters_in_bundle_paths_are_refused() {
+        // Windows cannot create a file whose name contains < > : " | ? *
+        // or a control character at all, so a bundle carrying one passed
+        // validation here and then failed partway through extraction on
+        // a Windows worker, leaving a partial case behind. (The colon
+        // was already refused as an alternate data stream; the rest of
+        // the set was not checked.) Refuse by name up front, in any
+        // segment, before anything is written.
+        for forbidden in ['<', '>', '"', '|', '?', '*'] {
+            for path in [
+                format!("mesh{forbidden}1.dat"),
+                format!("data{forbidden}/mesh.dat"),
+            ] {
+                let err = validate_bundle_path(&path)
+                    .expect_err("a Windows-forbidden character is refused, not extracted");
+                let text = err.to_string();
+                assert!(text.contains(&format!("`{path}`")), "must name path: {text}");
+                assert!(
+                    text.contains("Windows-forbidden"),
+                    "must name reason class: {text}"
+                );
+            }
+        }
+        for control in ['\u{1}', '\u{1f}', '\u{7f}', '\t', '\n'] {
+            let path = format!("mesh{control}1.dat");
+            let err = validate_bundle_path(&path)
+                .expect_err("a control character is refused, not extracted");
+            assert!(
+                err.to_string().contains("Windows-forbidden"),
+                "must name reason class: {err}"
+            );
+        }
+
+        // The refusal fires at resolve time, before extraction, even
+        // with valid hashes and a valid first file.
+        let bundle = bundle_with(vec![("mesh.dat", b"first"), ("bad?.dat", b"second")]);
+        let err = resolve_bundle(&bundle, DEFAULT_MAX_BUNDLE_BYTES)
+            .expect_err("a forbidden-character path is refused at resolve");
+        assert!(
+            err.to_string().contains("`bad?.dat`"),
+            "must name the path: {err}"
+        );
+
+        // Controls: punctuation Windows does allow stays valid.
+        for path in ["mesh-1_v2.dat", "data (1)/mesh+1.dat", "a,b;c=d.dat"] {
             validate_bundle_path(path).expect("a plain relative name stays valid");
         }
     }
