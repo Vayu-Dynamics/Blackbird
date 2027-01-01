@@ -185,7 +185,7 @@ mod tests {
             (s, cfg.clone())
         };
         #[cfg(unix)]
-        let (ok_bin, ok_cfg) = (PathBuf::from("true"), cfg.clone());
+        let (ok_bin, ok_cfg) = (std::path::PathBuf::from("true"), cfg.clone());
         let ok = run_su2_managed(
             "su2-ok",
             &ok_bin,
@@ -209,7 +209,7 @@ mod tests {
             (s, cfg.clone())
         };
         #[cfg(unix)]
-        let (fail_bin, fail_cfg) = (PathBuf::from("false"), cfg.clone());
+        let (fail_bin, fail_cfg) = (std::path::PathBuf::from("false"), cfg.clone());
         let fail = run_su2_managed(
             "su2-fail",
             &fail_bin,
@@ -231,8 +231,10 @@ mod tests {
         };
         #[cfg(unix)]
         let (slow_bin, slow_cfg) = {
+            use std::os::unix::fs::PermissionsExt;
             let s = ws.path.join("mock_su2_slow.sh");
             std::fs::write(&s, "#!/bin/sh\nsleep 10\n").unwrap();
+            std::fs::set_permissions(&s, std::fs::Permissions::from_mode(0o755)).unwrap();
             (s, cfg.clone())
         };
         assert!(run_su2_managed(
