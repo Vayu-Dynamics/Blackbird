@@ -234,6 +234,19 @@ impl LauncherPanel {
         })
     }
 
+    /// Profile-card click. Custom is not a preset, so clicking it must
+    /// explain itself in the notice (rendered directly under the cards)
+    /// instead of silently doing nothing; the selection is unchanged.
+    pub fn click_profile(&mut self, profile: LauncherProfile) {
+        if profile == LauncherProfile::Custom {
+            self.notice =
+                "Custom is not a preset: toggle modules below and the profile becomes Custom"
+                    .into();
+        } else {
+            self.apply_profile(profile);
+        }
+    }
+
     /// Render the launcher window. Returns `Some(notice)` only when the
     /// selection was saved for the next launch and the window closes,
     /// for the status bar. A failed save keeps the window open.
@@ -302,14 +315,20 @@ impl LauncherPanel {
                             format!("{}\n{} modules", profile.label(), count)
                         };
                         if ui.selectable_label(selected, label).clicked() {
-                            if profile == LauncherProfile::Custom {
-                                self.notice = "Custom is not a preset: toggle modules below and the profile becomes Custom".into();
-                            } else {
-                                self.apply_profile(profile);
-                            }
+                            self.click_profile(profile);
                         }
                     }
                 });
+                // Notice directly under the profile cards, where the user
+                // clicked. It used to render after the two columns, below
+                // the unbounded module scroll area, so the Custom-profile
+                // explanation (and save failures) were off-view live.
+                if !self.notice.is_empty() {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(220, 190, 110),
+                        egui::RichText::new(&self.notice).strong(),
+                    );
+                }
                 if self.selection.profile == LauncherProfile::Rocketry {
                     ui.label(
                         "Rocketry is partial: 2D/3D compressible (C14) is PARTIAL; \
@@ -427,10 +446,6 @@ impl LauncherPanel {
                     }
                 });
 
-                if !self.notice.is_empty() {
-                    ui.separator();
-                    ui.label(&self.notice);
-                }
             });
         if launched.is_some() {
             *open = false;
@@ -587,6 +602,68 @@ mod tests {
         let err = panel.save().expect_err("empty path refused");
         assert!(err.contains("launcher_save_path_empty"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (live GUI verify 2027-01-01): clicking the Custom
+    /// card set the notice, but it painted after the two columns, below
+    /// the module scroll area and off-view. It must paint directly
+    /// under the profile cards, above the module tree.
+    #[test]
+    fn custom_click_notice_paints_under_the_profile_cards() {
+        let mut panel = panel_at(default_launcher_path());
+        let before = panel.selection.profile;
+        panel.click_profile(LauncherProfile::Custom);
+        assert_eq!(panel.selection.profile, before, "Custom click changes nothing");
+        assert!(panel.notice.contains("Custom is not a preset"), "{}", panel.notice);
+
+        let ctx = egui::Context::default();
+        let mut open = true;
+        let mut painted: Vec<(String, f32)> = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let ctx = ui.ctx().clone();
+                let _ = panel.show(&ctx, &mut open, &crate::design::Tokens::DARK);
+            });
+            fn walk(shape: &egui::epaint::Shape, out: &mut Vec<(String, f32)>) {
+                match shape {
+                    egui::epaint::Shape::Text(text) => {
+                        out.push((text.galley.text().to_string(), text.pos.y));
+                    }
+                    egui::epaint::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            walk(shape, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            painted.clear();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut painted);
+            }
+            out.textures_delta.clear();
+        }
+        let notice_y = painted
+            .iter()
+            .find(|(t, _)| t.contains("Custom is not a preset"))
+            .map(|(_, y)| *y)
+            .expect("custom notice is painted");
+        let domain_y = painted
+            .iter()
+            .find(|(t, _)| t.starts_with("Domain "))
+            .map(|(_, y)| *y)
+            .expect("module tree is painted");
+        assert!(
+            notice_y < domain_y,
+            "notice y={notice_y} must be above module tree y={domain_y}"
+        );
     }
 
     #[test]

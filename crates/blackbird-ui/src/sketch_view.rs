@@ -484,11 +484,22 @@ impl SketchViewState {
                         build_extrude_requested = true;
                     }
                     Err(_) => {
-                        // Reason already in `message`, shown below.
+                        // Reason already in `message`, shown above the canvas.
                     }
                 }
             }
         });
+
+        // Status/refusal message directly under the toolbar, where the
+        // user clicked. It used to render below the 380px canvas, which
+        // is off-view in the workbench window, so e.g. the empty-path
+        // Save refusal was never seen live.
+        if !self.message.is_empty() {
+            ui.colored_label(
+                egui::Color32::from_rgb(220, 190, 110),
+                egui::RichText::new(&self.message).strong(),
+            );
+        }
 
         let canvas_size = egui::vec2(560.0, 380.0);
         let (rect, response) = ui.allocate_exact_size(canvas_size, egui::Sense::click_and_drag());
@@ -603,10 +614,6 @@ impl SketchViewState {
                 ui.label(format!("redundant: {}", d.redundant_equations));
             }
         });
-        if !self.message.is_empty() {
-            ui.colored_label(egui::Color32::from_rgb(220, 190, 110), &self.message);
-        }
-
         ui.columns(2, |cols| {
             egui::ScrollArea::vertical().id_salt("sketch_entities").max_height(160.0).show(&mut cols[0], |ui| {
                 ui.label("Entities");
@@ -873,6 +880,55 @@ mod tests {
         assert!(s.path_buffer.is_empty());
         assert!(s.save_from_buffer().is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (live GUI verify 2027-01-01): the empty-path Save
+    /// refusal was set in `message` but painted below the 380px canvas,
+    /// off-view in the workbench. It must paint under the toolbar.
+    #[test]
+    fn save_refusal_message_paints_above_the_canvas() {
+        let mut s = state();
+        assert!(s.save_from_buffer().is_err());
+        let ctx = egui::Context::default();
+        let mut painted: Vec<(String, f32)> = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let _ = s.ui(ui);
+            });
+            fn walk(shape: &egui::epaint::Shape, out: &mut Vec<(String, f32)>) {
+                match shape {
+                    egui::epaint::Shape::Text(text) => {
+                        out.push((text.galley.text().to_string(), text.pos.y));
+                    }
+                    egui::epaint::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            walk(shape, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            painted.clear();
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut painted);
+            }
+            out.textures_delta.clear();
+        }
+        let refusal_y = painted
+            .iter()
+            .find(|(t, _)| t.contains("sketch_save_path_empty"))
+            .map(|(_, y)| *y)
+            .expect("refusal message is painted");
+        // Toolbar is two rows (~60px); the canvas starts below it and
+        // runs 380px. Above-canvas means well under 200px from the top.
+        assert!(refusal_y < 200.0, "refusal painted at y={refusal_y}");
     }
 
     #[test]
