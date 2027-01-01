@@ -367,6 +367,86 @@ parameters are not in the material file"
     })
 }
 
+/// First-order Shear Deformation Theory (FSDT / Mindlin-Reissner) laminate
+/// transverse shear stiffness matrix `A_s` (`2x2`: `[[A44, A45], [A45, A55]]`)
+/// for plies specified as `(angle_deg, thickness_m)`.
+pub fn fsdt_transverse_shear_stiffness(
+    plies: &[(f64, f64)],
+    g13_pa: f64,
+    g23_pa: f64,
+    shear_factor_kappa: f64,
+) -> [[f64; 2]; 2] {
+    let mut a44 = 0.0_f64;
+    let mut a55 = 0.0_f64;
+    let mut a45 = 0.0_f64;
+    for &(angle_deg, t) in plies {
+        let th = angle_deg.to_radians();
+        let c = th.cos();
+        let s = th.sin();
+        let c2 = c * c;
+        let s2 = s * s;
+        let q44 = g13_pa * s2 + g23_pa * c2;
+        let q55 = g13_pa * c2 + g23_pa * s2;
+        let q45 = (g13_pa - g23_pa) * s * c;
+        a44 += shear_factor_kappa * q44 * t;
+        a55 += shear_factor_kappa * q55 * t;
+        a45 += shear_factor_kappa * q45 * t;
+    }
+    [[a44, a45], [a45, a55]]
+}
+
+/// Progressive ply degradation state for Hashin-based laminate knockdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlyDamageState {
+    Intact,
+    MatrixFailed,
+    FiberFailed,
+}
+
+/// Evaluates Hashin 2D failure on local ply stress `[s1, s2, tau12]`, updates
+/// `state`, and returns degraded effective `OrthotropicElastic` moduli
+/// (using `knockdown` factor in `(0, 1)` for failed matrix/shear or fiber).
+pub fn degrade_ply_on_hashin(
+    stress_12: [f64; 3],
+    base: OrthotropicElastic,
+    strength: OrthotropicStrength,
+    state: &mut PlyDamageState,
+    knockdown: f64,
+) -> OrthotropicElastic {
+    let k = knockdown.clamp(1e-4, 0.5);
+    let fi_f = if stress_12[0] >= 0.0 {
+        (stress_12[0] / strength.xt_pa).powi(2) + (stress_12[2] / strength.s12_pa).powi(2)
+    } else {
+        (stress_12[0] / strength.xc_pa).powi(2)
+    };
+    let fi_m = if stress_12[1] >= 0.0 {
+        (stress_12[1] / strength.yt_pa).powi(2) + (stress_12[2] / strength.s12_pa).powi(2)
+    } else {
+        (stress_12[1] / strength.yc_pa).powi(2) + (stress_12[2] / strength.s12_pa).powi(2)
+    };
+    if fi_f >= 1.0 {
+        *state = PlyDamageState::FiberFailed;
+    } else if fi_m >= 1.0 && *state == PlyDamageState::Intact {
+        *state = PlyDamageState::MatrixFailed;
+    }
+    match *state {
+        PlyDamageState::Intact => base,
+        PlyDamageState::MatrixFailed => OrthotropicElastic {
+            e1_pa: base.e1_pa,
+            e2_pa: base.e2_pa * k,
+            g12_pa: base.g12_pa * k,
+            nu12: base.nu12 * k,
+        },
+        PlyDamageState::FiberFailed => OrthotropicElastic {
+            e1_pa: base.e1_pa * k,
+            e2_pa: base.e2_pa * k,
+            g12_pa: base.g12_pa * k,
+            nu12: base.nu12 * k,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -654,5 +734,40 @@ mod tests {
                 res.assumptions
             );
         }
+    }
+
+    #[test]
+    fn fsdt_transverse_shear_and_progressive_ply_degradation_work() {
+        let el = OrthotropicElastic {
+            e1_pa: 142.0e9,
+            e2_pa: 10.3e9,
+            g12_pa: 7.2e9,
+            nu12: 0.27,
+        };
+        let st = OrthotropicStrength {
+            xt_pa: 2.28e9,
+            xc_pa: 1.44e9,
+            yt_pa: 0.057e9,
+            yc_pa: 0.228e9,
+            s12_pa: 0.071e9,
+        };
+        let plies = vec![
+            (0.0_f64, 0.00025_f64),
+            (90.0, 0.00025),
+            (90.0, 0.00025),
+            (0.0, 0.00025),
+        ];
+        let a_s = fsdt_transverse_shear_stiffness(&plies, 7.2e9, 3.7e9, 5.0 / 6.0);
+        // Symmetric [0/90]s cross-ply has identical A44 and A55
+        assert!((a_s[0][0] - a_s[1][1]).abs() < 1e-6);
+        assert!(a_s[0][1].abs() < 1e-9);
+        assert!(a_s[0][0] > 0.0);
+
+        // Apply pure transverse tension above Yt=57 MPa -> matrix fails, fiber survives
+        let mut status = PlyDamageState::Intact;
+        let deg = degrade_ply_on_hashin([0.0, 80e6, 0.0], el, st, &mut status, 0.05);
+        assert_eq!(status, PlyDamageState::MatrixFailed);
+        assert!((deg.e1_pa - el.e1_pa).abs() < 1e-6, "fiber modulus must remain intact");
+        assert!(deg.e2_pa < el.e2_pa * 0.1, "matrix modulus must knock down");
     }
 }
