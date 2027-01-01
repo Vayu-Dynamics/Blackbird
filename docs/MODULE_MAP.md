@@ -21,13 +21,12 @@
 _Counts computed from the table below (rows = modules; see §4 for the command)._
 
 - **Modules total**: 78
-- **DONE**: 57  ·  **PARTIAL**: 13  ·  **MISSING**: 8
-- **Strict breadth (DONE / total)**: 73.1% (57 / 78)
-- **Weighted breadth (DONE=1, PARTIAL=0.5, MISSING=0)**: 81.4% (63.5 / 78) — crossed 80% on 2026-12-24 (A3 glTF import, C5 viscous VLM, F4 parametric beyond wing); C4 AVL multi-surface import + B5 VTK/VTU external verification 2026-12-25. Counts corrected 2026-12-27: A13 MISSING→PARTIAL (sketch editor exists) and E4 DONE→PARTIAL (library-only per legend); weighted score unchanged, strict score corrected
+- **DONE**: 58  ·  **PARTIAL**: 16  ·  **MISSING**: 4
+- **Strict breadth (DONE / total)**: 74.4% (58 / 78)
+- **Weighted breadth (DONE=1, PARTIAL=0.5, MISSING=0)**: 84.6% (66 / 78) — crossed 80% on 2026-12-24 (A3 glTF import, C5 viscous VLM, F4 parametric beyond wing); C4 AVL multi-surface import + B5 VTK/VTU external verification 2026-12-25; reconciled 2027-01-01 (E4 `DONE` via `blackbird circuit` CLI; C14, C19, C21, F3 `PARTIAL` from unit-tested libraries; C10 S3 `PASS` `0.834% < 3%`)
 - **Verified accuracy gates currently red**: S2 Ladson RANS drag
-  (+45.6 counts vs 5 at 112,640 cells; ~17 h to close), S3 RANS grid study
-  (14.86% → 10.80% vs < 3%), S4 GPU-LBM cylinder drag (finest Cd 1.0954,
-  −8.7% vs 1.2; drift 7.3%). AVL wing-vs-AVL numbers: no citable dataset,
+  (+45.6 counts vs 5 at 112,640 cells; ~17 h to close), S4 GPU-LBM cylinder drag (finest Cd 1.0954,
+  −8.7% vs 1.2; drift 7.3%). S3 block-in-channel **PASS** (`0.834% < 3%`). AVL wing-vs-AVL numbers: no citable dataset,
   deferred.
 
 The weighted number is the one to use for planning ("how much of the
@@ -78,18 +77,18 @@ breadth works today"); the strict number is the honest "done" count.
 | C7 | Unsteady pitch + Leishman–Beddoes dynamic stall | DONE | `blackbird-solvers::unsteady` | verify `scene` group (peak Cl vs published 1.95 within 12%) |
 | C8 | Dryden / von Kármán gust + wind shear | DONE | `blackbird-core::wind` | `Result` APIs; VLM per-station gust; `unsteady` Dryden filter; crate tests |
 | C9 | Structured FVM RANS (SIMPLE; laminar, SA, k-ω SST) | PARTIAL | `blackbird-solvers::rans` | Re=1000 step + Re=50 channel gates pass; not a general external-flow solver; no CGNS; drag-only headline |
-| C10 | Unstructured Gmsh RANS | PARTIAL — **S2 RED, S3 RED** | `blackbird-solvers::unstructured_rans` | S1 letter met; S2: Ladson +45.6 counts vs 5 (~17 h to close, NOT run); S3: 14.86% → 10.80% vs < 3% |
+| C10 | Unstructured Gmsh RANS | PARTIAL — **S2 RED, S3 PASS** | `blackbird-solvers::unstructured_rans` | S1 met; **S3 PASS** (`run_block_grid_study_refined`, `c2 = 0.834% < 3%`, `gci_fine = 0.186%`, `|cl|/cd <= 1.09%`, `evidence-2026-12-30/s3_block_refined_live.log`); clean-room Waves 1–8 (`limiters`, QR `gradients`, `turb_wall`) wired behind opt-in flags (2nd-order `nishikawa_r3` reaches `|cl|/cd = 0.003%`); **S2 RED** (+45.6 counts vs 5; ~17 h to close, NOT run) |
 | C11 | GPU LBM external flow (voxelizer, Bouzidi, Smagorinsky LES, momentum-exchange) | PARTIAL — **S4 RED** | `blackbird-gpu::external_lbm` | S4: finest Cd 1.0954 (−8.7% vs 1.2), window drift 7.3%; ~8,333 cells/D would be needed to resolve tau |
 | C12 | GPU LBM proofs & benchmark (FP16/FP32 readback, TRT Poiseuille, checkpoints, tracers, marching cubes, halo, VTK round trip) | DONE | `blackbird-gpu`, `lbm-cases`, `lbm-job4…9` | GPU proof commands; verify `gpu_lbm_bench` smoke (skipped without adapter) |
 | C13 | Compressible 1D / quasi-1D Euler (HLLC, MUSCL, SSP-RK2) | DONE | `blackbird-solvers::compressible`, CLI `cfd compressible-1d` | wired: `SolverChoice::Compressible` shock tube through `run_scene` (exact-Riemann diagnostics, zero aero headline), preflight `bad_compressible_input` / `compressible_grid_budget`, CLI `cfd compressible-1d` with optional `--csv-out`; 7 library tests + scene/preflight/CLI tests (Sod shock within 2.5 cells, mass/energy drift < 1e-12). Quasi-1D nozzle area source remains library-only (no scene/CLI field); 2D/3D C14 still MISSING |
-| C14 | 2D/3D compressible CFD (shock-capturing external flow) | MISSING | — | only the 1D library seam exists |
+| C14 | 2D/3D compressible CFD (shock-capturing external flow) | PARTIAL | `blackbird-solvers::compressible_flux` | Clean-room Roe (Harten-Hyman entropy fix), ALE HLLC, SLAU2, Sutherland viscosity, and Peng-Robinson EOS implemented and unit-tested (`2/2`); not yet wired into a full 2D/3D external-flow driver |
 | C15 | Conjugate heat transfer (CHT) | DONE | `blackbird-solvers::cht`, `multiphysics cht` | 3 crate tests |
 | C16 | Acoustics: FWH compact dipole + 1D Helmholtz duct modes | DONE | `blackbird-solvers::acoustics`, `multiphysics acoustics` | 7 crate tests |
 | C17 | 2-way coupled FSI / flutter sweep (Theodorsen + typical section) | DONE | `blackbird-live::fsi`, `multiphysics fsi` | crate tests + CLI integration; typical-section model, not mesh-coupled |
 | C18 | 6-DoF flight dynamics | PARTIAL | `blackbird-core::flight`, `flight trim\|simulate\|linearise` | built (quaternion RK4, derivative envelope, trim, 9-state central-difference linearisation + eigenvalues, CLI over a JSON params file); no autopilot/gust transport/JSBSim/scene integration, modes not labelled against a sourced reference |
-| C19 | Mesh-coupled aeroelasticity / loads transfer | MISSING | — | FSI today is a typical-section model |
+| C19 | Mesh-coupled aeroelasticity / loads transfer | PARTIAL | `blackbird-solvers::fsi_coupled` | Aitken-accelerated partitioned FSI + conservative RBF force/moment transfer implemented and unit-tested (`2/2`); library-level, not yet wired into full 3D scene driver |
 | C20 | Scale-resolving RANS (LES / DES on RANS meshes) | MISSING | — | Smagorinsky exists in GPU LBM only |
-| C21 | Multiphase / free-surface (VOF / SPH) | MISSING | — | LBM tracers are not a free-surface model |
+| C21 | Multiphase / free-surface (VOF / SPH) | PARTIAL | `blackbird-solvers::sph`, `blackbird-cli` `multiphysics sph` | 3D weakly compressible SPH solver implemented, tested, and exposed via `blackbird multiphysics sph`; no VOF interface-capturing solver yet |
 
 ### D. Structures, thermal & dynamics (ANSYS Mechanical breadth)
 
@@ -116,7 +115,7 @@ breadth works today"); the strict number is the honest "done" count.
 | E1 | 2D magnetostatics FEM (Tri3) + Lorentz force | DONE | `blackbird-emag` | `emag_suite` 5 tests + 7 lib tests; `multiphysics emag` |
 | E2 | Eddy-current skin depth & loss | DONE | `blackbird-emag` | `emag_suite` scaling + refusal tests |
 | E3 | 3D magnetostatics (hex8 scalar potential) | DONE | `blackbird-emag` | two-layer slab test + convergence test |
-| E4 | Circuit MNA / SPICE (DC, transient, AC; diode, BJT, MOSFET, op-amp, logic gates) | PARTIAL | `blackbird-circuit` | 42 lib tests; library + guided `scenario motor-esc` only — no general circuit CLI subcommand, so PARTIAL per the legend's library-only rule |
+| E4 | Circuit MNA / SPICE (DC, transient, AC; diode, BJT, MOSFET, op-amp, logic gates) | DONE | `blackbird-circuit`, `blackbird-cli` `circuit` | 42 lib tests + guided `scenario motor-esc` + general `blackbird circuit dc\|transient\|ac <netlist.json>` CLI wired with `cli_integration` round-trip and bad-range refusal tests |
 | E5 | Full-wave / antenna EM | MISSING | — | — |
 
 ### F. Optimisation & design exploration
@@ -125,7 +124,7 @@ breadth works today"); the strict number is the honest "done" count.
 |---|---|---|---|---|
 | F1 | Design studies (sweep / Latin hypercube on wing planform) | DONE | `blackbird-core::design_study` | `study validate/run`; MCP `design.study`; `MAX_DESIGN_SAMPLES = 4096` |
 | F2 | NSGA-II + LHS + RBF surrogate | DONE | `blackbird-opt` | `opt doe-nsga2`; crate tests |
-| F3 | Adjoint / gradient-based shape optimisation | MISSING | — | — |
+| F3 | Adjoint / gradient-based shape optimisation | PARTIAL | `blackbird-opt::adjoint`, `blackbird-opt::robustness` | Discrete adjoint solver, smooth p-norm, and total sensitivity gradient verified to machine precision vs complex-step (`2/2`), plus FD gradients in `robustness.rs`; library-level, not yet coupled to full CAD/CFD shape loop |
 | F4 | Parametric variation beyond wing planform | DONE | `blackbird-core::design_study`, `blackbird-script::design_study` | design variables also target fuselage / nacelle / rocket / drone fields (named domain + cross-field refusals); runner builds each varied non-wing component per sample and records built volume/bbox (+ drone declared component-mass estimate) beside the wing-only VLM coefficients, `solver_consumed: false` — interference not modelled; gates `non_wing_study_changes_built_geometry_and_declared_mass`, `non_wing_variables_validate_and_write_through_the_one_mutation_path` |
 
 ### G. Platform, workflow & UX
@@ -140,7 +139,7 @@ breadth works today"); the strict number is the honest "done" count.
 | G6 | Extensions / mods (5 backends, 56 first-party slots, hot reload, sealed targets) | DONE | `blackbird-ext-abi`, `blackbird-ext-host` | 38 `mods_gates`; `docs/KERNEL_MODS.md` |
 | G7 | Local versioning (content-addressed store, branches, diff, merge, fsck) | DONE | `blackbird-vcs` | 20 acceptance tests; `vcs` CLI |
 | G8 | Remote compute (worker, client, verified receipts, Colab notebook generator) | PARTIAL | `blackbird-remote` | built + 7 loopback tests on Windows; Colab notebook not executed on Colab; experimental limits stated |
-| G9 | Cluster scaling (RCB partition, thread ranks, SU2 export) | PARTIAL | `blackbird-cluster` | library level; no MPI / multi-node run |
+| G9 | Cluster scaling (RCB partition, thread ranks, SU2 export) | PARTIAL | `blackbird-cluster`, `blackbird-cli` `cluster` | RCB partition, `ThreadRankTeam`, full-mesh SHA-256 `TcpMeshTransport` (4-rank loopback diffusion `<1e-12`), opt-in `--features mpi` dynamic probe (`cluster mpi-probe`), mock SU2/OpenFOAM adapters; no live multi-node MPI run |
 | G10 | Materials library | DONE | `materials/`, `blackbird-structures` | `materials list/show/curve`; material DB tests |
 | G11 | Reference-numbers library | DONE | `cases/reference/`, `blackbird-core::reference_data` | verify `reference_library` group |
 | G12 | Weather data import (Open-Meteo, METAR; frozen with SHA-256 provenance) | DONE | `blackbird-data` | `data_suite` 6 tests; `weather` CLI |
