@@ -345,7 +345,12 @@ impl Airfoil {
     /// likewise sit at x/c = 0 and the trailing edge at x/c = 1, each
     /// within the same 1%-of-chord tolerance; a file truncated short
     /// of either end is refused rather than solved as a section it
-    /// is not.
+    /// is not. The upper surface must also stay at or above the lower
+    /// surface, allowing 0.1%-of-chord rounding: a file whose surfaces
+    /// cross (negative thickness, e.g. swapped surfaces) is refused
+    /// rather than solved as a self-intersecting section, while zero
+    /// thickness where the surfaces meet at the leading or trailing
+    /// edge stays valid.
     pub fn from_uiuc_dat(content: &str) -> Result<Self, AirfoilError> {
         let mut name: Option<String> = None;
         let mut coords = Vec::<[f64; 2]>::new();
@@ -527,6 +532,68 @@ impl Airfoil {
                  point ({}, {}) must both reach full chord",
                 first[0], first[1], last[0], last[1]
             )));
+        }
+
+        // The upper surface must stay at or above the lower surface:
+        // thickness is upper z minus lower z at each x/c, and a file
+        // whose surfaces cross (swapped surfaces, a lower surface
+        // rising through the upper one) is a self-intersecting section
+        // with negative thickness that used to reach the panel solver
+        // and the CST fit as if it were geometry. Both surfaces are
+        // piecewise linear in x, so their difference is too and its
+        // minimum on the overlap sits at a vertex x of one surface or
+        // the other; checking every vertex x therefore catches a
+        // crossing between vertices as well. At a given x a surface
+        // can carry a range of z (a blunt leading-edge or trailing-edge
+        // face, equal-x points, the rounding jitter the order check
+        // allows), so compare the lowest upper z against the highest
+        // lower z there. Meeting is not crossing: zero thickness at
+        // the leading edge join and at a closed trailing edge, and a
+        // blunt trailing edge's open gap, all stay valid, as does a
+        // dip of at most 0.1% of chord (the order check's jitter
+        // tolerance) from coordinate rounding. A vertex x outside the
+        // other surface's span (an end inside the 1% tolerance) has
+        // no counterpart to cross and is skipped.
+        const Z_CROSSING_TOLERANCE: f64 = 0.001;
+        let upper = &points[..=le_idx];
+        let lower = &points[le_idx..];
+        let z_range_at = |surface: &[[f64; 2]], x: f64| -> Option<(f64, f64)> {
+            let mut range: Option<(f64, f64)> = None;
+            for pair in surface.windows(2) {
+                let (x1, z1) = (pair[0][0], pair[0][1]);
+                let (x2, z2) = (pair[1][0], pair[1][1]);
+                if x < x1.min(x2) || x > x1.max(x2) {
+                    continue;
+                }
+                // A vertical segment (equal x) spans its whole z range
+                // at this x; any other segment contributes the linearly
+                // interpolated z.
+                let (lo, hi) = if x1 == x2 {
+                    (z1.min(z2), z1.max(z2))
+                } else {
+                    let z = z1 + (z2 - z1) * (x - x1) / (x2 - x1);
+                    (z, z)
+                };
+                range = Some(match range {
+                    None => (lo, hi),
+                    Some((r_lo, r_hi)) => (r_lo.min(lo), r_hi.max(hi)),
+                });
+            }
+            range
+        };
+        for point in &points {
+            let x = point[0];
+            if let (Some((upper_lo, _)), Some((_, lower_hi))) =
+                (z_range_at(upper, x), z_range_at(lower, x))
+            {
+                if upper_lo < lower_hi - Z_CROSSING_TOLERANCE {
+                    return Err(AirfoilError::InvalidDatFormat(format!(
+                        "upper surface crosses below the lower surface at \
+                         x/c = {x}: upper z/c {upper_lo} is below lower \
+                         z/c {lower_hi} (negative thickness)"
+                    )));
+                }
+            }
         }
 
         let cst = CstAirfoil::fit_from_points(&points, 6).ok();
@@ -903,6 +970,62 @@ mod tests {
         let blunt_le =
             "Test Selig\n1.0 0.01\n0.5 0.05\n0.0 0.01\n0.0 -0.01\n0.5 -0.05\n1.0 -0.01\n";
         assert_eq!(Airfoil::from_uiuc_dat(blunt_le).unwrap().points.len(), 6);
+        let lednicer =
+            "Test Lednicer\n3. 3.\n0.0 0.0\n0.5 0.05\n1.0 0.0\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n";
+        assert_eq!(Airfoil::from_uiuc_dat(lednicer).unwrap().points.len(), 5);
+    }
+
+    #[test]
+    fn uiuc_dat_crossed_surfaces_are_refused() {
+        // The upper surface must stay at or above the lower: a file whose
+        // surfaces cross (negative thickness, e.g. the two surfaces
+        // swapped) used to parse and reach the panel solver as a
+        // self-intersecting section.
+        for content in [
+            // Selig, surfaces swapped: the "upper" surface runs below
+            // the "lower" one over the whole chord.
+            "Test Selig\n1.0 0.0\n0.5 -0.05\n0.0 0.0\n0.5 0.05\n0.8 0.02\n1.0 0.0\n",
+            // Selig, crossing only aft: the lower surface rises through
+            // the upper one toward the trailing edge.
+            "Test Selig\n1.0 0.01\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n0.8 0.04\n1.0 0.02\n",
+            // Selig, blunt trailing edge inverted: upper TE below
+            // lower TE while mid-chord thickness is positive.
+            "Test Selig\n1.0 -0.01\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n0.8 -0.02\n1.0 0.01\n",
+            // Lednicer, surfaces swapped before the join.
+            "Test Lednicer\n3. 3.\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n0.0 0.0\n0.5 0.05\n1.0 0.0\n",
+        ] {
+            let err = Airfoil::from_uiuc_dat(content)
+                .expect_err("crossed .dat surfaces are refused, not solved");
+            assert!(
+                matches!(err, AirfoilError::InvalidDatFormat(_)),
+                "{content}: {err}"
+            );
+            assert!(
+                err.to_string().contains("below"),
+                "must name the crossing: {err}"
+            );
+        }
+
+        // Controls: a closed TE (zero thickness at both ends), a blunt
+        // TE, a blunt vertical leading-edge face, a zero-thickness
+        // plate (surfaces coincident, never crossed), a drooped section
+        // whose upper surface sits below z = 0 but above the lower, a
+        // rounding-level 0.05%-of-chord dip at the TE, and an exact
+        // Lednicer file all stay accepted.
+        let closed_te = "Test Selig\n1.0 0.0\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n0.8 -0.02\n1.0 0.0\n";
+        assert_eq!(Airfoil::from_uiuc_dat(closed_te).unwrap().points.len(), 6);
+        let blunt_te = "Test Selig\n1.0 0.01\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n0.8 -0.02\n1.0 -0.01\n";
+        assert_eq!(Airfoil::from_uiuc_dat(blunt_te).unwrap().points.len(), 6);
+        let blunt_le =
+            "Test Selig\n1.0 0.01\n0.5 0.05\n0.0 0.01\n0.0 -0.01\n0.5 -0.05\n1.0 -0.01\n";
+        assert_eq!(Airfoil::from_uiuc_dat(blunt_le).unwrap().points.len(), 6);
+        let plate = "Test Selig\n1.0 0.0\n0.5 0.0\n0.0 0.0\n0.5 0.0\n0.8 0.0\n1.0 0.0\n";
+        assert_eq!(Airfoil::from_uiuc_dat(plate).unwrap().points.len(), 6);
+        let drooped =
+            "Test Selig\n1.0 -0.02\n0.5 0.01\n0.0 -0.01\n0.5 -0.04\n0.8 -0.03\n1.0 -0.03\n";
+        assert_eq!(Airfoil::from_uiuc_dat(drooped).unwrap().points.len(), 6);
+        let rounding = "Test Selig\n1.0 0.0\n0.5 0.05\n0.0 0.0\n0.5 -0.05\n0.8 -0.02\n1.0 0.0005\n";
+        assert_eq!(Airfoil::from_uiuc_dat(rounding).unwrap().points.len(), 6);
         let lednicer =
             "Test Lednicer\n3. 3.\n0.0 0.0\n0.5 0.05\n1.0 0.0\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n";
         assert_eq!(Airfoil::from_uiuc_dat(lednicer).unwrap().points.len(), 5);
