@@ -977,6 +977,24 @@ impl StructMesh {
                 el.kind,
                 ElementKind::Tet4 | ElementKind::Tet10 | ElementKind::Hex8
             );
+            // Scale-aware degenerate tolerance so valid micro-scale elements
+            // (e.g. 10 um Tet4 with volume ~1.6e-16 m^3) are never falsely
+            // flagged degenerate or inverted by an absolute 1e-15 cutoff.
+            let max_edge = edges.iter().copied().fold(0.0_f64, f64::max);
+            let measure_eps = if max_edge > 0.0 {
+                if is_volume {
+                    1e-12 * max_edge * max_edge * max_edge
+                } else if matches!(
+                    el.kind,
+                    ElementKind::Tri3 | ElementKind::Tri6 | ElementKind::Quad4
+                ) {
+                    1e-12 * max_edge * max_edge
+                } else {
+                    1e-12 * max_edge
+                }
+            } else {
+                0.0
+            };
             // A Hex8 can be locally inverted (non-positive sampled
             // Jacobian determinant) while its approximate signed volume
             // stays positive; that counts as inverted too, once.
@@ -990,7 +1008,7 @@ impl StructMesh {
                 crate::element::hex8_certify_jacobian(&arr).is_err()
             };
             let locally_inverted_hex8 = hex8_cert_failed
-                || hex8_min_det.is_some_and(|min_det| min_det <= MESH_QUALITY_DEGENERATE_MEASURE_EPS);
+                || hex8_min_det.is_some_and(|min_det| min_det <= measure_eps);
             // A Quad4 bowtie/concave corner keeps a positive
             // diagonal-cross area while its sampled signed Jacobian
             // flips sign; count it inverted once, matching validate.
@@ -998,16 +1016,16 @@ impl StructMesh {
             // e.g. symmetric bowtie) quad stays degenerate-only and
             // the diagonal-cross reference is non-zero.
             let locally_inverted_quad4 = el.kind == ElementKind::Quad4
-                && measure > MESH_QUALITY_DEGENERATE_MEASURE_EPS
+                && measure > measure_eps
                 && quad4_min_signed_jacobian(&pts) <= 0.0;
-            let inverted = (is_volume && measure < -MESH_QUALITY_DEGENERATE_MEASURE_EPS)
+            let inverted = (is_volume && measure < -measure_eps)
                 || locally_inverted_hex8
                 || locally_inverted_quad4;
             if inverted {
                 report.inverted_count += 1;
             }
             let zero_edge = edges.contains(&0.0);
-            if measure.abs() <= MESH_QUALITY_DEGENERATE_MEASURE_EPS || zero_edge {
+            if measure.abs() <= measure_eps || zero_edge {
                 report.degenerate_count += 1;
             }
 
@@ -2242,6 +2260,179 @@ pub fn parse_gmsh_msh2(raw: &str) -> Result<StructMesh, MeshError> {
         return Err(MeshError::InvalidMesh(report.errors.join("; ")));
     }
     Ok(mesh)
+}
+
+/// Parses a Gmsh ASCII `.msh` v4.1 file (block-structured `$Nodes` / `$Elements`)
+/// into a validated [`StructMesh`], supporting `Tet4`, `Tet10`, `Hex8`, `Tri3`,
+/// `Tri6`, and `Quad4`.
+pub fn parse_gmsh_msh4(raw: &str) -> Result<StructMesh, MeshError> {
+    let lines: Vec<&str> = raw.lines().map(str::trim).collect();
+    let mut i = 0usize;
+    let mut nodes: Vec<[f64; 3]> = Vec::new();
+    let mut node_id_map: HashMap<usize, usize> = HashMap::new();
+    let mut elements: Vec<ElementRecord> = Vec::new();
+    while i < lines.len() {
+        match lines[i] {
+            "$MeshFormat" => {
+                i += 1;
+                let hdr = lines.get(i).copied().unwrap_or("");
+                if !hdr.starts_with("4.1") && !hdr.starts_with("4.") {
+                    return Err(MeshError::MshParse(format!(
+                        "expected Gmsh MSH 4.x format, got '{hdr}'"
+                    )));
+                }
+                while i < lines.len() && lines[i] != "$EndMeshFormat" {
+                    i += 1;
+                }
+            }
+            "$Nodes" => {
+                i += 1;
+                let hdr: Vec<&str> = lines.get(i).copied().unwrap_or("").split_whitespace().collect();
+                if hdr.len() < 4 {
+                    return Err(MeshError::MshParse("invalid MSH 4.1 $Nodes header".into()));
+                }
+                let num_blocks: usize = hdr[0]
+                    .parse()
+                    .map_err(|_| MeshError::MshParse("bad MSH 4.1 $Nodes block count".into()))?;
+                i += 1;
+                for _ in 0..num_blocks {
+                    let bh: Vec<&str> =
+                        lines.get(i).copied().unwrap_or("").split_whitespace().collect();
+                    if bh.len() < 4 {
+                        return Err(MeshError::MshParse("invalid MSH 4.1 node block header".into()));
+                    }
+                    let count: usize = bh[3]
+                        .parse()
+                        .map_err(|_| MeshError::MshParse("bad MSH 4.1 node block count".into()))?;
+                    i += 1;
+                    let mut tags = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let tag: usize = lines
+                            .get(i)
+                            .copied()
+                            .unwrap_or("")
+                            .parse()
+                            .map_err(|_| MeshError::MshParse("bad MSH 4.1 node tag".into()))?;
+                        tags.push(tag);
+                        i += 1;
+                    }
+                    for tag in tags {
+                        let c: Vec<&str> =
+                            lines.get(i).copied().unwrap_or("").split_whitespace().collect();
+                        if c.len() < 3 {
+                            return Err(MeshError::MshParse("bad MSH 4.1 node coords".into()));
+                        }
+                        let x: f64 = c[0].parse().map_err(|_| MeshError::MshParse("bad x".into()))?;
+                        let y: f64 = c[1].parse().map_err(|_| MeshError::MshParse("bad y".into()))?;
+                        let z: f64 = c[2].parse().map_err(|_| MeshError::MshParse("bad z".into()))?;
+                        node_id_map.insert(tag, nodes.len());
+                        nodes.push([x, y, z]);
+                        i += 1;
+                    }
+                }
+                while i < lines.len() && lines[i] != "$EndNodes" {
+                    i += 1;
+                }
+            }
+            "$Elements" => {
+                i += 1;
+                let hdr: Vec<&str> = lines.get(i).copied().unwrap_or("").split_whitespace().collect();
+                if hdr.len() < 4 {
+                    return Err(MeshError::MshParse("invalid MSH 4.1 $Elements header".into()));
+                }
+                let num_blocks: usize = hdr[0]
+                    .parse()
+                    .map_err(|_| MeshError::MshParse("bad MSH 4.1 $Elements block count".into()))?;
+                i += 1;
+                for _ in 0..num_blocks {
+                    let bh: Vec<&str> =
+                        lines.get(i).copied().unwrap_or("").split_whitespace().collect();
+                    if bh.len() < 4 {
+                        return Err(MeshError::MshParse("invalid MSH 4.1 element block header".into()));
+                    }
+                    let etype: usize = bh[2]
+                        .parse()
+                        .map_err(|_| MeshError::MshParse("bad MSH 4.1 element type".into()))?;
+                    let count: usize = bh[3]
+                        .parse()
+                        .map_err(|_| MeshError::MshParse("bad MSH 4.1 element count".into()))?;
+                    i += 1;
+                    let kind = match etype {
+                        2 => Some(ElementKind::Tri3),
+                        3 => Some(ElementKind::Quad4),
+                        4 => Some(ElementKind::Tet4),
+                        5 => Some(ElementKind::Hex8),
+                        9 => Some(ElementKind::Tri6),
+                        11 => Some(ElementKind::Tet10),
+                        _ => None,
+                    };
+                    for _ in 0..count {
+                        let toks: Vec<&str> =
+                            lines.get(i).copied().unwrap_or("").split_whitespace().collect();
+                        if let Some(k) = kind {
+                            let need = k.expected_node_count();
+                            if toks.len() < 1 + need {
+                                return Err(MeshError::MshParse(format!(
+                                    "MSH 4.1 element {k:?} needs {need} nodes"
+                                )));
+                            }
+                            let mapped = toks[1..1 + need]
+                                .iter()
+                                .map(|s| {
+                                    let gid: usize = s
+                                        .parse()
+                                        .map_err(|_| MeshError::MshParse("bad elem node".into()))?;
+                                    node_id_map
+                                        .get(&gid)
+                                        .copied()
+                                        .ok_or_else(|| MeshError::MshParse(format!("unknown node {gid}")))
+                                })
+                                .collect::<Result<Vec<_>, _>>()?;
+                            elements.push(ElementRecord {
+                                id: elements.len(),
+                                kind: k,
+                                nodes: mapped,
+                                physical_tag: None,
+                            });
+                        }
+                        i += 1;
+                    }
+                }
+                while i < lines.len() && lines[i] != "$EndElements" {
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let mesh = StructMesh {
+        nodes,
+        elements,
+        node_sets: HashMap::new(),
+        element_sets: HashMap::new(),
+    };
+    let report = mesh.validate();
+    if !report.valid {
+        return Err(MeshError::InvalidMesh(report.errors.join("; ")));
+    }
+    Ok(mesh)
+}
+
+/// Auto-dispatches between Gmsh ASCII `.msh` v2.2 and v4.1.
+pub fn parse_gmsh_msh_auto(raw: &str) -> Result<StructMesh, MeshError> {
+    let mut lines = raw.lines().map(str::trim);
+    while let Some(line) = lines.next() {
+        if line == "$MeshFormat" {
+            let ver = lines.next().unwrap_or("");
+            return if ver.starts_with("4.") {
+                parse_gmsh_msh4(raw)
+            } else {
+                parse_gmsh_msh2(raw)
+            };
+        }
+    }
+    Err(MeshError::MshParse("missing $MeshFormat header".into()))
 }
 
 pub fn load_gmsh_msh2(path: &Path) -> Result<StructMesh, MeshError> {
@@ -4795,5 +4986,55 @@ $EndElements
         assert!(empty.characteristic_size_m.is_none());
         assert_eq!(empty.degenerate_count, 0);
         assert!(empty.warnings.is_empty());
+    }
+
+    #[test]
+    fn micro_scale_10um_tet4_quality_report_is_valid() {
+        let s = 1.0e-5_f64; // 10 microns -> volume ~1.67e-16 m^3 (< 1e-15!)
+        let mesh = StructMesh {
+            nodes: vec![[0.0, 0.0, 0.0], [s, 0.0, 0.0], [0.0, s, 0.0], [0.0, 0.0, s]],
+            elements: vec![ElementRecord {
+                id: 0,
+                kind: ElementKind::Tet4,
+                nodes: vec![0, 1, 2, 3],
+                physical_tag: None,
+            }],
+            node_sets: HashMap::new(),
+            element_sets: HashMap::new(),
+        };
+        let rep = mesh.quality_report();
+        assert_eq!(rep.degenerate_count, 0, "valid 10um Tet4 must not be degenerate: {rep:?}");
+        assert_eq!(rep.inverted_count, 0, "valid 10um Tet4 must not be inverted: {rep:?}");
+    }
+
+    #[test]
+    fn gmsh_msh4_parses_tet4_and_matches_auto_dispatch() {
+        let msh4 = "\
+$MeshFormat
+4.1 0 8
+$EndMeshFormat
+$Nodes
+1 4 1 4
+3 1 0 4
+1
+2
+3
+4
+0.0 0.0 0.0
+1.0 0.0 0.0
+0.0 1.0 0.0
+0.0 0.0 1.0
+$EndNodes
+$Elements
+1 1 1 1
+3 1 4 1
+1 1 2 3 4
+$EndElements
+";
+        let m = parse_gmsh_msh_auto(msh4).unwrap();
+        assert_eq!(m.nodes.len(), 4);
+        assert_eq!(m.elements.len(), 1);
+        assert_eq!(m.elements[0].kind, ElementKind::Tet4);
+        assert_eq!(m.elements[0].nodes, vec![0, 1, 2, 3]);
     }
 }
