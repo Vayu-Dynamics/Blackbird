@@ -999,6 +999,9 @@ mod tests {
             node_count: element_count / 2 + 1,
             max_displacement_m: 1.0e-3,
             max_von_mises_pa: peak_pa,
+            study_hash: None,
+            peak_centroid_m: None,
+            characteristic_size_m: None,
         }
     }
 

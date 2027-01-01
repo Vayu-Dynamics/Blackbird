@@ -37,7 +37,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::convergence::{
-    assess_convergence, ConvergenceError, ConvergenceReport, ConvergenceSample, ConvergenceStatus,
+    assess_convergence, observed_order_from_ratios, ConvergenceError, ConvergenceReport,
+    ConvergenceSample, ConvergenceStatus,
 };
 use crate::mesh::{
     MeshQualityReport, StructMesh, DEFAULT_MAX_MESH_ELEMENTS, DEFAULT_MAX_MESH_NODES,
@@ -395,14 +396,15 @@ pub fn compute_richardson(values: &[(usize, f64)]) -> Option<RichardsonEstimate>
         return None;
     }
     let n = values.len();
-    let (_, f3) = values[n - 3];
+    let (n3, f3) = values[n - 3];
     let (n2, f2) = values[n - 2];
     let (n1, f1) = values[n - 1];
-    if n1 <= n2 || n2 == 0 {
+    if !(n3 < n2 && n2 < n1) || n3 == 0 {
         return None;
     }
-    let r = (n1 as f64 / n2 as f64).powf(1.0 / 3.0);
-    compute_richardson_with_ratio(f3, f2, f1, r, "element_count")
+    let r1 = (n2 as f64 / n3 as f64).powf(1.0 / 3.0);
+    let r2 = (n1 as f64 / n2 as f64).powf(1.0 / 3.0);
+    compute_richardson_with_ratio(f3, f2, f1, r1, r2, "element_count")
 }
 
 /// H-based Richardson extrapolation + GCI (§10.4): `values` are
@@ -423,16 +425,21 @@ pub fn compute_richardson_from_h(values: &[(f64, f64)]) -> Option<RichardsonEsti
     if ![h3, h2, h1].iter().all(|h| h.is_finite() && *h > 0.0) || !(h3 > h2 && h2 > h1) {
         return None;
     }
-    compute_richardson_with_ratio(f3, f2, f1, h2 / h1, "characteristic_size")
+    compute_richardson_with_ratio(f3, f2, f1, h3 / h2, h2 / h1, "characteristic_size")
 }
 
 /// Shared Richardson/GCI core for a coarse/medium/fine value triple and
-/// an already-derived refinement ratio `r > 1`.
+/// the two already-derived refinement ratios `r1 = h_coarse/h_medium` and
+/// `r2 = h_medium/h_fine`, both `> 1`. The observed order solves the
+/// unequal-ratio relation (see `convergence::observed_order_from_ratios`);
+/// assuming `r1 == r2` misreports it when the steps differ. The reported
+/// `refinement_ratio` stays `r2`, the medium-to-fine step the GCI uses.
 fn compute_richardson_with_ratio(
     f3: f64,
     f2: f64,
     f1: f64,
-    r: f64,
+    r1: f64,
+    r2: f64,
     ratio_basis: &str,
 ) -> Option<RichardsonEstimate> {
     if !f1.is_finite() || !f2.is_finite() || !f3.is_finite() || f1 == 0.0 {
@@ -443,10 +450,11 @@ fn compute_richardson_with_ratio(
     if d0 == 0.0 || d1 == 0.0 || d0.signum() != d1.signum() || d1.abs() >= d0.abs() {
         return None;
     }
+    let r = r2;
     if !r.is_finite() || r <= 1.0 {
         return None;
     }
-    let p = (d0.abs() / d1.abs()).ln() / r.ln();
+    let p = observed_order_from_ratios(d0, d1, r1, r2)?;
     // Reject non-finite, non-positive, or implausibly high apparent orders
     // (p > 10 usually indicates pre-asymptotic noise or non-uniform meshing).
     if !p.is_finite() || p <= 0.0 || p > 10.0 {
@@ -483,6 +491,12 @@ pub fn evaluate_mesh_study_samples(
     levels: Vec<MeshStudyLevelResult>,
 ) -> Result<MeshStudyReport, MeshStudyError> {
     config.validate()?;
+    let geometry_hash = geometry_hash.into();
+    let bc_hash = bc_hash.into();
+    let material = material.into();
+    // One identity for every level, so the convergence assessor can refuse
+    // a sequence whose levels did not all solve this study.
+    let study_hash = format!("{geometry_hash}:{bc_hash}:{material}");
     // A level carrying mesh provenance must describe that level's own
     // mesh: schema plus node/element counts bind it here (the mesh
     // itself is not embedded in the study report, so the hash can
@@ -535,6 +549,9 @@ pub fn evaluate_mesh_study_samples(
             node_count: l.node_count,
             max_displacement_m: l.max_displacement_m,
             max_von_mises_pa: l.max_von_mises_pa,
+            study_hash: Some(study_hash.clone()),
+            peak_centroid_m: l.peak_stress_centroid_m,
+            characteristic_size_m: l.characteristic_size_m,
         })
         .collect();
     let disp_report = assess_convergence(&samples, config.displacement_tol_percent)?;
@@ -697,13 +714,13 @@ pub fn evaluate_mesh_study_samples(
     // change: tolerances are never loosened here, and a still-growing
     // singularity peak is not converged by any reading.
     let overall_status = if peak_stress_growth.classification
-        != PeakStressGrowth::GrowingWithoutBoundSuspected
-        && disp_report.displacement_status == ConvergenceStatus::Converged
-        && stress_report.stress_status == ConvergenceStatus::Converged
+        == PeakStressGrowth::GrowingWithoutBoundSuspected
     {
-        ConvergenceStatus::Converged
-    } else {
         ConvergenceStatus::NotConverged
+    } else {
+        disp_report
+            .displacement_status
+            .worst(stress_report.stress_status)
     };
 
     let (p95_stress_change_percent, p95_stress_status) =
@@ -717,7 +734,11 @@ pub fn evaluate_mesh_study_samples(
                 {
                     let pct = ((curr - prev).abs() / curr.abs()) * 100.0;
                     let status = if pct <= config.stress_tol_percent {
-                        ConvergenceStatus::Converged
+                        if levels.len() >= 3 {
+                            ConvergenceStatus::Converged
+                        } else {
+                            ConvergenceStatus::Indicative
+                        }
                     } else {
                         ConvergenceStatus::NotConverged
                     };
@@ -732,9 +753,9 @@ pub fn evaluate_mesh_study_samples(
     Ok(MeshStudyReport {
         schema_version: MESH_STUDY_SCHEMA.into(),
         config: config.clone(),
-        geometry_hash: geometry_hash.into(),
-        bc_hash: bc_hash.into(),
-        material: material.into(),
+        geometry_hash,
+        bc_hash,
+        material,
         levels,
         displacement_convergence: disp_report,
         stress_convergence: stress_report,
@@ -1281,6 +1302,8 @@ mod tests {
             ],
         )
         .unwrap();
+        // Inside both tolerances, but two levels earn at most Indicative.
+        assert_eq!(two.overall_status, ConvergenceStatus::Indicative);
         assert!(two.richardson_displacement.is_none());
         assert!(two.richardson_stress.is_none());
         assert!(two

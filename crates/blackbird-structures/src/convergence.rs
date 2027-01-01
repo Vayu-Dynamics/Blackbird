@@ -9,10 +9,14 @@
 //! least two mesh refinement levels and reports:
 //! - the relative change between the two finest levels (percent),
 //! - the observed order of accuracy for a monotonic three-or-more-level
-//!   sequence (using element-count refinement `r = (N_fine / N_coarse)^(1/3)`),
+//!   sequence (element-count refinement `h ∝ N^(-1/3)`, solving for the
+//!   order from both actual refinement ratios, not assuming equal steps),
 //! - a [`ConvergenceStatus`] against a caller criterion: one per quantity
 //!   (`displacement_status`, `stress_status`, each judging only its own
-//!   change and settledness) plus an overall `status` that requires both.
+//!   change and settledness) plus an overall `status` that is the worse of
+//!   the two. Two levels can earn at most `Indicative`, never `Converged`:
+//!   a single change figure cannot show a sequence settling, and two copies
+//!   of one mesh (equal element counts) are refused outright.
 //!
 //! This module assesses numbers a solver run produced; it does not run meshes
 //! or invent missing levels. A stress peak at a singularity may not converge
@@ -34,6 +38,25 @@ pub struct ConvergenceSample {
     pub max_displacement_m: f64,
     /// Peak von Mises stress (Pa). Must be finite and positive.
     pub max_von_mises_pa: f64,
+    /// Identity of the study this level belongs to (geometry + material +
+    /// boundary conditions + load, hashed by the producer). Levels carrying
+    /// different hashes are refused: peaks from different problems do not
+    /// form a refinement sequence. `None` on legacy/synthetic samples that
+    /// never recorded an identity; a mix of recorded and unrecorded levels
+    /// caps the verdict at `Indicative`, since sameness is then unproven.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub study_hash: Option<String>,
+    /// Centroid (m) of the element carrying `max_von_mises_pa` on this
+    /// level's mesh, when recorded. A peak that migrates further than one
+    /// characteristic element size between the two finest levels is not
+    /// the same quantity settling, so the stress verdict is capped at
+    /// `Indicative` and the move is named in the note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_centroid_m: Option<[f64; 3]>,
+    /// Measured characteristic element size `h` (m) of this level's mesh,
+    /// when recorded; the scale for the peak-migration check above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub characteristic_size_m: Option<f64>,
 }
 
 /// Convergence verdict against the caller's criterion.
@@ -41,7 +64,29 @@ pub struct ConvergenceSample {
 #[serde(rename_all = "kebab-case")]
 pub enum ConvergenceStatus {
     Converged,
+    /// Inside the criterion, but the evidence cannot carry a convergence
+    /// claim: only two levels, an unproven study identity, or a peak that
+    /// moved between features. Reported, never upgraded silently.
+    Indicative,
     NotConverged,
+}
+
+impl ConvergenceStatus {
+    /// The worse of two verdicts: `NotConverged` beats `Indicative` beats
+    /// `Converged`. Overall statuses are this combination of the
+    /// per-quantity statuses.
+    pub fn worst(self, other: ConvergenceStatus) -> ConvergenceStatus {
+        let rank = |s: ConvergenceStatus| match s {
+            ConvergenceStatus::Converged => 0,
+            ConvergenceStatus::Indicative => 1,
+            ConvergenceStatus::NotConverged => 2,
+        };
+        if rank(self) >= rank(other) {
+            self
+        } else {
+            other
+        }
+    }
 }
 
 /// Result of [`assess_convergence`].
@@ -64,8 +109,8 @@ pub struct ConvergenceReport {
     /// Peak von Mises stress alone against `criterion_percent`, on the same
     /// per-quantity terms as `displacement_status`.
     pub stress_status: ConvergenceStatus,
-    /// Overall verdict: `Converged` only when both per-quantity statuses
-    /// are `Converged` at this report's single criterion.
+    /// Overall verdict: the worse of the two per-quantity statuses at
+    /// this report's single criterion, so `Converged` only when both are.
     pub status: ConvergenceStatus,
     pub note: String,
 }
@@ -87,8 +132,10 @@ pub enum ConvergenceError {
         value: f64,
     },
     #[error(
-        "level {index} ('{label}') has {field} = {value}, below the previous level's {previous}; \
-         levels must be ordered from coarsest to finest"
+        "level {index} ('{label}') has {field} = {value}, not refining on the previous \
+         level's {previous}; levels must be ordered from coarsest to finest and the \
+         element count must strictly increase (two copies of one mesh are not a \
+         refinement sequence)"
     )]
     NotRefining {
         index: usize,
@@ -96,6 +143,17 @@ pub enum ConvergenceError {
         field: &'static str,
         value: usize,
         previous: usize,
+    },
+    #[error(
+        "level {index} ('{label}') carries study_hash '{found}', but earlier levels \
+         carry '{expected}'; levels from different geometry/material/boundary \
+         conditions do not form one refinement sequence"
+    )]
+    MismatchedStudy {
+        index: usize,
+        label: String,
+        expected: String,
+        found: String,
     },
 }
 
@@ -137,9 +195,34 @@ fn validate_samples(samples: &[ConvergenceSample]) -> Result<(), ConvergenceErro
                 value: 0.0,
             });
         }
+        if let Some(h) = sample.characteristic_size_m {
+            if !h.is_finite() || h <= 0.0 {
+                return Err(ConvergenceError::BadValue {
+                    index,
+                    label: sample.label.clone(),
+                    field: "characteristic_size_m",
+                    value: h,
+                });
+            }
+        }
+        if let Some(centroid) = &sample.peak_centroid_m {
+            if !centroid.iter().all(|c| c.is_finite()) {
+                return Err(ConvergenceError::BadValue {
+                    index,
+                    label: sample.label.clone(),
+                    field: "peak_centroid_m",
+                    value: centroid.iter().copied().find(|c| !c.is_finite()).unwrap_or(f64::NAN),
+                });
+            }
+        }
+        if let Some(hash) = &sample.study_hash {
+            if hash.trim().is_empty() {
+                return Err(ConvergenceError::EmptyLabel { index });
+            }
+        }
         if index > 0 {
             let previous = &samples[index - 1];
-            if sample.element_count < previous.element_count {
+            if sample.element_count <= previous.element_count {
                 return Err(ConvergenceError::NotRefining {
                     index,
                     label: sample.label.clone(),
@@ -159,33 +242,85 @@ fn validate_samples(samples: &[ConvergenceSample]) -> Result<(), ConvergenceErro
             }
         }
     }
+    // One study identity across every level that records one.
+    let mut expected: Option<&str> = None;
+    for (index, sample) in samples.iter().enumerate() {
+        if let Some(hash) = sample.study_hash.as_deref() {
+            match expected {
+                None => expected = Some(hash),
+                Some(e) if e != hash => {
+                    return Err(ConvergenceError::MismatchedStudy {
+                        index,
+                        label: sample.label.clone(),
+                        expected: e.to_string(),
+                        found: hash.to_string(),
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+    }
     Ok(())
 }
 
 /// Observed order of accuracy from the last three levels, or `None` when the
 /// last three deltas do not have the same sign or the mesh did not refine in
-/// element count.
+/// element count. Both actual refinement ratios are used: with
+/// `f_i = F + C h_i^p` and `h ∝ N^(-1/3)`, the delta ratio is
+/// `|d0/d1| = (r1^p - 1) / (1 - r2^-p)` for `r1 = h_coarse/h_mid` and
+/// `r2 = h_mid/h_fine`, which is monotone in `p` and solved by bisection.
+/// Assuming `r1 == r2` (the old formula) misreports the order badly when
+/// the steps differ (4x then 1.5x in count read p=13.8 for an exact p=2).
 fn observed_order(levels: &[(usize, f64)]) -> Option<f64> {
     if levels.len() < 3 {
         return None;
     }
     let n = levels.len();
-    let (_coarse_n, coarse_v) = levels[n - 3];
+    let (coarse_n, coarse_v) = levels[n - 3];
     let (mid_n, mid_v) = levels[n - 2];
     let (fine_n, fine_v) = levels[n - 1];
-    let d0 = mid_v - coarse_v;
-    let d1 = fine_v - mid_v;
+    if !(coarse_n < mid_n && mid_n < fine_n) {
+        return None;
+    }
+    let r1 = (mid_n as f64 / coarse_n as f64).powf(1.0 / 3.0);
+    let r2 = (fine_n as f64 / mid_n as f64).powf(1.0 / 3.0);
+    observed_order_from_ratios(mid_v - coarse_v, fine_v - mid_v, r1, r2)
+}
+
+/// Solve `|d0/d1| = (r1^p - 1) / (1 - r2^-p)` for `p > 0`, where `d0`/`d1`
+/// are successive value deltas and `r1`/`r2 > 1` the successive refinement
+/// ratios `h_coarse/h_mid` and `h_mid/h_fine`. `None` when the deltas
+/// reverse sign, vanish, or their ratio is at/below the `p -> 0` limit
+/// `ln r1 / ln r2` (no positive order explains the sequence).
+pub(crate) fn observed_order_from_ratios(d0: f64, d1: f64, r1: f64, r2: f64) -> Option<f64> {
     if d0 == 0.0 || d1 == 0.0 || d0.signum() != d1.signum() {
         return None;
     }
-    if fine_n <= mid_n {
+    if !(r1.is_finite() && r2.is_finite() && r1 > 1.0 && r2 > 1.0) {
         return None;
     }
-    let r = (fine_n as f64 / mid_n as f64).powf(1.0 / 3.0);
-    if r.is_nan() || r <= 1.0 {
+    let ratio = (d0 / d1).abs();
+    if !ratio.is_finite() || ratio <= r1.ln() / r2.ln() {
         return None;
     }
-    let p = (d0.abs() / d1.abs()).ln() / r.ln();
+    let model = |p: f64| (r1.powf(p) - 1.0) / (1.0 - r2.powf(-p));
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+    while model(hi) < ratio {
+        hi *= 2.0;
+        if hi > 128.0 {
+            return None;
+        }
+    }
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if model(mid) < ratio {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let p = 0.5 * (lo + hi);
     if p.is_finite() && p > 0.0 {
         Some(p)
     } else {
@@ -198,9 +333,12 @@ fn observed_order(levels: &[(usize, f64)]) -> Option<f64> {
 /// Relative change is `|finest - previous| / finest * 100` for each peak
 /// value. Each per-quantity status (`displacement_status`, `stress_status`)
 /// is `Converged` only when that quantity's own change is at or below
-/// `criterion_percent` and (for three or more levels) its own last change
-/// does not grow or reverse sign against the previous one. The overall
-/// `status` is `Converged` only when both per-quantity statuses are.
+/// `criterion_percent`, its own last change does not grow or reverse sign
+/// against the previous one, and at least three levels evidence the
+/// sequence; inside the criterion on two levels is `Indicative`. A peak
+/// that migrated more than one characteristic element size, or a study
+/// identity recorded on only some levels, likewise caps the affected
+/// verdict at `Indicative`. The overall `status` is the worse of the two.
 pub fn assess_convergence(
     samples: &[ConvergenceSample],
     criterion_percent: f64,
@@ -245,7 +383,63 @@ pub fn assess_convergence(
             );
         }
     } else {
-        notes.push("two-level check only: observed order needs at least three levels".into());
+        notes.push(
+            "two-level check only: at most Indicative, observed order and a Converged \
+             verdict need at least three levels"
+                .into(),
+        );
+    }
+    // Identity recorded on some but not all levels: sameness of the
+    // problem across levels is unproven, so no Converged claim.
+    let identity_partial = samples.iter().any(|s| s.study_hash.is_some())
+        && samples.iter().any(|s| s.study_hash.is_none());
+    if identity_partial {
+        notes.push(
+            "study_hash recorded on only some levels; that every level solved the same \
+             geometry/material/boundary conditions is unproven, verdict capped at Indicative"
+                .into(),
+        );
+    }
+    // Peak migration between the two finest levels, when both the peak
+    // location and a characteristic size were recorded.
+    let mut peak_moved = false;
+    if let (Some(prev_c), Some(fine_c)) = (previous.peak_centroid_m, finest.peak_centroid_m) {
+        let dist = (0..3)
+            .map(|k| (fine_c[k] - prev_c[k]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        match finest.characteristic_size_m.or(previous.characteristic_size_m) {
+            Some(h) if dist > h => {
+                peak_moved = true;
+                notes.push(format!(
+                    "peak stress moved {dist:.4} m between the two finest levels, more \
+                     than one characteristic element size ({h:.4} m); the peak may sit on \
+                     a different feature, stress verdict capped at Indicative"
+                ));
+            }
+            Some(_) => {}
+            None => {
+                if dist > 0.0 {
+                    notes.push(format!(
+                        "peak stress centroid moved {dist:.4} m between the two finest \
+                         levels, but no characteristic_size_m was recorded to judge the \
+                         move against the element size"
+                    ));
+                }
+            }
+        }
+    }
+    // A finest step below 2x in element count is a weak refinement step;
+    // visible in the note rather than a hard gate, because measured
+    // locally-refined studies legitimately step by less in count while
+    // stepping ~1.3x in h (see the filleted Tet10 series in the tests).
+    let finest_count_ratio = finest.element_count as f64 / previous.element_count as f64;
+    if finest_count_ratio < 2.0 {
+        notes.push(format!(
+            "finest refinement step is only {finest_count_ratio:.2}x in element count \
+             (<2x); treat the change figure as a weak refinement test unless the \
+             characteristic size stepped by ~1.3x or more"
+        ));
     }
     notes.push(
         "stress peaks at singularities or concentrations may not converge even when displacement does; check both"
@@ -261,17 +455,27 @@ pub fn assess_convergence(
         .map(|s| (s.element_count, s.max_von_mises_pa))
         .collect();
 
-    let displacement_status =
-        if displacement_change_percent <= criterion_percent && !displacement_unsettled {
-            ConvergenceStatus::Converged
+    let judged = |change_percent: f64, unsettled: bool, capped: bool| {
+        if change_percent <= criterion_percent && !unsettled {
+            if n >= 3 && !capped {
+                ConvergenceStatus::Converged
+            } else {
+                ConvergenceStatus::Indicative
+            }
         } else {
             ConvergenceStatus::NotConverged
-        };
-    let stress_status = if stress_change_percent <= criterion_percent && !stress_unsettled {
-        ConvergenceStatus::Converged
-    } else {
-        ConvergenceStatus::NotConverged
+        }
     };
+    let displacement_status = judged(
+        displacement_change_percent,
+        displacement_unsettled,
+        identity_partial,
+    );
+    let stress_status = judged(
+        stress_change_percent,
+        stress_unsettled,
+        identity_partial || peak_moved,
+    );
 
     Ok(ConvergenceReport {
         criterion_percent,
@@ -283,13 +487,7 @@ pub fn assess_convergence(
         observed_order_stress: observed_order(&stress_levels),
         displacement_status,
         stress_status,
-        status: if displacement_status == ConvergenceStatus::Converged
-            && stress_status == ConvergenceStatus::Converged
-        {
-            ConvergenceStatus::Converged
-        } else {
-            ConvergenceStatus::NotConverged
-        },
+        status: displacement_status.worst(stress_status),
         note: notes.join("; "),
     })
 }
@@ -300,6 +498,7 @@ pub fn assess_convergence(
 pub fn format_convergence_markdown(case_name: &str, report: &ConvergenceReport) -> String {
     let status_label = |s: ConvergenceStatus| match s {
         ConvergenceStatus::Converged => "Converged",
+        ConvergenceStatus::Indicative => "Indicative",
         ConvergenceStatus::NotConverged => "NotConverged",
     };
     let bar = |pct: f64, tol: f64| -> String {
@@ -355,16 +554,13 @@ pub fn format_convergence_svg(case_name: &str, report: &ConvergenceReport) -> St
     let u_w = (report.displacement_change_percent * scale).clamp(0.0, bar_max);
     let s_w = (report.stress_change_percent * scale).clamp(0.0, bar_max);
     let crit_x = 130.0 + (report.criterion_percent * scale).clamp(0.0, bar_max);
-    let u_col = if report.displacement_status == ConvergenceStatus::Converged {
-        "#2ea44f"
-    } else {
-        "#cf222e"
+    let status_colour = |s: ConvergenceStatus| match s {
+        ConvergenceStatus::Converged => "#2ea44f",
+        ConvergenceStatus::Indicative => "#d29922",
+        ConvergenceStatus::NotConverged => "#cf222e",
     };
-    let s_col = if report.stress_status == ConvergenceStatus::Converged {
-        "#2ea44f"
-    } else {
-        "#cf222e"
-    };
+    let u_col = status_colour(report.displacement_status);
+    let s_col = status_colour(report.stress_status);
     format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"120\" viewBox=\"0 0 {w} 120\">\
          <rect width=\"{w}\" height=\"120\" fill=\"#0d1117\"/>\
@@ -391,6 +587,9 @@ mod tests {
             node_count: elements / 5 + 1,
             max_displacement_m: disp,
             max_von_mises_pa: stress,
+            study_hash: None,
+            peak_centroid_m: None,
+            characteristic_size_m: None,
         }
     }
 
@@ -423,7 +622,10 @@ mod tests {
             sample("fine", 8_000, 100.0, 200.0),
         ];
         let report = assess_convergence(&levels, 12.0).unwrap();
-        assert_eq!(report.status, ConvergenceStatus::Converged);
+        // Inside the criterion, but two levels cannot earn Converged.
+        assert_eq!(report.status, ConvergenceStatus::Indicative);
+        assert_eq!(report.displacement_status, ConvergenceStatus::Indicative);
+        assert_eq!(report.stress_status, ConvergenceStatus::Indicative);
         assert!(report.observed_order_displacement.is_none());
         assert!(report.observed_order_stress.is_none());
         assert!(report.note.contains("two-level check only"));
@@ -645,9 +847,9 @@ mod tests {
         let report = assess_convergence(&levels, 1.0).unwrap();
         let json = serde_json::to_string(&report).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(value["status"], "converged");
-        assert_eq!(value["displacement_status"], "converged");
-        assert_eq!(value["stress_status"], "converged");
+        assert_eq!(value["status"], "indicative");
+        assert_eq!(value["displacement_status"], "indicative");
+        assert_eq!(value["stress_status"], "indicative");
         assert!(value["observed_order_displacement"].is_null());
         let back: ConvergenceReport = serde_json::from_str(&json).unwrap();
         assert_eq!(back, report);
@@ -670,5 +872,79 @@ mod tests {
         let svg = format_convergence_svg("test_case", &report);
         assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>"));
         assert!(svg.contains("#2ea44f") && svg.contains("#cf222e"));
+    }
+
+    #[test]
+    fn identical_mesh_pair_is_refused_not_converged() {
+        // Two copies of the same mesh: 0.00% change must not earn a verdict.
+        let levels = vec![
+            sample("coarse", 1_000, 99.0, 198.0),
+            sample("fine", 1_000, 99.0, 198.0),
+        ];
+        assert!(assess_convergence(&levels, 5.0).is_err());
+    }
+
+    #[test]
+    fn unequal_refinement_ratios_recover_known_order() {
+        // h = N^(-1/3), value = 100 - 100*h^2 (exact order p=2):
+        // N=1000/4000/6000 gives unequal steps 4x then 1.5x in count.
+        let value = |n: f64| 100.0 - 100.0 * n.powf(-2.0 / 3.0);
+        let levels = vec![
+            sample("coarse", 1_000, value(1_000.0), 2.0 * value(1_000.0)),
+            sample("medium", 4_000, value(4_000.0), 2.0 * value(4_000.0)),
+            sample("fine", 6_000, value(6_000.0), 2.0 * value(6_000.0)),
+        ];
+        let report = assess_convergence(&levels, 5.0).unwrap();
+        let p = report.observed_order_displacement.unwrap();
+        assert!((p - 2.0).abs() < 0.05, "observed order {p}, expected 2");
+    }
+
+    #[test]
+    fn mixed_study_hashes_are_refused_and_partial_identity_caps_verdict() {
+        let mut levels = vec![
+            sample("coarse", 1_000, 99.0, 198.0),
+            sample("medium", 8_000, 99.75, 199.5),
+            sample("fine", 64_000, 99.9375, 199.875),
+        ];
+        for level in &mut levels {
+            level.study_hash = Some("study-a".into());
+        }
+        assert_eq!(
+            assess_convergence(&levels, 0.5).unwrap().status,
+            ConvergenceStatus::Converged
+        );
+        levels[2].study_hash = Some("study-b".into());
+        assert!(matches!(
+            assess_convergence(&levels, 0.5).unwrap_err(),
+            ConvergenceError::MismatchedStudy { index: 2, .. }
+        ));
+        levels[2].study_hash = None;
+        let report = assess_convergence(&levels, 0.5).unwrap();
+        assert_eq!(report.status, ConvergenceStatus::Indicative);
+        assert!(report.note.contains("study_hash"), "{}", report.note);
+    }
+
+    #[test]
+    fn peak_migrating_beyond_one_element_size_caps_stress_at_indicative() {
+        let mut levels = vec![
+            sample("coarse", 1_000, 99.0, 198.0),
+            sample("medium", 8_000, 99.75, 199.5),
+            sample("fine", 64_000, 99.9375, 199.875),
+        ];
+        levels[1].peak_centroid_m = Some([0.0, 0.0, 0.0]);
+        levels[1].characteristic_size_m = Some(0.01);
+        levels[2].peak_centroid_m = Some([0.05, 0.0, 0.0]);
+        levels[2].characteristic_size_m = Some(0.005);
+        let report = assess_convergence(&levels, 0.5).unwrap();
+        assert_eq!(report.displacement_status, ConvergenceStatus::Converged);
+        assert_eq!(report.stress_status, ConvergenceStatus::Indicative);
+        assert_eq!(report.status, ConvergenceStatus::Indicative);
+        assert!(report.note.contains("peak stress moved"), "{}", report.note);
+        // Same levels with the peak staying put converge.
+        levels[2].peak_centroid_m = Some([0.001, 0.0, 0.0]);
+        assert_eq!(
+            assess_convergence(&levels, 0.5).unwrap().status,
+            ConvergenceStatus::Converged
+        );
     }
 }

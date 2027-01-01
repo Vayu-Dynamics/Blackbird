@@ -753,6 +753,7 @@ fn exact_plate_four_level_mesh_study() {
     assert!(matches!(
         report.overall_status,
         blackbird_structures::ConvergenceStatus::Converged
+            | blackbird_structures::ConvergenceStatus::Indicative
             | blackbird_structures::ConvergenceStatus::NotConverged
     ));
     eprintln!(

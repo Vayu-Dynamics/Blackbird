@@ -2857,20 +2857,24 @@ fn observed_order(value: Option<f64>) -> String {
 /// and otherwise, when present, finite and positive (no upper bound:
 /// the Richardson `p <= 10` plausibility cap is a different field);
 /// per-quantity `Converged` exactly when the change is at or below
-/// the criterion (`<=`, so equality converges) and the quantity's
+/// the criterion (`<=`, so equality converges), the quantity's
 /// sequence is not unsettled (last change growing or reversing sign,
 /// possible only at three or more levels with a non-zero change and
 /// no observed order — a present order proves the last change shrank
-/// without reversing); the same levels, finest label, changes,
+/// without reversing) and at least three levels evidence the sequence
+/// (inside the criterion on two levels is `Indicative`, never
+/// `Converged`); the same levels, finest label, changes,
 /// observed orders and non-blank note in both convergence reports,
 /// which assess the same samples at the two tolerances, with each
-/// report's coupled `status` the AND of its per-quantity statuses;
-/// and an overall status that is `Converged` exactly when the
-/// displacement status (from the displacement report) and the stress
-/// status (from the stress report) are both `Converged` and the
-/// recorded peak-stress growth classification is not
-/// `GrowingWithoutBoundSuspected`, which forces `NotConverged`
-/// regardless of tolerance. A fresh report always records that
+/// report's coupled `status` the worse of its per-quantity statuses;
+/// and an overall status that is the worse of the displacement status
+/// (from the displacement report) and the stress status (from the
+/// stress report), unless the recorded peak-stress growth
+/// classification is `GrowingWithoutBoundSuspected`, which forces
+/// `NotConverged` regardless of tolerance. (A recorded verdict capped
+/// at `Indicative` by a migrated peak or partial study identity is
+/// not derivable from the recorded fields here and renders
+/// UNAVAILABLE rather than as fact.) A fresh report always records that
 /// assessment over the same level count, with a growing/settling
 /// label only from three or more levels; a legacy report may record
 /// none, in which case a converged overall verdict renders without
@@ -2918,7 +2922,11 @@ pub fn mesh_study_convergence_rows(report: Option<&MeshStudyReport>) -> Vec<Disp
                 (!unsettled || can_be_unsettled)
                     && judged.iter().all(|&(criterion, status)| {
                         let derived = if change_percent <= criterion && !unsettled {
-                            ConvergenceStatus::Converged
+                            if disp.levels >= 3 {
+                                ConvergenceStatus::Converged
+                            } else {
+                                ConvergenceStatus::Indicative
+                            }
                         } else {
                             ConvergenceStatus::NotConverged
                         };
@@ -2962,14 +2970,7 @@ pub fn mesh_study_convergence_rows(report: Option<&MeshStudyReport>) -> Vec<Disp
             && change_percent == other_change_percent
             && order == other_order
             && order.is_none_or(|p| own.levels >= 3 && p.is_finite() && p > 0.0)
-            && own.status
-                == if own.displacement_status == ConvergenceStatus::Converged
-                    && own.stress_status == ConvergenceStatus::Converged
-                {
-                    ConvergenceStatus::Converged
-                } else {
-                    ConvergenceStatus::NotConverged
-                }
+            && own.status == own.displacement_status.worst(own.stress_status)
             && statuses_consistent(change_percent, order, &judged)
     };
     let displacement_valid = quantity_valid(
@@ -3004,15 +3005,17 @@ pub fn mesh_study_convergence_rows(report: Option<&MeshStudyReport>) -> Vec<Disp
         growth.levels == disp.levels
             && (growth.classification == PeakStressGrowth::InsufficientData || growth.levels >= 3)
     });
-    let derived_overall_converged = disp.displacement_status == ConvergenceStatus::Converged
-        && stress.stress_status == ConvergenceStatus::Converged
-        && rep.peak_stress_growth.as_ref().is_none_or(|growth| {
-            growth.classification != PeakStressGrowth::GrowingWithoutBoundSuspected
-        });
+    let derived_overall = if rep.peak_stress_growth.as_ref().is_some_and(|growth| {
+        growth.classification == PeakStressGrowth::GrowingWithoutBoundSuspected
+    }) {
+        ConvergenceStatus::NotConverged
+    } else {
+        disp.displacement_status.worst(stress.stress_status)
+    };
     let overall_valid = displacement_valid
         && stress_valid
         && growth_consistent
-        && (rep.overall_status == ConvergenceStatus::Converged) == derived_overall_converged;
+        && rep.overall_status == derived_overall;
     let (overall, overall_tone) = if !overall_valid {
         (
             "UNAVAILABLE — recorded mesh-study convergence is inconsistent \
@@ -3044,6 +3047,14 @@ pub fn mesh_study_convergence_rows(report: Option<&MeshStudyReport>) -> Vec<Disp
                  unbounded peak-stress growth is made."
                     .to_string(),
                 RowTone::Ok,
+            ),
+            ConvergenceStatus::Indicative => (
+                "INDICATIVE — as recorded at run time: inside tolerance, but \
+                 the evidence (fewer than three levels, a migrated peak, or \
+                 an unproven study identity) cannot carry a convergence \
+                 claim; do not report these results as mesh-converged."
+                    .to_string(),
+                RowTone::Warning,
             ),
             ConvergenceStatus::NotConverged => (
                 "NOT CONVERGED — as recorded at run time; do not report these \
@@ -3083,6 +3094,7 @@ pub fn mesh_study_convergence_rows(report: Option<&MeshStudyReport>) -> Vec<Disp
         }
         let (verdict, tone) = match status {
             ConvergenceStatus::Converged => ("CONVERGED", RowTone::Ok),
+            ConvergenceStatus::Indicative => ("INDICATIVE", RowTone::Warning),
             ConvergenceStatus::NotConverged => ("NOT CONVERGED", RowTone::Warning),
         };
         row(
