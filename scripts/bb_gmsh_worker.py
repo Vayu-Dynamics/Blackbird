@@ -51,6 +51,33 @@ GROWTH_RATE_MAX = 3.0
 # the target size grades back to the global size over this many target
 # sizes of distance from the refined surface.
 LOCAL_GRADING_DISTANCE_TARGET_MULTIPLE = 10.0
+# Gmsh's OpenCASCADE kernel works in millimetres: importing a STEP file
+# converts the declared unit to mm, so a metre-declared 0.08 m part
+# arrives as 80 units. Every size in the request (global/min/max/local)
+# and every coordinate the solver reads back from the .msh is in metres,
+# so the imported shape is scaled to metres before meshing. Without
+# this, MeshSizeMin/Max in metres against a millimetre model asks for a
+# mesh 1000x too fine (runaway memory). Scaling the geometry (rather
+# than the sizes) also keeps the exported .msh coordinates and the
+# surface-group area/centre/bbox metadata in metres.
+OCC_IMPORT_MM_TO_M = 0.001
+
+
+def normalize_imported_units(occ, imported):
+    """Scale OCC-imported entities from millimetres to metres.
+
+    `imported` is the (dim, tag) list from occ.importShapes. Only the
+    highest-dimension entities are dilated: transforming a volume moves
+    its faces/edges with it, so also dilating the sub-entities would
+    scale them twice. Returns the entities that were scaled.
+    """
+    if not imported:
+        raise RuntimeError("Gmsh imported no entities from STEP file")
+    top_dim = max(dim for dim, _tag in imported)
+    top = [(dim, tag) for dim, tag in imported if dim == top_dim]
+    occ.dilate(top, 0.0, 0.0, 0.0,
+               OCC_IMPORT_MM_TO_M, OCC_IMPORT_MM_TO_M, OCC_IMPORT_MM_TO_M)
+    return top
 
 
 def _finite_positive(value, key):
@@ -190,7 +217,10 @@ def main():
         gmsh.initialize()
         gmsh.option.setNumber("General.Terminal", 0)
         gmsh.model.add("blackbird")
-        gmsh.model.occ.importShapes(step_path)
+        imported = gmsh.model.occ.importShapes(step_path)
+        # OCC import is in millimetres; request sizes and the solver's
+        # mesh coordinates are metres (see OCC_IMPORT_MM_TO_M).
+        normalize_imported_units(gmsh.model.occ, imported)
         gmsh.model.occ.synchronize()
         volumes = gmsh.model.getEntities(3)
         if not volumes:
@@ -304,6 +334,7 @@ def main():
             "gmsh_version": str(gmsh.__version__),
             "output_msh": out_msh,
             "volume_count": len(volumes),
+            "model_units": "m",
             "surface_groups": surface_groups,
         }
     except Exception as exc:
