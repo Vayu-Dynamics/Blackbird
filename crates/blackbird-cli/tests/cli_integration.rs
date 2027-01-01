@@ -4916,3 +4916,93 @@ fn verify_list_groups_refuses_ignored_group_and_cases_by_name() {
     // Positive control: --list-groups alone still lists and exits 0.
     assert_ok(&run(&dir, &["verify", "--list-groups"]), "verify --list-groups");
 }
+
+#[test]
+fn cluster_mpi_probe_and_gpu_info_cuda_emit_clean_json() {
+    let dir = temp_dir("mpi-cuda-probe");
+    let mpi = assert_ok(&run(&dir, &["cluster", "mpi-probe"]), "cluster mpi-probe");
+    assert_eq!(mpi["feature_enabled"], false);
+    assert_eq!(mpi["library_available"], false);
+
+    let gpu = assert_ok(&run(&dir, &["gpu-info", "--cuda"]), "gpu-info --cuda");
+    assert_eq!(gpu["cuda_ptx"]["feature_enabled"], false);
+    assert_eq!(gpu["cuda_ptx"]["driver_available"], false);
+}
+
+#[test]
+fn circuit_cli_solves_dc_transient_and_ac_and_refuses_bad_ranges() {
+    let dir = temp_dir("circuit-cli");
+    // Simple 5 V resistor divider: V1 (1->0) = 5 V, R1 (1->2) = 1k, R2 (2->0) = 1k -> V(2) = 2.5 V.
+    let net_dc = dir.join("divider.json");
+    std::fs::write(
+        &net_dc,
+        r#"{
+  "n_nodes": 3,
+  "elements": [
+    { "VoltageSource": { "a": 1, "b": 0, "dc_v": 5.0, "ac_v": 1.0 } },
+    { "Resistor": { "a": 1, "b": 2, "ohms": 1000.0 } },
+    { "Resistor": { "a": 2, "b": 0, "ohms": 1000.0 } }
+  ]
+}"#,
+    )
+    .unwrap();
+    let dc = assert_ok(&run(&dir, &["circuit", "dc", net_dc.to_str().unwrap()]), "circuit dc");
+    // MNA solution vector is [V(1), V(2), I(V1)] (ground node 0 excluded).
+    let v1 = dc["mna_solution"][0].as_f64().unwrap();
+    let v2 = dc["mna_solution"][1].as_f64().unwrap();
+    let iv1 = dc["mna_solution"][2].as_f64().unwrap();
+    assert!((v1 - 5.0).abs() < 1e-9, "expected V(1)=5.0 V, got {v1}");
+    assert!((v2 - 2.5).abs() < 1e-9, "expected V(2)=2.5 V, got {v2}");
+    assert!((iv1 + 0.0025).abs() < 1e-9, "expected I(V1)=-2.5 mA, got {iv1}");
+
+    let tr = assert_ok(
+        &run(
+            &dir,
+            &[
+                "circuit",
+                "transient",
+                net_dc.to_str().unwrap(),
+                "--t-stop-s",
+                "0.002",
+                "--dt-s",
+                "0.001",
+            ],
+        ),
+        "circuit transient",
+    );
+    assert_eq!(tr["steps"], 2);
+
+    let ac = assert_ok(
+        &run(
+            &dir,
+            &[
+                "circuit",
+                "ac",
+                net_dc.to_str().unwrap(),
+                "--f-start-hz",
+                "10",
+                "--f-stop-hz",
+                "1000",
+                "--points",
+                "3",
+            ],
+        ),
+        "circuit ac",
+    );
+    assert_eq!(ac["frequencies_hz"].as_array().unwrap().len(), 3);
+
+    // Invalid AC range fails loudly.
+    let bad = run(
+        &dir,
+        &[
+            "circuit",
+            "ac",
+            net_dc.to_str().unwrap(),
+            "--f-start-hz",
+            "1000",
+            "--f-stop-hz",
+            "10",
+        ],
+    );
+    assert!(!bad.status.success());
+}
