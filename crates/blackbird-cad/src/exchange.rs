@@ -11,7 +11,6 @@
 //! explicitly; nothing is silently downgraded.
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -228,54 +227,16 @@ pub fn plan_exchange(
     })
 }
 
-/// Atomically writes bytes to `path`: writes a sibling `.tmp`, syncs it, moves
-/// an existing file to `.bak`, then renames `.tmp` into place.
+/// Atomically writes bytes to `path` via a unique sibling temp file, `sync_all`,
+/// `.bak` backup of any existing file, and atomic `rename` (never leaving the
+/// primary missing between backup and replace).
 pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), ExchangeError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|source| ExchangeError::Io {
-        path: parent.display().to_string(),
-        source,
-    })?;
-    let tmp = temp_path(path, "tmp");
-    let bak = temp_path(path, "bak");
-    {
-        let mut file = fs::File::create(&tmp).map_err(|source| ExchangeError::Io {
-            path: tmp.display().to_string(),
-            source,
-        })?;
-        file.write_all(bytes).map_err(|source| ExchangeError::Io {
-            path: tmp.display().to_string(),
-            source,
-        })?;
-        file.sync_all().map_err(|source| ExchangeError::Io {
-            path: tmp.display().to_string(),
-            source,
-        })?;
-    }
-    if path.exists() {
-        if bak.exists() {
-            fs::remove_file(&bak).map_err(|source| ExchangeError::Io {
-                path: bak.display().to_string(),
-                source,
-            })?;
-        }
-        fs::rename(path, &bak).map_err(|source| ExchangeError::Io {
+    blackbird_core::io::atomic_write_bytes_with_backup(path, bytes).map_err(|source| {
+        ExchangeError::Io {
             path: path.display().to_string(),
             source,
-        })?;
-    }
-    if let Err(source) = fs::rename(&tmp, path) {
-        // Restore the backup if possible, then report the rename failure.
-        if bak.exists() && !path.exists() {
-            let _ = fs::rename(&bak, path);
         }
-        let _ = fs::remove_file(&tmp);
-        return Err(ExchangeError::Io {
-            path: path.display().to_string(),
-            source,
-        });
-    }
-    Ok(())
+    })
 }
 
 fn temp_path(path: &Path, suffix: &str) -> PathBuf {
