@@ -4627,7 +4627,7 @@ fn run_structural_stages(
             mesh_global_size_m: mesh_settings.global_size_m,
             mesh_min_size_m: mesh_settings.min_size_m,
             mesh_max_size_m: mesh_settings.max_size_m,
-            mesh_element_family: provenance_mesh_element_family(mesh_settings).into(),
+            mesh_element_family: provenance_mesh_element_family(&mesh_settings).into(),
             fixed_face_names: structural.fixed_face_names.clone(),
             fixed_node_count: scene_fixed_node_count,
             load_face_names: surface_load_specs
