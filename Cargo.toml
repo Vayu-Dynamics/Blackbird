@@ -95,8 +95,24 @@ wasmtime = { version = "51.0.1", default-features = false, features = [
 ] }
 wat = "1.264.0"
 
-# Validation tests run the real solvers (MRT channel, RANS grid study, ...).
-# Optimize the test targets so those genuinely heavy cases finish in seconds
-# instead of many minutes of unoptimised arithmetic. Assertions are unchanged.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+# Keep heavy numerical crates optimised in tests while letting thin UI/CLI glue
+# crates compile rapidly during local iteration.
 [profile.test]
+opt-level = 0
+
+[profile.test.package.blackbird-solvers]
+opt-level = 2
+
+[profile.test.package.blackbird-structures]
+opt-level = 2
+
+[profile.test.package.blackbird-gpu]
+opt-level = 2
+
+[profile.test.package.blackbird-rigid]
 opt-level = 2
