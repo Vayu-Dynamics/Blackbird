@@ -1411,23 +1411,40 @@ impl SketchProfile {
             let n_vars = vars.len();
             let mut accepted = false;
             for _ in 0..LM_MAX_DAMPING_TRIES {
-                let mut a = vec![vec![0.0_f64; n_vars]; n_vars];
-                let mut b = vec![0.0_f64; n_vars];
-                for i in 0..n_vars {
-                    for row in 0..n_eq {
-                        b[i] -= jac[row][i] * r[row];
-                        for j in 0..n_vars {
-                            a[i][j] += jac[row][i] * jac[row][j];
-                        }
+                // Augmented Householder QR least-squares solve for
+                // [ J ; sqrt(lambda) * I ] dx = [ -r ; 0 ] via `faer`.
+                // Avoids forming normal equations J^T J (which squares the
+                // condition number kappa(J)^2).
+                let sqrt_lam = lambda.sqrt();
+                let mut aug = faer::Mat::<f64>::zeros(n_eq + n_vars, n_vars);
+                let mut rhs = faer::Mat::<f64>::zeros(n_eq + n_vars, 1);
+                for row in 0..n_eq {
+                    rhs[(row, 0)] = -r[row];
+                    for col in 0..n_vars {
+                        aug[(row, col)] = jac[row][col];
                     }
                 }
-                for (i, row) in a.iter_mut().enumerate() {
-                    row[i] += lambda;
+                for col in 0..n_vars {
+                    aug[(n_eq + col, col)] = sqrt_lam;
                 }
-                let Some(dx) = solve_dense(&mut a, &mut b) else {
+                let sol = {
+                    use faer::linalg::solvers::SolveLstsq;
+                    aug.qr().solve_lstsq(&rhs)
+                };
+                let mut dx = vec![0.0_f64; n_vars];
+                let mut step_ok = true;
+                for col in 0..n_vars {
+                    let v = sol[(col, 0)];
+                    if !v.is_finite() {
+                        step_ok = false;
+                        break;
+                    }
+                    dx[col] = v;
+                }
+                if !step_ok {
                     lambda = (lambda * 10.0).min(LM_LAMBDA_MAX);
                     continue;
-                };
+                }
                 let step_norm = dx.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
                 let saved: Vec<(Var, f64)> = vars.iter().map(|&v| (v, self.get_var(v))).collect();
                 for (col, &v) in vars.iter().enumerate() {
@@ -1449,7 +1466,7 @@ impl SketchProfile {
             }
             if !accepted {
                 let res = self.max_residual()?;
-                if res <= tol {
+                if res <= eff_tol {
                     converged = true;
                     break;
                 }
@@ -1461,7 +1478,7 @@ impl SketchProfile {
             }
         }
         let last = self.max_residual()?;
-        if last <= tol {
+        if last <= eff_tol {
             converged = true;
         }
         if converged {
@@ -2326,6 +2343,7 @@ fn point_in_polygon(p: (f64, f64), poly: &[(f64, f64)]) -> bool {
     inside
 }
 
+#[allow(dead_code)]
 fn solve_dense(a: &mut [Vec<f64>], b: &mut [f64]) -> Option<Vec<f64>> {
     let n = b.len();
     for k in 0..n {
