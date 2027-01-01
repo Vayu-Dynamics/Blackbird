@@ -328,6 +328,9 @@ impl Airfoil {
     /// must declare whole counts of at least 3 per surface that exactly
     /// account for the body points; fractional, undersized, oversized, or
     /// mismatched counts are refused rather than rounded or truncated.
+    /// At the Lednicer join only an exact repeat of the upper
+    /// leading-edge point is skipped; a distinct lower leading-edge
+    /// point (a blunt leading edge) is kept, as in Selig order.
     /// Geometry points must sit in the normalized range (x/c in [0, 1]
     /// within a 1%-of-chord tolerance for the small leading-edge dip
     /// surface-offset generators emit, |z/c| at most 1); a point far
@@ -428,9 +431,20 @@ impl Airfoil {
             for pt in body[..n_up].iter().rev() {
                 out.push(*pt);
             }
-            for pt in body[n_up..n_up + n_lo].iter().skip(1) {
-                out.push(*pt);
-            }
+            // The lower surface's first point is skipped only when it
+            // exactly repeats the upper surface's leading-edge point
+            // (the join would otherwise be a consecutive duplicate).
+            // A distinct lower leading-edge point — a blunt leading
+            // edge states one per surface — is geometry and is kept,
+            // matching the Selig loop; skipping it unconditionally
+            // silently solved a section the file does not state.
+            let lower = &body[n_up..n_up + n_lo];
+            let lower = if lower.first() == Some(&body[0]) {
+                &lower[1..]
+            } else {
+                lower
+            };
+            out.extend_from_slice(lower);
             out
         } else {
             coords
@@ -718,6 +732,46 @@ mod tests {
         let b = Airfoil::from_uiuc_dat(lednicer).unwrap();
         assert_eq!(b.points.len(), 5);
         assert!((b.points[0][0] - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn uiuc_lednicer_distinct_lower_leading_edge_point_is_kept() {
+        // The Lednicer join skipped the lower surface's first point
+        // unconditionally, assuming it repeats the upper surface's
+        // leading-edge point. A blunt leading edge states two distinct
+        // points there (upper [0, 0.01], lower [0, -0.01]); the lower
+        // one was silently dropped, so the parsed section was not the
+        // file's geometry — while the same section in Selig order
+        // keeps both. Only an exact repeat of the upper leading-edge
+        // point may be skipped at the join.
+        let lednicer = "Test Lednicer\n3. 3.\n0.0 0.01\n0.5 0.05\n1.0 0.0\n\
+                         0.0 -0.01\n0.5 -0.05\n1.0 0.0\n";
+        let parsed = Airfoil::from_uiuc_dat(lednicer).unwrap();
+        assert_eq!(
+            parsed.points,
+            vec![
+                [1.0, 0.0],
+                [0.5, 0.05],
+                [0.0, 0.01],
+                [0.0, -0.01],
+                [0.5, -0.05],
+                [1.0, 0.0],
+            ],
+            "a distinct lower leading-edge point is geometry, not a repeat"
+        );
+
+        // Selig parity: the same section in Selig order parses to the
+        // identical loop.
+        let selig = "Test Selig\n1.0 0.0\n0.5 0.05\n0.0 0.01\n0.0 -0.01\n\
+                     0.5 -0.05\n1.0 0.0\n";
+        assert_eq!(Airfoil::from_uiuc_dat(selig).unwrap().points, parsed.points);
+
+        // Control: a lower surface that does repeat the upper
+        // leading-edge point still joins without a consecutive
+        // duplicate.
+        let joined = "Test Lednicer\n3. 3.\n0.0 0.0\n0.5 0.05\n1.0 0.0\n\
+                      0.0 0.0\n0.5 -0.05\n1.0 0.0\n";
+        assert_eq!(Airfoil::from_uiuc_dat(joined).unwrap().points.len(), 5);
     }
 
     #[test]
