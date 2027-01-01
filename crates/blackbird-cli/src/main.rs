@@ -4933,7 +4933,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 emit_proof_report(serde_json::to_value(&report)?)
             }
             DevCommands::Demo { progress, solvers } => cmd_demo(progress, solvers.as_deref()),
-            DevCommands::Report { group } => cmd_report(group.as_deref()),
+            DevCommands::Report { group } => cmd_report(group.as_deref(), &ext_flags),
             DevCommands::KrylovBench { blocks, iters } => cmd::dev::cmd_krylov_bench(blocks, iters),
         },
         Commands::Demo { progress, solvers } => cmd_demo(progress, solvers.as_deref()),
@@ -12964,6 +12964,27 @@ fn clap_tree_builds_without_recursing() {
 }
 
     use std::io::Write as _;
+
+    #[test]
+    fn dev_report_refuses_extension_flags_like_report() {
+        // `dev report` is the canonical spelling and top-level
+        // `report` its hidden alias; both dispatch to `cmd_report`,
+        // which refuses the global extension flags by name because
+        // report never boots an extension host. The integration
+        // suite covers the alias (`report_refuses_extension_flags_
+        // by_name`); this pins the `dev` arm's wiring, which once
+        // called `cmd_report` without the flags at all and stopped
+        // the CLI compiling. The refusal runs before the project
+        // root is resolved, so no fixture is needed.
+        let cli = Cli::try_parse_from(["blackbird", "--ext", "banana", "dev", "report"])
+            .expect("dev report with a global --ext parses");
+        let err = dispatch(cli)
+            .expect_err("dev report --ext must be refused, not silently dropped")
+            .to_string();
+        assert!(err.contains("--ext (banana)"), "{err}");
+        assert!(err.contains("cannot be used with report"), "{err}");
+        assert!(err.contains("verify --ext"), "{err}");
+    }
 
     #[test]
     fn a_polar_step_is_honoured_or_refused_never_rounded_up() {
