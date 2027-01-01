@@ -114,8 +114,8 @@ so the desktop entry can find `blackbird-ui` beside it.
 |---|---|
 | 2D panel + integral boundary layer (airfoil polars) | Built; matches XFoil references within the airfoil gates; attached flow only (around −5°..10°) |
 | 3D VLM wing (sweep, dihedral, ground effect, sideslip, gusts), BEMT propwash, unsteady stall | Built; scene gates green |
-| Structured / Gmsh-unstructured RANS | Built on demo and imported meshes; **drag-only** headline; accuracy gates S2 (Ladson drag) and S3 (grid study) are **RED** and documented |
-| GPU LBM external flow | Built; accuracy gate S4 (cylinder drag) is **RED** (resolution limit: 8,700 cells/D needed) |
+| Structured / Gmsh-unstructured RANS | Built on demo and imported meshes; **drag-only** headline; **S3** block-in-channel **PASS** (`c2 = 0.834% < 3%`); **S2** (Ladson drag) remains **RED** and documented |
+| GPU LBM external flow | Built; accuracy gate **S4** (cylinder drag) is **RED** (resolution limit: ~8,333 cells/D needed) |
 | CPU LBM Poiseuille, GPU benchmark | Verification / benchmark only, not a body-flow solver |
 | Structures FEA, modal, thermal, buckling, fatigue, fracture, rigid bodies, terrain/contact | Built; crate and `verify` gates |
 | Electromagnetics, circuits, optimisation, design studies | Built as library / `struct` / `opt` / `multiphysics` / `study` commands |
