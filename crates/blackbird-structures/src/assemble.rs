@@ -10,9 +10,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::element::{
-    bar2_stiffness_3d, beam2_stiffness_3d, hex8_stiffness_3d, hex8_volume, tet10_stiffness_3d,
-    tet10_volume, tet4_stiffness_and_b, tet4_volume, tri3_local_frame, tri3_shell_stiffness,
-    BeamSection, ElementError,
+    bar2_stiffness_3d, beam2_stiffness_3d, hex8_stiffness_c3d8i, hex8_volume,
+    quad4_shell_stiffness_mitc4, tet10_stiffness_3d, tet10_volume, tet4_stiffness_and_b,
+    tet4_volume, tri3_local_frame, tri3_shell_stiffness, tri6_shell_stiffness, BeamSection,
+    ElementError,
 };
 use crate::material::{IsotropicElastic, MaterialError, MaterialRecord};
 use crate::mesh::{ElementKind, ElementRecord, StructMesh};
@@ -224,11 +225,12 @@ pub fn element_by_id(
 }
 
 pub fn mesh_dof_per_node(mesh: &StructMesh) -> usize {
-    if mesh
-        .elements
-        .iter()
-        .any(|e| matches!(e.kind, ElementKind::Beam2 | ElementKind::Tri3))
-    {
+    if mesh.elements.iter().any(|e| {
+        matches!(
+            e.kind,
+            ElementKind::Beam2 | ElementKind::Tri3 | ElementKind::Quad4 | ElementKind::Tri6
+        )
+    }) {
         6
     } else {
         3
@@ -317,8 +319,37 @@ fn element_volume(
         ElementKind::Hex8 => Ok(hex8_volume([
             pts[0], pts[1], pts[2], pts[3], pts[4], pts[5], pts[6], pts[7],
         ])?),
-        ElementKind::Quad4 => Err(AssembleError::UnsupportedElement(ElementKind::Quad4)),
-        ElementKind::Tri6 => Err(AssembleError::UnsupportedElement(ElementKind::Tri6)),
+        ElementKind::Quad4 => {
+            let thickness = sections
+                .shell_thickness_m
+                .ok_or(AssembleError::MissingSection("shell_thickness_m"))?;
+            if thickness <= 0.0 || !thickness.is_finite() {
+                return Err(ElementError::InvalidProperty(
+                    "shell thickness must be positive".into(),
+                )
+                .into());
+            }
+            let a1 = tri3_local_frame(pts[0], pts[1], pts[2])?.area;
+            let a2 = tri3_local_frame(pts[0], pts[2], pts[3])?.area;
+            Ok((a1 + a2) * thickness)
+        }
+        ElementKind::Tri6 => {
+            let thickness = sections
+                .shell_thickness_m
+                .ok_or(AssembleError::MissingSection("shell_thickness_m"))?;
+            if thickness <= 0.0 || !thickness.is_finite() {
+                return Err(ElementError::InvalidProperty(
+                    "shell thickness must be positive".into(),
+                )
+                .into());
+            }
+            let mut p6 = [[0.0_f64; 3]; 6];
+            for (a, &p) in pts.iter().enumerate() {
+                p6[a] = p;
+            }
+            let (_s, _v, area) = crate::element::tri6_curved_nodal_weights(p6);
+            Ok(area * thickness)
+        }
     }
 }
 
@@ -433,6 +464,7 @@ pub fn assemble_static_system(
             n_dof,
         };
         assemble_element_stiffness(mesh, el, sections, dof_per_node, &mut sink)?;
+    }
     }
 
     // Point loads
@@ -828,7 +860,7 @@ fn assemble_element_stiffness<S: KeSink>(
                 for (a, &nid) in elem.nodes.iter().enumerate() {
                     pts[a] = mesh.nodes[nid];
                 }
-                let (ke, _vol) = hex8_stiffness_3d(pts, el.e_pa, el.nu).map_err(|source| {
+                let (ke, _vol) = hex8_stiffness_c3d8i(pts, el.e_pa, el.nu).map_err(|source| {
                     AssembleError::ElementGeometry {
                         element_id: elem.id,
                         kind: elem.kind,
@@ -838,9 +870,41 @@ fn assemble_element_stiffness<S: KeSink>(
                 sink.scatter(map[..24].try_into().unwrap(), &ke);
             }
             ElementKind::Quad4 => {
-                return Err(AssembleError::UnsupportedElement(ElementKind::Quad4))
+                let t = sections
+                    .shell_thickness_m
+                    .ok_or(AssembleError::MissingSection("shell_thickness_m"))?;
+                let mut pts = [[0.0_f64; 3]; 4];
+                for (a, &nid) in elem.nodes.iter().enumerate() {
+                    pts[a] = mesh.nodes[nid];
+                }
+                let (ke, _area) =
+                    quad4_shell_stiffness_mitc4(pts, el.e_pa, el.nu, t).map_err(|source| {
+                        AssembleError::ElementGeometry {
+                            element_id: elem.id,
+                            kind: elem.kind,
+                            source,
+                        }
+                    })?;
+                sink.scatter(map[..24].try_into().unwrap(), &ke);
             }
-            ElementKind::Tri6 => return Err(AssembleError::UnsupportedElement(ElementKind::Tri6)),
+            ElementKind::Tri6 => {
+                let t = sections
+                    .shell_thickness_m
+                    .ok_or(AssembleError::MissingSection("shell_thickness_m"))?;
+                let mut pts = [[0.0_f64; 3]; 6];
+                for (a, &nid) in elem.nodes.iter().enumerate() {
+                    pts[a] = mesh.nodes[nid];
+                }
+                let (ke, _area) =
+                    tri6_shell_stiffness(pts, el.e_pa, el.nu, t).map_err(|source| {
+                        AssembleError::ElementGeometry {
+                            element_id: elem.id,
+                            kind: elem.kind,
+                            source,
+                        }
+                    })?;
+                sink.scatter(map[..36].try_into().unwrap(), &ke);
+            }
         }
     }
     Ok(())
@@ -876,13 +940,7 @@ pub fn assemble_csr_stiffness(
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_dof];
     for elem in &mesh.elements {
         validate_element_nodes(mesh, elem)?;
-        match elem.kind {
-            ElementKind::Quad4 => {
-                return Err(AssembleError::UnsupportedElement(ElementKind::Quad4))
-            }
-            ElementKind::Tri6 => return Err(AssembleError::UnsupportedElement(ElementKind::Tri6)),
-            _ => {}
-        }
+
         let (map, m) = element_dof_map(elem, dof_per_node);
         for &gi in &map[..m] {
             adj[gi].extend_from_slice(&map[..m]);
