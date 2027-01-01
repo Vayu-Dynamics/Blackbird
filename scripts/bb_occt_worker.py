@@ -1,3 +1,8 @@
+# Copyright (c) 2026 Kalpajit Bepary — Project Blackbird (Vayu Dynamics).
+# Licensed under the Apache License, Version 2.0 (LICENSE); retain this notice
+# and the NOTICE attribution in modified copies.
+# SPDX-License-Identifier: Apache-2.0
+
 # Blackbird geometry kernel worker -- protocol bb-geom/1 (OpenCASCADE via OCP)
 import json
 import math
@@ -82,6 +87,9 @@ def set_units():
 
 def read_step(path):
     reader = STEPControl_Reader()
+    # Re-apply after first STEPControl initialization: OCCT resets static unit
+    # prefs back to 'MM' the first time STEPControl_Reader/Writer initializes.
+    set_units()
     status = reader.ReadFile(path)
     if status != 1:
         raise RuntimeError('could not read STEP file %s (status %s)' % (path, status))
@@ -94,6 +102,7 @@ def read_step(path):
 
 def write_step(shape, path):
     writer = STEPControl_Writer()
+    set_units()
     writer.Transfer(shape, STEPControl_AsIs)
     status = writer.Write(path)
     if int(status) != 1:
@@ -790,7 +799,10 @@ def run(req):
     return solid_response(shape)
 
 
-def main():
+def execute_pair(req_path, resp_path):
+    global REQUEST_PATH, RESPONSE_PATH
+    REQUEST_PATH = req_path
+    RESPONSE_PATH = resp_path
     req = {}
     try:
         with open(REQUEST_PATH, 'r', encoding='utf-8') as f:
@@ -806,6 +818,41 @@ def main():
     except Exception as e:
         resp = failure(req, 'backend_error', '%s\n%s' % (e, traceback.format_exc()))
     write_response(resp)
+
+
+STDIO_PREFIX = '__BB_STDIO__:'
+
+
+def _stdio_emit(payload):
+    sys.stdout.write(STDIO_PREFIX + json.dumps(payload) + '\n')
+    sys.stdout.flush()
+
+
+def run_stdio_session():
+    # Signal ready once OCP imports have completed so the Rust host can track
+    # cold-start time separately from per-feature execution time.
+    _stdio_emit({'ready': True, 'backend': BACKEND, 'ocp_error': OCP_ERROR})
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        if line == '__quit__':
+            break
+        try:
+            msg = json.loads(line)
+            if msg.get('cmd') == 'quit':
+                break
+            execute_pair(msg['request_path'], msg['response_path'])
+            _stdio_emit({'ok': True})
+        except Exception as e:
+            _stdio_emit({'ok': False, 'error': str(e)})
+
+
+def main():
+    if '--stdio' in sys.argv[1:]:
+        run_stdio_session()
+    else:
+        execute_pair(REQUEST_PATH, RESPONSE_PATH)
 
 
 main()
