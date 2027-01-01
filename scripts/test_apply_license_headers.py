@@ -47,6 +47,18 @@ class AuthorHeaderTests(unittest.TestCase):
         self.assertFalse(headers.is_extension_path(root / "crates/x/src/lib.rs", root))
         self.assertFalse(headers.is_extension_path(root / "extensions", root))
 
+    def test_tracked_code_files_includes_untracked_files(self):
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            untracked = root / "new_worker.py"
+            untracked.write_text("print('hi')\n", encoding="utf-8")
+            found = {p.name for p in headers.tracked_code_files(root)}
+            self.assertIn("new_worker.py", found)
+
 
 if __name__ == "__main__":
     unittest.main()
