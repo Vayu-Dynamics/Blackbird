@@ -117,13 +117,17 @@ pub fn solve_linear_system(sys: &AssembledSystem) -> Result<LinearSolveOutput, S
         }
     }
 
+    // Only constrained DOFs contribute to the prescribed-displacement rhs
+    // term. Scanning all n DOFs per free DOF was O(nf * n) work to find
+    // the (usually few) constrained ones; iterating them in ascending
+    // order keeps the summation order, and therefore the result,
+    // bit-identical.
+    let constrained_dofs: Vec<usize> = (0..n).filter(|&d| is_constrained[d]).collect();
     let rhs = Mat::<f64>::from_fn(nf, 1, |i, _| {
         let gi = free_dofs[i];
         let mut val = sys.f_global[gi];
-        for (gc, &c) in is_constrained.iter().enumerate() {
-            if c {
-                val -= sys.k_global[gi * n + gc] * prescribed[gc];
-            }
+        for &gc in &constrained_dofs {
+            val -= sys.k_global[gi * n + gc] * prescribed[gc];
         }
         val
     });
@@ -140,15 +144,17 @@ pub fn solve_linear_system(sys: &AssembledSystem) -> Result<LinearSolveOutput, S
         u[gi] = v;
     }
 
-    // Reactions R = K * u - F
+    // Reactions R = K * u - F, reported on constrained DOFs only. The
+    // free rows used to be computed in full (O(n^2)) and then zeroed;
+    // computing only the constrained rows is O(nc * n) and bit-identical
+    // on every reported entry.
     let mut reactions = vec![0.0_f64; n];
-    for (i, rx) in reactions.iter_mut().enumerate() {
+    for &i in &constrained_dofs {
         let mut ku = 0.0;
         for (j, &uj) in u.iter().enumerate() {
             ku += sys.k_global[i * n + j] * uj;
         }
-        let r = ku - sys.f_global[i];
-        *rx = if is_constrained[i] { r } else { 0.0 };
+        reactions[i] = ku - sys.f_global[i];
     }
 
     Ok(LinearSolveOutput {
@@ -360,6 +366,10 @@ pub fn solve_cg_jacobi_warm(
     let b_norm = b.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-18);
     let mut rz_old: f64 = r.iter().zip(z.iter()).map(|(ri, zi)| ri * zi).sum();
 
+    // Hoisted out of the loop: one allocation for the whole solve
+    // instead of one zeroed Vec per iteration. Every entry is
+    // overwritten each iteration, so results are bit-identical.
+    let mut ap = vec![0.0_f64; n];
     for iter in 0..max_iter {
         let r_norm = r.iter().map(|v| v * v).sum::<f64>().sqrt();
         if r_norm / b_norm <= tol {
@@ -368,7 +378,6 @@ pub fn solve_cg_jacobi_warm(
         if !r_norm.is_finite() {
             return Err(SolveError::NonFiniteSolution);
         }
-        let mut ap = vec![0.0_f64; n];
         for (i, ap_i) in ap.iter_mut().enumerate() {
             let mut s = 0.0;
             for (j, &pj) in p.iter().enumerate() {
@@ -652,5 +661,28 @@ mod tests {
         // frequency sqrt(k/m) / 2 pi = 1/(2 pi).
         let out = solve_generalized_eigen(&[1.0], &m, 1, 1, &[], 1).unwrap();
         assert!((out.frequencies_hz[0] - 1.0 / (2.0 * std::f64::consts::PI)).abs() < 1e-12);
+    }
+
+    /// Nonzero prescribed displacement: the rhs correction and the
+    /// reaction both come from the constrained DOF only, and free-DOF
+    /// reactions stay exactly zero. K = [[2,-1],[-1,2]], u0 = 1
+    /// prescribed, F = 0 => u1 = 0.5, R0 = 2*1 - 0.5 = 1.5.
+    #[test]
+    fn prescribed_bc_rhs_and_reaction_are_exact() {
+        use crate::assemble::{AssembledSystem, DirichletBc};
+        let sys = AssembledSystem {
+            n_dof: 2,
+            dof_per_node: 1,
+            k_global: vec![2.0, -1.0, -1.0, 2.0],
+            f_global: vec![0.0, 0.0],
+            dirichlet: vec![DirichletBc {
+                node: 0,
+                dof: 0,
+                value: 1.0,
+            }],
+        };
+        let out = solve_linear_system(&sys).unwrap();
+        assert_eq!(out.displacements, vec![1.0, 0.5]);
+        assert_eq!(out.reactions, vec![1.5, 0.0]);
     }
 }
