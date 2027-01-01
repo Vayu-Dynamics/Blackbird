@@ -141,6 +141,18 @@ pub enum WireSegment {
         center: [f64; 2],
         radius_m: f64,
     },
+    Ellipse {
+        center: [f64; 2],
+        major_radius_m: f64,
+        minor_radius_m: f64,
+        #[serde(default)]
+        rotation_deg: f64,
+    },
+    Spline {
+        points: Vec<[f64; 2]>,
+        #[serde(default)]
+        closed: bool,
+    },
 }
 
 /// Maximum segment count in one curved sketch profile wire.
@@ -185,7 +197,10 @@ pub fn validate_wire_segments(
                     center[1] + radius_m * a.sin(),
                 ])
             }
-            WireSegment::Circle { .. } => None,
+            WireSegment::Circle { .. } | WireSegment::Ellipse { .. } => None,
+            WireSegment::Spline { points, closed } => {
+                if *closed { None } else { points.first().copied() }
+            }
         }
     };
     let end_of = |segment: &WireSegment| -> Option<[f64; 2]> {
@@ -203,7 +218,10 @@ pub fn validate_wire_segments(
                     center[1] + radius_m * a.sin(),
                 ])
             }
-            WireSegment::Circle { .. } => None,
+            WireSegment::Circle { .. } | WireSegment::Ellipse { .. } => None,
+            WireSegment::Spline { points, closed } => {
+                if *closed { None } else { points.last().copied() }
+            }
         }
     };
     for (i, segment) in segments.iter().enumerate() {
@@ -258,12 +276,57 @@ pub fn validate_wire_segments(
                     )));
                 }
             }
+            WireSegment::Ellipse {
+                center,
+                major_radius_m,
+                minor_radius_m,
+                rotation_deg,
+            } => {
+                if center.iter().any(|v| !v.is_finite())
+                    || !major_radius_m.is_finite()
+                    || !minor_radius_m.is_finite()
+                    || !rotation_deg.is_finite()
+                {
+                    return Err(bad(format!("segment {i} ellipse has a non-finite value")));
+                }
+                if *major_radius_m <= 0.0
+                    || *minor_radius_m <= 0.0
+                    || *major_radius_m < *minor_radius_m
+                {
+                    return Err(bad(format!(
+                        "segment {i} ellipse requires major_radius_m >= minor_radius_m > 0"
+                    )));
+                }
+                if segments.len() != 1 {
+                    return Err(bad(format!(
+                        "segment {i} full ellipse must be the only segment in its wire"
+                    )));
+                }
+            }
+            WireSegment::Spline { points, closed } => {
+                if points.len() < if *closed { 3 } else { 2 }
+                    || points.iter().flatten().any(|v| !v.is_finite())
+                {
+                    return Err(bad(format!("segment {i} spline has invalid points")));
+                }
+                if *closed && segments.len() != 1 {
+                    return Err(bad(format!(
+                        "segment {i} closed spline must be the only segment in its wire"
+                    )));
+                }
+            }
         }
     }
     if segments.len() == 1 {
-        if !matches!(segments[0], WireSegment::Circle { .. }) {
+        let is_self_closed = matches!(
+            segments[0],
+            WireSegment::Circle { .. }
+                | WireSegment::Ellipse { .. }
+                | WireSegment::Spline { closed: true, .. }
+        );
+        if !is_self_closed {
             return Err(bad(
-                "a single line or arc does not form a closed profile; use a circle or add segments"
+                "a single line or arc does not form a closed profile; use a circle/ellipse/closed spline or add segments"
                     .into(),
             ));
         }
