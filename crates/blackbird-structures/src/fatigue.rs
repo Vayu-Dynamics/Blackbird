@@ -336,6 +336,85 @@ pub fn run_fatigue_analysis(
     })
 }
 
+/// Smith-Watson-Topper (SWT) mean-stress equivalent reversed stress:
+/// `sigma_ar = sqrt(sigma_max * sigma_amp)` (returns `0.0` when `sigma_max <= 0`,
+/// i.e., fully compressive cycle).
+pub fn smith_watson_topper_pa(sigma_amp_pa: f64, sigma_mean_pa: f64) -> Result<f64, FatigueError> {
+    if !sigma_amp_pa.is_finite() || sigma_amp_pa < 0.0 {
+        return Err(FatigueError::InvalidInput(
+            "stress amplitude must be finite and >= 0".into(),
+        ));
+    }
+    if !sigma_mean_pa.is_finite() {
+        return Err(FatigueError::InvalidInput(
+            "mean stress must be finite".into(),
+        ));
+    }
+    let sigma_max = sigma_mean_pa + sigma_amp_pa;
+    if sigma_max <= 0.0 {
+        return Ok(0.0);
+    }
+    Ok((sigma_max * sigma_amp_pa).sqrt())
+}
+
+/// Findley critical-plane multiaxial fatigue parameter `f = tau_amp + k * sigma_n_max`.
+pub fn findley_critical_plane_pa(
+    tau_amp_pa: f64,
+    sigma_n_max_pa: f64,
+    k_findley: f64,
+) -> Result<f64, FatigueError> {
+    if !tau_amp_pa.is_finite() || tau_amp_pa < 0.0 {
+        return Err(FatigueError::InvalidInput(
+            "shear stress amplitude must be finite and >= 0".into(),
+        ));
+    }
+    if !sigma_n_max_pa.is_finite() || !k_findley.is_finite() || k_findley < 0.0 {
+        return Err(FatigueError::InvalidInput(
+            "sigma_n_max_pa must be finite and k_findley >= 0".into(),
+        ));
+    }
+    Ok(tau_amp_pa + k_findley * sigma_n_max_pa)
+}
+
+/// Neuber's rule coupled with the Ramberg-Osgood cyclic stress-strain curve to
+/// solve local elasto-plastic notch `(sigma_local_pa, eps_local)` from nominal
+/// stress `s_nom_pa` and elastic stress concentration factor `kt`.
+pub fn neuber_local_stress_strain(
+    s_nom_pa: f64,
+    kt: f64,
+    e_pa: f64,
+    k_prime_pa: f64,
+    n_prime: f64,
+) -> Result<(f64, f64), FatigueError> {
+    if !(s_nom_pa.is_finite() && s_nom_pa > 0.0 && kt.is_finite() && kt >= 1.0) {
+        return Err(FatigueError::InvalidInput(
+            "Neuber s_nom_pa must be > 0 and kt >= 1".into(),
+        ));
+    }
+    if !(e_pa.is_finite() && e_pa > 0.0 && k_prime_pa.is_finite() && k_prime_pa > 0.0 && n_prime > 0.0 && n_prime < 1.0) {
+        return Err(FatigueError::InvalidInput(
+            "invalid Ramberg-Osgood parameters (E>0, K'>0, 0<n'<1)".into(),
+        ));
+    }
+    let target = (kt * s_nom_pa).powi(2) / e_pa;
+    let inv_n = 1.0 / n_prime;
+    // Newton-Raphson on g(s) = s^2 / E + s * (s / K')^(1/n') - target = 0
+    let mut s = kt * s_nom_pa;
+    for _ in 0..80 {
+        let ratio = (s / k_prime_pa).max(0.0);
+        let plast_term = ratio.powf(inv_n);
+        let g = s * s / e_pa + s * plast_term - target;
+        if g.abs() <= 1e-13 * target {
+            break;
+        }
+        let dg = 2.0 * s / e_pa + (1.0 + inv_n) * plast_term;
+        let ds = g / dg;
+        s = (s - ds).max(1e-6 * target.sqrt());
+    }
+    let eps = s / e_pa + (s / k_prime_pa).powf(inv_n);
+    Ok((s, eps))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,5 +610,29 @@ mod tests {
                 "{what}: unexpected message {err}"
             );
         }
+    }
+
+    #[test]
+    fn swt_neuber_and_findley_critical_plane_match_closed_forms() {
+        // SWT: sigma_max * sigma_amp -> for R = -1 (mean = 0), equals sigma_amp
+        let swt_r_minus1 = smith_watson_topper_pa(200e6, 0.0).unwrap();
+        assert!((swt_r_minus1 - 200e6).abs() < 1e-6);
+        // For tensile mean stress 100 MPa + amp 200 MPa -> sqrt(300 * 200) MPa = 244.949 MPa
+        let swt_tensile = smith_watson_topper_pa(200e6, 100e6).unwrap();
+        assert!((swt_tensile - (300e6_f64 * 200e6_f64).sqrt()).abs() < 1.0);
+
+        // Neuber rule: elastic limit reduces cleanly to sigma = Kt * S_nom
+        let (sig_loc, eps_loc) = neuber_local_stress_strain(100e6, 2.5, 200e9, 1000e6, 0.12).unwrap();
+        assert!(sig_loc < 250e6 + 1e3 && sig_loc > 100e6);
+        assert!(eps_loc > sig_loc / 200e9);
+        // Check Neuber hyperbola: sigma * eps == (Kt * S_nom)^2 / E
+        let target = (2.5 * 100e6_f64).powi(2) / 200e9;
+        assert!(((sig_loc * eps_loc - target) / target).abs() < 1e-9);
+
+        // Findley parameter increases monotonically with tensile normal stress on critical plane
+        let f_zero = findley_critical_plane_pa(150e6, 0.0, 0.3).unwrap();
+        let f_tens = findley_critical_plane_pa(150e6, 100e6, 0.3).unwrap();
+        assert!((f_zero - 150e6).abs() < 1e-6);
+        assert!((f_tens - 180e6).abs() < 1e-6);
     }
 }
