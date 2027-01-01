@@ -10,6 +10,8 @@
 //! - Queries OS memory pool (nvidia-smi / system RAM) for `VramBudget`
 //! - Includes a `rayon`-parallel CPU fallback path and WGSL parity check
 
+pub mod block_linalg;
+pub mod cuda_backend;
 pub mod cylinder_lbm;
 pub mod external_lbm;
 pub mod job4_forces;
@@ -24,6 +26,11 @@ pub mod kernel;
 pub mod lbm;
 pub mod linalg;
 pub mod verify;
+pub use block_linalg::{
+    BLOCK4_SPMV_F16_PACKED_WGSL, BLOCK4_SPMV_WGSL, f32_to_f16_bits, gpu_block4_spmv_f16_packed,
+    gpu_block4_spmv_f32, gpu_block4_spmv_residual_f64, pack_f32_to_f16_u32,
+};
+pub use cuda_backend::{CudaProbeReport, probe_cuda_ptx, require_cuda_ptx};
 pub use cylinder_lbm::{CylinderLbmStepper, CylinderStepData, VelocityField3d};
 pub use lbm::{
     LbmCase, LbmCheckpoint, LbmCollision, LbmFieldResult, LbmGpuBenchResult, TRT_MAGIC_LAMBDA,
