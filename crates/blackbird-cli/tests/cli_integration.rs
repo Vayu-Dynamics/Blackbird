@@ -168,12 +168,20 @@ fn help_lists_subcommands_and_unknown_ones_fail_on_stderr() {
         "opt",
         "cluster",
         "live",
-        "demo",
-        "report",
+        "doctor",
+        "dev",
         "verify",
         "tier",
         "weather",
         "gpu-info",
+        "propwash",
+        "unsteady",
+    ] {
+        assert!(text.contains(name), "--help should list {name}:\n{text}");
+    }
+    // Internal dev harnesses moved under `blackbird dev` (hidden top-level aliases remain).
+    let dev_help = stdout(&run(&dir, &["dev", "--help"]));
+    for dev_name in [
         "lbm-bench",
         "lbm-cases",
         "lbm-job4",
@@ -181,10 +189,11 @@ fn help_lists_subcommands_and_unknown_ones_fail_on_stderr() {
         "lbm-job7",
         "lbm-job8",
         "truth",
-        "propwash",
-        "unsteady",
+        "demo",
+        "report",
+        "krylov-bench",
     ] {
-        assert!(text.contains(name), "--help should list {name}:\n{text}");
+        assert!(dev_help.contains(dev_name), "dev --help should list {dev_name}:\n{dev_help}");
     }
 
     // Unknown subcommand: clap's exit 2, the complaint on stderr, and
@@ -4291,10 +4300,10 @@ fn launcher_profiles_write_validate_and_boot_refusal() {
     let rows = profiles.as_array().expect("array");
     assert_eq!(rows.len(), 7);
     let everything = rows.iter().find(|r| r["label"] == "Everything").unwrap();
-    assert_eq!(everything["modules_on"], 70);
+    assert_eq!(everything["modules_on"], 74);
     assert_eq!(everything["modules_total"], 78);
     let red = everything["red_gates_on"].to_string();
-    assert!(red.contains("S2/S3") && red.contains("S4"), "red gates shown: {red}");
+    assert!(red.contains("S2 RED") && red.contains("S4"), "red gates shown: {red}");
 
     // Write a drones selection with C10 enabled: deps B2/B3 auto-enabled.
     let file = dir.join("launcher.json");
