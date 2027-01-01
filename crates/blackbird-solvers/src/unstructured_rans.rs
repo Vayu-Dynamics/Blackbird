@@ -2546,10 +2546,15 @@ pub struct UnstructuredRansConfig {
     /// and its measured numbers.
     #[serde(default)]
     pub use_second_order_convection: bool,
-    /// Stop the outer loop once the velocity-change residual falls below
-    /// this value, instead of always running `iterations` sweeps. `0.0`
-    /// (the default) disables early stop: the fixed count runs, and the
-    /// measured histories say what was reached.
+    /// Tolerance for the early-stop gate, instead of always running
+    /// `iterations` sweeps. The gate is a conjunction, not one residual:
+    /// max velocity-component increment / freestream `<= tol`, continuity
+    /// defect `<= 10*tol`, turbulence (`nu_t`) change `<= 10*tol`, and
+    /// cl/cd each moving `<= 0.1` count over the last 50 sweeps. The
+    /// velocity quantity is an increment under fixed under-relaxation
+    /// (alpha_u=0.6), not an equation residual, so the tolerance is not
+    /// alpha-invariant. `0.0` (the default) disables early stop: the
+    /// fixed count runs, and the measured histories say what was reached.
     #[serde(default)]
     pub momentum_residual_tol: f64,
     /// Hard cap on sweeps when `momentum_residual_tol` > 0. When set it must
@@ -2627,6 +2632,16 @@ pub struct RansCheckpoint {
     pub omega: Vec<f64>,
     pub residual_history: Vec<f64>,
     pub continuity_history: Vec<f64>,
+    /// Per-sweep turbulence-change history; empty in checkpoints written
+    /// before it was recorded.
+    #[serde(default)]
+    pub turbulence_change_history: Vec<f64>,
+    /// Per-sweep force coefficients, recorded only in tolerance-stop
+    /// mode; empty otherwise and in older checkpoints.
+    #[serde(default)]
+    pub cl_history: Vec<f64>,
+    #[serde(default)]
+    pub cd_history: Vec<f64>,
 }
 
 /// Header stored at the front of every binary v2 checkpoint file.
@@ -2640,6 +2655,12 @@ struct RansCheckpointHeader {
     model: RansModel,
     residual_history: Vec<f64>,
     continuity_history: Vec<f64>,
+    #[serde(default)]
+    turbulence_change_history: Vec<f64>,
+    #[serde(default)]
+    cl_history: Vec<f64>,
+    #[serde(default)]
+    cd_history: Vec<f64>,
 }
 
 /// Periodic and cancel-safe checkpoint policy for long CFD runs.
@@ -2774,6 +2795,9 @@ impl RansCheckpoint {
             model: self.model,
             residual_history: self.residual_history.clone(),
             continuity_history: self.continuity_history.clone(),
+            turbulence_change_history: self.turbulence_change_history.clone(),
+            cl_history: self.cl_history.clone(),
+            cd_history: self.cd_history.clone(),
         };
         let hdr_bytes = serde_json::to_vec(&header)
             .map_err(|e| UnstructuredRansError::Checkpoint(format!("serializing header: {e}")))?;
@@ -2888,6 +2912,9 @@ impl RansCheckpoint {
             phi: read_vec(nf),
             residual_history: hdr.residual_history,
             continuity_history: hdr.continuity_history,
+            turbulence_change_history: hdr.turbulence_change_history,
+            cl_history: hdr.cl_history,
+            cd_history: hdr.cd_history,
         })
     }
 }
@@ -2988,21 +3015,46 @@ pub struct UnstructuredRansResult {
     pub turbulence_closure: String,
     /// Maximum of `nu_t / nu` over the final field.
     pub max_eddy_viscosity_ratio: f64,
-    /// Dimensionless velocity change per outer iteration.
+    /// Max velocity-component increment (u, v and w) per outer iteration,
+    /// divided by freestream. An increment under fixed under-relaxation,
+    /// not an equation residual.
     pub residual_history: Vec<f64>,
     /// Dimensionless continuity defect per outer iteration (before correction).
     pub continuity_history: Vec<f64>,
+    /// Per-iteration turbulence change: max `|delta nu_t| / (nu + max
+    /// nu_t)` across the closure advance. Empty in results written
+    /// before it was recorded.
+    #[serde(default)]
+    pub turbulence_change_history: Vec<f64>,
+    /// Lift coefficient per outer iteration. Recorded only in
+    /// tolerance-stop mode (`momentum_residual_tol > 0`), where the
+    /// force-plateau gate needs it; empty in fixed-count runs so their
+    /// measured numbers and hook call counts are unchanged.
+    #[serde(default)]
+    pub cl_history: Vec<f64>,
+    /// Drag coefficient per outer iteration, same recording rule as
+    /// `cl_history`.
+    #[serde(default)]
+    pub cd_history: Vec<f64>,
     /// Final continuity defect, the residual `blackbird verify` reports.
     pub final_residual: f64,
-    /// Final velocity-change residual (momentum proxy). Small means the
-    /// cell momentum equations were close to steady when the loop stopped.
+    /// Final max velocity-component increment / freestream (momentum
+    /// proxy, not an equation residual). Small means the velocity field
+    /// was close to steady when the loop stopped.
     #[serde(default)]
     pub momentum_residual: f64,
+    /// Final turbulence change, same definition as
+    /// `turbulence_change_history`.
+    #[serde(default)]
+    pub turbulence_change: f64,
     /// Sweeps actually run. Equal to `iterations` unless a tolerance stop fired.
     #[serde(default)]
     pub iterations_run: usize,
-    /// True when the loop stopped on `momentum_residual_tol`, false when it
-    /// stopped on the count/cap with the residual still above tolerance.
+    /// True only when the loop stopped on the full tolerance gate:
+    /// velocity increment, continuity, turbulence change and the
+    /// cl/cd plateau over the last 50 sweeps all inside their bounds
+    /// (see `momentum_residual_tol`). Solver-converged is not
+    /// validated: it says nothing about agreement with reference data.
     #[serde(default)]
     pub converged_to_tolerance: bool,
     /// Inlet boundary flux the run was driven by, `∮ u·n dA` over inlet faces.
@@ -3172,6 +3224,132 @@ pub fn grid_study_verdict(
 /// No sub-solver hooks: this is the unmodded solve, and
 /// [`solve_unstructured_rans_with_hooks`] with [`RansHooks::none`] is the same
 /// call to the last bit (pinned by `no_hooks_is_the_old_solve_bit_for_bit`).
+/// Sweeps of force history the tolerance gate's plateau test spans.
+const TOLERANCE_FORCE_WINDOW: usize = 50;
+/// Force plateau bound: 0.1 count (1 count = 1e-4 in cl/cd) over the
+/// window. An absolute count bound, not a percentage: 0.1% of a
+/// near-zero cl would be meaningless.
+const TOLERANCE_FORCE_COUNTS: f64 = 1.0e-4;
+
+/// The tolerance-stop gate as a pure predicate: every quantity must be
+/// inside its bound at the same sweep. Watching only the u-increment
+/// (the old gate) lets a run stop while v/w, continuity, the turbulence
+/// field or the forces are still moving — exactly the lift/crossflow/
+/// separation cases where those settle last.
+fn tolerance_stop_reached(
+    tol: f64,
+    velocity_change_rel: f64,
+    continuity_rel: f64,
+    turbulence_change_rel: f64,
+    cl_history: &[f64],
+    cd_history: &[f64],
+) -> bool {
+    if !(tol > 0.0
+        && velocity_change_rel.is_finite()
+        && continuity_rel.is_finite()
+        && turbulence_change_rel.is_finite())
+    {
+        return false;
+    }
+    if velocity_change_rel > tol
+        || continuity_rel > 10.0 * tol
+        || turbulence_change_rel > 10.0 * tol
+    {
+        return false;
+    }
+    // Force plateau over the window; history must cover it.
+    let plateau = |history: &[f64]| {
+        history.len() > TOLERANCE_FORCE_WINDOW && {
+            let last = history[history.len() - 1];
+            let earlier = history[history.len() - 1 - TOLERANCE_FORCE_WINDOW];
+            last.is_finite()
+                && earlier.is_finite()
+                && (last - earlier).abs() <= TOLERANCE_FORCE_COUNTS
+        }
+    };
+    plateau(cl_history) && plateau(cd_history)
+}
+
+/// Surface force/moment coefficients from the wall faces: `(cl, cd, cm_z,
+/// cd_pressure, cd_viscous)`. `normal_area` points out of the fluid cell,
+/// i.e. into the body, so the pressure force the fluid exerts on the body
+/// is `+p * normal_area`; the viscous force is the tangential traction
+/// only. A mesh that names its body faces integrates over those only; a
+/// mesh without one (the straight channel) integrates over all walls.
+/// Used per-sweep for the force-plateau gate and once at the end for the
+/// reported coefficients, so the two cannot disagree.
+#[allow(clippy::too_many_arguments)]
+fn surface_force_coefficients(
+    mesh: &UnstructuredFluidMesh,
+    face_dist: &[f64],
+    p: &[f64],
+    u: &[f64],
+    v: &[f64],
+    w: &[f64],
+    nu_t: &[f64],
+    nu: f64,
+    wall_law: WallLaw,
+    wall_law_hook: Option<&dyn WallLawHook>,
+    moment_ref_m: [f64; 3],
+    q_dyn: f64,
+    ref_chord: f64,
+) -> Result<(f64, f64, f64, f64, f64), UnstructuredRansError> {
+    let body_only = mesh.faces.iter().any(|f| {
+        matches!(
+            f.bc_name.as_deref(),
+            Some(WALL_BLOCK) | Some(WALL_AIRFOIL)
+        )
+    });
+    let mut f_pressure = [0.0_f64; 3];
+    let mut f_viscous = [0.0_f64; 3];
+    let mut m_z = 0.0_f64;
+    let [x_ref, y_ref, _] = moment_ref_m;
+    for (fid, face) in mesh.faces.iter().enumerate() {
+        if face.neighbor.is_some() || !matches!(face.bc, Some(FluidBcKind::Wall)) {
+            continue;
+        }
+        if body_only
+            && !matches!(
+                face.bc_name.as_deref(),
+                Some(WALL_BLOCK) | Some(WALL_AIRFOIL)
+            )
+        {
+            continue;
+        }
+        let own = face.owner;
+        let p_force = [
+            p[own] * face.normal_area[0],
+            p[own] * face.normal_area[1],
+            p[own] * face.normal_area[2],
+        ];
+        let tau = wall_traction(
+            face,
+            [u[own], v[own], w[own]],
+            nu + nu_t[own],
+            face_dist[fid],
+            nu,
+            wall_law,
+            wall_law_hook,
+        )?;
+        for k in 0..3 {
+            f_pressure[k] += p_force[k];
+            f_viscous[k] += tau[k];
+        }
+        let dx = face.center[0] - x_ref;
+        let dy = face.center[1] - y_ref;
+        m_z += dx * (p_force[1] + tau[1]) - dy * (p_force[0] + tau[0]);
+    }
+    let cd_p = f_pressure[0] / q_dyn;
+    let cd_v = f_viscous[0] / q_dyn;
+    Ok((
+        (f_pressure[1] + f_viscous[1]) / q_dyn,
+        cd_p + cd_v,
+        m_z / (q_dyn * ref_chord),
+        cd_p,
+        cd_v,
+    ))
+}
+
 pub fn solve_unstructured_rans(
     mesh: &UnstructuredFluidMesh,
     cfg: &UnstructuredRansConfig,
@@ -3396,6 +3574,12 @@ fn solve_unstructured_rans_internal(
     let mut turb = TurbulenceState::new(cfg.model, n, nu, freestream);
     let mut residual_history = Vec::with_capacity(cfg.iterations);
     let mut continuity_history = Vec::with_capacity(cfg.iterations);
+    let mut turbulence_change_history = Vec::with_capacity(cfg.iterations);
+    // Force history only in tolerance-stop mode: fixed-count runs keep
+    // their exact numbers and wall-law hook call counts.
+    let track_forces = cfg.momentum_residual_tol > 0.0;
+    let mut cl_history: Vec<f64> = Vec::new();
+    let mut cd_history: Vec<f64> = Vec::new();
 
     // Normaliser for the continuity defect: the mass flux the inlet carries in.
     let mut inlet_flux = 0.0_f64;
@@ -3446,6 +3630,9 @@ fn solve_unstructured_rans_internal(
         turb.omega.copy_from_slice(&ckpt.omega);
         residual_history = ckpt.residual_history.clone();
         continuity_history = ckpt.continuity_history.clone();
+        turbulence_change_history = ckpt.turbulence_change_history.clone();
+        cl_history = ckpt.cl_history.clone();
+        cd_history = ckpt.cd_history.clone();
         start_iter = ckpt.iter_done;
     }
     let sweep_cap = if cfg.momentum_residual_tol > 0.0 && cfg.max_iterations > 0 {
@@ -3480,6 +3667,9 @@ fn solve_unstructured_rans_internal(
                         omega: turb.omega.clone(),
                         residual_history: residual_history.clone(),
                         continuity_history: continuity_history.clone(),
+                        turbulence_change_history: turbulence_change_history.clone(),
+                        cl_history: cl_history.clone(),
+                        cd_history: cd_history.clone(),
                     };
                     let _ = ckpt.save_atomic(pol.path);
                 }
@@ -3944,7 +4134,13 @@ fn solve_unstructured_rans_internal(
             let u_new = u_star[i] - alpha_u * grad_p[0] / ap_diag[i];
             let v_new = v_star[i] - alpha_u * grad_p[1] / ap_diag[i];
             let w_new = w_star[i] - alpha_u * grad_p[2] / ap_diag[i];
-            velocity_change = velocity_change.max((u_new - u[i]).abs());
+            // All three components: v/w settle last in lift/crossflow/
+            // separation cases, and a u-only increment called those
+            // converged while the crossflow was still moving.
+            velocity_change = velocity_change
+                .max((u_new - u[i]).abs())
+                .max((v_new - v[i]).abs())
+                .max((w_new - w[i]).abs());
             u[i] = u_new;
             v[i] = v_new;
             w[i] = w_new;
@@ -4001,6 +4197,7 @@ fn solve_unstructured_rans_internal(
         // Turbulence closure on the same unstructured faces: one Spalart-Allmaras
         // transport equation, or the two Menter k-omega SST equations. This replaces
         // the earlier algebraic `nu_t = 0.05 * kappa * l * |U|` stand-in.
+        let nu_t_before = turb.nu_t.clone();
         advance_turbulence(
             cfg.model,
             mesh,
@@ -4021,8 +4218,38 @@ fn solve_unstructured_rans_internal(
             hooks.turbulence_closure,
         )?;
 
+        let turbulence_change = {
+            let max_delta = turb
+                .nu_t
+                .iter()
+                .zip(nu_t_before.iter())
+                .map(|(after, before)| (after - before).abs())
+                .fold(0.0_f64, f64::max);
+            let max_nu_t = turb.nu_t.iter().copied().fold(0.0_f64, f64::max);
+            max_delta / (nu + max_nu_t)
+        };
         residual_history.push(velocity_change / freestream);
         continuity_history.push(continuity / mass_scale);
+        turbulence_change_history.push(turbulence_change);
+        if track_forces {
+            let (cl_now, cd_now, _, _, _) = surface_force_coefficients(
+                mesh,
+                &face_dist,
+                &p,
+                &u,
+                &v,
+                &w,
+                &turb.nu_t,
+                nu,
+                wall_law,
+                hooks.wall_law,
+                cfg.moment_ref_m,
+                0.5 * freestream * freestream * cfg.ref_area,
+                cfg.ref_chord,
+            )?;
+            cl_history.push(cl_now);
+            cd_history.push(cd_now);
+        }
         if let Some(pol) = checkpoint_policy {
             if let Some(every) = pol.every_iters {
                 if every > 0 && (_iter + 1).is_multiple_of(every) {
@@ -4045,14 +4272,23 @@ fn solve_unstructured_rans_internal(
                         omega: turb.omega.clone(),
                         residual_history: residual_history.clone(),
                         continuity_history: continuity_history.clone(),
+                        turbulence_change_history: turbulence_change_history.clone(),
+                        cl_history: cl_history.clone(),
+                        cd_history: cd_history.clone(),
                     };
                     ckpt.save_atomic(pol.path)?;
                 }
             }
         }
-        if cfg.momentum_residual_tol > 0.0
-            && velocity_change / freestream <= cfg.momentum_residual_tol
-            && _iter + 1 >= cfg.iterations
+        if _iter + 1 >= cfg.iterations
+            && tolerance_stop_reached(
+                cfg.momentum_residual_tol,
+                velocity_change / freestream,
+                continuity / mass_scale,
+                turbulence_change,
+                &cl_history,
+                &cd_history,
+            )
         {
             converged_to_tolerance = true;
             break;
@@ -4079,78 +4315,37 @@ fn solve_unstructured_rans_internal(
             omega: turb.omega.clone(),
             residual_history: residual_history.clone(),
             continuity_history: continuity_history.clone(),
+            turbulence_change_history: turbulence_change_history.clone(),
+            cl_history: cl_history.clone(),
+            cd_history: cd_history.clone(),
         };
         ckpt.save_atomic(pol.path)?;
     }
 
-    // S2: surface force and moment on the body. `normal_area` points out of the
-    // fluid cell, i.e. into the body, so the pressure force the fluid exerts
-    // on the body is `+p * normal_area` (on the block's front face that is
-    // the downstream push; the old `-p` sign gave a negative pressure drag
-    // of -5.4 on a centred block). The viscous force is the tangential
-    // traction only: the normal component of `mu * u / d` on a front/back
-    // face is not wall shear.
-        let mut f_pressure = [0.0_f64; 3];
-    let mut f_viscous = [0.0_f64; 3];
-    let mut m_z = 0.0_f64;
-    let [x_ref, y_ref, _] = cfg.moment_ref_m;
-    // A mesh that names its body faces integrates the force on the body only;
-    // a mesh without one (the straight channel) integrates over all walls.
-    let body_only = mesh.faces.iter().any(|f| {
-        matches!(
-            f.bc_name.as_deref(),
-            Some(WALL_BLOCK) | Some(WALL_AIRFOIL)
-        )
-    });
-    for (fid, face) in mesh.faces.iter().enumerate() {
-        if face.neighbor.is_some() || !matches!(face.bc, Some(FluidBcKind::Wall)) {
-            continue;
-        }
-        if body_only
-            && !matches!(
-                face.bc_name.as_deref(),
-                Some(WALL_BLOCK) | Some(WALL_AIRFOIL)
-            )
-        {
-            continue;
-        }
-        let own = face.owner;
-        let dist = face_dist[fid];
-        let p_force = [
-            p[own] * face.normal_area[0],
-            p[own] * face.normal_area[1],
-            p[own] * face.normal_area[2],
-        ];
-        let mu_eff = nu + turb.nu_t[own];
-        let tau = wall_traction(
-            face,
-            [u[own], v[own], w[own]],
-            mu_eff,
-            dist,
-            nu,
-            wall_law,
-            hooks.wall_law,
-        )?;
-        for k in 0..3 {
-            f_pressure[k] += p_force[k];
-            f_viscous[k] += tau[k];
-        }
-        // Pitching moment about the configured reference point, including the
-        // drag side of the moment arm; the old code used only the lift term and a
-        // hard-coded quarter-chord offset.
-        let dx = face.center[0] - x_ref;
-        let dy = face.center[1] - y_ref;
-        m_z += dx * (p_force[1] + tau[1]) - dy * (p_force[0] + tau[0]);
-    }
-
+    // S2: surface force and moment on the body, through the same helper
+    // the per-sweep force-plateau gate uses.
     let q_dyn = 0.5 * freestream * freestream * cfg.ref_area;
-    let cd_p = f_pressure[0] / q_dyn;
-    let cd_v = f_viscous[0] / q_dyn;
-    let cd = cd_p + cd_v;
-    let cl = (f_pressure[1] + f_viscous[1]) / q_dyn;
-    let cm_z = m_z / (q_dyn * cfg.ref_chord);
+    let (cl, cd, cm_z, cd_p, cd_v) = surface_force_coefficients(
+        mesh,
+        &face_dist,
+        &p,
+        &u,
+        &v,
+        &w,
+        &turb.nu_t,
+        nu,
+        wall_law,
+        hooks.wall_law,
+        cfg.moment_ref_m,
+        q_dyn,
+        cfg.ref_chord,
+    )?;
     let final_residual = continuity_history.last().copied().unwrap_or(f64::NAN);
     let momentum_residual = residual_history.last().copied().unwrap_or(f64::NAN);
+    let turbulence_change = turbulence_change_history
+        .last()
+        .copied()
+        .unwrap_or(f64::NAN);
     let iterations_run = residual_history.len();
     // Boundary mass balance of the conservative flux the loop carries. The inlet
     // is fixed by its velocity BC, so the outlet flux is the one that must match.
@@ -4391,8 +4586,12 @@ fn solve_unstructured_rans_internal(
         max_eddy_viscosity_ratio,
         residual_history,
         continuity_history,
+        turbulence_change_history,
+        cl_history,
+        cd_history,
         final_residual,
         momentum_residual,
+        turbulence_change,
         iterations_run,
         converged_to_tolerance,
         inlet_mass_flux,
@@ -5373,6 +5572,81 @@ mod tests {
         assert!(relative_gap(-1.0, 0.0).is_nan());
         assert!(relative_gap(f64::INFINITY, 1.0).is_nan());
         assert!(relative_gap(1.0, f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn tolerance_gate_requires_velocity_continuity_turbulence_and_force_plateau() {
+        // Flat forces covering the 50-sweep window, everything inside
+        // bounds: the only combination that may stop.
+        let cl = vec![0.5_f64; TOLERANCE_FORCE_WINDOW + 1];
+        let cd = vec![0.02_f64; TOLERANCE_FORCE_WINDOW + 1];
+        let tol = 1.0e-6;
+        assert!(tolerance_stop_reached(tol, 5.0e-7, 5.0e-6, 5.0e-6, &cl, &cd));
+        // Each quantity still moving blocks the stop on its own: a flat
+        // u-increment with v/w, continuity, turbulence or forces still
+        // settling is not converged.
+        assert!(!tolerance_stop_reached(tol, 2.0e-6, 5.0e-6, 5.0e-6, &cl, &cd));
+        assert!(!tolerance_stop_reached(tol, 5.0e-7, 2.0e-5, 5.0e-6, &cl, &cd));
+        assert!(!tolerance_stop_reached(tol, 5.0e-7, 5.0e-6, 2.0e-5, &cl, &cd));
+        // Force drift of 2 counts over the window blocks it.
+        let mut drifting_cd = cd.clone();
+        drifting_cd[0] = 0.02 - 2.0e-4;
+        assert!(!tolerance_stop_reached(
+            tol, 5.0e-7, 5.0e-6, 5.0e-6, &cl, &drifting_cd
+        ));
+        let mut drifting_cl = cl.clone();
+        drifting_cl[0] = 0.5 - 2.0e-4;
+        assert!(!tolerance_stop_reached(
+            tol, 5.0e-7, 5.0e-6, 5.0e-6, &drifting_cl, &cd
+        ));
+        // History not yet covering the window cannot claim a plateau.
+        assert!(!tolerance_stop_reached(
+            tol,
+            5.0e-7,
+            5.0e-6,
+            5.0e-6,
+            &cl[..TOLERANCE_FORCE_WINDOW],
+            &cd[..TOLERANCE_FORCE_WINDOW]
+        ));
+        // Fixed-count mode (tol = 0) never stops on the gate.
+        assert!(!tolerance_stop_reached(0.0, 0.0, 0.0, 0.0, &cl, &cd));
+    }
+
+    #[test]
+    fn tolerance_mode_records_force_and_turbulence_histories() {
+        let mesh = UnstructuredFluidMesh::from_gmsh_msh2(
+            &UnstructuredFluidMesh::generate_channel_msh2(12, 6, 2.0, 0.5),
+        )
+        .unwrap();
+        let mut cfg = channel_cfg(RansModel::KOmegaSst);
+        cfg.iterations = 60;
+        cfg.momentum_residual_tol = 1.0e-3;
+        cfg.max_iterations = 200;
+        let res = solve_unstructured_rans(&mesh, &cfg).unwrap();
+        assert_eq!(res.cl_history.len(), res.iterations_run);
+        assert_eq!(res.cd_history.len(), res.iterations_run);
+        assert_eq!(res.turbulence_change_history.len(), res.iterations_run);
+        assert_eq!(res.residual_history.len(), res.iterations_run);
+        assert_eq!(res.turbulence_change, *res.turbulence_change_history.last().unwrap());
+        // The last recorded force is the reported coefficient.
+        assert_eq!(*res.cl_history.last().unwrap(), res.cl);
+        assert_eq!(*res.cd_history.last().unwrap(), res.cd);
+        if res.converged_to_tolerance {
+            assert!(tolerance_stop_reached(
+                cfg.momentum_residual_tol,
+                res.momentum_residual,
+                res.final_residual,
+                res.turbulence_change,
+                &res.cl_history,
+                &res.cd_history
+            ));
+        }
+        // Fixed-count mode records no force history (numbers/hooks
+        // unchanged) but still records the turbulence change.
+        let fixed = solve_unstructured_rans(&mesh, &channel_cfg(RansModel::KOmegaSst)).unwrap();
+        assert!(fixed.cl_history.is_empty() && fixed.cd_history.is_empty());
+        assert_eq!(fixed.turbulence_change_history.len(), fixed.iterations_run);
+        assert!(!fixed.converged_to_tolerance);
     }
 
     #[test]

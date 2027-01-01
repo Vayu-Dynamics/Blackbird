@@ -457,7 +457,9 @@ pub struct RansParams {
     pub reynolds: f64,
     pub freestream_u: f64,
     pub iterations: usize,
-    /// Stop once the velocity-change residual is at or below this value.
+    /// Tolerance-stop gate bound: velocity-component increment at or
+    /// below this value, continuity and turbulence change at or below
+    /// 10x it, and cl/cd plateaued over the last 50 sweeps.
     /// `0.0` (default) keeps the fixed `iterations` count.
     #[serde(default)]
     pub momentum_residual_tol: f64,
