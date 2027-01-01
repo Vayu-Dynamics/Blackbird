@@ -4698,6 +4698,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Catalogue parity contract: the hand-written `tools/list`
+    /// payload, the `known_arg_keys` allow-list, and the launcher
+    /// module map (`module_for_mcp_tool`, whose doc says "the MCP
+    /// tests pin that") are three separate lists of the same 52
+    /// built-in tools. A tool added to one and not the others must
+    /// fail here, not drift silently: listed-but-unmapped would
+    /// bypass launcher gating, listed-but-unknown-args would skip
+    /// the unknown-key refusal.
+    #[test]
+    fn tools_list_catalogue_parity_contract() {
+        let dir = std::env::temp_dir().join("blackbird_mcp_test_catalogue_parity");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let srv = McpServer::new(dir.clone()).unwrap();
+        let list = srv
+            .handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+            .unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        let mut names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(names.len(), tools.len(), "every tool carries a name");
+        assert_eq!(names.len(), 52, "built-in catalogue size changed: {names:?}");
+        names.sort_unstable();
+        let listed = names.len();
+        names.dedup();
+        assert_eq!(names.len(), listed, "duplicate tool names in tools/list");
+        // Kernel tools are the only built-ins with no launcher module:
+        // run.submit is gated by its scene's solver instead.
+        let kernel = ["run.submit", "run.status", "run.results", "run.cancel"];
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            assert!(
+                tool["description"].as_str().is_some_and(|d| !d.trim().is_empty()),
+                "{name} has no description"
+            );
+            assert!(
+                known_arg_keys(name, &json!({})).is_some(),
+                "{name} is listed but has no known_arg_keys entry"
+            );
+            assert!(
+                kernel.contains(&name) || module_for_mcp_tool(name).is_some(),
+                "{name} is listed but maps to no launcher module and is not a kernel tool"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A temporary project root under the workspace `target/tmp`, not the OS
     /// temp directory: the build tree is on `F:` and the system temp is on
     /// `C:`, and these tests write extension directories the host boots.
