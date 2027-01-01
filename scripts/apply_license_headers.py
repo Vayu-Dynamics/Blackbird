@@ -49,7 +49,15 @@ def build_header_block(ext: str, newline: str) -> str:
 
 def tracked_code_files(repo_root: Path) -> list[Path]:
     result = subprocess.run(
-        ["git", "-C", str(repo_root), "ls-files"],
+        [
+            "git",
+            "-C",
+            str(repo_root),
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
         check=True,
         capture_output=True,
         text=True,
