@@ -330,7 +330,10 @@ impl Airfoil {
     /// mismatched counts are refused rather than rounded or truncated.
     /// At the Lednicer join only an exact repeat of the upper
     /// leading-edge point is skipped; a distinct lower leading-edge
-    /// point (a blunt leading edge) is kept, as in Selig order.
+    /// point (a blunt leading edge) is kept, as in Selig order. Each
+    /// Lednicer surface must itself start at the leading edge: a
+    /// single truncated surface is refused even though the other
+    /// surface's nose point survives the join.
     /// Geometry points must sit in the normalized range (x/c in [0, 1]
     /// within a 1%-of-chord tolerance for the small leading-edge dip
     /// surface-offset generators emit, |z/c| at most 1); a point far
@@ -398,6 +401,10 @@ impl Airfoil {
             ));
         }
 
+        // 1%-of-chord x tolerance, shared by the range, leading-edge,
+        // and trailing-edge checks below.
+        const X_TOLERANCE: f64 = 0.01;
+
         // Lednicer files begin with a point-count header line. Either value
         // above 2.0 marks a header: normalized Selig coordinates stay near
         // 1, and requiring both let a one-sided header (e.g. `30. -5.`)
@@ -426,6 +433,22 @@ impl Airfoil {
                     n_up + n_lo,
                     body.len()
                 )));
+            }
+            // Each Lednicer surface runs leading edge -> trailing edge,
+            // so each surface's first point must itself reach the nose.
+            // The joined-loop foremost-point check below cannot see a
+            // single truncated surface: the other surface's distinct
+            // leading-edge point is kept at the join, so min-x still
+            // reaches 0 while the truncated surface's missing nose
+            // segment is silently replaced by a straight chord.
+            for (surface, first) in [("upper", body[0]), ("lower", body[n_up])] {
+                if first[0] > X_TOLERANCE {
+                    return Err(AirfoilError::InvalidDatFormat(format!(
+                        "leading edge is not at x/c = 0: Lednicer {surface} surface \
+                         starts at ({}, {}), short of the nose",
+                        first[0], first[1]
+                    )));
+                }
             }
             let mut out = Vec::with_capacity(n_up + n_lo);
             for pt in body[..n_up].iter().rev() {
@@ -457,7 +480,6 @@ impl Airfoil {
         // upper surface dips ~1e-4 below 0); anything farther out is a
         // wrong-unit (percent, millimetre) or corrupt file that used to
         // parse and solve as a section it is not.
-        const X_TOLERANCE: f64 = 0.01;
         for point in &points {
             let (x, z) = (point[0], point[1]);
             if !(-X_TOLERANCE..=1.0 + X_TOLERANCE).contains(&x) || z.abs() > 1.0 {
@@ -1031,10 +1053,14 @@ mod tests {
             // Lednicer, both surfaces starting at x/c = 0.2.
             "Test Lednicer\n3. 3.\n0.2 0.03\n0.5 0.05\n1.0 0.0\n0.2 -0.03\n0.5 -0.05\n1.0 0.0\n",
             // Lednicer, upper surface alone starting at x/c = 0.2: the
-            // lower surface's leading-edge point is the join point and
-            // is not repeated, so the joined loop's foremost point is
-            // the truncated upper one.
+            // lower surface's distinct leading-edge point is kept at
+            // the join, so the joined loop's foremost point still
+            // reaches the nose — only the per-surface check sees the
+            // truncated upper surface.
             "Test Lednicer\n3. 3.\n0.2 0.03\n0.5 0.05\n1.0 0.0\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n",
+            // Lednicer, lower surface alone starting at x/c = 0.2,
+            // mirror of the above.
+            "Test Lednicer\n3. 3.\n0.0 0.0\n0.5 0.05\n1.0 0.0\n0.2 -0.03\n0.5 -0.05\n1.0 0.0\n",
         ] {
             let err = Airfoil::from_uiuc_dat(content)
                 .expect_err("a leading edge short of x/c = 0 is refused, not solved");
