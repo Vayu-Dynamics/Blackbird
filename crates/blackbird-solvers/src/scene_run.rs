@@ -1666,6 +1666,11 @@ where
                         use_second_order_convection: true,
                         momentum_residual_tol: rans.momentum_residual_tol,
                         max_iterations: rans.max_iterations,
+                        limiter_kind: None,
+                        gradient_scheme: None,
+                        use_sa_neg: false,
+                        use_sst_sust: false,
+                        use_spalding_wall: false,
                     };
                     ucfg.validate()
                         .map_err(|e| SceneRunError::RansSolve(e.to_string()))?;
@@ -1745,6 +1750,11 @@ where
                         use_second_order_convection: true,
                         momentum_residual_tol: rans.momentum_residual_tol,
                         max_iterations: rans.max_iterations,
+                        limiter_kind: None,
+                        gradient_scheme: None,
+                        use_sa_neg: false,
+                        use_sst_sust: false,
+                        use_spalding_wall: false,
                     };
                     ucfg.validate()
                         .map_err(|e| SceneRunError::RansSolve(e.to_string()))?;
