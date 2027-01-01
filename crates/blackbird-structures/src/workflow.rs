@@ -1363,7 +1363,7 @@ impl WorkflowResults {
                     .is_none_or(|min| min <= p.mesh_global_size_m)
                 && p.mesh_max_size_m
                     .is_none_or(|max| p.mesh_global_size_m <= max);
-            if !mesh_sizes_valid || p.mesh_element_family != "tet4" {
+            if !mesh_sizes_valid || !matches!(p.mesh_element_family.as_str(), "tet4" | "tet10") {
                 return Err(invalid(format!(
                     "provenance mesh settings (global {} m, min {:?} m, max {:?} m, \
                      family '{}') are not settings this workflow meshes with",
@@ -2705,6 +2705,7 @@ fn run_structural_stages(
         }
         let empty_tris: Vec<[usize; 3]> = Vec::new();
         let empty_quads: Vec<[usize; 4]> = Vec::new();
+        let empty_tri6: Vec<[usize; 6]> = Vec::new();
         let triangles = volume
             .surface_triangles
             .get(&binding.surface_group)
@@ -2713,19 +2714,50 @@ fn run_structural_stages(
             .surface_quads
             .get(&binding.surface_group)
             .unwrap_or(&empty_quads);
-        if triangles.is_empty() && quads.is_empty() {
+        let tri6 = volume
+            .surface_tri6
+            .get(&binding.surface_group)
+            .unwrap_or(&empty_tri6);
+        if !tri6.is_empty() && (!triangles.is_empty() || !quads.is_empty()) {
             return Err(WorkflowError::UnresolvedFace {
                 name: load_face.clone(),
                 reason: format!(
-                    "Gmsh surface group '{}' has no Tri3/Quad4 connectivity for load integration",
+                    "Gmsh surface group '{}' mixes Tri6 ({}) with Tri3/Quad4 ({}/{}) connectivity",
+                    binding.surface_group,
+                    tri6.len(),
+                    triangles.len(),
+                    quads.len()
+                ),
+            });
+        }
+        if tri6.is_empty() && triangles.is_empty() && quads.is_empty() {
+            return Err(WorkflowError::UnresolvedFace {
+                name: load_face.clone(),
+                reason: format!(
+                    "Gmsh surface group '{}' has no Tri3/Quad4/Tri6 connectivity for load integration",
                     binding.surface_group
                 ),
             });
         }
         // Consistent nodal integration of the surface load; resultant and
         // moment follow from the element areas, not from equal node splitting.
-        let area = surface_area(&volume.mesh.nodes, triangles, quads)?;
-        let integrated = integrate_surface_load(&volume.mesh.nodes, triangles, quads, *load)?;
+        let (area, integrated) = if !tri6.is_empty() {
+            let mut tri6_area = 0.0_f64;
+            for t in tri6 {
+                let mut pts = [[0.0_f64; 3]; 6];
+                for (a, &nid) in t.iter().enumerate() {
+                    pts[a] = volume.mesh.nodes[nid];
+                }
+                tri6_area += crate::element::tri6_curved_nodal_weights(pts).2;
+            }
+            let forces =
+                crate::step_mesh::integrate_tri6_surface_load(&volume.mesh.nodes, tri6, *load)?;
+            (tri6_area, forces)
+        } else {
+            let area = surface_area(&volume.mesh.nodes, triangles, quads)?;
+            let forces = integrate_surface_load(&volume.mesh.nodes, triangles, quads, *load)?;
+            (area, forces)
+        };
         let mut integrated_total = [0.0_f64; 3];
         for (node, force) in integrated {
             integrated_total[0] += force[0];
@@ -5665,5 +5697,44 @@ mod tests {
         assert!(!prov.is_current_for("doc-1", Some("body-1")));
         assert!(!prov.is_strictly_current_for("doc-1", Some("body-1"), Some("setup-1"), "res-1"));
         assert!(!prov.is_strictly_current_for("", None, None, ""));
+    }
+
+    #[test]
+    fn tri6_surface_load_conserves_traction_and_pressure_exact() {
+        // Flat right triangle (0,0,0)-(1,0,0)-(0,1,0) with exact mid-edge nodes.
+        let nodes = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.5, 0.0, 0.0],
+            [0.5, 0.5, 0.0],
+            [0.0, 0.5, 0.0],
+        ];
+        let tri6 = [[0usize, 1, 2, 3, 4, 5]];
+        let area: f64 = crate::element::tri6_curved_nodal_weights([
+            nodes[0], nodes[1], nodes[2], nodes[3], nodes[4], nodes[5],
+        ])
+        .2;
+        assert!((area - 0.5).abs() < 1e-12);
+
+        let forces = crate::step_mesh::integrate_tri6_surface_load(
+            &nodes,
+            &tri6,
+            SurfaceLoad::UniformPressure {
+                pressure_pa: 100.0,
+                outward_normal: [0.0, 0.0, 1.0],
+            },
+        )
+        .expect("Tri6 uniform pressure");
+        let mut sum = [0.0_f64; 3];
+        for (nid, f) in &forces {
+            if *nid < 3 {
+                assert!(f[2].abs() < 1e-12, "corner weight on flat Tri6 must be 0");
+            }
+            sum[0] += f[0];
+            sum[1] += f[1];
+            sum[2] += f[2];
+        }
+        assert!((sum[2] + 50.0).abs() < 1e-10, "expected Fz=-50 N, got {sum:?}");
     }
 }
