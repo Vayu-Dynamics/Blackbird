@@ -14,13 +14,18 @@
     `gamma_eff` so UAV/Ladson (`S2`) airfoils model laminar-to-turbulent transition.
 */
 
-//! Langtry-Menter `gamma - Re_theta_t` transition model correlations and coupling.
+//! Langtry-Menter `gamma - Re_theta_t` empirical correlation helpers (no
+//! transport PDE or pressure-gradient `lambda_theta` iteration yet).
+
+/// Empirical lower validity bound for freestream turbulence intensity (%) in
+/// the Langtry-Menter (2009) zero-pressure-gradient correlation.
+pub const LM_MIN_TU_PERCENT: f64 = 0.027; // floor: published Langtry-Menter (2009) lower bound
 
 /// Empirical transition onset momentum-thickness Reynolds number `Re_theta_t`
 /// for zero pressure gradient (`lambda_theta = 0`) as a function of freestream
 /// turbulence intensity `tu_percent` (`100 * sqrt(2k/3) / U`).
 pub fn re_theta_t_eq_zpg(tu_percent: f64) -> f64 {
-    let tu = tu_percent.max(0.027);
+    let tu = tu_percent.max(LM_MIN_TU_PERCENT);
     if tu <= 1.3 {
         1173.51 - 589.428 * tu + 0.2196 / (tu * tu)
     } else {
