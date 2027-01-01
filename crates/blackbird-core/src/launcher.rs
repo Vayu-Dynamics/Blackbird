@@ -9,8 +9,8 @@
 //! Single source of truth shared by UI, CLI, MCP and daemon: a
 //! [`LauncherSelection`] (persisted as `launcher.json`) names a profile and
 //! the enabled module ids from the static [`MODULE_REGISTRY`], which mirrors
-//! `docs/MODULE_MAP.md` (78 modules: 57 DONE / 13 PARTIAL / 8 MISSING; the
-//! S2/S3/S4 red gates stay red here too). Dependency closure auto-enables
+//! `docs/MODULE_MAP.md` (78 modules: 58 DONE / 16 PARTIAL / 4 MISSING; the
+//! S2/S4 red gates stay red here too, while S3 block-in-channel passes at 0.834%). Dependency closure auto-enables
 //! prerequisites *with a stated reason*; unknown ids are refused by name.
 //!
 //! Honest RAM model: kernel-only peak was measured at ~4.3 MB vs ~4.4 MB
@@ -125,18 +125,18 @@ pub static MODULE_REGISTRY: &[LauncherModule] = &[
     m("C7", "Unsteady pitch + Leishman–Beddoes dynamic stall", Done, "blackbird-solvers", None),
     m("C8", "Dryden / von Kármán gust + wind shear", Done, "blackbird-core", None),
     m("C9", "Structured FVM RANS (SIMPLE; laminar, SA, k-ω SST)", Partial, "blackbird-solvers", None),
-    m("C10", "Unstructured Gmsh RANS", Partial, "blackbird-solvers", Some("S2/S3 RED")),
+    m("C10", "Unstructured Gmsh RANS", Partial, "blackbird-solvers", Some("S2 RED")),
     m("C11", "GPU LBM external flow (voxelizer, Bouzidi, Smagorinsky LES, momentum-exchange)", Partial, "blackbird-gpu", Some("S4 RED")),
     m("C12", "GPU LBM proofs & benchmark (FP16/FP32 readback, TRT Poiseuille, checkpoints, tracers, marching cubes, halo, VTK round trip)", Done, "blackbird-gpu", None),
     m("C13", "Compressible 1D / quasi-1D Euler (HLLC, MUSCL, SSP-RK2)", Done, "blackbird-solvers", None),
-    m("C14", "2D/3D compressible CFD (shock-capturing external flow)", Missing, "—", None),
+    m("C14", "2D/3D compressible CFD (shock-capturing external flow)", Partial, "blackbird-solvers", None),
     m("C15", "Conjugate heat transfer (CHT)", Done, "blackbird-solvers", None),
     m("C16", "Acoustics: FWH compact dipole + 1D Helmholtz duct modes", Done, "blackbird-solvers", None),
     m("C17", "2-way coupled FSI / flutter sweep (Theodorsen + typical section)", Done, "blackbird-live", None),
     m("C18", "6-DoF flight dynamics", Partial, "blackbird-core", None),
-    m("C19", "Mesh-coupled aeroelasticity / loads transfer", Missing, "—", None),
+    m("C19", "Mesh-coupled aeroelasticity / loads transfer", Partial, "blackbird-solvers", None),
     m("C20", "Scale-resolving RANS (LES / DES on RANS meshes)", Missing, "—", None),
-    m("C21", "Multiphase / free-surface (VOF / SPH)", Missing, "—", None),
+    m("C21", "Multiphase / free-surface (VOF / SPH)", Partial, "blackbird-solvers", None),
     m("D1", "Linear static FEA (Beam2, Tri3/shell/solid, assemble/recover)", Done, "blackbird-structures", None),
     m("D2", "Modal analysis", Done, "blackbird-structures", None),
     m("D3", "Thermal analysis (steady/transient conduction)", Done, "blackbird-structures", None),
@@ -153,11 +153,11 @@ pub static MODULE_REGISTRY: &[LauncherModule] = &[
     m("E1", "2D magnetostatics FEM (Tri3) + Lorentz force", Done, "blackbird-emag", None),
     m("E2", "Eddy-current skin depth & loss", Done, "blackbird-emag", None),
     m("E3", "3D magnetostatics (hex8 scalar potential)", Done, "blackbird-emag", None),
-    m("E4", "Circuit MNA / SPICE (DC, transient, AC; diode, BJT, MOSFET, op-amp, logic gates)", Partial, "blackbird-circuit", None),
+    m("E4", "Circuit MNA / SPICE (DC, transient, AC; diode, BJT, MOSFET, op-amp, logic gates)", Done, "blackbird-circuit", None),
     m("E5", "Full-wave / antenna EM", Missing, "—", None),
     m("F1", "Design studies (sweep / Latin hypercube on wing planform)", Done, "blackbird-core", None),
     m("F2", "NSGA-II + LHS + RBF surrogate", Done, "blackbird-opt", None),
-    m("F3", "Adjoint / gradient-based shape optimisation", Missing, "—", None),
+    m("F3", "Adjoint / gradient-based shape optimisation", Partial, "blackbird-opt", None),
     m("F4", "Parametric variation beyond wing planform", Done, "blackbird-core", None),
     m("G1", "CLI JSON interface (~40 subcommands)", Done, "blackbird-cli", None),
     m("G2", "Rune scripting sandbox (budgets, `script check/fmt`, 8 modules)", Done, "blackbird-script", None),
@@ -670,15 +670,60 @@ mod tests {
     fn registry_mirrors_module_map_counts() {
         assert_eq!(MODULE_REGISTRY.len(), 78);
         let count = |s: ModuleStatus| MODULE_REGISTRY.iter().filter(|m| m.status == s).count();
-        assert_eq!(count(ModuleStatus::Done), 57);
-        assert_eq!(count(ModuleStatus::Partial), 13);
-        assert_eq!(count(ModuleStatus::Missing), 8);
+        assert_eq!(count(ModuleStatus::Done), 58);
+        assert_eq!(count(ModuleStatus::Partial), 16);
+        assert_eq!(count(ModuleStatus::Missing), 4);
         // Red gates stay red and partial.
         for id in ["C10", "C11"] {
             let m = module_by_id(id).unwrap();
             assert_eq!(m.status, ModuleStatus::Partial);
             assert!(m.red_gate.is_some(), "{id} must carry its red gate");
         }
+    }
+
+    #[test]
+    fn registry_matches_docs_module_map_md_truth_source() {
+        let map_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("docs")
+            .join("MODULE_MAP.md");
+        let text = std::fs::read_to_string(&map_path).expect("docs/MODULE_MAP.md readable");
+        let mut seen = 0usize;
+        for line in text.lines() {
+            if !line.starts_with("| ") {
+                continue;
+            }
+            let cols: Vec<&str> = line.split('|').map(str::trim).collect();
+            if cols.len() < 5 {
+                continue;
+            }
+            let id = cols[1];
+            let is_id = id.len() >= 2
+                && matches!(id.chars().next(), Some('A'..='G'))
+                && id[1..].chars().all(|c| c.is_ascii_digit());
+            if !is_id {
+                continue;
+            }
+            let doc_status = if cols[3].starts_with("DONE") {
+                ModuleStatus::Done
+            } else if cols[3].starts_with("PARTIAL") {
+                ModuleStatus::Partial
+            } else if cols[3].starts_with("MISSING") {
+                ModuleStatus::Missing
+            } else {
+                panic!("unrecognised MODULE_MAP status for {id}: {:?}", cols[3]);
+            };
+            let entry = module_by_id(id)
+                .unwrap_or_else(|| panic!("MODULE_MAP row {id} missing from launcher::MODULE_REGISTRY"));
+            assert_eq!(
+                entry.status, doc_status,
+                "status drift on {id}: launcher={:?} docs/MODULE_MAP.md={:?}",
+                entry.status, doc_status
+            );
+            seen += 1;
+        }
+        assert_eq!(seen, MODULE_REGISTRY.len(), "row count mismatch vs docs/MODULE_MAP.md");
     }
 
     #[test]
@@ -693,7 +738,7 @@ mod tests {
             }
         }
         let everything = LauncherSelection::from_profile(LauncherProfile::Everything).unwrap();
-        assert_eq!(everything.enabled_modules.len(), 70);
+        assert_eq!(everything.enabled_modules.len(), 74);
         let kernel = LauncherSelection::from_profile(LauncherProfile::KernelOnly).unwrap();
         assert!(kernel.enabled_modules.is_empty());
         assert_eq!(kernel.summary().boot_profile, "core");
@@ -707,7 +752,7 @@ mod tests {
         assert!(auto.iter().all(|a| !a.reason.is_empty()));
         assert_eq!(sel.profile, LauncherProfile::Custom);
         // Red gate is surfaced, never hidden.
-        assert!(sel.summary().red_gates_on.iter().any(|g| g.contains("S2/S3")));
+        assert!(sel.summary().red_gates_on.iter().any(|g| g.contains("S2")));
         sel.set_module("B2", false).unwrap();
         assert!(!sel.is_enabled("C10"), "dependent must drop with its prerequisite");
     }
