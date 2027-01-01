@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Opt-in runtime loader for nvcuda.dll / libcuda.so.1 (zero rust-cuda/cust deps).
+cuda-ptx = []
+
 [dependencies]
 blackbird-core = { path = "../blackbird-core" }
 bytemuck = { version = "1.25.2", features = ["derive"] }
