@@ -34,6 +34,14 @@ pub struct BeamSection {
     pub j_m4: f64,
     pub cy_m: f64,
     pub cz_m: f64,
+    /// Optional Timoshenko effective shear area in local `y` (`kappa_y * A`).
+    /// When `None`, Euler-Bernoulli bending is used (backwards compatible).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shear_area_y_m2: Option<f64>,
+    /// Optional Timoshenko effective shear area in local `z` (`kappa_z * A`).
+    /// When `None`, Euler-Bernoulli bending is used (backwards compatible).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shear_area_z_m2: Option<f64>,
 }
 
 impl BeamSection {
@@ -57,6 +65,18 @@ impl BeamSection {
                 )));
             }
         }
+        for (field, opt) in [
+            ("shear_area_y_m2", self.shear_area_y_m2),
+            ("shear_area_z_m2", self.shear_area_z_m2),
+        ] {
+            if let Some(value) = opt {
+                if !value.is_finite() || value <= 0.0 {
+                    return Err(ElementError::InvalidProperty(format!(
+                        "beam section {field} must be finite and positive, got {value}"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -75,7 +95,19 @@ impl BeamSection {
             j_m4,
             cy_m: 0.5 * width_y_m,
             cz_m: 0.5 * height_z_m,
+            shear_area_y_m2: None,
+            shear_area_z_m2: None,
         }
+    }
+
+    /// Rectangular Timoshenko beam section using the exact Mindlin/Cowper
+    /// shear correction factor `5/6` for both transverse axes.
+    pub fn rectangular_timoshenko(width_y_m: f64, height_z_m: f64) -> Self {
+        let mut s = Self::rectangular(width_y_m, height_z_m);
+        let ashear = (5.0 / 6.0) * s.area_m2;
+        s.shear_area_y_m2 = Some(ashear);
+        s.shear_area_z_m2 = Some(ashear);
+        s
     }
 }
 
@@ -195,12 +227,18 @@ pub fn beam2_stiffness_3d(
     kl[9][3] = -kt;
     kl[9][9] = kt;
 
-    // Bending in local x-y plane (uy: 1, 7; rz: 5, 11) using iz
+    // Bending in local x-y plane (uy: 1, 7; rz: 5, 11) using iz.
+    // Exact Timoshenko shear parameter phi_y = 12 E Iz / (G Asy L^2); reduces
+    // identically to Euler-Bernoulli when `shear_area_y_m2` is `None`.
     let eiz = e_pa * sec.iz_m4;
-    let c1z = 12.0 * eiz / l3;
-    let c2z = 6.0 * eiz / l2;
-    let c3z = 4.0 * eiz / l;
-    let c4z = 2.0 * eiz / l;
+    let phi_y = sec
+        .shear_area_y_m2
+        .map_or(0.0, |asy| 12.0 * eiz / (g_pa * asy * l2));
+    let den_y = 1.0 + phi_y;
+    let c1z = 12.0 * eiz / (l3 * den_y);
+    let c2z = 6.0 * eiz / (l2 * den_y);
+    let c3z = (4.0 + phi_y) * eiz / (l * den_y);
+    let c4z = (2.0 - phi_y) * eiz / (l * den_y);
     for (i, j, val) in [
         (1, 1, c1z),
         (1, 5, c2z),
@@ -217,13 +255,17 @@ pub fn beam2_stiffness_3d(
         kl[j][i] = val;
     }
 
-    // Bending in local x-z plane (uz: 2, 8; ry: 4, 10) using iy
+    // Bending in local x-z plane (uz: 2, 8; ry: 4, 10) using iy.
     // Positive ry rotates +z toward +x, so dz/dx = -ry -> signs on (2,4) are negative.
     let eiy = e_pa * sec.iy_m4;
-    let c1y = 12.0 * eiy / l3;
-    let c2y = 6.0 * eiy / l2;
-    let c3y = 4.0 * eiy / l;
-    let c4y = 2.0 * eiy / l;
+    let phi_z = sec
+        .shear_area_z_m2
+        .map_or(0.0, |asz| 12.0 * eiy / (g_pa * asz * l2));
+    let den_z = 1.0 + phi_z;
+    let c1y = 12.0 * eiy / (l3 * den_z);
+    let c2y = 6.0 * eiy / (l2 * den_z);
+    let c3y = (4.0 + phi_z) * eiy / (l * den_z);
+    let c4y = (2.0 - phi_z) * eiy / (l * den_z);
     for (i, j, val) in [
         (2, 2, c1y),
         (2, 4, -c2y),
@@ -808,6 +850,61 @@ pub fn isotropic_d_matrix_3d(e_pa: f64, nu: f64) -> [[f64; 6]; 6] {
     ]
 }
 
+/// 3D orthotropic linear elasticity 6x6 stiffness matrix `[D] = [S]^-1` in
+/// Voigt order `[sxx, syy, szz, txy, tyz, tzx]`, refusing non-positive-definite
+/// engineering constants loudly.
+#[allow(clippy::too_many_arguments)]
+pub fn orthotropic_d_matrix_3d(
+    e1_pa: f64,
+    e2_pa: f64,
+    e3_pa: f64,
+    g12_pa: f64,
+    g23_pa: f64,
+    g13_pa: f64,
+    nu12: f64,
+    nu23: f64,
+    nu13: f64,
+) -> Result<[[f64; 6]; 6], ElementError> {
+    for (name, val) in [
+        ("e1_pa", e1_pa),
+        ("e2_pa", e2_pa),
+        ("e3_pa", e3_pa),
+        ("g12_pa", g12_pa),
+        ("g23_pa", g23_pa),
+        ("g13_pa", g13_pa),
+    ] {
+        if !val.is_finite() || val <= 0.0 {
+            return Err(ElementError::InvalidProperty(format!(
+                "orthotropic {name} must be finite and positive, got {val}"
+            )));
+        }
+    }
+    let nu21 = nu12 * e2_pa / e1_pa;
+    let nu32 = nu23 * e3_pa / e2_pa;
+    let nu31 = nu13 * e3_pa / e1_pa;
+    let delta =
+        1.0 - nu12 * nu21 - nu23 * nu32 - nu31 * nu13 - 2.0 * nu21 * nu32 * nu13;
+    if !delta.is_finite() || delta <= 0.0 {
+        return Err(ElementError::InvalidProperty(format!(
+            "orthotropic Poisson ratios are thermodynamically inadmissible (delta={delta:.3e} <= 0)"
+        )));
+    }
+    let d11 = e1_pa * (1.0 - nu23 * nu32) / delta;
+    let d22 = e2_pa * (1.0 - nu13 * nu31) / delta;
+    let d33 = e3_pa * (1.0 - nu12 * nu21) / delta;
+    let d12 = e1_pa * (nu21 + nu31 * nu23) / delta;
+    let d13 = e1_pa * (nu31 + nu21 * nu32) / delta;
+    let d23 = e2_pa * (nu32 + nu12 * nu31) / delta;
+    Ok([
+        [d11, d12, d13, 0.0, 0.0, 0.0],
+        [d12, d22, d23, 0.0, 0.0, 0.0],
+        [d13, d23, d33, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, g12_pa, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, g23_pa, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, g13_pa],
+    ])
+}
+
 /// Signed Tet4 volume `det([x1-x0, x2-x0, x3-x0]) / 6`, with the same
 /// degenerate refusal the stiffness applies. Shared so body-force mass
 /// (assemble/preflight) can never use a different volume than the solve.
@@ -1254,20 +1351,18 @@ pub(crate) fn tet10_volume(pts: [[f64; 3]; 10]) -> Result<f64, ElementError> {
 }
 
 /// 10-node quadratic tetrahedron (`Tet10`, 3 DOF/node, Gmsh `etype=11` ordering)
-/// integrated with the 4-point symmetric Gauss rule. Returns `(ke, volume)`.
-pub fn tet10_stiffness_3d(
+/// integrated with the 4-point symmetric Gauss rule for any symmetric 6x6
+/// constitutive matrix `d` (isotropic or orthotropic). Returns `(ke, volume)`.
+pub fn tet10_stiffness_3d_with_d(
     pts: [[f64; 3]; 10],
-    e_pa: f64,
-    nu: f64,
+    d: [[f64; 6]; 6],
 ) -> Result<Tet10Stiffness, ElementError> {
-    let d = isotropic_d_matrix_3d(e_pa, nu);
     let mut ke = [[0.0_f64; 30]; 30];
     let mut vol = 0.0;
     for ([r, s, t], w) in tet10_gauss_points() {
         let (det, b) = tet10_jacobian_and_b(pts, r, s, t)?;
         let dv = det * w;
         vol += dv;
-        // Compute db = D * B (6x30) once per Gauss point.
         let mut db = [[0.0_f64; 30]; 6];
         for row in 0..6 {
             for col in 0..30 {
@@ -1293,6 +1388,16 @@ pub fn tet10_stiffness_3d(
         }
     }
     Ok((ke, vol))
+}
+
+/// 10-node quadratic tetrahedron (`Tet10`, 3 DOF/node, Gmsh `etype=11` ordering)
+/// integrated with the 4-point symmetric Gauss rule. Returns `(ke, volume)`.
+pub fn tet10_stiffness_3d(
+    pts: [[f64; 3]; 10],
+    e_pa: f64,
+    nu: f64,
+) -> Result<Tet10Stiffness, ElementError> {
+    tet10_stiffness_3d_with_d(pts, isotropic_d_matrix_3d(e_pa, nu))
 }
 
 /// Recover Voigt stress `[sxx, syy, szz, txy, tyz, tzx]` at the centroid
@@ -1777,7 +1882,7 @@ pub(crate) fn hex8_certify_jacobian(pts: &[[f64; 3]; 8]) -> Result<(), ElementEr
 /// check admitted elements inverted between samples (det(J) is
 /// triquadratic, 27 DOF; 16 samples cannot certify it).
 fn hex8_certificate(pts: &[[f64; 3]; 8]) -> Result<(), ElementError> {
-    const MAX_DEPTH: u32 = 4;
+    const MAX_DEPTH: u32 = 6;
     let eps = hex8_scale_eps(pts)?;
     let root = hex8_det_bernstein(pts);
     if root.iter().flatten().flatten().any(|v| !v.is_finite()) {
@@ -1880,16 +1985,71 @@ fn hex8_b_matrix(
     Ok((b, det))
 }
 
-/// 8-node isoparametric hexahedron (`Hex8`, 3 DOF/node) with 2x2x2 Gauss integration.
-/// Returns `(ke_24x24, volume)`.
-pub fn hex8_stiffness_3d(
+/// Solve `A x = b` for a small dense system (size `N`) via Gaussian elimination
+/// with partial pivoting. Returns `Err` if singular or non-finite.
+fn solve_small_dense<const N: usize>(
+    mut a: [[f64; N]; N],
+    mut b: [f64; N],
+    label: &str,
+) -> Result<[f64; N], ElementError> {
+    let max_entry = a
+        .iter()
+        .flat_map(|r| r.iter())
+        .fold(0.0_f64, |acc, v| acc.max(v.abs()));
+    if !max_entry.is_finite() || max_entry == 0.0 {
+        return Err(ElementError::DegenerateGeometry(format!(
+            "{label}: singular internal condensation matrix"
+        )));
+    }
+    let piv_tol = 1e-14 * max_entry;
+    for k in 0..N {
+        let mut piv_row = k;
+        let mut piv_abs = a[k][k].abs();
+        for (r, row) in a.iter().enumerate().skip(k + 1) {
+            if row[k].abs() > piv_abs {
+                piv_abs = row[k].abs();
+                piv_row = r;
+            }
+        }
+        if !piv_abs.is_finite() || piv_abs <= piv_tol {
+            return Err(ElementError::DegenerateGeometry(format!(
+                "{label}: zero pivot {piv_abs:.3e} at column {k}"
+            )));
+        }
+        if piv_row != k {
+            a.swap(k, piv_row);
+            b.swap(k, piv_row);
+        }
+        let piv = a[k][k];
+        let pivot_row = a[k];
+        for r in (k + 1)..N {
+            let factor = a[r][k] / piv;
+            a[r][k] = 0.0;
+            for (ac, &pc) in a[r].iter_mut().zip(pivot_row.iter()).skip(k + 1) {
+                *ac -= factor * pc;
+            }
+            b[r] -= factor * b[k];
+        }
+    }
+    let mut x = [0.0_f64; N];
+    for i in (0..N).rev() {
+        let mut sum = b[i];
+        for c in (i + 1)..N {
+            sum -= a[i][c] * x[c];
+        }
+        x[i] = sum / a[i][i];
+    }
+    Ok(x)
+}
+
+/// 8-node isoparametric hexahedron (`Hex8`, 3 DOF/node) with 2x2x2 Gauss
+/// integration and any 6x6 constitutive matrix `d`. Returns `(ke_24x24, volume)`.
+pub fn hex8_stiffness_3d_with_d(
     pts: [[f64; 3]; 8],
-    e_pa: f64,
-    nu: f64,
+    d: [[f64; 6]; 6],
 ) -> Result<([[f64; 24]; 24], f64), ElementError> {
     hex8_validate_sampled_jacobian(&pts)?;
     let gp = 1.0 / 3.0_f64.sqrt();
-    let d = isotropic_d_matrix_3d(e_pa, nu);
     let mut ke = [[0.0_f64; 24]; 24];
     let mut vol = 0.0;
 
@@ -1898,21 +2058,302 @@ pub fn hex8_stiffness_3d(
             for zeta in [-gp, gp] {
                 let (b, det) = hex8_b_matrix(&pts, xi, eta, zeta)?;
                 vol += det;
+                let mut db = [[0.0_f64; 24]; 6];
+                for r in 0..6 {
+                    for c in 0..24 {
+                        let mut s = 0.0;
+                        for k in 0..6 {
+                            s += d[r][k] * b[k][c];
+                        }
+                        db[r][c] = s;
+                    }
+                }
                 for i in 0..24 {
-                    for j in 0..24 {
+                    for j in i..24 {
                         let mut sum = 0.0;
                         for r in 0..6 {
-                            for s in 0..6 {
-                                sum += b[r][i] * d[r][s] * b[s][j];
-                            }
+                            sum += b[r][i] * db[r][j];
                         }
-                        ke[i][j] += sum * det;
+                        let c = sum * det;
+                        ke[i][j] += c;
+                        if j != i {
+                            ke[j][i] += c;
+                        }
                     }
                 }
             }
         }
     }
     Ok((ke, vol))
+}
+
+/// 8-node isoparametric hexahedron (`Hex8`, 3 DOF/node) with 2x2x2 Gauss integration.
+/// Returns `(ke_24x24, volume)`.
+pub fn hex8_stiffness_3d(
+    pts: [[f64; 3]; 8],
+    e_pa: f64,
+    nu: f64,
+) -> Result<([[f64; 24]; 24], f64), ElementError> {
+    hex8_stiffness_3d_with_d(pts, isotropic_d_matrix_3d(e_pa, nu))
+}
+
+/// Wilson-Taylor / Taylor-Beresford-Wilson (1976) incompatible-mode hexahedron
+/// (`C3D8I`, 8 external nodes + 9 statically condensed quadratic bubble DOFs).
+///
+/// Uses the element-center Jacobian `J_0` and scaling `det(J_0) / det(J)` on
+/// the incompatible strain-displacement matrix `G` so that:
+/// 1. The element passes the 3D constant-strain patch test on arbitrary
+///    distorted hexahedra.
+/// 2. Pure bending on a single-element cantilever recovers exact Euler-Bernoulli
+///    deflection and outer-fiber stress (zero parasitic shear locking).
+pub fn hex8_stiffness_c3d8i_with_d(
+    pts: [[f64; 3]; 8],
+    d: [[f64; 6]; 6],
+) -> Result<([[f64; 24]; 24], f64), ElementError> {
+    hex8_validate_sampled_jacobian(&pts)?;
+    let (_d0, jac0, det0) = hex8_jacobian_det(&pts, 0.0, 0.0, 0.0)?;
+    let inv_j0 = inv3(jac0, det0);
+
+    let gp = 1.0 / 3.0_f64.sqrt();
+    let mut k_uu = [[0.0_f64; 24]; 24];
+    let mut k_ua = [[0.0_f64; 9]; 24];
+    let mut k_aa = [[0.0_f64; 9]; 9];
+    let mut vol = 0.0;
+
+    for xi in [-gp, gp] {
+        for eta in [-gp, gp] {
+            for zeta in [-gp, gp] {
+                let (b, det) = hex8_b_matrix(&pts, xi, eta, zeta)?;
+                vol += det;
+                // Natural derivatives of incompatible modes M0=1-xi^2, M1=1-eta^2, M2=1-zeta^2
+                let dm_nat = [
+                    [-2.0 * xi, 0.0, 0.0],
+                    [0.0, -2.0 * eta, 0.0],
+                    [0.0, 0.0, -2.0 * zeta],
+                ];
+                let scale = det0 / det;
+                let mut g = [[0.0_f64; 9]; 6];
+                for (m, dm) in dm_nat.iter().enumerate() {
+                    let mut dm_dx = [0.0_f64; 3];
+                    for c in 0..3 {
+                        dm_dx[c] = (inv_j0[c][0] * dm[0]
+                            + inv_j0[c][1] * dm[1]
+                            + inv_j0[c][2] * dm[2])
+                            * scale;
+                    }
+                    let col = m * 3;
+                    g[0][col] = dm_dx[0];
+                    g[1][col + 1] = dm_dx[1];
+                    g[2][col + 2] = dm_dx[2];
+                    g[3][col] = dm_dx[1];
+                    g[3][col + 1] = dm_dx[0];
+                    g[4][col + 1] = dm_dx[2];
+                    g[4][col + 2] = dm_dx[1];
+                    g[5][col] = dm_dx[2];
+                    g[5][col + 2] = dm_dx[0];
+                }
+
+                let mut db = [[0.0_f64; 24]; 6];
+                for r in 0..6 {
+                    for c in 0..24 {
+                        let mut s = 0.0;
+                        for k in 0..6 {
+                            s += d[r][k] * b[k][c];
+                        }
+                        db[r][c] = s;
+                    }
+                }
+                let mut dg = [[0.0_f64; 9]; 6];
+                for r in 0..6 {
+                    for c in 0..9 {
+                        let mut s = 0.0;
+                        for k in 0..6 {
+                            s += d[r][k] * g[k][c];
+                        }
+                        dg[r][c] = s;
+                    }
+                }
+
+                for i in 0..24 {
+                    for j in i..24 {
+                        let mut s = 0.0;
+                        for r in 0..6 {
+                            s += b[r][i] * db[r][j];
+                        }
+                        let c = s * det;
+                        k_uu[i][j] += c;
+                        if j != i {
+                            k_uu[j][i] += c;
+                        }
+                    }
+                    for j in 0..9 {
+                        let mut s = 0.0;
+                        for r in 0..6 {
+                            s += b[r][i] * dg[r][j];
+                        }
+                        k_ua[i][j] += s * det;
+                    }
+                }
+                for i in 0..9 {
+                    for j in i..9 {
+                        let mut s = 0.0;
+                        for r in 0..6 {
+                            s += g[r][i] * dg[r][j];
+                        }
+                        let c = s * det;
+                        k_aa[i][j] += c;
+                        if j != i {
+                            k_aa[j][i] += c;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Static condensation: K_cond = K_uu - K_ua * K_aa^{-1} * K_au
+    let mut k_cond = k_uu;
+    for j in 0..24 {
+        let mut rhs = [0.0_f64; 9];
+        rhs.copy_from_slice(&k_ua[j]);
+        let z = solve_small_dense(k_aa, rhs, "Hex8 C3D8I")?;
+        for i in j..24 {
+            let mut s = 0.0;
+            for r in 0..9 {
+                s += k_ua[i][r] * z[r];
+            }
+            k_cond[i][j] -= s;
+            if i != j {
+                k_cond[j][i] = k_cond[i][j];
+            }
+        }
+    }
+    Ok((k_cond, vol))
+}
+
+/// Isotropic Wilson-Taylor incompatible-mode `Hex8` (`C3D8I`) stiffness matrix.
+pub fn hex8_stiffness_c3d8i(
+    pts: [[f64; 3]; 8],
+    e_pa: f64,
+    nu: f64,
+) -> Result<([[f64; 24]; 24], f64), ElementError> {
+    hex8_stiffness_c3d8i_with_d(pts, isotropic_d_matrix_3d(e_pa, nu))
+}
+
+/// Recover Voigt stresses at the 8 (2x2x2) Gauss points of a `C3D8I` element,
+/// including the statically condensed internal incompatible-mode strain
+/// `alpha = -K_aa^{-1} * K_au * u24`.
+pub fn hex8_c3d8i_recover_gauss_stresses(
+    pts: [[f64; 3]; 8],
+    u24: [f64; 24],
+    e_pa: f64,
+    nu: f64,
+) -> Result<[[f64; 6]; 8], ElementError> {
+    hex8_validate_sampled_jacobian(&pts)?;
+    let d = isotropic_d_matrix_3d(e_pa, nu);
+    let (_d0, jac0, det0) = hex8_jacobian_det(&pts, 0.0, 0.0, 0.0)?;
+    let inv_j0 = inv3(jac0, det0);
+    let gp = 1.0 / 3.0_f64.sqrt();
+    let gps = [
+        [-gp, -gp, -gp],
+        [gp, -gp, -gp],
+        [gp, gp, -gp],
+        [-gp, gp, -gp],
+        [-gp, -gp, gp],
+        [gp, -gp, gp],
+        [gp, gp, gp],
+        [-gp, gp, gp],
+    ];
+    let mut k_aa = [[0.0_f64; 9]; 9];
+    let mut k_au_u = [0.0_f64; 9];
+    let mut g_all = [[[0.0_f64; 9]; 6]; 8];
+    let mut b_all = [[[0.0_f64; 24]; 6]; 8];
+
+    for (idx, &[xi, eta, zeta]) in gps.iter().enumerate() {
+        let (b, det) = hex8_b_matrix(&pts, xi, eta, zeta)?;
+        let dm_nat = [
+            [-2.0 * xi, 0.0, 0.0],
+            [0.0, -2.0 * eta, 0.0],
+            [0.0, 0.0, -2.0 * zeta],
+        ];
+        let scale = det0 / det;
+        let mut g = [[0.0_f64; 9]; 6];
+        for (m, dm) in dm_nat.iter().enumerate() {
+            let mut dm_dx = [0.0_f64; 3];
+            for c in 0..3 {
+                dm_dx[c] = (inv_j0[c][0] * dm[0]
+                    + inv_j0[c][1] * dm[1]
+                    + inv_j0[c][2] * dm[2])
+                    * scale;
+            }
+            let col = m * 3;
+            g[0][col] = dm_dx[0];
+            g[1][col + 1] = dm_dx[1];
+            g[2][col + 2] = dm_dx[2];
+            g[3][col] = dm_dx[1];
+            g[3][col + 1] = dm_dx[0];
+            g[4][col + 1] = dm_dx[2];
+            g[4][col + 2] = dm_dx[1];
+            g[5][col] = dm_dx[2];
+            g[5][col + 2] = dm_dx[0];
+        }
+        let mut bu = [0.0_f64; 6];
+        for r in 0..6 {
+            for c in 0..24 {
+                bu[r] += b[r][c] * u24[c];
+            }
+        }
+        let mut dbu = [0.0_f64; 6];
+        for r in 0..6 {
+            for k in 0..6 {
+                dbu[r] += d[r][k] * bu[k];
+            }
+        }
+        for i in 0..9 {
+            let mut s = 0.0;
+            for r in 0..6 {
+                s += g[r][i] * dbu[r];
+            }
+            k_au_u[i] += s * det;
+            for j in i..9 {
+                let mut sg = 0.0;
+                for r in 0..6 {
+                    for k in 0..6 {
+                        sg += g[r][i] * d[r][k] * g[k][j];
+                    }
+                }
+                let val = sg * det;
+                k_aa[i][j] += val;
+                if j != i {
+                    k_aa[j][i] += val;
+                }
+            }
+        }
+        b_all[idx] = b;
+        g_all[idx] = g;
+    }
+
+    let neg_rhs = k_au_u.map(|v| -v);
+    let alpha = solve_small_dense(k_aa, neg_rhs, "Hex8 C3D8I recover")?;
+
+    let mut out = [[0.0_f64; 6]; 8];
+    for idx in 0..8 {
+        let mut strain = [0.0_f64; 6];
+        for r in 0..6 {
+            for c in 0..24 {
+                strain[r] += b_all[idx][r][c] * u24[c];
+            }
+            for c in 0..9 {
+                strain[r] += g_all[idx][r][c] * alpha[c];
+            }
+        }
+        for r in 0..6 {
+            for c in 0..6 {
+                out[idx][r] += d[r][c] * strain[c];
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn hex8_stress_at(
@@ -2514,6 +2955,572 @@ pub fn bar2_thermal_2x2(
     Ok((kt, ct, len))
 }
 
+// ============================================================================
+// Phase 2: Quad4 (MITC4 + Wilson-Taylor Membrane) and Tri6 Shell Elements
+// ============================================================================
+
+/// 4-node quadrilateral shell (`Quad4`, 6 DOF/node, 24x24 global stiffness)
+/// combining:
+/// - Wilson-Taylor incompatible-mode bilinear plane-stress membrane (4 internal
+///   bubble DOFs statically condensed per element; zero in-plane bending locking),
+/// - **MITC4** (Bathe & Dvorkin 1984) assumed transverse shear strain Mindlin-
+///   Reissner plate bending (`kappa = 5/6`; zero thin-plate shear locking),
+/// - Scaled compatible drilling DOF stabilization (`1e-4 * E * t * A`).
+pub fn quad4_shell_stiffness_mitc4(
+    pts: [[f64; 3]; 4],
+    e_pa: f64,
+    nu: f64,
+    thickness_m: f64,
+) -> Result<([[f64; 24]; 24], f64), ElementError> {
+    if !thickness_m.is_finite() || thickness_m <= 0.0 {
+        return Err(ElementError::InvalidProperty(
+            "Quad4 shell thickness must be positive and finite".into(),
+        ));
+    }
+    if !e_pa.is_finite() || e_pa <= 0.0 || !nu.is_finite() || nu <= -1.0 || nu >= 0.5 {
+        return Err(ElementError::InvalidProperty(format!(
+            "Quad4 invalid elastic constants E={e_pa}, nu={nu}"
+        )));
+    }
+    // Build orthonormal local tangent frame at element centroid using diagonals.
+    let d1 = [
+        pts[2][0] - pts[0][0],
+        pts[2][1] - pts[0][1],
+        pts[2][2] - pts[0][2],
+    ];
+    let d2 = [
+        pts[3][0] - pts[1][0],
+        pts[3][1] - pts[1][1],
+        pts[3][2] - pts[1][2],
+    ];
+    let e3 = normalize3(cross3(d1, d2)).ok_or_else(|| {
+        ElementError::DegenerateGeometry("Quad4 element diagonals are collinear".into())
+    })?;
+    let e1_raw = [
+        pts[1][0] - pts[0][0],
+        pts[1][1] - pts[0][1],
+        pts[1][2] - pts[0][2],
+    ];
+    let e1_proj = [
+        e1_raw[0] - dot3(e1_raw, e3) * e3[0],
+        e1_raw[1] - dot3(e1_raw, e3) * e3[1],
+        e1_raw[2] - dot3(e1_raw, e3) * e3[2],
+    ];
+    let e1 = normalize3(e1_proj).ok_or_else(|| {
+        ElementError::DegenerateGeometry("Quad4 edge 0-1 degenerates in tangent plane".into())
+    })?;
+    let e2 = cross3(e3, e1);
+
+    let mut x = [0.0_f64; 4];
+    let mut y = [0.0_f64; 4];
+    let mut max_edge = 0.0_f64;
+    for a in 0..4 {
+        let v = [
+            pts[a][0] - pts[0][0],
+            pts[a][1] - pts[0][1],
+            pts[a][2] - pts[0][2],
+        ];
+        x[a] = dot3(v, e1);
+        y[a] = dot3(v, e2);
+        let b = (a + 1) % 4;
+        let dx = pts[b][0] - pts[a][0];
+        let dy = pts[b][1] - pts[a][1];
+        let dz = pts[b][2] - pts[a][2];
+        max_edge = max_edge.max((dx * dx + dy * dy + dz * dz).sqrt());
+    }
+    let eps_j = 1e-12 * max_edge * max_edge;
+
+    let signs: [[f64; 2]; 4] = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+    type Quad4Jac = ([[f64; 2]; 4], [[f64; 2]; 2], f64);
+    let jac_at = |xi: f64, eta: f64| -> Result<Quad4Jac, ElementError> {
+        let mut dn_nat = [[0.0_f64; 2]; 4];
+        let mut j = [[0.0_f64; 2]; 2];
+        for a in 0..4 {
+            let [sx, sy] = signs[a];
+            dn_nat[a][0] = 0.25 * sx * (1.0 + sy * eta);
+            dn_nat[a][1] = 0.25 * sy * (1.0 + sx * xi);
+            j[0][0] += dn_nat[a][0] * x[a];
+            j[0][1] += dn_nat[a][0] * y[a];
+            j[1][0] += dn_nat[a][1] * x[a];
+            j[1][1] += dn_nat[a][1] * y[a];
+        }
+        let det = j[0][0] * j[1][1] - j[0][1] * j[1][0];
+        if !det.is_finite() || det <= eps_j {
+            return Err(ElementError::DegenerateGeometry(format!(
+                "Quad4 non-positive Jacobian det={det:.3e} at ({xi:.2}, {eta:.2})"
+            )));
+        }
+        Ok((dn_nat, j, det))
+    };
+
+    // Plane-stress constitutive matrices
+    let fac_m = e_pa * thickness_m / (1.0 - nu * nu);
+    let d_m = [
+        [fac_m, fac_m * nu, 0.0],
+        [fac_m * nu, fac_m, 0.0],
+        [0.0, 0.0, fac_m * 0.5 * (1.0 - nu)],
+    ];
+    let fac_b = e_pa * thickness_m.powi(3) / (12.0 * (1.0 - nu * nu));
+    let d_b = [
+        [fac_b, fac_b * nu, 0.0],
+        [fac_b * nu, fac_b, 0.0],
+        [0.0, 0.0, fac_b * 0.5 * (1.0 - nu)],
+    ];
+    let g_shear = e_pa / (2.0 * (1.0 + nu));
+    let d_s_val = (5.0 / 6.0) * g_shear * thickness_m;
+
+    let (_dn0, j0, det0) = jac_at(0.0, 0.0)?;
+    let inv_j0 = [
+        [j0[1][1] / det0, -j0[0][1] / det0],
+        [-j0[1][0] / det0, j0[0][0] / det0],
+    ];
+
+    // MITC4 covariant transverse shear strain evaluation at the 4 edge midpoints:
+    // A=(0,-1), C=(0,+1) measure gamma_{xi,zeta} = dw/dxi + theta_y * dx/dxi - theta_x * dy/dxi
+    // B=(+1,0), D=(-1,0) measure gamma_{eta,zeta} = dw/deta + theta_y * dx/deta - theta_x * dy/deta
+    // Local bending DOFs per node: [w, rx (theta_x), ry (theta_y)] -> 12 DOFs total.
+    // Sign convention (right-hand rule): u(z) = z * ry, v(z) = -z * rx.
+    // Therefore gamma_xz = dw/dx + ry, gamma_yz = dw/dy - rx.
+    let mitc_cov_xi = |eta_t: f64| -> [f64; 12] {
+        // Along eta = eta_t (-1 => edge 0-1, +1 => edge 3-2)
+        let (a, b) = if eta_t < 0.0 { (0, 1) } else { (3, 2) };
+        let dx_dxi = 0.5 * (x[b] - x[a]);
+        let dy_dxi = 0.5 * (y[b] - y[a]);
+        let mut row = [0.0_f64; 12];
+        row[a * 3] = -0.5;
+        row[b * 3] = 0.5;
+        row[a * 3 + 1] = -0.5 * dy_dxi;
+        row[b * 3 + 1] = -0.5 * dy_dxi;
+        row[a * 3 + 2] = 0.5 * dx_dxi;
+        row[b * 3 + 2] = 0.5 * dx_dxi;
+        row
+    };
+    let mitc_cov_eta = |xi_t: f64| -> [f64; 12] {
+        // Along xi = xi_t (-1 => edge 0-3, +1 => edge 1-2)
+        let (a, b) = if xi_t < 0.0 { (0, 3) } else { (1, 2) };
+        let dx_deta = 0.5 * (x[b] - x[a]);
+        let dy_deta = 0.5 * (y[b] - y[a]);
+        let mut row = [0.0_f64; 12];
+        row[a * 3] = -0.5;
+        row[b * 3] = 0.5;
+        row[a * 3 + 1] = -0.5 * dy_deta;
+        row[b * 3 + 1] = -0.5 * dy_deta;
+        row[a * 3 + 2] = 0.5 * dx_deta;
+        row[b * 3 + 2] = 0.5 * dx_deta;
+        row
+    };
+    let g_xi_m = mitc_cov_xi(-1.0);
+    let g_xi_p = mitc_cov_xi(1.0);
+    let g_eta_m = mitc_cov_eta(-1.0);
+    let g_eta_p = mitc_cov_eta(1.0);
+
+    let mut k_mm = [[0.0_f64; 8]; 8];
+    let mut k_ma = [[0.0_f64; 4]; 8];
+    let mut k_aa = [[0.0_f64; 4]; 4];
+    let mut k_bb = [[0.0_f64; 12]; 12];
+    let mut area = 0.0_f64;
+    let gp = 1.0 / 3.0_f64.sqrt();
+
+    for xi in [-gp, gp] {
+        for eta in [-gp, gp] {
+            let (dn_nat, j, det) = jac_at(xi, eta)?;
+            area += det;
+            let inv_j = [
+                [j[1][1] / det, -j[0][1] / det],
+                [-j[1][0] / det, j[0][0] / det],
+            ];
+            let mut dn_dx = [[0.0_f64; 2]; 4];
+            for a in 0..4 {
+                dn_dx[a][0] = inv_j[0][0] * dn_nat[a][0] + inv_j[0][1] * dn_nat[a][1];
+                dn_dx[a][1] = inv_j[1][0] * dn_nat[a][0] + inv_j[1][1] * dn_nat[a][1];
+            }
+
+            // Membrane B_m (3x8)
+            let mut bm = [[0.0_f64; 8]; 3];
+            for a in 0..4 {
+                bm[0][2 * a] = dn_dx[a][0];
+                bm[1][2 * a + 1] = dn_dx[a][1];
+                bm[2][2 * a] = dn_dx[a][1];
+                bm[2][2 * a + 1] = dn_dx[a][0];
+            }
+            // Incompatible membrane bubble modes: 1-xi^2, 1-eta^2 with J0 scaling
+            let dm_nat = [[-2.0 * xi, 0.0], [0.0, -2.0 * eta]];
+            let sc = det0 / det;
+            let mut gm = [[0.0_f64; 4]; 3];
+            for m in 0..2 {
+                let dmx = (inv_j0[0][0] * dm_nat[m][0] + inv_j0[0][1] * dm_nat[m][1]) * sc;
+                let dmy = (inv_j0[1][0] * dm_nat[m][0] + inv_j0[1][1] * dm_nat[m][1]) * sc;
+                gm[0][2 * m] = dmx;
+                gm[1][2 * m + 1] = dmy;
+                gm[2][2 * m] = dmy;
+                gm[2][2 * m + 1] = dmx;
+            }
+            for i in 0..8 {
+                for j_c in 0..8 {
+                    let mut s = 0.0;
+                    for r in 0..3 {
+                        for k in 0..3 {
+                            s += bm[r][i] * d_m[r][k] * bm[k][j_c];
+                        }
+                    }
+                    k_mm[i][j_c] += s * det;
+                }
+                for j_c in 0..4 {
+                    let mut s = 0.0;
+                    for r in 0..3 {
+                        for k in 0..3 {
+                            s += bm[r][i] * d_m[r][k] * gm[k][j_c];
+                        }
+                    }
+                    k_ma[i][j_c] += s * det;
+                }
+            }
+            for i in 0..4 {
+                for j_c in 0..4 {
+                    let mut s = 0.0;
+                    for r in 0..3 {
+                        for k in 0..3 {
+                            s += gm[r][i] * d_m[r][k] * gm[k][j_c];
+                        }
+                    }
+                    k_aa[i][j_c] += s * det;
+                }
+            }
+
+            // Bending curvature B_b (3x12): kappa = [ry,x ; -rx,y ; ry,y - rx,x]
+            let mut bb = [[0.0_f64; 12]; 3];
+            for (a, dn) in dn_dx.iter().enumerate() {
+                let rx = a * 3 + 1;
+                let ry = a * 3 + 2;
+                bb[0][ry] = dn[0];
+                bb[1][rx] = -dn[1];
+                bb[2][rx] = -dn[0];
+                bb[2][ry] = dn[1];
+            }
+            // MITC4 interpolated transverse shear mapped from covariant to Cartesian
+            let mut bs = [[0.0_f64; 12]; 2];
+            for c in 0..12 {
+                let gxi = 0.5 * (1.0 - eta) * g_xi_m[c] + 0.5 * (1.0 + eta) * g_xi_p[c];
+                let geta = 0.5 * (1.0 - xi) * g_eta_m[c] + 0.5 * (1.0 + xi) * g_eta_p[c];
+                bs[0][c] = inv_j[0][0] * gxi + inv_j[0][1] * geta;
+                bs[1][c] = inv_j[1][0] * gxi + inv_j[1][1] * geta;
+            }
+            for i in 0..12 {
+                for j_c in i..12 {
+                    let mut sb = 0.0;
+                    for r in 0..3 {
+                        for k in 0..3 {
+                            sb += bb[r][i] * d_b[r][k] * bb[k][j_c];
+                        }
+                    }
+                    let ss = d_s_val * (bs[0][i] * bs[0][j_c] + bs[1][i] * bs[1][j_c]);
+                    let val = (sb + ss) * det;
+                    k_bb[i][j_c] += val;
+                    if j_c != i {
+                        k_bb[j_c][i] += val;
+                    }
+                }
+            }
+        }
+    }
+
+    // Condense membrane incompatible modes
+    let mut k_m_cond = k_mm;
+    for j_c in 0..8 {
+        let z = solve_small_dense(k_aa, k_ma[j_c], "Quad4 membrane")?;
+        for i in j_c..8 {
+            let mut s = 0.0;
+            for r in 0..4 {
+                s += k_ma[i][r] * z[r];
+            }
+            k_m_cond[i][j_c] -= s;
+            if i != j_c {
+                k_m_cond[j_c][i] = k_m_cond[i][j_c];
+            }
+        }
+    }
+
+    let mut kl = [[0.0_f64; 24]; 24];
+    let m_dofs = [0, 1, 6, 7, 12, 13, 18, 19];
+    for i in 0..8 {
+        for j_c in 0..8 {
+            kl[m_dofs[i]][m_dofs[j_c]] += k_m_cond[i][j_c];
+        }
+    }
+    let b_dofs = [2, 3, 4, 8, 9, 10, 14, 15, 16, 20, 21, 22];
+    for i in 0..12 {
+        for j_c in 0..12 {
+            kl[b_dofs[i]][b_dofs[j_c]] += k_bb[i][j_c];
+        }
+    }
+    let k_drill = 1e-4 * e_pa * thickness_m * area;
+    for d in [5, 11, 17, 23] {
+        kl[d][d] += k_drill;
+    }
+
+    // Transform local -> global: Ke = T^T * Kl * T
+    let r = [e1, e2, e3];
+    let mut t = [[0.0_f64; 24]; 24];
+    for blk in 0..8 {
+        let off = blk * 3;
+        for i in 0..3 {
+            for j_c in 0..3 {
+                t[off + i][off + j_c] = r[i][j_c];
+            }
+        }
+    }
+    let mut tmp = [[0.0_f64; 24]; 24];
+    for i in 0..24 {
+        for j_c in 0..24 {
+            let mut s = 0.0;
+            for k in 0..24 {
+                s += kl[i][k] * t[k][j_c];
+            }
+            tmp[i][j_c] = s;
+        }
+    }
+    let mut ke = [[0.0_f64; 24]; 24];
+    for i in 0..24 {
+        for j_c in i..24 {
+            let mut s = 0.0;
+            for k in 0..24 {
+                s += t[k][i] * tmp[k][j_c];
+            }
+            ke[i][j_c] = s;
+            ke[j_c][i] = s;
+        }
+    }
+    Ok((ke, area))
+}
+
+/// 6-node quadratic isoparametric triangular shell (`Tri6`, 6 DOF/node, 36x36)
+/// with 7-point Dunavant degree-5 quadrature: plane-stress membrane +
+/// Mindlin-Reissner bending (`kappa = 5/6`) + drilling stabilization.
+/// Node ordering: corners `0,1,2`, mid-edges `3=(0,1), 4=(1,2), 5=(2,0)`.
+pub fn tri6_shell_stiffness(
+    pts: [[f64; 3]; 6],
+    e_pa: f64,
+    nu: f64,
+    thickness_m: f64,
+) -> Result<([[f64; 36]; 36], f64), ElementError> {
+    if !thickness_m.is_finite() || thickness_m <= 0.0 {
+        return Err(ElementError::InvalidProperty(
+            "Tri6 shell thickness must be positive and finite".into(),
+        ));
+    }
+    if !e_pa.is_finite() || e_pa <= 0.0 || !nu.is_finite() || nu <= -1.0 || nu >= 0.5 {
+        return Err(ElementError::InvalidProperty(format!(
+            "Tri6 invalid elastic constants E={e_pa}, nu={nu}"
+        )));
+    }
+    let v1 = [
+        pts[1][0] - pts[0][0],
+        pts[1][1] - pts[0][1],
+        pts[1][2] - pts[0][2],
+    ];
+    let v2 = [
+        pts[2][0] - pts[0][0],
+        pts[2][1] - pts[0][1],
+        pts[2][2] - pts[0][2],
+    ];
+    let e3 = normalize3(cross3(v1, v2)).ok_or_else(|| {
+        ElementError::DegenerateGeometry("Tri6 corner nodes are collinear".into())
+    })?;
+    let e1 = normalize3(v1).ok_or_else(|| {
+        ElementError::DegenerateGeometry("Tri6 edge 0-1 has zero length".into())
+    })?;
+    let e2 = cross3(e3, e1);
+
+    let mut x = [0.0_f64; 6];
+    let mut y = [0.0_f64; 6];
+    let mut max_edge = 0.0_f64;
+    for a in 0..6 {
+        let v = [
+            pts[a][0] - pts[0][0],
+            pts[a][1] - pts[0][1],
+            pts[a][2] - pts[0][2],
+        ];
+        x[a] = dot3(v, e1);
+        y[a] = dot3(v, e2);
+        if a > 0 {
+            let d = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            max_edge = max_edge.max(d);
+        }
+    }
+    let eps_j = 1e-12 * max_edge * max_edge;
+
+    let fac_m = e_pa * thickness_m / (1.0 - nu * nu);
+    let d_m = [
+        [fac_m, fac_m * nu, 0.0],
+        [fac_m * nu, fac_m, 0.0],
+        [0.0, 0.0, fac_m * 0.5 * (1.0 - nu)],
+    ];
+    let fac_b = e_pa * thickness_m.powi(3) / (12.0 * (1.0 - nu * nu));
+    let d_b = [
+        [fac_b, fac_b * nu, 0.0],
+        [fac_b * nu, fac_b, 0.0],
+        [0.0, 0.0, fac_b * 0.5 * (1.0 - nu)],
+    ];
+    let g_shear = e_pa / (2.0 * (1.0 + nu));
+    let d_s_val = (5.0 / 6.0) * g_shear * thickness_m;
+
+    let a_q = 0.7974269853530872;
+    let b_q = 0.10128650732345633;
+    let c_q = 0.05971587178976981;
+    let d_q = 0.47014206410511505;
+    let pts_bary: [([f64; 3], f64); 7] = [
+        ([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0], 0.225 / 2.0),
+        ([a_q, b_q, b_q], 0.12593918054482717 / 2.0),
+        ([b_q, a_q, b_q], 0.12593918054482717 / 2.0),
+        ([b_q, b_q, a_q], 0.12593918054482717 / 2.0),
+        ([c_q, d_q, d_q], 0.13239415278850616 / 2.0),
+        ([d_q, c_q, d_q], 0.13239415278850616 / 2.0),
+        ([d_q, d_q, c_q], 0.13239415278850616 / 2.0),
+    ];
+
+    let mut kl = [[0.0_f64; 36]; 36];
+    let mut area = 0.0_f64;
+    for (l, w) in pts_bary {
+        let n = [
+            l[0] * (2.0 * l[0] - 1.0),
+            l[1] * (2.0 * l[1] - 1.0),
+            l[2] * (2.0 * l[2] - 1.0),
+            4.0 * l[0] * l[1],
+            4.0 * l[1] * l[2],
+            4.0 * l[2] * l[0],
+        ];
+        let dn_dl = [
+            [4.0 * l[0] - 1.0, 0.0, 0.0],
+            [0.0, 4.0 * l[1] - 1.0, 0.0],
+            [0.0, 0.0, 4.0 * l[2] - 1.0],
+            [4.0 * l[1], 4.0 * l[0], 0.0],
+            [0.0, 4.0 * l[2], 4.0 * l[1]],
+            [4.0 * l[2], 0.0, 4.0 * l[0]],
+        ];
+        let mut dn_nat = [[0.0_f64; 2]; 6];
+        let mut j = [[0.0_f64; 2]; 2];
+        for m in 0..6 {
+            let dnr = dn_dl[m][1] - dn_dl[m][0];
+            let dns = dn_dl[m][2] - dn_dl[m][0];
+            dn_nat[m] = [dnr, dns];
+            j[0][0] += dnr * x[m];
+            j[0][1] += dnr * y[m];
+            j[1][0] += dns * x[m];
+            j[1][1] += dns * y[m];
+        }
+        let det = j[0][0] * j[1][1] - j[0][1] * j[1][0];
+        if !det.is_finite() || det <= eps_j {
+            return Err(ElementError::DegenerateGeometry(format!(
+                "Tri6 non-positive in-plane Jacobian det={det:.3e}"
+            )));
+        }
+        let da = w * det;
+        area += da;
+        let inv_j = [
+            [j[1][1] / det, -j[0][1] / det],
+            [-j[1][0] / det, j[0][0] / det],
+        ];
+        let mut dn_dx = [[0.0_f64; 2]; 6];
+        for m in 0..6 {
+            dn_dx[m][0] = inv_j[0][0] * dn_nat[m][0] + inv_j[0][1] * dn_nat[m][1];
+            dn_dx[m][1] = inv_j[1][0] * dn_nat[m][0] + inv_j[1][1] * dn_nat[m][1];
+        }
+        let mut bm = [[0.0_f64; 12]; 3];
+        let mut bb = [[0.0_f64; 18]; 3];
+        let mut bs = [[0.0_f64; 18]; 2];
+        for m in 0..6 {
+            bm[0][2 * m] = dn_dx[m][0];
+            bm[1][2 * m + 1] = dn_dx[m][1];
+            bm[2][2 * m] = dn_dx[m][1];
+            bm[2][2 * m + 1] = dn_dx[m][0];
+            let rx = 3 * m + 1;
+            let ry = 3 * m + 2;
+            bb[0][ry] = dn_dx[m][0];
+            bb[1][rx] = -dn_dx[m][1];
+            bb[2][rx] = -dn_dx[m][0];
+            bb[2][ry] = dn_dx[m][1];
+            bs[0][3 * m] = dn_dx[m][0];
+            bs[0][ry] = n[m];
+            bs[1][3 * m] = dn_dx[m][1];
+            bs[1][rx] = -n[m];
+        }
+        let m_dofs = [0, 1, 6, 7, 12, 13, 18, 19, 24, 25, 30, 31];
+        for i in 0..12 {
+            for j_c in i..12 {
+                let mut s = 0.0;
+                for r in 0..3 {
+                    for k in 0..3 {
+                        s += bm[r][i] * d_m[r][k] * bm[k][j_c];
+                    }
+                }
+                let val = s * da;
+                kl[m_dofs[i]][m_dofs[j_c]] += val;
+                if j_c != i {
+                    kl[m_dofs[j_c]][m_dofs[i]] += val;
+                }
+            }
+        }
+        let b_dofs = [
+            2, 3, 4, 8, 9, 10, 14, 15, 16, 20, 21, 22, 26, 27, 28, 32, 33, 34,
+        ];
+        for i in 0..18 {
+            for j_c in i..18 {
+                let mut sb = 0.0;
+                for r in 0..3 {
+                    for k in 0..3 {
+                        sb += bb[r][i] * d_b[r][k] * bb[k][j_c];
+                    }
+                }
+                let ss = d_s_val * (bs[0][i] * bs[0][j_c] + bs[1][i] * bs[1][j_c]);
+                let val = (sb + ss) * da;
+                kl[b_dofs[i]][b_dofs[j_c]] += val;
+                if j_c != i {
+                    kl[b_dofs[j_c]][b_dofs[i]] += val;
+                }
+            }
+        }
+    }
+
+    let k_drill = 1e-4 * e_pa * thickness_m * area;
+    for node in 0..6 {
+        let d = node * 6 + 5;
+        kl[d][d] += k_drill;
+    }
+
+    let r = [e1, e2, e3];
+    let mut t = [[0.0_f64; 36]; 36];
+    for blk in 0..12 {
+        let off = blk * 3;
+        for i in 0..3 {
+            for j_c in 0..3 {
+                t[off + i][off + j_c] = r[i][j_c];
+            }
+        }
+    }
+    let mut tmp = [[0.0_f64; 36]; 36];
+    for i in 0..36 {
+        for j_c in 0..36 {
+            let mut s = 0.0;
+            for k in 0..36 {
+                s += kl[i][k] * t[k][j_c];
+            }
+            tmp[i][j_c] = s;
+        }
+    }
+    let mut ke = [[0.0_f64; 36]; 36];
+    for i in 0..36 {
+        for j_c in i..36 {
+            let mut s = 0.0;
+            for k in 0..36 {
+                s += t[k][i] * tmp[k][j_c];
+            }
+            ke[i][j_c] = s;
+            ke[j_c][i] = s;
+        }
+    }
+    Ok((ke, area))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3019,5 +4026,230 @@ mod tests {
             rel < 0.03,
             "Cook's membrane 8x8 v_mid={v_mid:.4} vs ref 23.96 (rel={rel:.3e})"
         );
+    }
+
+    #[test]
+    fn hex8_c3d8i_single_element_pure_bending_matches_exact_eb() {
+        // Single brick of length L=1.0, width b=0.2, height h=0.2 under end moment Mz = 1000 N*m
+        // applied as linear axial traction -> nodal forces F_x = +- M / (2 * h) at x=L.
+        // With nu=0 (pure 1D beam bending), exact Euler-Bernoulli gives:
+        //   v_tip = M L^2 / (2 E I), sigma_xx(top) = M (h/2) / I.
+        let l = 1.0_f64;
+        let b = 0.2_f64;
+        let h = 0.2_f64;
+        let e = 200e9_f64;
+        let nu = 0.0_f64;
+        let pts = [
+            [0.0, -h / 2.0, -b / 2.0],
+            [l, -h / 2.0, -b / 2.0],
+            [l, h / 2.0, -b / 2.0],
+            [0.0, h / 2.0, -b / 2.0],
+            [0.0, -h / 2.0, b / 2.0],
+            [l, -h / 2.0, b / 2.0],
+            [l, h / 2.0, b / 2.0],
+            [0.0, h / 2.0, b / 2.0],
+        ];
+        let (ke, vol) = hex8_stiffness_c3d8i(pts, e, nu).expect("c3d8i");
+        assert!((vol - l * b * h).abs() < 1e-12);
+
+        // Fix x=0 face: nodes 0,3,4,7 ux=0; prevent rigid y/z modes cleanly.
+        let mut fixed = [false; 24];
+        for &n in &[0_usize, 3, 4, 7] {
+            fixed[n * 3] = true;
+        }
+        fixed[1] = true; // n0 uy=0
+        fixed[2] = true; // n0 uz=0
+        fixed[7 * 3 + 1] = true; // n7 uy=0
+        fixed[4 * 3 + 2] = true; // n4 uz=0
+
+        let m = 1000.0_f64;
+        let f_pair = m / (2.0 * h); // 2 nodes on top (-x) and 2 on bottom (+x)
+        let mut f = [0.0_f64; 24];
+        f[3] = f_pair;
+        f[5 * 3] = f_pair;
+        f[2 * 3] = -f_pair;
+        f[6 * 3] = -f_pair;
+
+        // Solve reduced free system via simple Gaussian elimination
+        let free: Vec<usize> = (0..24).filter(|&i| !fixed[i]).collect();
+        let nf = free.len();
+        let mut a = vec![vec![0.0_f64; nf]; nf];
+        let mut rhs = vec![0.0_f64; nf];
+        for i in 0..nf {
+            rhs[i] = f[free[i]];
+            for j in 0..nf {
+                a[i][j] = ke[free[i]][free[j]];
+            }
+        }
+        for k in 0..nf {
+            let mut piv = k;
+            for r in (k + 1)..nf {
+                if a[r][k].abs() > a[piv][k].abs() {
+                    piv = r;
+                }
+            }
+            a.swap(k, piv);
+            rhs.swap(k, piv);
+            for r in (k + 1)..nf {
+                let fac = a[r][k] / a[k][k];
+                let piv_row = a[k].clone();
+                for (ac, &pc) in a[r].iter_mut().zip(piv_row.iter()).skip(k) {
+                    *ac -= fac * pc;
+                }
+                rhs[r] -= fac * rhs[k];
+            }
+        }
+        let mut u_free = vec![0.0_f64; nf];
+        for i in (0..nf).rev() {
+            let mut s = rhs[i];
+            for c in (i + 1)..nf {
+                s -= a[i][c] * u_free[c];
+            }
+            u_free[i] = s / a[i][i];
+        }
+        let mut u = [0.0_f64; 24];
+        for (idx, &gd) in free.iter().enumerate() {
+            u[gd] = u_free[idx];
+        }
+        let i_zz = b * h.powi(3) / 12.0;
+        let v_exact = m * l * l / (2.0 * e * i_zz);
+        let v_tip = 0.25 * (u[3 + 1] + u[2 * 3 + 1] + u[5 * 3 + 1] + u[6 * 3 + 1]);
+        let rel_err = ((v_tip - v_exact) / v_exact).abs();
+        assert!(
+            rel_err < 1e-6,
+            "C3D8I pure bending v_tip={v_tip:.6e} vs exact={v_exact:.6e} (rel_err={rel_err:.3e})"
+        );
+        // Check recovered Gauss stress matches M * y / I at Gauss height y = h/(2*sqrt(3))
+        let gs = hex8_c3d8i_recover_gauss_stresses(pts, u, e, nu).expect("recover");
+        let sig_exact = m * (h / (2.0 * 3.0_f64.sqrt())) / i_zz;
+        let sig_rel = ((gs[2][0].abs() - sig_exact) / sig_exact).abs();
+        assert!(sig_rel < 1e-6, "C3D8I Gauss bending stress rel_err={sig_rel:.3e}");
+    }
+
+    #[test]
+    fn hex8_c3d8i_passes_constant_strain_patch_test_on_distorted_element() {
+        // Distorted brick under uniform uniaxial strain exx = 1e-3, nu = 0.3
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [1.1, 0.08, 0.02],
+            [1.0, 0.95, 0.05],
+            [0.05, 1.02, 0.01],
+            [0.03, 0.04, 0.98],
+            [1.05, 0.02, 1.06],
+            [0.97, 1.04, 1.02],
+            [-0.02, 0.98, 1.01],
+        ];
+        let e = 70e9_f64;
+        let nu = 0.3_f64;
+        let exx = 1e-3_f64;
+        let mut u = [0.0_f64; 24];
+        for (a, p) in pts.iter().enumerate() {
+            u[a * 3] = exx * p[0];
+            u[a * 3 + 1] = -nu * exx * p[1];
+            u[a * 3 + 2] = -nu * exx * p[2];
+        }
+        let gs = hex8_c3d8i_recover_gauss_stresses(pts, u, e, nu).expect("patch");
+        let sig_exact = e * exx;
+        for (idx, s) in gs.iter().enumerate() {
+            assert!(
+                ((s[0] - sig_exact) / sig_exact).abs() < 1e-9,
+                "gp {idx}: sxx={} vs {sig_exact}",
+                s[0]
+            );
+            for (k, &sk) in s.iter().enumerate().skip(1) {
+                assert!(sk.abs() < 1e-3 * sig_exact, "gp {idx}: comp {k}={sk}");
+            }
+        }
+    }
+
+    #[test]
+    fn timoshenko_deep_beam_matches_analytical_deflection() {
+        // Deep cantilever L=0.3 m, b=0.1 m, h=0.1 m (L/h = 3.0) under tip load P=1000 N.
+        let l = 0.3_f64;
+        let b = 0.1_f64;
+        let h = 0.1_f64;
+        let e = 200e9_f64;
+        let nu = 0.3_f64;
+        let g = e / (2.0 * (1.0 + nu));
+        let sec = BeamSection::rectangular_timoshenko(b, h);
+        let (ke, _len, _r) = beam2_stiffness_3d([0.0, 0.0, 0.0], [l, 0.0, 0.0], e, nu, sec).unwrap();
+        // Fix node 0 (DOFs 0..6); solve free node 1 (DOFs 6..12) under Fy = 1000 N
+        let mut a = [[0.0_f64; 6]; 6];
+        for i in 0..6 {
+            for j in 0..6 {
+                a[i][j] = ke[6 + i][6 + j];
+            }
+        }
+        let f = [0.0, 1000.0, 0.0, 0.0, 0.0, 0.0];
+        let u = solve_small_dense(a, f, "timoshenko test").unwrap();
+        let asy = (5.0 / 6.0) * sec.area_m2;
+        let v_exact = 1000.0 * l.powi(3) / (3.0 * e * sec.iz_m4) + 1000.0 * l / (g * asy);
+        let rel = ((u[1] - v_exact) / v_exact).abs();
+        assert!(rel < 1e-12, "Timoshenko v={} vs exact={} (rel={rel:.3e})", u[1], v_exact);
+        // Also confirm Euler-Bernoulli omits the shear term
+        let sec_eb = BeamSection::rectangular(b, h);
+        let (ke_eb, _, _) =
+            beam2_stiffness_3d([0.0, 0.0, 0.0], [l, 0.0, 0.0], e, nu, sec_eb).unwrap();
+        let mut a_eb = [[0.0_f64; 6]; 6];
+        for i in 0..6 {
+            for j in 0..6 {
+                a_eb[i][j] = ke_eb[6 + i][6 + j];
+            }
+        }
+        let u_eb = solve_small_dense(a_eb, f, "eb test").unwrap();
+        // Exact Timoshenko-to-EB ratio for a rectangular cantilever is
+        // 1 + (3/5)*(1 + nu)*(h/L)^2 = 1 + 0.78/9 = 1.0867 at L/h = 3.
+        assert!(
+            u[1] > u_eb[1] * 1.08,
+            "deep beam L/h=3 must deflect ~8.7% more with shear (got ratio {:.4})",
+            u[1] / u_eb[1]
+        );
+    }
+
+    #[test]
+    fn quad4_mitc4_and_tri6_shell_stiffness_are_symmetric_and_positive_semidefinite() {
+        let qpts = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        let (kq, area_q) = quad4_shell_stiffness_mitc4(qpts, 200e9, 0.3, 0.01).expect("mitc4");
+        assert!((area_q - 1.0).abs() < 1e-12);
+        for i in 0..24 {
+            assert!(kq[i][i] > 0.0);
+            for j in 0..24 {
+                assert!((kq[i][j] - kq[j][i]).abs() <= 1e-9 * kq[i][i].max(kq[j][j]));
+            }
+        }
+        // Rigid-body translation along x must give zero internal energy
+        let mut ux = [0.0_f64; 24];
+        for n in 0..4 {
+            ux[n * 6] = 1.0;
+        }
+        let mut e_rb = 0.0;
+        for i in 0..24 {
+            for j in 0..24 {
+                e_rb += ux[i] * kq[i][j] * ux[j];
+            }
+        }
+        assert!(e_rb.abs() < 1e-6 * kq[0][0], "rigid x energy={e_rb}");
+
+        let tpts = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.5, 0.0, 0.0],
+            [0.5, 0.5, 0.0],
+            [0.0, 0.5, 0.0],
+        ];
+        let (kt, area_t) = tri6_shell_stiffness(tpts, 200e9, 0.3, 0.01).expect("tri6");
+        assert!((area_t - 0.5).abs() < 1e-12);
+        for i in 0..36 {
+            assert!(kt[i][i] > 0.0);
+            for j in 0..36 {
+                assert!((kt[i][j] - kt[j][i]).abs() <= 1e-9 * kt[i][i].max(kt[j][j]));
+            }
+        }
     }
 }
