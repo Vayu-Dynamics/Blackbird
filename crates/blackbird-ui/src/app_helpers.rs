@@ -155,6 +155,123 @@ pub fn write_rgba_png(
     std::fs::write(path, out)
 }
 
+/// Writes a screenshot PNG and proves the evidence is real: the frame is
+/// non-blank, the file exists afterwards, and its size is plausible for
+/// the stated dimensions. Returns the written byte count.
+///
+/// A stale file at `path` is removed first, so a failed capture can
+/// never pass an existence check with yesterday's picture. Blank means
+/// (near-)uniform: fewer distinct colours than a real UI frame has, or
+/// no luminance range. Errors are named `screenshot_*` so a harness can
+/// tell a blank frame from a write failure; callers must fail loudly
+/// (non-zero exit), never swallow this like the old `let _ =` write.
+pub fn write_verified_screenshot_png(
+    path: &Path,
+    width: usize,
+    height: usize,
+    rgba: &[u8],
+) -> std::io::Result<u64> {
+    let invalid = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
+    if width == 0 || height == 0 {
+        return Err(invalid(format!(
+            "screenshot_blank: capture size {width}x{height} has no pixels"
+        )));
+    }
+    let expected = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| invalid(format!("screenshot_blank: size {width}x{height} overflows")))?;
+    if rgba.len() != expected {
+        return Err(invalid(format!(
+            "screenshot_blank: {width}x{height} needs {expected} RGBA bytes, got {}",
+            rgba.len()
+        )));
+    }
+    // Remove any stale picture before judging this frame, whatever the
+    // verdict: after a failure the path must not exist as false evidence.
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!("screenshot_write_failed: cannot clear {}: {e}", path.display()),
+            ));
+        }
+    }
+    // Non-blank: sample up to ~65k pixels for distinct colours and the
+    // luminance range. A real UI frame (panels, text, viewport) has
+    // many colours and a wide range; a cleared/failed frame is uniform.
+    let pixels = width * height;
+    let stride = (pixels / 65_536).max(1);
+    let mut colours = std::collections::HashSet::new();
+    let (mut lo, mut hi) = (u16::MAX, 0u16);
+    let mut opaque = 0usize;
+    let mut sampled = 0usize;
+    for px in rgba.chunks_exact(4).step_by(stride) {
+        colours.insert([px[0], px[1], px[2], px[3]]);
+        let lum = (px[0] as u16 * 3 + px[1] as u16 * 6 + px[2] as u16) / 10;
+        lo = lo.min(lum);
+        hi = hi.max(lum);
+        if px[3] > 0 {
+            opaque += 1;
+        }
+        sampled += 1;
+    }
+    let min_colours = if pixels >= 64 { 8 } else { 2 };
+    if colours.len() < min_colours || hi.saturating_sub(lo) < 16 || opaque * 2 < sampled {
+        return Err(invalid(format!(
+            "screenshot_blank: {width}x{height} frame is blank or uniform \
+             ({} distinct colours in {sampled} sampled pixels, luminance \
+             range {}..{hi}, {opaque} opaque); refusing to write {}",
+            colours.len(),
+            if lo == u16::MAX { 0 } else { lo },
+            path.display()
+        )));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "screenshot_write_failed: cannot create {}: {e}",
+                        parent.display()
+                    ),
+                )
+            })?;
+        }
+    }
+    write_rgba_png(path, width, height, rgba).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("screenshot_write_failed: cannot write {}: {e}", path.display()),
+        )
+    })?;
+    let size = std::fs::metadata(path)
+        .map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!(
+                    "screenshot_missing: {} not readable after write: {e}",
+                    path.display()
+                ),
+            )
+        })?
+        .len();
+    // The stored (uncompressed) writer emits ~4 bytes/pixel plus chunk
+    // overhead; anything under 64 + 1 byte/pixel is truncated evidence.
+    let min_size = 64 + pixels as u64;
+    if size < min_size {
+        return Err(invalid(format!(
+            "screenshot_too_small: {} is {size} bytes for a {width}x{height} \
+             frame (expected at least {min_size})",
+            path.display()
+        )));
+    }
+    Ok(size)
+}
+
 fn zlib_stored(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + 64);
     out.extend_from_slice(&[0x78, 0x01]); // zlib header
@@ -230,6 +347,64 @@ mod tests {
         write_rgba_png(&path, 1, 1, &[255, 0, 0, 255]).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(&bytes[..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn screenshot_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("bb_shot_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn verified_screenshot_writes_nonblank_png_and_reports_size() {
+        let dir = screenshot_dir("ok");
+        let path = dir.join("nested/frame.png");
+        // 64x64 gradient: many colours, wide luminance range, opaque.
+        let mut rgba = Vec::new();
+        for y in 0..64u8 {
+            for x in 0..64u8 {
+                rgba.extend_from_slice(&[x * 4, y * 4, (x + y) * 2, 255]);
+            }
+        }
+        let size = write_verified_screenshot_png(&path, 64, 64, &rgba).unwrap();
+        assert!(path.exists());
+        assert_eq!(size, std::fs::metadata(&path).unwrap().len());
+        assert!(size >= 64 + 64 * 64, "{size}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verified_screenshot_refuses_blank_and_removes_stale_file() {
+        let dir = screenshot_dir("blank");
+        let path = dir.join("frame.png");
+        std::fs::write(&path, b"stale evidence").unwrap();
+        let rgba = vec![24u8, 24, 24, 255].repeat(64 * 64);
+        let err = write_verified_screenshot_png(&path, 64, 64, &rgba).unwrap_err();
+        assert!(err.to_string().contains("screenshot_blank"), "{err}");
+        assert!(!path.exists(), "stale PNG must not survive a blank frame");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verified_screenshot_write_failure_is_named() {
+        let dir = screenshot_dir("fail");
+        // A directory where the PNG should go: clearing/writing must fail
+        // by name, never silently succeed.
+        let path = dir.join("frame.png");
+        std::fs::create_dir_all(&path).unwrap();
+        let mut rgba = Vec::new();
+        for i in 0..64 * 64u32 {
+            rgba.extend_from_slice(&[(i % 251) as u8, (i % 241) as u8, 128, 255]);
+        }
+        let err = write_verified_screenshot_png(&path, 64, 64, &rgba).unwrap_err();
+        assert!(err.to_string().contains("screenshot_write_failed"), "{err}");
+        // Wrong byte count is refused before any file appears.
+        let path2 = dir.join("short.png");
+        let err = write_verified_screenshot_png(&path2, 64, 64, &[0; 8]).unwrap_err();
+        assert!(err.to_string().contains("screenshot_blank"), "{err}");
+        assert!(!path2.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
