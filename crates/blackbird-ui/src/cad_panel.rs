@@ -4133,19 +4133,44 @@ mod tests {
         use blackbird_cad::document_kernel::{
             AnalysisBinding, AnalysisRecord, EngineeringModel, ENGINEERING_SCHEMA_VERSION,
         };
-        use blackbird_structures::failure::{FailureCriterion, FailureReport};
-        use blackbird_structures::mesh::StructMesh;
+        use blackbird_structures::assemble::{ConstraintPreset, PointLoad};
+        use blackbird_structures::failure::{
+            AllowableProvenance, FailureAssessment, FailureCriterion, FailureReport,
+        };
+        use blackbird_structures::mesh::{ElementKind, ElementRecord, StructMesh};
         use blackbird_structures::recover::{
-            LoadPathSummary, StructAnalysisKind, StructReceipt, StructResults, StructRunOutput,
-            StructScene,
+            ElementStressResult, LoadPathSummary, StructAnalysisKind, StructReceipt, StructResults,
+            StructRunOutput, StructScene,
         };
         use blackbird_structures::step_mesh::FaceMeshBinding;
         use blackbird_structures::workflow::WORKFLOW_RESULTS_SCHEMA;
+        // Producer-shaped identities: results load now pins the receipt
+        // run_id/hash shapes unconditionally, so the fixture must carry
+        // 64-char lowercase-hex hashes like a real run, not labels.
+        const RUN_ID: &str = "struct-0123456789ab";
+        const RESULTS_HASH: &str = concat!(
+            "bbbbbbbbbbbbbbbb",
+            "bbbbbbbbbbbbbbbb",
+            "bbbbbbbbbbbbbbbb",
+            "bbbbbbbbbbbbbbbb"
+        );
+        const SCENE_HASH: &str = concat!(
+            "aaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaaa"
+        );
+        const SETUP_HASH: &str = concat!(
+            "cccccccccccccccc",
+            "cccccccccccccccc",
+            "cccccccccccccccc",
+            "cccccccccccccccc"
+        );
         let mut panel = CadPanelState::new();
         let record = |doc: &CadDocument,
                       binding: Option<AnalysisBinding>,
                       results_path: Option<&str>| AnalysisRecord {
-            run_id: "run-1".into(),
+            run_id: RUN_ID.into(),
             solver: "linear_static".into(),
             material: "Al".into(),
             mesh_size_m: 0.004,
@@ -4154,9 +4179,9 @@ mod tests {
             max_displacement_m: 1.0e-6,
             max_von_mises_pa: 1.0e6,
             min_safety_factor_yield: Some(2.0),
-            reaction_sum_n: [0.0; 3],
-            applied_load_sum_n: [0.0; 3],
-            results_hash: "results-hash".into(),
+            reaction_sum_n: [0.0, 0.0, 10.0],
+            applied_load_sum_n: [0.0, 0.0, -10.0],
+            results_hash: RESULTS_HASH.into(),
             results_path: results_path.map(str::to_string),
             binding: binding.map(|mut b| {
                 b.document_hash = AnalysisRecord::document_hash_for(doc);
@@ -4167,9 +4192,9 @@ mod tests {
             document_hash: String::new(),
             body_hash: None,
             part_id: panel.part_id.clone(),
-            engineering_setup_hash: Some("setup-hash".into()),
-            solver_scene_hash: "scene-hash".into(),
-            results_hash: "results-hash".into(),
+            engineering_setup_hash: Some(SETUP_HASH.into()),
+            solver_scene_hash: SCENE_HASH.into(),
+            results_hash: RESULTS_HASH.into(),
         };
         let dir = save_test_dir("record-binding-open");
         let path = dir.join("doc.bbdoc.json");
@@ -4183,19 +4208,42 @@ mod tests {
                 schema_version: blackbird_core::scene::CURRENT_SCHEMA_VERSION.into(),
                 case_name: "record-binding-open".into(),
                 seed: 0,
-                analysis: StructAnalysisKind::default(),
+                analysis: StructAnalysisKind::LinearStatic,
                 material: "Al 7075-T6".into(),
                 bar_area_m2: 1.0e-4,
                 sections: Default::default(),
+                // Producer shape (load pins it unconditionally): one
+                // Tet4 element with id 0, element_sets exactly
+                // {"volume": [0]}, a bound surface group, exactly one
+                // Fixed preset over that group, and point loads summing
+                // to the stored applied_load_sum_n.
                 mesh: StructMesh {
-                    nodes: vec![[0.0, 0.0, 0.0]],
-                    elements: Vec::new(),
-                    node_sets: [("face_1".to_string(), vec![0])].into_iter().collect(),
-                    element_sets: Default::default(),
+                    nodes: vec![
+                        [0.0, 0.0, 0.0],
+                        [1.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0],
+                        [0.0, 0.0, 1.0],
+                    ],
+                    elements: vec![ElementRecord {
+                        id: 0,
+                        kind: ElementKind::Tet4,
+                        nodes: vec![0, 1, 2, 3],
+                        physical_tag: None,
+                    }],
+                    node_sets: [("face_1".to_string(), vec![0, 1, 2])]
+                        .into_iter()
+                        .collect(),
+                    element_sets: [("volume".to_string(), vec![0])].into_iter().collect(),
                 },
                 dirichlet_bcs: Vec::new(),
-                constraint_presets: Vec::new(),
-                point_loads: Vec::new(),
+                constraint_presets: vec![ConstraintPreset::Fixed {
+                    nodes: vec![0, 1, 2],
+                }],
+                point_loads: vec![PointLoad {
+                    node: 3,
+                    force: [0.0, 0.0, -10.0],
+                    moment: [0.0; 3],
+                }],
                 beam_loads: Vec::new(),
                 face_pressures: Vec::new(),
                 aero_field: None,
@@ -4204,16 +4252,16 @@ mod tests {
             },
             run: StructRunOutput {
                 receipt: StructReceipt {
-                    run_id: "run-1".into(),
-                    scene_hash: String::new(),
+                    run_id: RUN_ID.into(),
+                    scene_hash: SCENE_HASH.into(),
                     material_name: String::new(),
                     material_hash: String::new(),
                     input_hash: String::new(),
-                    solver: "truss_linear_static".into(),
-                    solver_version: "test".into(),
+                    solver: "linear_static".into(),
+                    solver_version: "0.1.0".into(),
                     seed: 0,
                     status: "completed".into(),
-                    results_hash: "results-hash".into(),
+                    results_hash: RESULTS_HASH.into(),
                     max_displacement_m: 0.0,
                     max_abs_axial_stress_pa: 0.0,
                     max_von_mises_pa: 0.0,
@@ -4223,23 +4271,47 @@ mod tests {
                     max_abs_axial_stress_pa: 0.0,
                     max_von_mises_pa: 0.0,
                     min_safety_factor_yield: None,
-                    reaction_sum_n: [0.0; 3],
-                    applied_load_sum_n: [0.0; 3],
+                    reaction_sum_n: [0.0, 0.0, 10.0],
+                    applied_load_sum_n: [0.0, 0.0, -10.0],
                     reaction_moment_sum_nm: [0.0; 3],
                     applied_load_moment_sum_nm: [0.0; 3],
-                    nodal_displacements_m: vec![[0.0, 0.0, 0.0]],
-                    element_stresses: Vec::new(),
+                    nodal_displacements_m: vec![[0.0; 3]; 4],
+                    element_stresses: vec![ElementStressResult {
+                        element_id: 0,
+                        axial_strain: 0.0,
+                        axial_stress_pa: 0.0,
+                        von_mises_pa: 0.0,
+                        principal_stresses_pa: [0.0; 3],
+                        tresca_pa: 0.0,
+                        voigt_stress_pa: [0.0; 6],
+                    }],
                     load_path: LoadPathSummary {
-                        top_element_ids: Vec::new(),
+                        top_element_ids: vec![0],
                         peak_von_mises_pa: 0.0,
-                        summary: "peak von Mises 0.000 MPa; primary load path carried by elements []"
-                            .into(),
+                        summary:
+                            "peak von Mises 0.000 MPa; primary load path carried by elements [0]"
+                                .into(),
                     },
                 },
             },
             failure: FailureReport {
                 criterion: FailureCriterion::VonMisesYield,
-                elements: Vec::new(),
+                elements: vec![FailureAssessment {
+                    element_id: 0,
+                    criterion: FailureCriterion::VonMisesYield,
+                    utilisation: 0.0,
+                    safety_factor: None,
+                    governing_stress_pa: 0.0,
+                    allowables: vec![AllowableProvenance {
+                        material: "Al 7075-T6".into(),
+                        source: "fixture".into(),
+                        property: "strength.yield_pa".into(),
+                        value_pa: 5.0e8,
+                        reference_temperature_k: None,
+                    }],
+                    accepted: None,
+                    display_band: None,
+                }],
                 min_safety_factor: None,
                 all_accepted: None,
                 required_safety_factor: None,
@@ -4247,7 +4319,7 @@ mod tests {
             face_bindings: vec![FaceMeshBinding {
                 kernel_face_id: 1,
                 surface_group: "face_1".into(),
-                node_count: 1,
+                node_count: 3,
                 area_rel_error: 0.0,
                 centroid_error_m: 0.0,
                 confidence: 1.0,
