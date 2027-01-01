@@ -40,6 +40,10 @@ pub fn occt_capabilities() -> KernelCapabilities {
         transform: true,
         mirror: true,
         pattern: true,
+        revolve: true,
+        sweep: true,
+        loft: true,
+        draft: true,
         topology: true,
         formats: vec![
             "step_ap214".to_string(),
@@ -81,17 +85,23 @@ REQUEST_PATH = __REQUEST_PATH__
 RESPONSE_PATH = __RESPONSE_PATH__
 
 try:
-    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakePrism
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakePrism, BRepPrimAPI_MakeRevol
     from OCP.BRepBuilderAPI import (
         BRepBuilderAPI_MakePolygon, BRepBuilderAPI_MakeFace, BRepBuilderAPI_Transform,
         BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeWire,
     )
-    from OCP.GC import GC_MakeArcOfCircle, GC_MakeCircle
+    from OCP.GC import GC_MakeArcOfCircle, GC_MakeCircle, GC_MakeEllipse
+    from OCP.GeomAPI import GeomAPI_PointsToBSpline
+    from OCP.TColgp import TColgp_Array1OfPnt
     from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse, BRepAlgoAPI_Cut, BRepAlgoAPI_Common
     from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet, BRepFilletAPI_MakeChamfer
-    from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeThickSolid
+    from OCP.BRepOffsetAPI import (
+        BRepOffsetAPI_MakeThickSolid, BRepOffsetAPI_MakePipeShell,
+        BRepOffsetAPI_ThruSections, BRepOffsetAPI_DraftAngle,
+    )
     from OCP.BRepOffset import BRepOffset_Skin
     from OCP.GeomAbs import GeomAbs_Arc
+    from OCP.gp import gp_Pnt, gp_Vec, gp_Ax1, gp_Ax2, gp_Dir, gp_Trsf, gp_Pln
     from OCP.STEPControl import STEPControl_Writer, STEPControl_Reader, STEPControl_AsIs
     from OCP.Interface import Interface_Static
     from OCP.BRepMesh import BRepMesh_IncrementalMesh
@@ -107,7 +117,6 @@ try:
     from OCP.BRepAdaptor import BRepAdaptor_Surface, BRepAdaptor_Curve
     from OCP.BRepTools import BRepTools
     from OCP.TopTools import TopTools_IndexedMapOfShape, TopTools_IndexedDataMapOfShapeListOfShape
-    from OCP.gp import gp_Pnt, gp_Vec, gp_Ax1, gp_Ax2, gp_Dir, gp_Trsf
     OCP_ERROR = None
 except Exception as exc:  # pragma: no cover - reported as a backend error
     OCP_ERROR = str(exc)
@@ -287,6 +296,28 @@ def wire_from_segments(segments, frame):
             )
             circle = GC_MakeCircle(axis, radius).Value()
             edge_builder = BRepBuilderAPI_MakeEdge(circle)
+        elif kind == 'ellipse':
+            center = seg['center']
+            rmaj = float(seg['major_radius_m'])
+            rmin = float(seg['minor_radius_m'])
+            rot = math.radians(float(seg.get('rotation_deg', 0.0)))
+            ux = [x_axis[i] * math.cos(rot) + frame[2][i] * math.sin(rot) for i in range(3)]
+            axis = gp_Ax2(
+                frame_point(frame, float(center[0]), float(center[1])),
+                gp_Dir(*normal),
+                gp_Dir(*ux),
+            )
+            el = GC_MakeEllipse(axis, rmaj, rmin).Value()
+            edge_builder = BRepBuilderAPI_MakeEdge(el)
+        elif kind == 'spline':
+            pts = seg['points']
+            if seg.get('closed'):
+                pts = list(pts) + [pts[0]]
+            arr = TColgp_Array1OfPnt(1, len(pts))
+            for idx, p in enumerate(pts, start=1):
+                arr.SetValue(idx, frame_point(frame, float(p[0]), float(p[1])))
+            bs = GeomAPI_PointsToBSpline(arr).Curve()
+            edge_builder = BRepBuilderAPI_MakeEdge(bs)
         else:
             raise ValueError("unknown wire segment kind '%s'" % kind)
         if not edge_builder.IsDone():
@@ -562,6 +593,10 @@ def capabilities():
         'transform': True,
         'mirror': True,
         'pattern': True,
+        'revolve': True,
+        'sweep': True,
+        'loft': True,
+        'draft': True,
         'topology': True,
         'formats': ['step_ap214', 'step_ap242', 'stl'],
     }
@@ -738,6 +773,69 @@ def run(req):
             trsf.SetTranslation(gp_Vec(sx * i, sy * i, sz * i))
             copy = BRepBuilderAPI_Transform(base, trsf, True).Shape()
             shape = BRepAlgoAPI_Fuse(shape, copy).Shape()
+    elif name == 'revolve_profile':
+        face = BRepBuilderAPI_MakeFace(profile_wire(op['profile_xy_m'], 0.0)).Face()
+        ao = op['axis_origin_m']
+        ad = op['axis_dir']
+        ax1 = gp_Ax1(gp_Pnt(float(ao[0]), float(ao[1]), float(ao[2])), gp_Dir(float(ad[0]), float(ad[1]), float(ad[2])))
+        angle_rad = math.radians(float(op['angle_deg']))
+        builder = BRepPrimAPI_MakeRevol(face, ax1, angle_rad)
+        builder.Build()
+        if not builder.IsDone():
+            raise RuntimeError('revolve_profile operation did not complete')
+        shape = builder.Shape()
+    elif name == 'sweep_profile':
+        prof_wire = profile_wire(op['profile_xy_m'], 0.0)
+        spine_poly = BRepBuilderAPI_MakePolygon()
+        for pt in op['spine_points_m']:
+            spine_poly.Add(gp_Pnt(float(pt[0]), float(pt[1]), float(pt[2])))
+        pipe = BRepOffsetAPI_MakePipeShell(spine_poly.Wire())
+        pipe.Add(prof_wire, False, False)
+        pipe.Build()
+        if not pipe.IsDone():
+            raise RuntimeError('sweep_profile operation did not complete')
+        pipe.MakeSolid()
+        shape = pipe.Shape()
+    elif name == 'loft_profiles':
+        ruled = bool(op.get('ruled', True))
+        loft = BRepOffsetAPI_ThruSections(True, ruled)
+        for prof in op['profiles']:
+            poly = BRepBuilderAPI_MakePolygon()
+            for pt in prof:
+                poly.Add(gp_Pnt(float(pt[0]), float(pt[1]), float(pt[2])))
+            poly.Close()
+            loft.AddWire(poly.Wire())
+        loft.Build()
+        if not loft.IsDone():
+            raise RuntimeError('loft_profiles operation did not complete')
+        shape = loft.Shape()
+    elif name == 'draft_solid':
+        base = read_step(op['input_step'])
+        angle_rad = math.radians(float(op['angle_deg']))
+        no = op['neutral_origin_m']
+        nn = op['neutral_normal']
+        pd = op['pull_dir']
+        neutral = gp_Pln(gp_Pnt(float(no[0]), float(no[1]), float(no[2])), gp_Dir(float(nn[0]), float(nn[1]), float(nn[2])))
+        pull = gp_Dir(float(pd[0]), float(pd[1]), float(pd[2]))
+        draft = BRepOffsetAPI_DraftAngle(base)
+        ids = op.get('face_ids')
+        faces_map = TopTools_IndexedMapOfShape()
+        TopExp.MapShapes_s(base, TopAbs_FACE, faces_map)
+        if ids is None:
+            for fid in range(1, faces_map.Extent() + 1):
+                face = TopoDS.Face_s(faces_map.FindKey(fid))
+                surf = BRepAdaptor_Surface(face)
+                if abs(surf.Plane().Axis().Direction().Dot(pull)) < 1e-3 if surf.GetType() == 0 else False:
+                    draft.Add(face, pull, angle_rad, neutral)
+        else:
+            for fid in ids:
+                if fid < 1 or fid > faces_map.Extent():
+                    raise ValueError('face id %s is outside 1..%s' % (fid, faces_map.Extent()))
+                draft.Add(TopoDS.Face_s(faces_map.FindKey(int(fid))), pull, angle_rad, neutral)
+        draft.Build()
+        if not draft.IsDone():
+            raise RuntimeError('draft_solid operation did not complete')
+        shape = draft.Shape()
     elif name == 'measure':
         base = read_step(op['input_step'])
         topo = topology(base)
