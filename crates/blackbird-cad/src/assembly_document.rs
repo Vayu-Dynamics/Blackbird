@@ -1306,6 +1306,276 @@ pub struct InterferenceHit {
     pub method: String,
 }
 
+/// Exact narrow-phase triangle-BVH collision result between two component meshes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExactInterferenceHit {
+    pub component_a: String,
+    pub component_b: String,
+    pub colliding_triangle_pairs: usize,
+    pub method: String,
+}
+
+/// Triangle mesh in world coordinates for narrow-phase interference checks.
+#[derive(Debug, Clone)]
+pub struct WorldTriMesh {
+    pub component_id: String,
+    pub vertices: Vec<[f64; 3]>,
+    pub triangles: Vec<[usize; 3]>,
+}
+
+#[derive(Debug, Clone)]
+struct TriBvhNode {
+    min: [f64; 3],
+    max: [f64; 3],
+    left: Option<usize>,
+    right: Option<usize>,
+    tris: Vec<usize>,
+}
+
+fn tri_aabb(verts: &[[f64; 3]], t: [usize; 3]) -> ([f64; 3], [f64; 3]) {
+    let mut mn = verts[t[0]];
+    let mut mx = verts[t[0]];
+    for &idx in &t[1..] {
+        for ax in 0..3 {
+            mn[ax] = mn[ax].min(verts[idx][ax]);
+            mx[ax] = mx[ax].max(verts[idx][ax]);
+        }
+    }
+    (mn, mx)
+}
+
+fn aabb_overlap(a_min: [f64; 3], a_max: [f64; 3], b_min: [f64; 3], b_max: [f64; 3]) -> bool {
+    a_min[0] <= b_max[0]
+        && a_max[0] >= b_min[0]
+        && a_min[1] <= b_max[1]
+        && a_max[1] >= b_min[1]
+        && a_min[2] <= b_max[2]
+        && a_max[2] >= b_min[2]
+}
+
+fn build_tri_bvh(
+    verts: &[[f64; 3]],
+    tris: &[[usize; 3]],
+    mut indices: Vec<usize>,
+    nodes: &mut Vec<TriBvhNode>,
+) -> usize {
+    let mut mn = [f64::INFINITY; 3];
+    let mut mx = [f64::NEG_INFINITY; 3];
+    for &ti in &indices {
+        let (tmin, tmax) = tri_aabb(verts, tris[ti]);
+        for ax in 0..3 {
+            mn[ax] = mn[ax].min(tmin[ax]);
+            mx[ax] = mx[ax].max(tmax[ax]);
+        }
+    }
+    if indices.len() <= 8 {
+        let id = nodes.len();
+        nodes.push(TriBvhNode {
+            min: mn,
+            max: mx,
+            left: None,
+            right: None,
+            tris: indices,
+        });
+        return id;
+    }
+    let ext = [mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2]];
+    let axis = if ext[1] > ext[0] && ext[1] >= ext[2] {
+        1
+    } else if ext[2] > ext[0] {
+        2
+    } else {
+        0
+    };
+    indices.sort_by(|&a, &b| {
+        let ca = (verts[tris[a][0]][axis] + verts[tris[a][1]][axis] + verts[tris[a][2]][axis]) / 3.0;
+        let cb = (verts[tris[b][0]][axis] + verts[tris[b][1]][axis] + verts[tris[b][2]][axis]) / 3.0;
+        ca.total_cmp(&cb)
+    });
+    let mid = indices.len() / 2;
+    let right_idx = indices.split_off(mid);
+    let left_id = build_tri_bvh(verts, tris, indices, nodes);
+    let right_id = build_tri_bvh(verts, tris, right_idx, nodes);
+    let id = nodes.len();
+    nodes.push(TriBvhNode {
+        min: mn,
+        max: mx,
+        left: Some(left_id),
+        right: Some(right_id),
+        tris: Vec::new(),
+    });
+    id
+}
+
+#[inline]
+fn vsub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+#[inline]
+fn vdot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+#[inline]
+fn vcross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Möller-style segment vs triangle intersection (used symmetrically for exact
+/// 3D non-coplanar triangle-triangle collision detection).
+fn seg_intersects_tri(p0: [f64; 3], p1: [f64; 3], t0: [f64; 3], t1: [f64; 3], t2: [f64; 3]) -> bool {
+    let dir = vsub(p1, p0);
+    let e1 = vsub(t1, t0);
+    let e2 = vsub(t2, t0);
+    let h = vcross(dir, e2);
+    let a = vdot(e1, h);
+    if a.abs() <= 1e-14 {
+        return false;
+    }
+    let f = 1.0 / a;
+    let s = vsub(p0, t0);
+    let u = f * vdot(s, h);
+    if !(0.0..=1.0).contains(&u) {
+        return false;
+    }
+    let q = vcross(s, e1);
+    let v = f * vdot(dir, q);
+    if v < 0.0 || u + v > 1.0 {
+        return false;
+    }
+    let t = f * vdot(e2, q);
+    (0.0..=1.0).contains(&t)
+}
+
+/// Exact narrow-phase 3D triangle-triangle intersection test (symmetric edge-
+/// face piercing test; fast-rejects via plane half-space separation).
+pub fn triangles_intersect_exact(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> bool {
+    let nb = vcross(vsub(b[1], b[0]), vsub(b[2], b[0]));
+    let da = [
+        vdot(nb, vsub(a[0], b[0])),
+        vdot(nb, vsub(a[1], b[0])),
+        vdot(nb, vsub(a[2], b[0])),
+    ];
+    if (da[0] > 0.0 && da[1] > 0.0 && da[2] > 0.0) || (da[0] < 0.0 && da[1] < 0.0 && da[2] < 0.0) {
+        return false;
+    }
+    let na = vcross(vsub(a[1], a[0]), vsub(a[2], a[0]));
+    let db = [
+        vdot(na, vsub(b[0], a[0])),
+        vdot(na, vsub(b[1], a[0])),
+        vdot(na, vsub(b[2], a[0])),
+    ];
+    if (db[0] > 0.0 && db[1] > 0.0 && db[2] > 0.0) || (db[0] < 0.0 && db[1] < 0.0 && db[2] < 0.0) {
+        return false;
+    }
+    for (p, q) in [(a[0], a[1]), (a[1], a[2]), (a[2], a[0])] {
+        if seg_intersects_tri(p, q, b[0], b[1], b[2]) {
+            return true;
+        }
+    }
+    for (p, q) in [(b[0], b[1]), (b[1], b[2]), (b[2], b[0])] {
+        if seg_intersects_tri(p, q, a[0], a[1], a[2]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn count_bvh_tri_hits(
+    nodes_a: &[TriBvhNode],
+    id_a: usize,
+    mesh_a: &WorldTriMesh,
+    nodes_b: &[TriBvhNode],
+    id_b: usize,
+    mesh_b: &WorldTriMesh,
+) -> usize {
+    let na = &nodes_a[id_a];
+    let nb = &nodes_b[id_b];
+    if !aabb_overlap(na.min, na.max, nb.min, nb.max) {
+        return 0;
+    }
+    match (na.left, na.right, nb.left, nb.right) {
+        (None, None, None, None) => {
+            let mut hits = 0usize;
+            for &ta in &na.tris {
+                let ia = mesh_a.triangles[ta];
+                let pa = [
+                    mesh_a.vertices[ia[0]],
+                    mesh_a.vertices[ia[1]],
+                    mesh_a.vertices[ia[2]],
+                ];
+                for &tb in &nb.tris {
+                    let ib = mesh_b.triangles[tb];
+                    let pb = [
+                        mesh_b.vertices[ib[0]],
+                        mesh_b.vertices[ib[1]],
+                        mesh_b.vertices[ib[2]],
+                    ];
+                    if triangles_intersect_exact(pa, pb) {
+                        hits += 1;
+                    }
+                }
+            }
+            hits
+        }
+        (Some(la), Some(ra), _, _) if nb.left.is_none() => {
+            count_bvh_tri_hits(nodes_a, la, mesh_a, nodes_b, id_b, mesh_b)
+                + count_bvh_tri_hits(nodes_a, ra, mesh_a, nodes_b, id_b, mesh_b)
+        }
+        (_, _, Some(lb), Some(rb)) if na.left.is_none() => {
+            count_bvh_tri_hits(nodes_a, id_a, mesh_a, nodes_b, lb, mesh_b)
+                + count_bvh_tri_hits(nodes_a, id_a, mesh_a, nodes_b, rb, mesh_b)
+        }
+        (Some(la), Some(ra), Some(lb), Some(rb)) => {
+            count_bvh_tri_hits(nodes_a, la, mesh_a, nodes_b, lb, mesh_b)
+                + count_bvh_tri_hits(nodes_a, la, mesh_a, nodes_b, rb, mesh_b)
+                + count_bvh_tri_hits(nodes_a, ra, mesh_a, nodes_b, lb, mesh_b)
+                + count_bvh_tri_hits(nodes_a, ra, mesh_a, nodes_b, rb, mesh_b)
+        }
+        _ => 0,
+    }
+}
+
+/// Exact narrow-phase triangle-BVH interference check across world-space
+/// component meshes (eliminates AABB false positives on nested/L-shaped parts).
+pub fn check_exact_triangle_interference(meshes: &[WorldTriMesh]) -> Vec<ExactInterferenceHit> {
+    let mut bvhs: Vec<(Vec<TriBvhNode>, Option<usize>)> = Vec::with_capacity(meshes.len());
+    for m in meshes {
+        if m.triangles.is_empty() {
+            bvhs.push((Vec::new(), None));
+        } else {
+            let mut nodes = Vec::new();
+            let root = build_tri_bvh(
+                &m.vertices,
+                &m.triangles,
+                (0..m.triangles.len()).collect(),
+                &mut nodes,
+            );
+            bvhs.push((nodes, Some(root)));
+        }
+    }
+    let mut hits = Vec::new();
+    for i in 0..meshes.len() {
+        let Some(root_i) = bvhs[i].1 else { continue };
+        for j in (i + 1)..meshes.len() {
+            let Some(root_j) = bvhs[j].1 else { continue };
+            let pairs = count_bvh_tri_hits(&bvhs[i].0, root_i, &meshes[i], &bvhs[j].0, root_j, &meshes[j]);
+            if pairs > 0 {
+                hits.push(ExactInterferenceHit {
+                    component_a: meshes[i].component_id.clone(),
+                    component_b: meshes[j].component_id.clone(),
+                    colliding_triangle_pairs: pairs,
+                    method: "exact_triangle_bvh".into(),
+                });
+            }
+        }
+    }
+    hits
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BomRow {
     pub part_number: String,
@@ -1948,5 +2218,51 @@ mod tests {
         let err = AssemblyDocument::from_json_str(r#"{"schema_version":"9.0.0","name":"x"}"#)
             .unwrap_err();
         assert!(matches!(err, AssemblyError::UnsupportedSchema { .. }));
+    }
+
+    #[test]
+    fn exact_triangle_bvh_separates_nested_l_brackets_and_catches_point_one_mm_penetration() {
+        let make_box = |id: &str, mn: [f64; 3], mx: [f64; 3]| WorldTriMesh {
+            component_id: id.into(),
+            vertices: vec![
+                [mn[0], mn[1], mn[2]],
+                [mx[0], mn[1], mn[2]],
+                [mx[0], mx[1], mn[2]],
+                [mn[0], mx[1], mn[2]],
+                [mn[0], mn[1], mx[2]],
+                [mx[0], mn[1], mx[2]],
+                [mx[0], mx[1], mx[2]],
+                [mn[0], mx[1], mx[2]],
+            ],
+            triangles: vec![
+                [0, 2, 1], [0, 3, 2],
+                [4, 5, 6], [4, 6, 7],
+                [0, 1, 5], [0, 5, 4],
+                [2, 3, 7], [2, 7, 6],
+                [0, 4, 7], [0, 7, 3],
+                [1, 2, 6], [1, 6, 5],
+            ],
+        };
+        // Component A is an L-bracket built from two boxes occupying [0,10]x[0,2] and [0,2]x[0,10].
+        // Component B sits in the open pocket [3,9]x[3,9]: AABBs overlap completely,
+        // but true geometry has a full 1 mm clearance -> ZERO exact triangle hits!
+        let mut arm_a = make_box("L_bracket", [0.0, 0.0, 0.0], [0.10, 0.02, 0.02]);
+        let arm_b = make_box("L_bracket", [0.0, 0.0, 0.0], [0.02, 0.10, 0.02]);
+        let base_v = arm_a.vertices.len();
+        arm_a.vertices.extend(arm_b.vertices);
+        arm_a
+            .triangles
+            .extend(arm_b.triangles.into_iter().map(|t| [t[0] + base_v, t[1] + base_v, t[2] + base_v]));
+        let nested_clear = make_box("block", [0.03, 0.03, 0.0], [0.09, 0.09, 0.02]);
+        assert!(
+            check_exact_triangle_interference(&[arm_a.clone(), nested_clear]).is_empty(),
+            "nested non-touching L-bracket must produce zero exact hits"
+        );
+        // Move block down by 10.1 mm so it penetrates the horizontal arm by 0.1 mm.
+        let nested_hit = make_box("block", [0.03, 0.0199, 0.0], [0.09, 0.09, 0.02]);
+        let hits = check_exact_triangle_interference(&[arm_a, nested_hit]);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].method, "exact_triangle_bvh");
+        assert!(hits[0].colliding_triangle_pairs > 0);
     }
 }
