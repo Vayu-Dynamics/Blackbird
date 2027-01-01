@@ -208,7 +208,7 @@ pub fn write_verified_screenshot_png(
     let (mut lo, mut hi) = (u16::MAX, 0u16);
     let mut opaque = 0usize;
     let mut sampled = 0usize;
-    for px in rgba.chunks_exact(4).step_by(stride) {
+    for px in rgba.as_chunks::<4>().0.iter().step_by(stride) {
         colours.insert([px[0], px[1], px[2], px[3]]);
         let lum = (px[0] as u16 * 3 + px[1] as u16 * 6 + px[2] as u16) / 10;
         lo = lo.min(lum);
@@ -380,7 +380,7 @@ mod tests {
         let dir = screenshot_dir("blank");
         let path = dir.join("frame.png");
         std::fs::write(&path, b"stale evidence").unwrap();
-        let rgba = vec![24u8, 24, 24, 255].repeat(64 * 64);
+        let rgba = [24u8, 24, 24, 255].repeat(64 * 64);
         let err = write_verified_screenshot_png(&path, 64, 64, &rgba).unwrap_err();
         assert!(err.to_string().contains("screenshot_blank"), "{err}");
         assert!(!path.exists(), "stale PNG must not survive a blank frame");
