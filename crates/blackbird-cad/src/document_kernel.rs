@@ -945,6 +945,18 @@ impl CadDocument {
         let mut current_step: Option<PathBuf> = None;
         let mut current_topology: Option<KernelTopology> = None;
         let mut feature_steps: BTreeMap<String, PathBuf> = BTreeMap::new();
+        let mut prefix_hasher = Sha256::new();
+        prefix_hasher.update(info.backend.as_bytes());
+        prefix_hasher.update(
+            probe
+                .health
+                .backend_version
+                .as_deref()
+                .unwrap_or("unknown")
+                .as_bytes(),
+        );
+        prefix_hasher.update([0u8]);
+        let mut cache_broken = false;
 
         for (index, feature) in part.features.iter().enumerate() {
             let op_name = feature.op.kind_name();
@@ -1171,13 +1183,130 @@ impl CadDocument {
                         spacing_m: [*spacing_x_m, 0.0, 0.0],
                     });
                 }
+                CadOperation::Revolve {
+                    radius_m,
+                    height_m,
+                    ..
+                } => {
+                    op = Some(GeometryOperation::RevolveProfile {
+                        profile_xy_m: vec![
+                            [0.0, 0.0],
+                            [*radius_m, 0.0],
+                            [*radius_m, *height_m],
+                            [0.0, *height_m],
+                        ],
+                        axis_origin_m: [0.0, 0.0, 0.0],
+                        axis_dir: [0.0, 1.0, 0.0],
+                        angle_deg: 360.0,
+                    });
+                }
+                CadOperation::Loft { sections } => {
+                    op = Some(GeometryOperation::LoftProfiles {
+                        profiles: sections.clone(),
+                        ruled: true,
+                    });
+                }
+                CadOperation::Sweep {
+                    profile_xy,
+                    path_xy,
+                } => {
+                    let spine_points_m: Vec<[f64; 3]> =
+                        path_xy.iter().map(|&[x, y]| [x, 0.0, y]).collect();
+                    op = Some(GeometryOperation::SweepProfile {
+                        profile_xy_m: profile_xy.clone(),
+                        spine_points_m,
+                    });
+                }
+                CadOperation::Draft { angle_deg } => {
+                    let base = require_current(&current_step, feature, "draft")?;
+                    op = Some(GeometryOperation::DraftSolid {
+                        input_step: path_string(base),
+                        angle_deg: *angle_deg,
+                        neutral_origin_m: [0.0, 0.0, 0.0],
+                        neutral_normal: [0.0, 0.0, 1.0],
+                        pull_dir: [0.0, 0.0, 1.0],
+                        face_ids: None,
+                    });
+                }
+                CadOperation::Slot { length_m, width_m } => {
+                    use crate::kernel::protocol::WireSegment as KerWire;
+                    let base = require_current(&current_step, feature, "slot")?;
+                    let r = 0.5 * width_m;
+                    let half_straight = (0.5 * length_m - r).max(0.0);
+                    let segments = if half_straight > 1e-9 {
+                        vec![
+                            KerWire::Line {
+                                start: [-half_straight, -r],
+                                end: [half_straight, -r],
+                            },
+                            KerWire::Arc {
+                                center: [half_straight, 0.0],
+                                radius_m: r,
+                                start_deg: 270.0,
+                                end_deg: 90.0,
+                            },
+                            KerWire::Line {
+                                start: [half_straight, r],
+                                end: [-half_straight, r],
+                            },
+                            KerWire::Arc {
+                                center: [-half_straight, 0.0],
+                                radius_m: r,
+                                start_deg: 90.0,
+                                end_deg: 270.0,
+                            },
+                        ]
+                    } else {
+                        vec![KerWire::Circle {
+                            center: [0.0, 0.0],
+                            radius_m: r,
+                        }]
+                    };
+                    op = Some(GeometryOperation::PocketWire {
+                        base_step: path_string(base),
+                        segments,
+                        depth_m: 0.0,
+                        through_all: true,
+                    });
+                }
+                CadOperation::Rib {
+                    thickness_m,
+                    height_m,
+                } => {
+                    let half_t = 0.5 * thickness_m;
+                    op = Some(GeometryOperation::ExtrudeProfile {
+                        profile_xy_m: vec![
+                            [-half_t, -half_t],
+                            [half_t, -half_t],
+                            [half_t, half_t],
+                            [-half_t, half_t],
+                        ],
+                        depth_m: *height_m,
+                        symmetric: false,
+                    });
+                }
+                CadOperation::Groove { radius_m, width_m } => {
+                    let base = require_current(&current_step, feature, "groove")?;
+                    let half_w = 0.5 * width_m;
+                    op = Some(GeometryOperation::Pocket {
+                        base_step: path_string(base),
+                        profile_xy_m: vec![
+                            [-*radius_m, -half_w],
+                            [*radius_m, -half_w],
+                            [*radius_m, half_w],
+                            [-*radius_m, half_w],
+                        ],
+                        depth_m: half_w,
+                        through_all: false,
+                    });
+                }
                 other => {
                     return Err(DocumentError::UnsupportedFeature {
                         feature: feature.id.clone(),
                         op: op_name.to_string(),
                         status: "design-only".into(),
                         detail: format!(
-                            "exact kernel has no bb-geom/1 operation for '{}'; use Box, Cylinder, Extrude, ExtrudeWire, PocketAt, PocketWireAt, HoleAt, Boolean, Fillet, Chamfer, Shell, Transform, Mirror or LinearPattern",
+                            "exact kernel has no bb-geom/1 operation for '{}'; use Box, Cylinder, Extrude, ExtrudeWire, PocketAt, PocketWireAt, HoleAt, Boolean, Fillet, Chamfer, Shell, Transform, Mirror, LinearPattern, Revolve, Loft, Sweep, Draft, Slot, Rib or Groove",
                             other.kind_name()
                         ),
                     });
@@ -1195,6 +1324,57 @@ impl CadDocument {
                     ),
                 });
             }
+            // Cumulative SHA-256 prefix hash: if this feature and every upstream
+            // dependency are unchanged and the cached STEP + topology sidecar
+            // exist and validate, skip invoking the exact geometry kernel.
+            let op_json = serde_json::to_vec(&kernel_op).map_err(|e| DocumentError::Evaluation {
+                feature: feature.id.clone(),
+                message: format!("serializing kernel op for prefix cache: {e}"),
+            })?;
+            prefix_hasher.update(feature.id.as_bytes());
+            prefix_hasher.update([0u8]);
+            prefix_hasher.update(&op_json);
+            prefix_hasher.update([0u8]);
+            let prefix_hash: String = prefix_hasher
+                .clone()
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let sidecar_path = out_dir.join(format!("{}-{}.cache.json", feature.id, op_name));
+            if !cache_broken && step_path.exists() && sidecar_path.exists() {
+                if let Ok(raw) = std::fs::read_to_string(&sidecar_path) {
+                    #[derive(serde::Deserialize)]
+                    struct PrefixCacheEntry {
+                        prefix_hash: String,
+                        op_name: String,
+                        topology: KernelTopology,
+                    }
+                    if let Ok(entry) = serde_json::from_str::<PrefixCacheEntry>(&raw) {
+                        if entry.prefix_hash == prefix_hash
+                            && entry.op_name == op_name_kernel
+                            && entry.topology.valid
+                            && entry.topology.solid_count > 0
+                            && entry.topology.volume_m3.is_finite()
+                            && entry.topology.volume_m3 > 0.0
+                        {
+                            feature_steps.insert(feature.id.clone(), step_path.clone());
+                            current_step = Some(step_path.clone());
+                            current_topology = Some(entry.topology);
+                            statuses.push(feature_status(
+                                feature,
+                                "cached",
+                                None,
+                                Some(op_name_kernel),
+                                Some(path_string(&step_path)),
+                            ));
+                            active += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            cache_broken = true;
             let mut request = GeometryRequest::new(std::mem::take(&mut request_id), kernel_op);
             request.output = OutputSpec {
                 step_path: Some(path_string(&step_path)),
@@ -1261,6 +1441,15 @@ impl CadDocument {
                         step_path.display()
                     ),
                 });
+            }
+            // Persist prefix-hash sidecar so subsequent edits downstream skip
+            // re-executing this unchanged upstream feature.
+            if let Ok(bytes) = serde_json::to_vec(&serde_json::json!({
+                "prefix_hash": prefix_hash,
+                "op_name": op_name_kernel,
+                "topology": &topology,
+            })) {
+                let _ = std::fs::write(&sidecar_path, bytes);
             }
             feature_steps.insert(feature.id.clone(), step_path.clone());
             current_step = Some(step_path.clone());
@@ -1563,6 +1752,21 @@ fn kernel_wire_segments(
             Doc::Circle { center, radius_m } => Ker::Circle {
                 center: *center,
                 radius_m: *radius_m,
+            },
+            Doc::Ellipse {
+                center,
+                major_radius_m,
+                minor_radius_m,
+                rotation_deg,
+            } => Ker::Ellipse {
+                center: *center,
+                major_radius_m: *major_radius_m,
+                minor_radius_m: *minor_radius_m,
+                rotation_deg: *rotation_deg,
+            },
+            Doc::Spline { points, closed } => Ker::Spline {
+                points: points.clone(),
+                closed: *closed,
             },
         })
         .collect()
@@ -2101,5 +2305,130 @@ mod tests {
         };
         let err = model.validate().unwrap_err().to_string();
         assert!(err.contains("binding.solver_scene_hash"), "{err}");
+    }
+
+    #[test]
+    fn recompute_exact_reuses_prefix_cache_when_unchanged() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingKernel {
+            step_calls: AtomicUsize,
+            caps: crate::kernel::KernelCapabilities,
+        }
+        impl GeometryKernel for CountingKernel {
+            fn info(&self) -> crate::kernel::KernelInfo {
+                crate::kernel::KernelInfo {
+                    backend: "counting-mock".into(),
+                    protocol: crate::kernel::PROTOCOL_ID.into(),
+                    executable: None,
+                    version_hint: Some("v1".into()),
+                }
+            }
+            fn probe(&self, _cancel: &CancelToken) -> Result<crate::kernel::KernelProbe, KernelError> {
+                Ok(crate::kernel::KernelProbe {
+                    info: self.info(),
+                    health: crate::kernel::KernelHealth {
+                        healthy: true,
+                        detail: "ok".into(),
+                        backend_version: Some("v1".into()),
+                    },
+                    capabilities: self.caps.clone(),
+                })
+            }
+            fn execute(
+                &self,
+                request: &GeometryRequest,
+                _cancel: &CancelToken,
+            ) -> Result<crate::kernel::GeometryResponse, KernelError> {
+                let mut resp = crate::kernel::GeometryResponse {
+                    protocol: crate::kernel::PROTOCOL_ID.into(),
+                    request_id: request.request_id.clone(),
+                    backend: "counting-mock".into(),
+                    backend_version: Some("v1".into()),
+                    ok: true,
+                    capabilities: None,
+                    output_step: None,
+                    output_tessellation: None,
+                    tessellation_triangles: None,
+                    measured: None,
+                    topology: None,
+                    tessellation_provenance: None,
+                    error: None,
+                };
+                let topo = KernelTopology {
+                    valid: true,
+                    solid_count: 1,
+                    volume_m3: 1.0e-4,
+                    area_m2: 0.016,
+                    bbox_min_m: [0.0, 0.0, 0.0],
+                    bbox_max_m: [0.1, 0.05, 0.02],
+                    faces: Vec::new(),
+                    edges: Vec::new(),
+                };
+                match &request.operation {
+                    GeometryOperation::Tessellate { .. } => {
+                        let stl = request.output.stl_path.as_ref().unwrap();
+                        std::fs::write(
+                            stl,
+                            "solid tet\n\
+ facet normal 0 0 -1\n  outer loop\n   vertex 0 0 0\n   vertex 0 0.05 0\n   vertex 0.1 0 0\n  endloop\n endfacet\n\
+ facet normal 0 -1 0\n  outer loop\n   vertex 0 0 0\n   vertex 0.1 0 0\n   vertex 0 0 0.02\n  endloop\n endfacet\n\
+ facet normal -1 0 0\n  outer loop\n   vertex 0 0 0\n   vertex 0 0 0.02\n   vertex 0 0.05 0\n  endloop\n endfacet\n\
+ facet normal 1 1 1\n  outer loop\n   vertex 0.1 0 0\n   vertex 0 0.05 0\n   vertex 0 0 0.02\n  endloop\n endfacet\n\
+endsolid tet\n",
+                        )
+                        .unwrap();
+                        resp.output_tessellation = Some(stl.clone());
+                        resp.tessellation_triangles = Some(4);
+                    }
+                    _ => {
+                        self.step_calls.fetch_add(1, Ordering::SeqCst);
+                        let step = request.output.step_path.as_ref().unwrap();
+                        std::fs::write(step, "ISO-10303-21;\nEND-ISO-10303-21;\n").unwrap();
+                        resp.output_step = Some(step.clone());
+                        resp.topology = Some(topo);
+                    }
+                }
+                Ok(resp)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "bb-prefix-cache-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut doc = CadDocument::new("prefix-cache-doc");
+        let part_id = doc.add_part("Part1");
+        doc.add_feature(
+            &part_id,
+            "BaseBox",
+            CadOperation::Box {
+                width_m: 0.1,
+                height_m: 0.05,
+                depth_m: 0.02,
+            },
+            vec![],
+        )
+        .unwrap();
+        let kernel = CountingKernel {
+            step_calls: AtomicUsize::new(0),
+            caps: crate::kernel::occt::occt_capabilities(),
+        };
+        let cancel = CancelToken::new();
+
+        let first = doc.recompute_exact(&part_id, &kernel, &dir, &cancel).unwrap();
+        assert_eq!(first.statuses[0].status, "evaluated");
+        assert_eq!(kernel.step_calls.load(Ordering::SeqCst), 1);
+
+        let second = doc.recompute_exact(&part_id, &kernel, &dir, &cancel).unwrap();
+        assert_eq!(second.statuses[0].status, "cached");
+        assert_eq!(
+            kernel.step_calls.load(Ordering::SeqCst),
+            1,
+            "cached feature must not re-invoke kernel"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
