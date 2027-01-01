@@ -64,6 +64,17 @@ cp docs/ALPHA_QUICKSTART.md "$STAGE/QUICKSTART.md"
 cp README.md "$STAGE/README.md"
 cp crates/blackbird-core/templates/first_flight_naca0012.json "$STAGE/examples/first_flight_naca0012.json"
 cp cases/wing_vlm_re1e6/scene.json "$STAGE/examples/wing_vlm_re1e6.json"
+# Runtime data + docs the bundle itself references: structures scenes load
+# materials/*.json from beside the scene or the CWD (not embedded), and
+# QUICKSTART/README point at docs/*.md, Mods.md and the scripting example.
+# Fail loudly if any is missing rather than shipping a broken first run.
+mkdir -p "$STAGE/materials" "$STAGE/docs" "$STAGE/scripts/examples"
+cp materials/*.json "$STAGE/materials/"
+for d in KNOWN_LIMITATIONS MODULE_MAP VALIDATION_GATES KERNEL_MODS SCRIPTING; do
+  cp "docs/$d.md" "$STAGE/docs/$d.md"
+done
+cp Mods.md "$STAGE/Mods.md"
+cp scripts/examples/polar_sweep.rn "$STAGE/scripts/examples/polar_sweep.rn"
 for f in LICENSE NOTICE; do
   if [ -f "$f" ]; then cp "$f" "$STAGE/$f"; fi
 done
@@ -129,6 +140,9 @@ tar -C "$OUT_DIR" -czf "$TAR" "$STAGE_NAME"
 
 TAR_BYTES="$(wc -c < "$TAR" | tr -d ' ')"
 TAR_SHA="$(sha256sum "$TAR" | awk '{print $1}')"
+# Sidecar so a downloader can verify without trusting package.json/VERSION.json
+# inside the archive: `sha256sum -c blackbird-alpha-<version>-linux-x64.tar.gz.sha256`
+printf '%s  %s\n' "$TAR_SHA" "$(basename "$TAR")" > "$TAR.sha256"
 echo "{"
 echo "  \"tar\": \"$ROOT/$TAR\","
 echo "  \"tar_bytes\": $TAR_BYTES,"
