@@ -468,6 +468,120 @@ pub fn solve_two_bar_riks_snap_through(
     Ok((w_hist, f_hist))
 }
 
+/// Computes exact **Total Lagrangian** deformation gradient `F`, Green-Lagrange
+/// finite strain `E = 0.5 * (F^T * F - I)`, and 2nd Piola-Kirchhoff stress
+/// `S = lambda * tr(E) * I + 2 * mu * E` (Saint Venant-Kirchhoff hyperelasticity)
+/// for a finite-displacement `Tet4` element (exact frame indifference under
+/// arbitrary rigid-body rotation!).
+/// `(F, green_lagrange_strain_voigt, pk2_stress_voigt)` returned by
+/// [`tet4_total_lagrangian_pk2`].
+pub type TotalLagState = ([[f64; 3]; 3], [f64; 6], [f64; 6]);
+
+pub fn tet4_total_lagrangian_pk2(
+    pts_ref: [[f64; 3]; 4],
+    u_disp: [[f64; 3]; 4],
+    e_pa: f64,
+    nu: f64,
+) -> Result<TotalLagState, NlFeaError> {
+    if !(e_pa.is_finite() && e_pa > 0.0 && nu.is_finite() && nu > -1.0 && nu < 0.5) {
+        return Err(NlFeaError::InvalidParam("invalid E or nu for Total Lagrangian Tet4".into()));
+    }
+    let mat_col = |p: [[f64; 3]; 4]| -> [[f64; 3]; 3] {
+        [
+            [p[1][0] - p[0][0], p[2][0] - p[0][0], p[3][0] - p[0][0]],
+            [p[1][1] - p[0][1], p[2][1] - p[0][1], p[3][1] - p[0][1]],
+            [p[1][2] - p[0][2], p[2][2] - p[0][2], p[3][2] - p[0][2]],
+        ]
+    };
+    let pts_cur: [[f64; 3]; 4] = [
+        [pts_ref[0][0] + u_disp[0][0], pts_ref[0][1] + u_disp[0][1], pts_ref[0][2] + u_disp[0][2]],
+        [pts_ref[1][0] + u_disp[1][0], pts_ref[1][1] + u_disp[1][1], pts_ref[1][2] + u_disp[1][2]],
+        [pts_ref[2][0] + u_disp[2][0], pts_ref[2][1] + u_disp[2][1], pts_ref[2][2] + u_disp[2][2]],
+        [pts_ref[3][0] + u_disp[3][0], pts_ref[3][1] + u_disp[3][1], pts_ref[3][2] + u_disp[3][2]],
+    ];
+    let x0 = mat_col(pts_ref);
+    let xt = mat_col(pts_cur);
+    let det0 = x0[0][0] * (x0[1][1] * x0[2][2] - x0[1][2] * x0[2][1])
+        - x0[0][1] * (x0[1][0] * x0[2][2] - x0[1][2] * x0[2][0])
+        + x0[0][2] * (x0[1][0] * x0[2][1] - x0[1][1] * x0[2][0]);
+    if !det0.is_finite() || det0.abs() <= 1e-24 {
+        return Err(NlFeaError::InvalidParam("degenerate reference Tet4 in Total Lagrangian kernel".into()));
+    }
+    let inv0 = 1.0 / det0;
+    let x0_inv = [
+        [(x0[1][1] * x0[2][2] - x0[1][2] * x0[2][1]) * inv0, (x0[0][2] * x0[2][1] - x0[0][1] * x0[2][2]) * inv0, (x0[0][1] * x0[1][2] - x0[0][2] * x0[1][1]) * inv0],
+        [(x0[1][2] * x0[2][0] - x0[1][0] * x0[2][2]) * inv0, (x0[0][0] * x0[2][2] - x0[0][2] * x0[2][0]) * inv0, (x0[0][2] * x0[1][0] - x0[0][0] * x0[1][2]) * inv0],
+        [(x0[1][0] * x0[2][1] - x0[1][1] * x0[2][0]) * inv0, (x0[0][1] * x0[2][0] - x0[0][0] * x0[2][1]) * inv0, (x0[0][0] * x0[1][1] - x0[0][1] * x0[1][0]) * inv0],
+    ];
+    let mut f = [[0.0_f64; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            f[i][j] = xt[i][0] * x0_inv[0][j] + xt[i][1] * x0_inv[1][j] + xt[i][2] * x0_inv[2][j];
+        }
+    }
+    // Right Cauchy-Green C = F^T * F, Green-Lagrange E = 0.5 * (C - I)
+    let mut c = [[0.0_f64; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            c[i][j] = f[0][i] * f[0][j] + f[1][i] * f[1][j] + f[2][i] * f[2][j];
+        }
+    }
+    let e_gl = [
+        0.5 * (c[0][0] - 1.0),
+        0.5 * (c[1][1] - 1.0),
+        0.5 * (c[2][2] - 1.0),
+        c[0][1], // engineering shear 2*E_xy
+        c[1][2],
+        c[0][2],
+    ];
+    let mu = e_pa / (2.0 * (1.0 + nu));
+    let lam = e_pa * nu / ((1.0 + nu) * (1.0 - 2.0 * nu));
+    let tr_e = e_gl[0] + e_gl[1] + e_gl[2];
+    let pk2 = [
+        lam * tr_e + 2.0 * mu * e_gl[0],
+        lam * tr_e + 2.0 * mu * e_gl[1],
+        lam * tr_e + 2.0 * mu * e_gl[2],
+        mu * e_gl[3],
+        mu * e_gl[4],
+        mu * e_gl[5],
+    ];
+    Ok((f, e_gl, pk2))
+}
+
+/// Coupled active-set **Augmented Lagrangian** contact equilibrium solver for
+/// an elastic body of stiffness `k_body` pressed by force `f_applied` across an
+/// initial gap `gap_0` onto a rigid contact plane (zero residual penetration!).
+pub fn solve_augmented_lagrangian_contact(
+    k_body: f64,
+    f_applied: f64,
+    gap_0: f64,
+    k_penalty: f64,
+    max_iters: usize,
+) -> Result<(f64, f64), NlFeaError> {
+    if !(k_body > 0.0 && k_penalty > 0.0 && f_applied.is_finite() && gap_0 >= 0.0 && max_iters > 0) {
+        return Err(NlFeaError::InvalidParam("invalid ALM contact parameters".into()));
+    }
+    let mut lam = 0.0_f64;
+    let mut u = 0.0_f64;
+    for _ in 0..max_iters {
+        // Trial free displacement with current Lagrange multiplier
+        let u_free = (f_applied - lam) / k_body;
+        if u_free <= gap_0 {
+            u = u_free;
+            lam = 0.0;
+            break;
+        }
+        // Active contact: solve (k_body + k_penalty) * u = f_applied + k_penalty * gap_0 - lam
+        u = (f_applied + k_penalty * gap_0 - lam) / (k_body + k_penalty);
+        let pen = u - gap_0;
+        lam = (lam + k_penalty * pen).max(0.0);
+        if pen.abs() <= 1e-12 * gap_0.max(1.0) {
+            break;
+        }
+    }
+    Ok((u, lam))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,5 +695,36 @@ mod tests {
         let last_f = *f_hist.last().unwrap();
         let last_w = *w_hist.last().unwrap();
         assert!(last_w > h * 0.8 && last_f < f_peak, "did not trace post-peak snap-through: w={last_w} f={last_f} peak={f_peak}");
+    }
+
+    #[test]
+    fn total_lagrangian_is_frame_indifferent_under_60deg_rigid_rotation() {
+        let pts = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let th = 60.0_f64.to_radians();
+        let (ct, st) = (th.cos(), th.sin());
+        let mut u = [[0.0_f64; 3]; 4];
+        for (i, p) in pts.iter().enumerate() {
+            let rx = ct * p[0] - st * p[1];
+            let ry = st * p[0] + ct * p[1];
+            u[i] = [rx - p[0] + 0.5, ry - p[1] - 0.3, 0.7];
+        }
+        let (_f, e_gl, pk2) = tet4_total_lagrangian_pk2(pts, u, 200e9, 0.3).unwrap();
+        for &ev in &e_gl {
+            assert!(ev.abs() < 1e-12, "rigid 60deg rotation must give zero Green-Lagrange strain, got {ev}");
+        }
+        for &sv in &pk2 {
+            assert!(sv.abs() < 1e-3, "rigid 60deg rotation must give zero PK2 stress, got {sv}");
+        }
+    }
+
+    #[test]
+    fn augmented_lagrangian_contact_enforces_zero_penetration_and_exact_reaction() {
+        let (u, lam) = solve_augmented_lagrangian_contact(1000.0, 2500.0, 1.0, 1e5, 40).unwrap();
+        assert!((u - 1.0).abs() < 1e-10, "ALM residual penetration u={u}");
+        assert!((lam - 1500.0).abs() < 1e-6, "exact contact reaction is 2500 - 1000*1 = 1500 N, got {lam}");
+        // Open gap case
+        let (u_open, lam_open) = solve_augmented_lagrangian_contact(1000.0, 500.0, 1.0, 1e5, 40).unwrap();
+        assert!((u_open - 0.5).abs() < 1e-12);
+        assert_eq!(lam_open, 0.0);
     }
 }
