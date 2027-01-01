@@ -65,6 +65,18 @@ try {
     Copy-Item -LiteralPath "README.md" -Destination (Join-Path $stage "README.md")
     Copy-Item -LiteralPath "crates\blackbird-core\templates\first_flight_naca0012.json" -Destination (Join-Path $stage "examples\first_flight_naca0012.json")
     Copy-Item -LiteralPath "cases\wing_vlm_re1e6\scene.json" -Destination (Join-Path $stage "examples\wing_vlm_re1e6.json")
+    # Runtime data + docs the bundle itself references: structures scenes load
+    # materials/*.json from beside the scene or the CWD (not embedded), and
+    # QUICKSTART/README point at docs/*.md, Mods.md and the scripting example.
+    foreach ($d in @("materials", "docs", "scripts\examples")) {
+        New-Item -ItemType Directory -Path (Join-Path $stage $d) -Force | Out-Null
+    }
+    Copy-Item -Path "materials\*.json" -Destination (Join-Path $stage "materials") -ErrorAction Stop
+    foreach ($d in @("KNOWN_LIMITATIONS", "MODULE_MAP", "VALIDATION_GATES", "KERNEL_MODS", "SCRIPTING")) {
+        Copy-Item -LiteralPath "docs\$d.md" -Destination (Join-Path $stage "docs\$d.md") -ErrorAction Stop
+    }
+    Copy-Item -LiteralPath "Mods.md" -Destination (Join-Path $stage "Mods.md") -ErrorAction Stop
+    Copy-Item -LiteralPath "scripts\examples\polar_sweep.rn" -Destination (Join-Path $stage "scripts\examples\polar_sweep.rn") -ErrorAction Stop
     foreach ($f in @("LICENSE", "NOTICE")) {
         if (Test-Path -LiteralPath $f) { Copy-Item -LiteralPath $f -Destination (Join-Path $stage $f) }
     }
@@ -108,6 +120,7 @@ try {
         zip            = $zipPath
         zip_bytes      = (Get-Item -LiteralPath $zipPath).Length
         zip_sha256     = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+        # Sidecar checksum next to the zip (written below before output)
         exe_sha256     = $sha
         version        = $verOut
         ui_included    = $includeUi
@@ -115,6 +128,8 @@ try {
         ui_exe_sha256  = $uiSha
         files          = @(Get-ChildItem -Recurse -File -LiteralPath $stage | ForEach-Object { $_.FullName.Substring($stageAbs.Length + 1) } | Sort-Object)
     }
+    # Sidecar so a downloader can verify without trusting files inside the zip.
+    [System.IO.File]::WriteAllText("$zipPath.sha256", ("{0}  {1}`n" -f $summary.zip_sha256, (Split-Path -Leaf $zipPath)), $enc)
     $summary | ConvertTo-Json -Depth 4
 } finally {
     Pop-Location
