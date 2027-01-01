@@ -187,37 +187,56 @@ impl LauncherPanel {
         Some(notice)
     }
 
-    /// Saves the selection; returns whether the file was written.
-    /// The notice always says what happened, success or failure.
-    fn save(&mut self) -> bool {
-        if let Some(parent) = std::path::Path::new(&self.save_path).parent() {
-            if !parent.as_os_str().is_empty() {
-                if let Err(e) = std::fs::create_dir_all(parent) {
-                    self.notice = format!("Creating config dir {} failed: {e}", parent.display());
-                    return false;
-                }
-            }
-        }
-        match std::fs::write(&self.save_path, self.selection.to_json()) {
-            Ok(()) => {
-                self.notice = format!(
-                    "Saved {} (selection {}) — boot with --launcher {} or ${}",
-                    self.save_path,
+    /// Persist the selection atomically (shared temp+sync+rename with a
+    /// `.bak` of the previous file). Returns the notice on success and
+    /// the refusal on failure; `self.notice` mirrors either, so a caller
+    /// that closes the window can never discard a failed save.
+    pub fn save(&mut self) -> Result<String, String> {
+        let path = self.save_path.trim().to_string();
+        let result = if path.is_empty() {
+            Err("launcher_save_path_empty: enter a launcher.json path before saving".to_string())
+        } else {
+            blackbird_core::io::atomic_write_bytes_with_backup(
+                std::path::Path::new(&path),
+                self.selection.to_json().as_bytes(),
+            )
+            .map(|()| {
+                format!(
+                    "Saved {} (selection {}) — applies on next launch with --launcher {} or ${}; this session is unchanged",
+                    path,
                     &self.selection.selection_hash()[..12],
-                    self.save_path,
+                    path,
                     blackbird_core::LAUNCHER_ENV_VAR
-                );
-                true
-            }
-            Err(e) => {
-                self.notice = format!("Saving {} failed: {e}", self.save_path);
-                false
-            }
+                )
+            })
+            .map_err(|e| format!("Saving {path} failed: {e} — selection not saved"))
+        };
+        match &result {
+            Ok(notice) | Err(notice) => self.notice = notice.clone(),
         }
+        result
     }
 
-    /// Render the launcher window. Returns `Some(notice)` when the user
-    /// clicks Launch (selection saved + window closes), for the status bar.
+    /// "Launch" from inside an already-running GUI cannot re-gate this
+    /// session, so it is honestly save-for-next-launch: `Ok(notice)`
+    /// only when the file actually persisted (the caller may then
+    /// close), `Err(notice)` when it did not (the caller must keep the
+    /// window open so the failure is seen and can be fixed).
+    pub fn save_for_next_launch(&mut self) -> Result<String, String> {
+        self.save().map(|_| {
+            format!(
+                "Launcher: {} profile, {} modules, selection {} saved to {} — applies on next launch; this session is unchanged",
+                self.selection.profile.label(),
+                self.selection.enabled_modules.len(),
+                &self.selection.selection_hash()[..12],
+                self.save_path.trim()
+            )
+        })
+    }
+
+    /// Render the launcher window. Returns `Some(notice)` only when the
+    /// selection was saved for the next launch and the window closes,
+    /// for the status bar. A failed save keeps the window open.
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -282,10 +301,12 @@ impl LauncherPanel {
                         } else {
                             format!("{}\n{} modules", profile.label(), count)
                         };
-                        if ui.selectable_label(selected, label).clicked()
-                            && profile != LauncherProfile::Custom
-                        {
-                            self.apply_profile(profile);
+                        if ui.selectable_label(selected, label).clicked() {
+                            if profile == LauncherProfile::Custom {
+                                self.notice = "Custom is not a preset: toggle modules below and the profile becomes Custom".into();
+                            } else {
+                                self.apply_profile(profile);
+                            }
                         }
                     }
                 });
@@ -361,20 +382,20 @@ impl LauncherPanel {
                     cols[1].separator();
                     cols[1].label("launcher.json path:");
                     cols[1].text_edit_singleline(&mut self.save_path);
+                    cols[1].label("Selection applies on next launch; this session is unchanged.");
                     if cols[1].button("Save selection").clicked() {
-                        self.save();
+                        let _ = self.save();
                     }
-                    if cols[1].button("Launch Blackbird").clicked() && self.save() {
-                        // Only close on a written selection: closing on a
-                        // failed save hid the failure notice inside the
-                        // closed window and reported a launch that never
-                        // persisted.
-                        launched = Some(format!(
-                            "Launcher: {} profile, {} modules, selection {}",
-                            self.selection.profile.label(),
-                            sum.modules_on,
-                            &self.selection.selection_hash()[..12]
-                        ));
+                    if cols[1]
+                        .button("Save for next launch & close")
+                        .on_hover_text("Writes launcher.json atomically, then closes. On failure the window stays open with the reason.")
+                        .clicked()
+                    {
+                        // Only a persisted selection may close the window;
+                        // on failure self.notice carries the reason.
+                        if let Ok(notice) = self.save_for_next_launch() {
+                            launched = Some(notice);
+                        }
                     }
                     if cols[1].button("Reset to Fixed-wing").clicked() {
                         self.apply_profile(LauncherProfile::FixedWing);
@@ -473,10 +494,10 @@ mod tests {
         let blocker = dir.join("blocker");
         std::fs::write(&blocker, b"x").unwrap();
         panel.save_path = blocker.join("launcher.json").display().to_string();
-        assert!(!panel.save(), "{}", panel.notice);
+        assert!(panel.save().is_err(), "{}", panel.notice);
         assert!(panel.notice.contains("failed"), "{}", panel.notice);
         panel.save_path = dir.join("launcher.json").display().to_string();
-        assert!(panel.save(), "{}", panel.notice);
+        assert!(panel.save().is_ok(), "{}", panel.notice);
         assert!(panel.notice.contains("Saved"), "{}", panel.notice);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -503,5 +524,80 @@ mod tests {
         assert!(notice.contains("rejected"), "{notice}");
         assert_eq!(panel.selection.selection_hash(), before);
         assert!(panel.proposal.is_none());
+    }
+
+    fn panel_at(save_path: String) -> LauncherPanel {
+        LauncherPanel {
+            selection: LauncherSelection::from_profile(LauncherProfile::KernelOnly).unwrap(),
+            proposal: None,
+            save_path,
+            notice: String::new(),
+            tools: None,
+            tools_rx: None,
+        }
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bb-launcher-save-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn save_persists_atomically_and_round_trips() {
+        let dir = temp_dir("roundtrip");
+        let path = dir.join("nested").join("launcher.json");
+        let mut panel = panel_at(path.to_string_lossy().into_owned());
+        let notice = panel.save().expect("save succeeds");
+        assert!(notice.contains("next launch"), "{notice}");
+        assert!(notice.contains("this session is unchanged"), "{notice}");
+        let loaded =
+            LauncherSelection::from_json(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(loaded.selection_hash(), panel.selection.selection_hash());
+        // Second save keeps the previous file as .bak.
+        panel
+            .selection
+            .set_module("C11", true)
+            .expect("toggle on");
+        panel.save().expect("second save succeeds");
+        let backup = blackbird_core::io::backup_path_for(&path);
+        let backed_up =
+            LauncherSelection::from_json(&std::fs::read_to_string(&backup).unwrap()).unwrap();
+        assert_ne!(backed_up.selection_hash(), panel.selection.selection_hash());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_save_refuses_launch_instead_of_closing_silently() {
+        let dir = temp_dir("blocked");
+        std::fs::create_dir_all(&dir).unwrap();
+        // save_path is an existing directory: the write must fail.
+        let mut panel = panel_at(dir.to_string_lossy().into_owned());
+        let err = panel.save().expect_err("saving onto a directory fails");
+        assert!(err.contains("failed"), "{err}");
+        assert!(err.contains("not saved"), "{err}");
+        assert_eq!(panel.notice, err);
+        // Launch must refuse too, so show() keeps the window open.
+        assert!(panel.save_for_next_launch().is_err());
+        // Empty path is refused by name, not written to cwd.
+        let mut panel = panel_at("   ".into());
+        let err = panel.save().expect_err("empty path refused");
+        assert!(err.contains("launcher_save_path_empty"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_for_next_launch_only_succeeds_when_persisted() {
+        let dir = temp_dir("launch");
+        let path = dir.join("launcher.json");
+        let mut panel = panel_at(path.to_string_lossy().into_owned());
+        let notice = panel.save_for_next_launch().expect("persisted");
+        assert!(notice.contains("applies on next launch"), "{notice}");
+        assert!(notice.contains("this session is unchanged"), "{notice}");
+        assert!(path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
