@@ -160,6 +160,18 @@ pub enum WireSegment {
         center: [f64; 2],
         radius_m: f64,
     },
+    Ellipse {
+        center: [f64; 2],
+        major_radius_m: f64,
+        minor_radius_m: f64,
+        #[serde(default)]
+        rotation_deg: f64,
+    },
+    Spline {
+        points: Vec<[f64; 2]>,
+        #[serde(default)]
+        closed: bool,
+    },
 }
 
 /// One kernel operation. The tag `op` is reserved for the operation name; the
@@ -265,12 +277,40 @@ pub enum GeometryOperation {
         count: usize,
         spacing_m: [f64; 3],
     },
+    RevolveProfile {
+        profile_xy_m: Vec<[f64; 2]>,
+        axis_origin_m: [f64; 3],
+        axis_dir: [f64; 3],
+        angle_deg: f64,
+    },
+    SweepProfile {
+        profile_xy_m: Vec<[f64; 2]>,
+        spine_points_m: Vec<[f64; 3]>,
+    },
+    LoftProfiles {
+        profiles: Vec<Vec<[f64; 3]>>,
+        #[serde(default = "default_true")]
+        ruled: bool,
+    },
+    DraftSolid {
+        input_step: String,
+        angle_deg: f64,
+        neutral_origin_m: [f64; 3],
+        neutral_normal: [f64; 3],
+        pull_dir: [f64; 3],
+        #[serde(default)]
+        face_ids: Option<Vec<usize>>,
+    },
     Tessellate {
         input_step: String,
     },
     Measure {
         input_step: String,
     },
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl GeometryOperation {
@@ -292,6 +332,10 @@ impl GeometryOperation {
             Self::TransformSolid { .. } => "transform_solid",
             Self::MirrorSolid { .. } => "mirror_solid",
             Self::LinearPatternSolid { .. } => "linear_pattern_solid",
+            Self::RevolveProfile { .. } => "revolve_profile",
+            Self::SweepProfile { .. } => "sweep_profile",
+            Self::LoftProfiles { .. } => "loft_profiles",
+            Self::DraftSolid { .. } => "draft_solid",
             Self::Tessellate { .. } => "tessellate",
             Self::Measure { .. } => "measure",
         }
@@ -315,6 +359,10 @@ impl GeometryOperation {
                 | Self::TransformSolid { .. }
                 | Self::MirrorSolid { .. }
                 | Self::LinearPatternSolid { .. }
+                | Self::RevolveProfile { .. }
+                | Self::SweepProfile { .. }
+                | Self::LoftProfiles { .. }
+                | Self::DraftSolid { .. }
         )
     }
 
@@ -521,6 +569,93 @@ impl GeometryOperation {
                 }
                 require_step_output(output)
             }
+            Self::RevolveProfile {
+                profile_xy_m,
+                axis_origin_m,
+                axis_dir,
+                angle_deg,
+            } => {
+                validate_profile_xy(profile_xy_m)?;
+                let len2: f64 = axis_dir.iter().map(|v| v * v).sum();
+                if axis_origin_m.iter().any(|v| !v.is_finite())
+                    || axis_dir.iter().any(|v| !v.is_finite())
+                    || len2 <= 0.0
+                {
+                    return Err(KernelError::InvalidRequest {
+                        field: "operation.axis_dir".into(),
+                        message: "axis_origin_m and axis_dir must be finite with non-zero axis_dir".into(),
+                    });
+                }
+                if !angle_deg.is_finite() || *angle_deg <= 0.0 || *angle_deg > 360.0 {
+                    return Err(KernelError::InvalidRequest {
+                        field: "operation.angle_deg".into(),
+                        message: format!("must be in (0, 360], got {angle_deg}"),
+                    });
+                }
+                require_step_output(output)
+            }
+            Self::SweepProfile {
+                profile_xy_m,
+                spine_points_m,
+            } => {
+                validate_profile_xy(profile_xy_m)?;
+                if spine_points_m.len() < 2
+                    || spine_points_m.iter().flatten().any(|v| !v.is_finite())
+                {
+                    return Err(KernelError::InvalidRequest {
+                        field: "operation.spine_points_m".into(),
+                        message: "need at least 2 finite 3D spine points".into(),
+                    });
+                }
+                require_step_output(output)
+            }
+            Self::LoftProfiles { profiles, .. } => {
+                if profiles.len() < 2 {
+                    return Err(KernelError::InvalidRequest {
+                        field: "operation.profiles".into(),
+                        message: "loft requires at least 2 closed profiles".into(),
+                    });
+                }
+                for (pi, prof) in profiles.iter().enumerate() {
+                    if prof.len() < 3 || prof.iter().flatten().any(|v| !v.is_finite()) {
+                        return Err(KernelError::InvalidRequest {
+                            field: "operation.profiles".into(),
+                            message: format!("profile {pi} needs at least 3 finite 3D points"),
+                        });
+                    }
+                }
+                require_step_output(output)
+            }
+            Self::DraftSolid {
+                input_step,
+                angle_deg,
+                neutral_origin_m,
+                neutral_normal,
+                pull_dir,
+                ..
+            } => {
+                non_empty("operation.input_step", input_step)?;
+                if !angle_deg.is_finite() || angle_deg.abs() == 0.0 || angle_deg.abs() >= 89.0 {
+                    return Err(KernelError::InvalidRequest {
+                        field: "operation.angle_deg".into(),
+                        message: format!("must satisfy 0 < |angle_deg| < 89, got {angle_deg}"),
+                    });
+                }
+                let n2: f64 = neutral_normal.iter().map(|v| v * v).sum();
+                let p2: f64 = pull_dir.iter().map(|v| v * v).sum();
+                if neutral_origin_m.iter().any(|v| !v.is_finite())
+                    || neutral_normal.iter().any(|v| !v.is_finite())
+                    || pull_dir.iter().any(|v| !v.is_finite())
+                    || n2 <= 0.0
+                    || p2 <= 0.0
+                {
+                    return Err(KernelError::InvalidRequest {
+                        field: "operation.neutral_normal".into(),
+                        message: "neutral/pull vectors must be finite and non-zero".into(),
+                    });
+                }
+                require_step_output(output)
+            }
             Self::Tessellate { input_step } => {
                 non_empty("operation.input_step", input_step)?;
                 match &output.stl_path {
@@ -580,7 +715,10 @@ fn wire_segment_start(segment: &WireSegment) -> Option<[f64; 2]> {
                 center[1] + radius_m * a.sin(),
             ])
         }
-        WireSegment::Circle { .. } => None,
+        WireSegment::Circle { .. } | WireSegment::Ellipse { .. } => None,
+        WireSegment::Spline { points, closed } => {
+            if *closed { None } else { points.first().copied() }
+        }
     }
 }
 
@@ -599,7 +737,10 @@ fn wire_segment_end(segment: &WireSegment) -> Option<[f64; 2]> {
                 center[1] + radius_m * a.sin(),
             ])
         }
-        WireSegment::Circle { .. } => None,
+        WireSegment::Circle { .. } | WireSegment::Ellipse { .. } => None,
+        WireSegment::Spline { points, closed } => {
+            if *closed { None } else { points.last().copied() }
+        }
     }
 }
 
@@ -696,14 +837,53 @@ pub fn validate_wire_segments(field: &str, segments: &[WireSegment]) -> Result<(
                     ));
                 }
             }
+            WireSegment::Ellipse {
+                center,
+                major_radius_m,
+                minor_radius_m,
+                rotation_deg,
+            } => {
+                if center.iter().any(|v| !v.is_finite())
+                    || !major_radius_m.is_finite()
+                    || !minor_radius_m.is_finite()
+                    || !rotation_deg.is_finite()
+                {
+                    return Err(wire_error(field, format!("segment {i} ellipse has a non-finite value")));
+                }
+                if *major_radius_m <= 0.0 || *minor_radius_m <= 0.0 || *major_radius_m < *minor_radius_m {
+                    return Err(wire_error(
+                        field,
+                        format!("segment {i} ellipse requires major_radius_m >= minor_radius_m > 0"),
+                    ));
+                }
+                if segments.len() != 1 {
+                    return Err(wire_error(field, format!("segment {i} full ellipse must be lone segment")));
+                }
+            }
+            WireSegment::Spline { points, closed } => {
+                if points.len() < if *closed { 3 } else { 2 }
+                    || points.iter().flatten().any(|v| !v.is_finite())
+                {
+                    return Err(wire_error(field, format!("segment {i} spline has invalid points")));
+                }
+                if *closed && segments.len() != 1 {
+                    return Err(wire_error(field, format!("segment {i} closed spline must be lone segment")));
+                }
+            }
         }
     }
     if segments.len() == 1 {
         // A lone arc or line is not a closed loop.
-        if !matches!(segments[0], WireSegment::Circle { .. }) {
+        let is_self_closed = matches!(
+            segments[0],
+            WireSegment::Circle { .. }
+                | WireSegment::Ellipse { .. }
+                | WireSegment::Spline { closed: true, .. }
+        );
+        if !is_self_closed {
             return Err(wire_error(
                 field,
-                "a single line or arc does not form a closed profile; use a circle or add segments",
+                "a single line or arc does not form a closed profile; use a circle/ellipse/closed spline or add segments",
             ));
         }
         return Ok(());
@@ -833,6 +1013,14 @@ pub struct KernelCapabilities {
     #[serde(default)]
     pub pattern: bool,
     #[serde(default)]
+    pub revolve: bool,
+    #[serde(default)]
+    pub sweep: bool,
+    #[serde(default)]
+    pub loft: bool,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
     pub topology: bool,
     #[serde(default)]
     pub formats: Vec<String>,
@@ -857,6 +1045,10 @@ impl KernelCapabilities {
             GeometryOperation::TransformSolid { .. } => self.transform,
             GeometryOperation::MirrorSolid { .. } => self.mirror,
             GeometryOperation::LinearPatternSolid { .. } => self.pattern,
+            GeometryOperation::RevolveProfile { .. } => self.revolve,
+            GeometryOperation::SweepProfile { .. } => self.sweep,
+            GeometryOperation::LoftProfiles { .. } => self.loft,
+            GeometryOperation::DraftSolid { .. } => self.draft,
             GeometryOperation::Tessellate { .. } => self.tessellation && self.step_import,
             GeometryOperation::Measure { .. } => self.measurement && self.step_import,
         }
@@ -1640,6 +1832,10 @@ mod tests {
             transform: true,
             mirror: true,
             pattern: true,
+            revolve: false,
+            sweep: false,
+            loft: false,
+            draft: false,
             topology: true,
             formats: vec![],
         };
