@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Opt-in runtime loader for libmpi.so / msmpi.dll (zero build-time MPI SDK required).
+mpi = []
+
 [dependencies]
 blackbird-core = { path = "../blackbird-core" }
 blackbird-gpu = { path = "../blackbird-gpu" }
