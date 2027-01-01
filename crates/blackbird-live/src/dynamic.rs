@@ -345,7 +345,35 @@ fn parse_describe_answer(address: &str, bytes: &[u8]) -> Result<DescribeAnswer, 
 
 fn parse_step_answer(address: &str, bytes: &[u8]) -> Result<StepAnswer, LiveError> {
     let value = parse_answer(address, bytes, "step", null_allowed_default)?;
-    serde_json::from_value(value).map_err(|e| schema_refusal(address, "step", e))
+    let answer: StepAnswer =
+        serde_json::from_value(value).map_err(|e| schema_refusal(address, "step", e))?;
+    // Cross-field check the typed schema cannot express: a `WingCp`
+    // triangle must index the vertex list it arrived with. An index past
+    // the end would reach the UI, where it is cast to `u32` unchecked, so
+    // refuse it here naming the triangle, the index and the vertex count.
+    if let LiveFieldSnapshot::WingCp {
+        vertices,
+        triangles,
+        ..
+    } = &answer.field
+    {
+        for (i, triangle) in triangles.iter().enumerate() {
+            for &idx in triangle {
+                if idx >= vertices.len() {
+                    return Err(refuse(
+                        address,
+                        format!(
+                            "answered `field.WingCp.triangles[{i}]` with index {idx} in \
+                             step, but the answer carries only {} vertices; a triangle \
+                             must index the vertex list it arrived with",
+                            vertices.len()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(answer)
 }
 
 fn parse_update_answer(address: &str, bytes: &[u8]) -> Result<UpdateAnswer, LiveError> {
@@ -821,6 +849,59 @@ mod tests {
             answer.fidelity_label.as_deref(),
             Some("\"dt_s\":1,\"dt_s\":2")
         );
+    }
+
+    /// Gate: a `WingCp` triangle indexing past the vertex list is refused
+    /// by address, triangle and index instead of reaching the UI, where
+    /// the index would be cast to `u32` unchecked. An in-range triangle
+    /// over the same vertices steps fine.
+    #[test]
+    fn a_wingcp_triangle_indexing_past_the_vertices_is_refused() {
+        let address = "live_stepper:user.fake.step";
+        let out_of_range = r#"{"state":{"x":0.0},
+            "monitors":{"residual_or_error":0.0,"primary_metric":0.02,
+                        "secondary_metric":0.0,"mass_or_energy":1.0},
+            "field":{"WingCp":{
+                "vertices":[[0.0,0.0,0.0],[1.0,0.0,0.0],[0.0,1.0,0.0]],
+                "triangles":[[0,1,3]],
+                "cp":[0.0,0.0,0.0],
+                "wake_rings":[]}}}"#;
+        let mut stepper = DynamicLiveStepper::new(
+            address,
+            Arc::new(Mutex::new(LinearHost {
+                bad_step: Some(out_of_range),
+                bad_describe: None,
+            })),
+        )
+        .expect("describe is valid");
+        let err = stepper
+            .step()
+            .expect_err("a triangle index past the vertices must be refused");
+        let text = err.to_string();
+        assert!(text.contains(address), "{text}");
+        assert!(text.contains("triangles[0]"), "{text}");
+        assert!(text.contains("index 3"), "{text}");
+        assert!(text.contains("3 vertices"), "{text}");
+
+        // Control: the same vertices with an in-range triangle step fine.
+        let in_range = r#"{"state":{"x":0.0},
+            "monitors":{"residual_or_error":0.0,"primary_metric":0.02,
+                        "secondary_metric":0.0,"mass_or_energy":1.0},
+            "field":{"WingCp":{
+                "vertices":[[0.0,0.0,0.0],[1.0,0.0,0.0],[0.0,1.0,0.0]],
+                "triangles":[[0,1,2]],
+                "cp":[0.0,0.0,0.0],
+                "wake_rings":[]}}}"#;
+        let mut stepper = DynamicLiveStepper::new(
+            address,
+            Arc::new(Mutex::new(LinearHost {
+                bad_step: Some(in_range),
+                bad_describe: None,
+            })),
+        )
+        .expect("describe is valid");
+        let out = stepper.step().expect("an in-range triangle steps fine");
+        assert!(matches!(out.field, LiveFieldSnapshot::WingCp { .. }));
     }
 
     /// A host refusal is wrapped with the capability address so the live
