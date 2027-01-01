@@ -1166,10 +1166,12 @@ impl SketchProfile {
     }
 
     fn jacobian(&mut self, vars: &[Var], r0: &[f64]) -> Result<Vec<Vec<f64>>, AdvSketchError> {
-        let eps = 1e-7_f64;
         let mut jac = vec![vec![0.0_f64; vars.len()]; r0.len()];
         for (col, &v) in vars.iter().enumerate() {
             let save = self.get_var(v);
+            // Scale-adaptive finite-difference step preserves accuracy on both
+            // micro-scale (1e-5 m) and airframe-scale (100 m) sketches.
+            let eps = 1e-7_f64 * save.abs().max(1.0);
             self.set_var(v, save + eps);
             let rp = self.residuals()?;
             self.set_var(v, save);
@@ -1178,6 +1180,73 @@ impl SketchProfile {
             }
         }
         Ok(jac)
+    }
+
+    /// Public diagnostic returning linearly dependent (redundant or conflicting)
+    /// residual row indices without exposing internal solver variable handles.
+    pub fn diagnose_redundant_rows(&mut self, tol: f64) -> Result<Vec<usize>, AdvSketchError> {
+        let vars = self.variables();
+        self.find_redundant_residual_rows(&vars, tol)
+    }
+
+    /// Identifies linearly dependent (redundant or conflicting) residual row
+    /// indices using row-wise pivoting in the Jacobian matrix so callers can
+    /// pinpoint the exact constraint equations that over-constrain a sketch.
+    fn find_redundant_residual_rows(
+        &mut self,
+        vars: &[Var],
+        tol: f64,
+    ) -> Result<Vec<usize>, AdvSketchError> {
+        let r0 = self.residuals()?;
+        if r0.is_empty() || vars.is_empty() {
+            return Ok(Vec::new());
+        }
+        let jac = self.jacobian(vars, &r0)?;
+        let scale = jac
+            .iter()
+            .flat_map(|r| r.iter())
+            .fold(0.0_f64, |m, v| m.max(v.abs()));
+        let pivot_tol = if scale > 0.0 {
+            tol.max(MIN_RELATIVE_PIVOT_TOL) * scale
+        } else {
+            tol
+        };
+        let n_rows = jac.len();
+        let n_cols = vars.len();
+        let mut rows: Vec<(usize, Vec<f64>)> = jac.into_iter().enumerate().collect();
+        let mut pivot_row = 0usize;
+        for col in 0..n_cols {
+            if pivot_row >= n_rows {
+                break;
+            }
+            let mut best_r = pivot_row;
+            let mut best_v = rows[pivot_row].1[col].abs();
+            for (r, (_, row)) in rows.iter().enumerate().skip(pivot_row + 1) {
+                let v = row[col].abs();
+                if v > best_v {
+                    best_v = v;
+                    best_r = r;
+                }
+            }
+            if best_v <= pivot_tol {
+                continue;
+            }
+            rows.swap(pivot_row, best_r);
+            let piv = rows[pivot_row].1[col];
+            let piv_vals = rows[pivot_row].1.clone();
+            for (_, row) in rows.iter_mut().skip(pivot_row + 1) {
+                let fac = row[col] / piv;
+                if fac != 0.0 {
+                    for (c, &pv) in piv_vals.iter().enumerate().skip(col) {
+                        row[c] -= fac * pv;
+                    }
+                }
+            }
+            pivot_row += 1;
+        }
+        let mut redundant: Vec<usize> = rows.into_iter().skip(pivot_row).map(|(idx, _)| idx).collect();
+        redundant.sort_unstable();
+        Ok(redundant)
     }
 
     fn jacobian_rank(&mut self, vars: &[Var], tol: f64) -> Result<usize, AdvSketchError> {
@@ -2943,5 +3012,33 @@ mod tests {
             tol.solve(10, 0.0),
             Err(AdvSketchError::BadTolerance(_))
         ));
+    }
+
+    #[test]
+    fn over_constrained_sketch_identifies_redundant_residual_rows() {
+        let mut sk = SketchProfile {
+            points: vec![pt(0, 0.0, 0.0, true), pt(1, 2.0, 0.0, false)],
+            constraints: vec![
+                AdvancedConstraint::Horizontal { a: 0, b: 1 },
+                AdvancedConstraint::Distance {
+                    a: 0,
+                    b: 1,
+                    value_m: 2.0,
+                },
+                // Duplicate/conflicting distance on the exact same pair
+                AdvancedConstraint::Distance {
+                    a: 0,
+                    b: 1,
+                    value_m: 3.0,
+                },
+            ],
+            ..Default::default()
+        };
+        let redundant = sk.diagnose_redundant_rows(1e-9).unwrap();
+        assert_eq!(
+            redundant.len(),
+            1,
+            "expected exactly 1 redundant/conflicting residual row, got {redundant:?}"
+        );
     }
 }
