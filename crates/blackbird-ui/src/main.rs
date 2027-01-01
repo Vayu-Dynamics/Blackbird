@@ -1704,7 +1704,7 @@ impl BlackbirdApp {
             .set_job_registry(app.job_registry.clone());
         app.extensions.set_job_registry(app.job_registry.clone());
         if let Some(warning) = prefs_warning {
-            app.logs.push(warning);
+            app.report_visible_error(warning);
         }
 
         if let Some(path) = &run_path {
@@ -1713,7 +1713,7 @@ impl BlackbirdApp {
         if let Some(path) = &bracket_document {
             app.bracket_results.open = true;
             if let Err(e) = app.bracket_results.open_saved_model(path) {
-                app.logs.push(format!("Bracket results view: {e}"));
+                app.report_visible_error(format!("Bracket results view: {e}"));
             }
         }
         // `--scene` only used to seed `scene_path`, which is consulted when a
@@ -1834,6 +1834,18 @@ impl BlackbirdApp {
         }
     }
 
+    /// Records an error where a first-run user can actually see it:
+    /// the log, the status bar, and the bottom dock opened on Console.
+    /// Open failures used to log only, and the dock is hidden by
+    /// default, so a bad --scene/--run path silently left the demo
+    /// scene on screen as if it were the requested file.
+    fn report_visible_error(&mut self, msg: String) {
+        self.logs.push(msg.clone());
+        self.set_status_notice(msg);
+        self.show_bottom_panel = true;
+        self.bottom_tab = BottomTab::Console;
+    }
+
     /// Opens a positional file argument by content: a saved run
     /// (`receipt` key), a project (`schema_version` + `scene`), or a
     /// scene. The desktop entry passes `%F` this way; before this the
@@ -1861,16 +1873,20 @@ impl BlackbirdApp {
         let raw = match std::fs::read_to_string(path) {
             Ok(s) => s,
             Err(e) => {
-                self.logs
-                    .push(format!("Could not read scene {}: {e}", path.display()));
+                self.report_visible_error(format!(
+                    "Could not read scene {}: {e}",
+                    path.display()
+                ));
                 return;
             }
         };
         let scene = match CaseScene::from_json_str(&raw) {
             Ok(s) => s,
             Err(e) => {
-                self.logs
-                    .push(format!("Could not parse scene {}: {e}", path.display()));
+                self.report_visible_error(format!(
+                    "Could not parse scene {}: {e}",
+                    path.display()
+                ));
                 return;
             }
         };
@@ -1888,7 +1904,9 @@ impl BlackbirdApp {
                     )),
                 ),
                 Err(e) => {
-                    self.logs.push(format!("Could not build a display section: {e}"));
+                    self.report_visible_error(format!(
+                        "Could not build a display section: {e}"
+                    ));
                     return;
                 }
             },
@@ -2492,8 +2510,10 @@ impl BlackbirdApp {
                 self.apply_run(run);
             }
             Err(e) => {
-                self.logs
-                    .push(format!("Could not open run file {}: {e}", path.display()));
+                self.report_visible_error(format!(
+                    "Could not open run file {}: {e}",
+                    path.display()
+                ));
             }
         }
     }
@@ -2616,8 +2636,10 @@ impl BlackbirdApp {
                 self.project_path_text = path.display().to_string();
             }
             Err(e) => {
-                self.logs
-                    .push(format!("Could not open project {}: {e}", path.display()));
+                self.report_visible_error(format!(
+                    "Could not open project {}: {e}",
+                    path.display()
+                ));
             }
         }
     }
@@ -2660,8 +2682,10 @@ impl BlackbirdApp {
                 self.project_path_text = path.display().to_string();
             }
             Err(e) => {
-                self.logs
-                    .push(format!("Could not save project {}: {e}", path.display()));
+                self.report_visible_error(format!(
+                    "Could not save project {}: {e}",
+                    path.display()
+                ));
             }
         }
     }
@@ -5654,6 +5678,7 @@ impl eframe::App for BlackbirdApp {
                                     }
                                 }
                                 ActionCategory::Tools => {
+                                    item(ui, "Launcher — Choose Modules…", "", None, ActionId::Launcher);
                                     item(ui, "Extensions Manager…", "", None, ActionId::ExtensionsManager);
                                     ui.separator();
                                     ui.small(if self.extensions.modded() {
@@ -7889,7 +7914,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default().with_inner_size(inner),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "Project Blackbird — 3D Aerodynamics Viewport",
         options,
         Box::new(move |cc| {
@@ -7920,7 +7945,22 @@ fn main() -> eframe::Result<()> {
                 },
             )))
         }),
-    )
+    );
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // First-run on a machine without a usable GPU adapter used
+            // to print only `Error: Wgpu(CreateSurfaceError(...))`.
+            eprintln!(
+                "blackbird-ui: could not start the GUI: {e}\n\
+                 The GUI needs a display and a GPU adapter (Vulkan/DX12/Metal, \
+                 or Mesa lavapipe/llvmpipe for software rendering). \
+                 On a headless machine use the `blackbird` CLI instead; \
+                 see docs/ALPHA_QUICKSTART.md."
+            );
+            std::process::exit(1);
+        }
+    }
 }
 
 /// Minimum interval between redraws while the scene has cloud cover.
