@@ -3962,6 +3962,19 @@ fn check_rigid_body_constraint(positions: &[[f64; 3]]) -> Result<(), WorkflowErr
     Ok(())
 }
 
+/// Volume element family a run actually meshes with, for provenance.
+/// `MeshSettings::element_family` is pinned to `"tet4"` (the linear
+/// family); `element_order: 2` upgrades the mesh to Tet10 (+ Tri6
+/// boundary) without changing that string, so copying the setting
+/// verbatim recorded Tet10 runs as `tet4`. Derive the recorded family
+/// from the order the mesher was actually given.
+fn provenance_mesh_element_family(mesh_settings: &MeshSettings) -> &'static str {
+    match mesh_settings.element_order {
+        2 => "tet10",
+        _ => "tet4",
+    }
+}
+
 /// Builds the §10.3/§10.6 mesh controls for one workflow run from the
 /// persisted mesh settings.
 ///
@@ -4614,7 +4627,7 @@ fn run_structural_stages(
             mesh_global_size_m: mesh_settings.global_size_m,
             mesh_min_size_m: mesh_settings.min_size_m,
             mesh_max_size_m: mesh_settings.max_size_m,
-            mesh_element_family: mesh_settings.element_family.clone(),
+            mesh_element_family: provenance_mesh_element_family(mesh_settings).into(),
             fixed_face_names: structural.fixed_face_names.clone(),
             fixed_node_count: scene_fixed_node_count,
             load_face_names: surface_load_specs
@@ -6085,6 +6098,12 @@ mod tests {
         assert_eq!(controls.growth_rate, Some(1.3));
         assert!(controls.curvature_refinement);
         assert_eq!(controls.element_order, 2, "Tet10 order must reach Gmsh controls");
+        // Provenance must record the family actually meshed: order 2
+        // is Tet10 even though the element_family setting stays the
+        // pinned linear "tet4" string.
+        assert_eq!(provenance_mesh_element_family(&settings), "tet10");
+        settings.element_order = 1;
+        assert_eq!(provenance_mesh_element_family(&settings), "tet4");
         assert_eq!(controls.limits.max_elements, 90_000);
         // Unset node cap keeps the documented §10.6 default.
         assert_eq!(
