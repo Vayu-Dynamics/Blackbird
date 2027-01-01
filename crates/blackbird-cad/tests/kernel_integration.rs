@@ -898,3 +898,160 @@ fn revolve_loft_sweep_and_slot_run_through_exact_kernel() {
     );
     let _ = std::fs::remove_dir_all(&dir_slot);
 }
+
+#[test]
+fn sweep_draft_rib_groove_ellipse_and_spline_run_through_exact_kernel() {
+    use blackbird_cad::document::WireSegment;
+    use blackbird_cad::plane_frame::PlaneFrame;
+    let kernel = require_kernel!("sweep_draft_rib_groove_ellipse_and_spline_run_through_exact_kernel");
+    let cancel = CancelToken::never();
+
+    // 1. Sweep: square 0.01x0.01 along 0.05 m spine
+    let dir_sw = temp_dir("sweep");
+    let mut doc_sw = CadDocument::new("sw");
+    let p_sw = doc_sw.add_part("Part");
+    doc_sw
+        .add_feature(
+            &p_sw,
+            "Sweep",
+            CadOperation::Sweep {
+                profile_xy: vec![
+                    [-0.005, -0.005],
+                    [0.005, -0.005],
+                    [0.005, 0.005],
+                    [-0.005, 0.005],
+                ],
+                path_xy: vec![[0.0, 0.0], [0.0, 0.05]],
+            },
+            vec![],
+        )
+        .unwrap();
+    let rep_sw = doc_sw
+        .recompute_exact(&p_sw, &kernel, &dir_sw, &cancel)
+        .expect("sweep through OCCT");
+    assert!(rep_sw.topology.as_ref().unwrap().volume_m3 > 0.0);
+    let _ = std::fs::remove_dir_all(&dir_sw);
+
+    // 2. Draft on a box (3 deg)
+    let dir_dr = temp_dir("draft");
+    let mut doc_dr = CadDocument::new("dr");
+    let p_dr = doc_dr.add_part("Part");
+    let base = doc_dr
+        .add_feature(
+            &p_dr,
+            "Box",
+            CadOperation::Box {
+                width_m: 0.05,
+                height_m: 0.05,
+                depth_m: 0.03,
+            },
+            vec![],
+        )
+        .unwrap();
+    doc_dr
+        .add_feature(
+            &p_dr,
+            "Draft",
+            CadOperation::Draft { angle_deg: 3.0 },
+            vec![base],
+        )
+        .unwrap();
+    let rep_dr = doc_dr
+        .recompute_exact(&p_dr, &kernel, &dir_dr, &cancel)
+        .expect("draft through OCCT");
+    assert!(rep_dr.topology.as_ref().unwrap().volume_m3 > 0.0);
+    let _ = std::fs::remove_dir_all(&dir_dr);
+
+    // 3. Rib + Groove
+    let dir_rg = temp_dir("rib_groove");
+    let mut doc_rg = CadDocument::new("rg");
+    let p_rg = doc_rg.add_part("Part");
+    let rib = doc_rg
+        .add_feature(
+            &p_rg,
+            "Rib",
+            CadOperation::Rib {
+                thickness_m: 0.02,
+                height_m: 0.03,
+            },
+            vec![],
+        )
+        .unwrap();
+    doc_rg
+        .add_feature(
+            &p_rg,
+            "Groove",
+            CadOperation::Groove {
+                radius_m: 0.004,
+                width_m: 0.006,
+            },
+            vec![rib],
+        )
+        .unwrap();
+    let rep_rg = doc_rg
+        .recompute_exact(&p_rg, &kernel, &dir_rg, &cancel)
+        .expect("rib+groove through OCCT");
+    assert!(rep_rg.topology.as_ref().unwrap().volume_m3 > 0.0);
+    let _ = std::fs::remove_dir_all(&dir_rg);
+
+    // 4. Ellipse wire extrude (area = pi * a * b * h)
+    let dir_el = temp_dir("ellipse");
+    let mut doc_el = CadDocument::new("el");
+    let p_el = doc_el.add_part("Part");
+    doc_el
+        .add_feature(
+            &p_el,
+            "EllipseExt",
+            CadOperation::ExtrudeWire {
+                segments: vec![WireSegment::Ellipse {
+                    center: [0.0, 0.0],
+                    major_radius_m: 0.03,
+                    minor_radius_m: 0.015,
+                    rotation_deg: 0.0,
+                }],
+                depth_m: 0.01,
+                symmetric: false,
+                frame: PlaneFrame::identity(),
+            },
+            vec![],
+        )
+        .unwrap();
+    let rep_el = doc_el
+        .recompute_exact(&p_el, &kernel, &dir_el, &cancel)
+        .expect("ellipse through OCCT");
+    let exp_el = std::f64::consts::PI * 0.03 * 0.015 * 0.01;
+    let vol_el = rep_el.topology.as_ref().unwrap().volume_m3;
+    assert!((vol_el - exp_el).abs() / exp_el < 1e-4, "ellipse vol {vol_el} vs {exp_el}");
+    let _ = std::fs::remove_dir_all(&dir_el);
+
+    // 5. Closed spline wire extrude
+    let dir_sp = temp_dir("spline");
+    let mut doc_sp = CadDocument::new("sp");
+    let p_sp = doc_sp.add_part("Part");
+    doc_sp
+        .add_feature(
+            &p_sp,
+            "SplineExt",
+            CadOperation::ExtrudeWire {
+                segments: vec![WireSegment::Spline {
+                    points: vec![
+                        [0.02, 0.0],
+                        [0.0, 0.015],
+                        [-0.02, 0.0],
+                        [0.0, -0.015],
+                    ],
+                    closed: true,
+                }],
+                depth_m: 0.01,
+                symmetric: false,
+                frame: PlaneFrame::identity(),
+            },
+            vec![],
+        )
+        .unwrap();
+    let rep_sp = doc_sp
+        .recompute_exact(&p_sp, &kernel, &dir_sp, &cancel)
+        .expect("spline through OCCT");
+    assert!(rep_sp.topology.as_ref().unwrap().volume_m3 > 0.0);
+    let _ = std::fs::remove_dir_all(&dir_sp);
+}
