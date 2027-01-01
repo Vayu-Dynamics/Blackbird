@@ -27,6 +27,7 @@ pub mod interface;
 pub mod krylov;
 pub mod lbm;
 pub mod limiters;
+pub mod mms_check;
 pub mod moist_air;
 pub mod mrt_run;
 pub mod multigrid;
