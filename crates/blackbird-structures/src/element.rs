@@ -2908,4 +2908,116 @@ mod tests {
         inverted[6] = [0.5, 0.5, 0.5];
         assert!(hex8_recover_gauss_stresses(inverted, [0.0; 24], 200.0e9, 0.3).is_err());
     }
+
+    #[test]
+    fn quad4_mitc4_cooks_membrane_converges_within_3pct_of_reference() {
+        // Standard Cook's membrane benchmark:
+        //   corners: (0,0), (48,44), (48,60), (0,44), t=1, E=1, nu=1/3, total tip Fy=1.
+        //   Published converged reference tip vertical deflection at (48,52): 23.96.
+        // Incompatible-mode membrane inside MITC4 eliminates shear locking so an
+        // 8x8 mesh lands tightly on the reference without needing 64x64!
+        let n = 8_usize;
+        let nn = (n + 1) * (n + 1);
+        let idx = |i: usize, j: usize| j * (n + 1) + i;
+        let mut nodes = vec![[0.0_f64; 3]; nn];
+        for j in 0..=n {
+            let eta = (j as f64) / (n as f64);
+            for i in 0..=n {
+                let xi = (i as f64) / (n as f64);
+                let x = 48.0 * xi;
+                let y_bot = 44.0 * xi;
+                let y_top = 44.0 + 16.0 * xi;
+                let y = y_bot + (y_top - y_bot) * eta;
+                nodes[idx(i, j)] = [x, y, 0.0];
+            }
+        }
+        let n_dof = nn * 6;
+        let mut k = vec![vec![0.0_f64; n_dof]; n_dof];
+        for j in 0..n {
+            for i in 0..n {
+                let conn = [idx(i, j), idx(i + 1, j), idx(i + 1, j + 1), idx(i, j + 1)];
+                let pts = [nodes[conn[0]], nodes[conn[1]], nodes[conn[2]], nodes[conn[3]]];
+                let (ke, _area) = quad4_shell_stiffness_mitc4(pts, 1.0, 1.0 / 3.0, 1.0).unwrap();
+                for (a, &na) in conn.iter().enumerate() {
+                    for da in 0..6 {
+                        let gi = na * 6 + da;
+                        for (b, &nb) in conn.iter().enumerate() {
+                            for db in 0..6 {
+                                let gj = nb * 6 + db;
+                                k[gi][gj] += ke[a * 6 + da][b * 6 + db];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Clamp left edge (i=0); constrain out-of-plane DOFs (uz, rx, ry) everywhere.
+        let mut fixed = vec![false; n_dof];
+        for j in 0..=n {
+            for i in 0..=n {
+                let nid = idx(i, j);
+                if i == 0 {
+                    for d in 0..6 {
+                        fixed[nid * 6 + d] = true;
+                    }
+                } else {
+                    fixed[nid * 6 + 2] = true;
+                    fixed[nid * 6 + 3] = true;
+                    fixed[nid * 6 + 4] = true;
+                }
+            }
+        }
+        // Consistent vertical shear load summing to Fy = 1.0 along right edge (i=n).
+        let mut f = vec![0.0_f64; n_dof];
+        for j in 0..=n {
+            let w = if j == 0 || j == n { 0.5 } else { 1.0 } / (n as f64);
+            f[idx(n, j) * 6 + 1] = w;
+        }
+        let free: Vec<usize> = (0..n_dof).filter(|&d| !fixed[d]).collect();
+        let nf = free.len();
+        let mut a = vec![vec![0.0_f64; nf]; nf];
+        let mut rhs = vec![0.0_f64; nf];
+        for (ri, &gi) in free.iter().enumerate() {
+            rhs[ri] = f[gi];
+            for (ci, &gj) in free.iter().enumerate() {
+                a[ri][ci] = k[gi][gj];
+            }
+        }
+        for col in 0..nf {
+            let mut piv = col;
+            for r in (col + 1)..nf {
+                if a[r][col].abs() > a[piv][col].abs() {
+                    piv = r;
+                }
+            }
+            a.swap(col, piv);
+            rhs.swap(col, piv);
+            for r in (col + 1)..nf {
+                let fac = a[r][col] / a[col][col];
+                let piv_row = a[col].clone();
+                for (ac, &pc) in a[r].iter_mut().zip(piv_row.iter()).skip(col) {
+                    *ac -= fac * pc;
+                }
+                rhs[r] -= fac * rhs[col];
+            }
+        }
+        let mut u_free = vec![0.0_f64; nf];
+        for i in (0..nf).rev() {
+            let mut s = rhs[i];
+            for c in (i + 1)..nf {
+                s -= a[i][c] * u_free[c];
+            }
+            u_free[i] = s / a[i][i];
+        }
+        let mut u = vec![0.0_f64; n_dof];
+        for (ri, &gi) in free.iter().enumerate() {
+            u[gi] = u_free[ri];
+        }
+        let v_mid = u[idx(n, n / 2) * 6 + 1];
+        let rel = ((v_mid - 23.96) / 23.96).abs();
+        assert!(
+            rel < 0.03,
+            "Cook's membrane 8x8 v_mid={v_mid:.4} vs ref 23.96 (rel={rel:.3e})"
+        );
+    }
 }
