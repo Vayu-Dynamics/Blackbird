@@ -188,6 +188,33 @@ def write_response(path, resp):
         f.write("\n")
 
 
+def detect_step_length_unit(step_path):
+    """Stream the entire STEP file to locate its declared LENGTH_UNIT.
+
+    STEP AP214/AP242 writers (OCCT, FreeCAD, SolidWorks) emit LENGTH_UNIT near
+    the END of the DATA section, so reading only a fixed prefix truncates large
+    assemblies (>2 MB) and silently misses millimetre declarations.
+    """
+    with open(step_path, "r", encoding="utf-8", errors="ignore") as sf:
+        prev = ""
+        for chunk in iter(lambda: sf.read(262_144), ""):
+            buf = prev + chunk.upper()
+            if ".MILLI.,.METRE." in buf:
+                return "MM"
+            if ".CENTI.,.METRE." in buf:
+                return "CM"
+            if ".MICRO.,.METRE." in buf:
+                return "UM"
+            if "CONVERSION_BASED_UNIT('INCH'" in buf or "CONVERSION_BASED_UNIT( 'INCH'" in buf:
+                return "IN"
+            if "CONVERSION_BASED_UNIT('FOOT'" in buf or "CONVERSION_BASED_UNIT( 'FOOT'" in buf:
+                return "FT"
+            if "SI_UNIT($,.METRE.)" in buf:
+                return "M"
+            prev = buf[-256:]
+    return "UNKNOWN"
+
+
 def main():
     if len(sys.argv) != 3:
         print("usage: bb_gmsh_worker.py <request.json> <response.json>", file=sys.stderr)
@@ -216,12 +243,26 @@ def main():
 
         gmsh.initialize()
         gmsh.option.setNumber("General.Terminal", 0)
+        detected_step_unit = detect_step_length_unit(step_path)
         gmsh.model.add("blackbird")
         imported = gmsh.model.occ.importShapes(step_path)
-        # OCC import is in millimetres; request sizes and the solver's
-        # mesh coordinates are metres (see OCC_IMPORT_MM_TO_M).
-        normalize_imported_units(gmsh.model.occ, imported)
+        # Scale MM inputs via origin/main's normalize_imported_units helper only
+        # when the STEP file actually declares millimetres (avoids shrinking
+        # SI_UNIT($,.METRE.) files by 1000x).
+        if detected_step_unit == "MM":
+            normalize_imported_units(gmsh.model.occ, imported)
         gmsh.model.occ.synchronize()
+        scale_to_m = {
+            "CM": 1e-2,
+            "UM": 1e-6,
+            "IN": 0.0254,
+            "FT": 0.3048,
+        }.get(detected_step_unit)
+        if scale_to_m is not None:
+            vols_raw = gmsh.model.getEntities(3)
+            if vols_raw:
+                gmsh.model.occ.dilate(vols_raw, 0.0, 0.0, 0.0, scale_to_m, scale_to_m, scale_to_m)
+                gmsh.model.occ.synchronize()
         volumes = gmsh.model.getEntities(3)
         if not volumes:
             raise RuntimeError("Gmsh imported no volumes from '%s'" % step_path)
@@ -267,6 +308,7 @@ def main():
         volume_tag = 1000000
         gmsh.model.addPhysicalGroup(3, [tag for _, tag in volumes], volume_tag, name="volume")
 
+        background_tag = None
         if controls["local_refinements"]:
             # Gmsh-native size fields: one Distance+Threshold pair per
             # refined surface group, combined with Min and set as the
@@ -319,8 +361,54 @@ def main():
             gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0.0)
 
         gmsh.option.setNumber("Mesh.ElementOrder", float(controls["element_order"]))
+        bl_mode = None
+        if req.get("boundary_layer"):
+            bl = req["boundary_layer"]
+            first_h = float(bl.get("first_layer_m", 0.0))
+            ratio = float(bl.get("growth_ratio", 1.2))
+            layers = int(bl.get("num_layers", 5))
+            if not (first_h > 0.0 and ratio > 1.0 and layers >= 1):
+                raise ValueError(
+                    "boundary_layer requires first_layer_m > 0, growth_ratio > 1, num_layers >= 1"
+                )
+            wall_names = bl.get("wall_groups") or []
+            wall_tags = [surface_groups[n]["tag"] for n in wall_names if n in surface_groups]
+            if not wall_tags:
+                raise ValueError("boundary_layer wall_groups matched no imported surfaces")
+            bl_thick = first_h * ((ratio ** layers - 1.0) / (ratio - 1.0))
+            # Gmsh's BoundaryLayer field operates on 2D CurvesList only; for 3D
+            # OCC volumes we build an explicit Distance(SurfacesList)+Threshold
+            # geometric grading field (and combine with any local field via Min)
+            # and record the exact mode honestly in the response JSON.
+            dist_f = gmsh.model.mesh.field.add("Distance")
+            gmsh.model.mesh.field.setNumbers(dist_f, "SurfacesList", wall_tags)
+            gmsh.model.mesh.field.setNumber(dist_f, "Sampling", 100)
+            thr_f = gmsh.model.mesh.field.add("Threshold")
+            gmsh.model.mesh.field.setNumber(thr_f, "InField", dist_f)
+            gmsh.model.mesh.field.setNumber(thr_f, "SizeMin", first_h)
+            gmsh.model.mesh.field.setNumber(thr_f, "SizeMax", global_size)
+            gmsh.model.mesh.field.setNumber(thr_f, "DistMin", first_h)
+            gmsh.model.mesh.field.setNumber(thr_f, "DistMax", bl_thick)
+            if background_tag is None:
+                gmsh.model.mesh.field.setAsBackgroundMesh(thr_f)
+            else:
+                min_f = gmsh.model.mesh.field.add("Min")
+                gmsh.model.mesh.field.setNumbers(min_f, "FieldsList", [background_tag, thr_f])
+                gmsh.model.mesh.field.setAsBackgroundMesh(min_f)
+            gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0.0)
+            gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0.0)
+            bl_mode = "3d_distance_threshold_inflation"
         gmsh.model.mesh.generate(3)
-        gmsh.option.setNumber("Mesh.MshFileVersion", 2.2)
+        optimize = bool(req.get("optimize", True))
+        if optimize:
+            try:
+                gmsh.model.mesh.optimize("Netgen")
+            except Exception:
+                gmsh.model.mesh.optimize("")
+        msh_ver = float(req.get("msh_version", 2.2))
+        if msh_ver not in (2.2, 4.1):
+            raise ValueError("unsupported msh_version %s (expected 2.2 or 4.1)" % msh_ver)
+        gmsh.option.setNumber("Mesh.MshFileVersion", msh_ver)
         gmsh.option.setNumber("Mesh.Binary", 0)
         gmsh.option.setNumber("Mesh.SaveAll", 0)
         gmsh.write(out_msh)
@@ -332,6 +420,10 @@ def main():
             "protocol": PROTOCOL,
             "ok": True,
             "gmsh_version": str(gmsh.__version__),
+            "detected_step_unit": detected_step_unit,
+            "msh_version": msh_ver,
+            "optimized": optimize,
+            "boundary_layer_mode": bl_mode,
             "output_msh": out_msh,
             "volume_count": len(volumes),
             "model_units": "m",
