@@ -344,6 +344,83 @@ fn rebind_impl(
     }
 }
 
+/// Feature-lineage persistent naming key combining originating feature ID,
+/// creation role tag (e.g. `"bore_wall"`, `"end_cap"`), and optional instance
+/// ordinal so symmetric twin features created by distinct ops never collide.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct LineageKey {
+    pub origin_feature_id: String,
+    pub role_tag: String,
+    pub ordinal: usize,
+}
+
+impl LineageKey {
+    pub fn canonical_id(&self) -> String {
+        format!("{}:{}:{}", self.origin_feature_id, self.role_tag, self.ordinal)
+    }
+}
+
+/// Generates a valid AutoCAD R12 ASCII DXF flat-pattern drawing for a bent
+/// sheet-metal part using K-factor bend allowance:
+///   `BA = (pi / 180) * bend_angle_deg * (inside_radius_m + k_factor * thickness_m)`.
+///
+/// Writes outer cut profile onto layer `CUT_OUTER` and neutral bend centerlines
+/// onto layer `BEND_LINE`.
+pub fn export_sheet_metal_flat_dxf(
+    flange_lengths_m: &[f64],
+    bend_angles_deg: &[f64],
+    width_m: f64,
+    thickness_m: f64,
+    inside_radius_m: f64,
+    k_factor: f64,
+) -> Result<(String, f64), &'static str> {
+    if flange_lengths_m.len() < 2
+        || bend_angles_deg.len() + 1 != flange_lengths_m.len()
+        || !(width_m.is_finite()
+            && width_m > 0.0
+            && thickness_m.is_finite()
+            && thickness_m > 0.0
+            && inside_radius_m.is_finite()
+            && inside_radius_m >= 0.0
+            && k_factor.is_finite()
+            && (0.0..=1.0).contains(&k_factor))
+    {
+        return Err("invalid sheet-metal flat-pattern parameters");
+    }
+    let mut x = 0.0_f64;
+    let mut bend_xs = Vec::with_capacity(bend_angles_deg.len());
+    for (i, &fl) in flange_lengths_m.iter().enumerate() {
+        if !fl.is_finite() || fl <= 0.0 {
+            return Err("flange lengths must be finite and positive");
+        }
+        x += fl;
+        if let Some(&ang_deg) = bend_angles_deg.get(i) {
+            if !ang_deg.is_finite() || ang_deg <= 0.0 || ang_deg >= 180.0 {
+                return Err("bend angles must be strictly in (0, 180) degrees");
+            }
+            let ba = ang_deg.to_radians() * (inside_radius_m + k_factor * thickness_m);
+            bend_xs.push(x + 0.5 * ba);
+            x += ba;
+        }
+    }
+    let total_len = x;
+    let mut dxf = String::from("0\nSECTION\n2\nENTITIES\n");
+    let add_line = |buf: &mut String, layer: &str, x0: f64, y0: f64, x1: f64, y1: f64| {
+        buf.push_str(&format!(
+            "0\nLINE\n8\n{layer}\n10\n{x0:.6}\n20\n{y0:.6}\n11\n{x1:.6}\n21\n{y1:.6}\n"
+        ));
+    };
+    add_line(&mut dxf, "CUT_OUTER", 0.0, 0.0, total_len, 0.0);
+    add_line(&mut dxf, "CUT_OUTER", total_len, 0.0, total_len, width_m);
+    add_line(&mut dxf, "CUT_OUTER", total_len, width_m, 0.0, width_m);
+    add_line(&mut dxf, "CUT_OUTER", 0.0, width_m, 0.0, 0.0);
+    for bx in bend_xs {
+        add_line(&mut dxf, "BEND_LINE", bx, 0.0, bx, width_m);
+    }
+    dxf.push_str("0\nENDSEC\n0\nEOF\n");
+    Ok((dxf, total_len))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -723,5 +800,28 @@ mod tests {
         // Omitted-when-empty maps and zero generations keep old JSON stable.
         assert!(!reserialized.contains("edge_anchors"), "{reserialized}");
         assert!(!reserialized.contains("generation"), "{reserialized}");
+    }
+
+    #[test]
+    fn lineage_key_separates_symmetric_twins_and_flat_dxf_computes_exact_bend_allowance() {
+        let a = LineageKey {
+            origin_feature_id: "hole_left".into(),
+            role_tag: "bore_wall".into(),
+            ordinal: 0,
+        };
+        let b = LineageKey {
+            origin_feature_id: "hole_right".into(),
+            role_tag: "bore_wall".into(),
+            ordinal: 0,
+        };
+        assert_ne!(a.canonical_id(), b.canonical_id());
+
+        let (dxf, total_len) =
+            export_sheet_metal_flat_dxf(&[0.05, 0.03], &[90.0], 0.04, 0.002, 0.003, 0.4).unwrap();
+        let expected_ba = std::f64::consts::FRAC_PI_2 * (0.003 + 0.4 * 0.002);
+        assert!((total_len - (0.08 + expected_ba)).abs() < 1e-12);
+        assert!(dxf.contains("CUT_OUTER"));
+        assert!(dxf.contains("BEND_LINE"));
+        assert!(dxf.contains("EOF"));
     }
 }
