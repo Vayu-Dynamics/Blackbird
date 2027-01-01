@@ -75,7 +75,8 @@ use eframe::egui;
 
 use blackbird_ui::app_helpers::{
     colormap_from_project_str, colormap_to_project_str, live_frame_rate_label,
-    named_selection_rows, pick_readout, write_rgba_png, SELECTIONS_EMPTY_TEXT,
+    named_selection_rows, pick_readout, write_rgba_png, write_verified_screenshot_png,
+    SELECTIONS_EMPTY_TEXT,
 };
 use blackbird_ui::edit_history::EditHistory;
 
@@ -1378,6 +1379,10 @@ struct StartArgs {
     density: Option<Density>,
     /// Optional viewport backdrop override (`--backdrop ...`).
     backdrop: Option<BackdropKind>,
+    /// Positional file argument (desktop-entry `%F`, drag-and-drop, or a
+    /// plain path on the command line): routed by content to the run,
+    /// project, or scene opener. Ignored when --run/--scene is given.
+    positional_path: Option<PathBuf>,
 }
 
 impl BlackbirdApp {
@@ -1439,6 +1444,7 @@ impl BlackbirdApp {
             ui_scale: cli_scale,
             density: cli_density,
             backdrop: cli_backdrop,
+            positional_path,
         } = start;
         let extensions_probe = extensions_probe.map(|log| {
             // Start a clean log: appending to a previous run's lines would
@@ -1718,6 +1724,11 @@ impl BlackbirdApp {
                 app.open_scene_file(path);
             }
         }
+        if app.run.is_none() && scene_path.is_none() {
+            if let Some(path) = &positional_path {
+                app.open_positional_file(path);
+            }
+        }
         if rigid_live_flag {
             // Screenshot/proof path: settled state, stated in the log.
             app.start_rigid_live(120);
@@ -1820,6 +1831,27 @@ impl BlackbirdApp {
             other => {
                 self.logs.push(format!("Unknown --probe-state {other:?}"));
             }
+        }
+    }
+
+    /// Opens a positional file argument by content: a saved run
+    /// (`receipt` key), a project (`schema_version` + `scene`), or a
+    /// scene. The desktop entry passes `%F` this way; before this the
+    /// path was silently ignored and the demo scene opened instead.
+    /// An unreadable/unparseable file falls through to the scene
+    /// opener, which names the read/parse failure.
+    fn open_positional_file(&mut self, path: &std::path::Path) {
+        let kind = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| {
+                let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+                serde_json::from_str::<serde_json::Value>(raw).ok()
+            })
+            .map(|v| classify_positional_json(&v));
+        match kind {
+            Some(PositionalKind::Run) => self.open_run_file(path),
+            Some(PositionalKind::Project) => self.open_project_file(path),
+            _ => self.open_scene_file(path),
         }
     }
 
@@ -4094,14 +4126,18 @@ impl BlackbirdApp {
         let out = out.to_path_buf();
         let cb = egui::ScreenshotCallback::new(move |image: Arc<egui::ColorImage>| {
             if let Some(parent) = out.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    eprintln!("blackbird-ui: probe screenshot {}: {e}", out.display());
+                }
             }
-            let _ = write_rgba_png(
+            if let Err(e) = write_rgba_png(
                 &out,
                 image.resolution()[0],
                 image.resolution()[1],
                 bytemuck::cast_slice(image.pixels()),
-            );
+            ) {
+                eprintln!("blackbird-ui: probe screenshot {} failed: {e}", out.display());
+            }
         });
         ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(cb));
     }
@@ -7459,20 +7495,51 @@ impl eframe::App for BlackbirdApp {
                 }
                 let ctx_c = ctx.clone();
                 let cb = egui::ScreenshotCallback::new(move |image: Arc<egui::ColorImage>| {
-                    if let Some(parent) = out_path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let _ = write_rgba_png(
+                    // Screenshot evidence must fail loudly: a blank frame
+                    // or a failed write exits non-zero (3) instead of the
+                    // old swallowed `let _ =` + exit 0, which let a
+                    // harness pass on a missing/stale/blank PNG.
+                    let (w, h) = (image.resolution()[0], image.resolution()[1]);
+                    match write_verified_screenshot_png(
                         &out_path,
-                        image.resolution()[0],
-                        image.resolution()[1],
+                        w,
+                        h,
                         bytemuck::cast_slice(image.pixels()),
-                    );
-                    ctx_c.send_viewport_cmd(egui::ViewportCommand::Close);
+                    ) {
+                        Ok(bytes) => {
+                            println!(
+                                "blackbird-ui: screenshot {} ({w}x{h}, {bytes} bytes)",
+                                out_path.display()
+                            );
+                            ctx_c.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Err(e) => {
+                            eprintln!("blackbird-ui: screenshot failed: {e}");
+                            std::process::exit(3);
+                        }
+                    }
                 });
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(cb));
             }
         }
+    }
+}
+
+/// What a positional JSON file is, by its top-level keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PositionalKind {
+    Run,
+    Project,
+    Scene,
+}
+
+fn classify_positional_json(value: &serde_json::Value) -> PositionalKind {
+    if value.get("receipt").is_some() {
+        PositionalKind::Run
+    } else if value.get("schema_version").is_some() && value.get("scene").is_some() {
+        PositionalKind::Project
+    } else {
+        PositionalKind::Scene
     }
 }
 
@@ -7522,13 +7589,77 @@ fn main() -> eframe::Result<()> {
         println!(
             "blackbird-ui {} - Blackbird desktop GUI\n\
              \n\
-             Usage: blackbird-ui [--scene <scene.json>] [--run <run.json>] [--bracket-doc <document.json>] [flags]\n\
+             Usage: blackbird-ui [file.json] [--scene <scene.json>] [--run <run.json>] [--bracket-doc <document.json>] [flags]\n\
              \n\
              The GUI is optional; the `blackbird` CLI runs headless.\n\
              See docs/UI_DESIGN.md for the full flag list.",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
+    }
+    // Strict argument check, before any window opens: an unknown flag
+    // (a typo'd --screenshot-out), a value flag with no value, or a
+    // second positional file used to be silently ignored, so a harness
+    // opened the GUI (or the demo scene) and hung or captured the wrong
+    // picture instead of failing. Refuse by name with exit 2, like the
+    // camera/workspace/screenshot-size parsers below. A single
+    // positional file is the desktop-entry %F path, routed by content.
+    const BOOL_FLAGS: &[&str] = &[
+        "--open-materials",
+        "--open-palette",
+        "--open-launcher",
+        "--rigid-live",
+    ];
+    const VALUE_FLAGS: &[&str] = &[
+        "--screenshot-out",
+        "--screenshot-size",
+        "--run",
+        "--scene",
+        "--mode-probe",
+        "--extensions-probe",
+        "--phase3-probe",
+        "--bracket-doc",
+        "--select-material",
+        "--camera-azimuth",
+        "--camera-elevation",
+        "--workspace",
+        "--probe-state",
+        "--theme",
+        "--density",
+        "--ui-scale",
+        "--backdrop",
+    ];
+    let mut positional_path: Option<PathBuf> = None;
+    {
+        let mut i = 1;
+        while i < argv.len() {
+            let a = &argv[i];
+            if BOOL_FLAGS.contains(&a.as_str()) {
+                i += 1;
+            } else if VALUE_FLAGS.contains(&a.as_str()) {
+                match argv.get(i + 1) {
+                    Some(v) if !v.starts_with("--") => i += 2,
+                    _ => {
+                        eprintln!("blackbird-ui: {a} needs a value");
+                        std::process::exit(2);
+                    }
+                }
+            } else if a.starts_with('-') && a.len() > 1 {
+                eprintln!(
+                    "blackbird-ui: unknown argument {a:?}; see --help / docs/UI_DESIGN.md"
+                );
+                std::process::exit(2);
+            } else if positional_path.is_none() {
+                positional_path = Some(PathBuf::from(a));
+                i += 1;
+            } else {
+                eprintln!(
+                    "blackbird-ui: only one positional file is accepted, got {a:?} as well; \
+                     use --scene/--run for the others"
+                );
+                std::process::exit(2);
+            }
+        }
     }
     let mut screenshot_out = None;
     let mut run_path = None;
@@ -7713,17 +7844,42 @@ fn main() -> eframe::Result<()> {
     } else {
         None
     };
-    let cli_theme = args.iter().position(|a| a == "--theme").and_then(|pos| {
-        args.get(pos + 1).map(|v| ThemeKind::from_pref(v))
+    // Enum/scale overrides are evidence inputs: a bogus value silently
+    // falling back to dark/compact/100% would screenshot a picture
+    // nobody asked for. The prefs-file parsers keep their lenient
+    // defaults; the CLI refuses by name.
+    let cli_value = |flag: &str| -> Option<String> {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|pos| args.get(pos + 1).cloned())
+    };
+    let refuse_value = |flag: &str, v: &str, expected: &str| -> ! {
+        eprintln!("blackbird-ui: {flag} takes {expected}, not {v:?}");
+        std::process::exit(2);
+    };
+    let cli_theme = cli_value("--theme").map(|v| match v.to_ascii_lowercase().as_str() {
+        "dark" | "light" => ThemeKind::from_pref(&v),
+        _ => refuse_value("--theme", &v, "dark|light"),
     });
-    let cli_density = args.iter().position(|a| a == "--density").and_then(|pos| {
-        args.get(pos + 1).map(|v| Density::from_pref(v))
+    let cli_density = cli_value("--density").map(|v| match v.to_ascii_lowercase().as_str() {
+        "compact" | "comfortable" => Density::from_pref(&v),
+        _ => refuse_value("--density", &v, "compact|comfortable"),
     });
-    let cli_scale = args.iter().position(|a| a == "--ui-scale").and_then(|pos| {
-        args.get(pos + 1).and_then(|v| v.parse::<f32>().ok())
+    let cli_scale = cli_value("--ui-scale").map(|v| match v.parse::<f32>() {
+        Ok(s) if s.is_finite() && s > 0.0 => s,
+        _ => refuse_value("--ui-scale", &v, "a positive number like 1.25"),
     });
-    let cli_backdrop = args.iter().position(|a| a == "--backdrop").and_then(|pos| {
-        args.get(pos + 1).map(|v| BackdropKind::from_pref(v))
+    let cli_backdrop = cli_value("--backdrop").map(|v| {
+        match v.to_ascii_lowercase().as_str() {
+            "match_theme" | "studio_dark" | "studio_light" | "outdoor_sky" => {
+                BackdropKind::from_pref(&v)
+            }
+            _ => refuse_value(
+                "--backdrop",
+                &v,
+                "match_theme|studio_dark|studio_light|outdoor_sky",
+            ),
+        }
     });
 
     let inner = screenshot_size
@@ -7760,6 +7916,7 @@ fn main() -> eframe::Result<()> {
                     ui_scale: cli_scale,
                     density: cli_density,
                     backdrop: cli_backdrop,
+                    positional_path: positional_path.clone(),
                 },
             )))
         }),
@@ -8161,6 +8318,16 @@ fn any_modal_open_gates_launcher_palette_and_settings() {
     app.palette.open = false;
     app.settings_dialog = true;
     assert!(app.any_modal_open(), "settings dialog must gate the gizmo");
+}
+
+#[test]
+fn positional_json_routes_by_content() {
+    let run = serde_json::json!({"receipt": {}, "results": {}});
+    assert_eq!(classify_positional_json(&run), PositionalKind::Run);
+    let project = serde_json::json!({"schema_version": "1", "scene": {}});
+    assert_eq!(classify_positional_json(&project), PositionalKind::Project);
+    let scene = serde_json::json!({"case_name": "wing", "solver": "vlm"});
+    assert_eq!(classify_positional_json(&scene), PositionalKind::Scene);
 }
 
 #[test]
