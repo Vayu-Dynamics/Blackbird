@@ -1443,13 +1443,27 @@ impl CadDocument {
                 });
             }
             // Persist prefix-hash sidecar so subsequent edits downstream skip
-            // re-executing this unchanged upstream feature.
-            if let Ok(bytes) = serde_json::to_vec(&serde_json::json!({
+            // re-executing this unchanged upstream feature; log write failures
+            // loudly to stderr without discarding the valid STEP just produced.
+            match serde_json::to_vec(&serde_json::json!({
                 "prefix_hash": prefix_hash,
                 "op_name": op_name_kernel,
                 "topology": &topology,
             })) {
-                let _ = std::fs::write(&sidecar_path, bytes);
+                Ok(bytes) => {
+                    if let Err(err) = std::fs::write(&sidecar_path, bytes) {
+                        eprintln!(
+                            "warning: could not persist prefix-cache sidecar '{}': {err}",
+                            sidecar_path.display()
+                        );
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "warning: could not serialize prefix-cache sidecar for '{}': {err}",
+                        feature.id
+                    );
+                }
             }
             feature_steps.insert(feature.id.clone(), step_path.clone());
             current_step = Some(step_path.clone());
