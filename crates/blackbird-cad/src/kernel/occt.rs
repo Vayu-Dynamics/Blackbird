@@ -79,6 +79,14 @@ pub fn occt_driver_script(request_path: &str, response_path: &str) -> String {
         .replace("__RESPONSE_PATH__", &py_string_literal(response_path))
 }
 
+/// Builds the persistent `--stdio` Python OCCT session script (imports `OCP` once).
+pub fn occt_persistent_driver_script() -> String {
+    let script = include_str!("../../../../scripts/bb_occt_worker.py");
+    script
+        .replace("__REQUEST_PATH__", "None")
+        .replace("__RESPONSE_PATH__", "None")
+}
+
 /// Driver protocol identity used in tests.
 pub fn protocol_id() -> &'static str {
     PROTOCOL_ID
