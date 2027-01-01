@@ -36,16 +36,15 @@
 
 ## Repository Statistics at a Glance
 
-_Measured directly from `main` (`53a187a`) and [`docs/MODULE_MAP.md`](docs/MODULE_MAP.md):_
+_Measured from the tree this README ships in; regenerate with the Source commands before quoting. Breadth from [`docs/MODULE_MAP.md`](docs/MODULE_MAP.md):_
 
 | Metric | Value | Source |
 |---|---:|---|
 | Workspace crates | **23** | `crates/` |
-| Commits on `main` | **2,046** | `git rev-list --count HEAD` |
-| Rust source files | **308** | `git ls-files -- '*.rs'` |
-| Lines of Rust | **328,832** | `crates/**/*.rs` |
+| Rust source files | **318** | `git ls-files -- '*.rs'` |
+| Lines of Rust | **350,859** | `crates/**/*.rs` |
 | WGSL compute & render shaders | **6** | `git ls-files -- '*.wgsl'` |
-| Code files passing Apache-2.0 header check | **336 / 336** | `scripts/apply_license_headers.py --check` |
+| Code files passing Apache-2.0 header check | **347 / 347** | `scripts/apply_license_headers.py --check` |
 | Tracked breadth modules | **78** | [`docs/MODULE_MAP.md`](docs/MODULE_MAP.md) |
 | Modules `DONE` / `PARTIAL` / `MISSING` | **58 / 16 / 4** | [`docs/MODULE_MAP.md`](docs/MODULE_MAP.md) |
 
@@ -206,7 +205,7 @@ flowchart TB
 | `E5` | Full-wave / antenna electromagnetics | EMAG | Static & eddy current only |
 
 ### Near-Term Priorities
-1. **Resolve red accuracy decisions:** Close or re-scope **S2** (Ladson RANS drag), **S3** (RANS grid study), and **S4** (GPU-LBM cylinder drag).
+1. **Resolve red accuracy decisions:** Close or re-scope **S2** (Ladson RANS drag) and **S4** (GPU-LBM cylinder drag). S3 (RANS grid study) passes; keep it green.
 2. **Fixed-wing workflow polish:** External AVL numeric parity dataset (`C4`) and end-to-end trainer study → polar → report pipeline.
 3. **Drone / mechatronics learning path:** Add CLI subcommand for `blackbird-circuit` (`E4`) plus a guided motor/ESC scenario.
 4. **Teammate alpha verification (`G15`):** Independent human run of the Windows zip or Linux tarball from [`docs/ALPHA_QUICKSTART.md`](docs/ALPHA_QUICKSTART.md).

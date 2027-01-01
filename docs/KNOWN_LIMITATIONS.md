@@ -1,6 +1,6 @@
 # Known Limitations — Project Blackbird
 
-- **Updated:** 2026-12-28
+- **Updated:** 2027-01-01 (section 1 fixture status; other sections as dated in text)
 
 This file records what the current code does **not** do, or does only
 under stated conditions. It makes no overall maturity-percentage claim;
@@ -31,10 +31,13 @@ error instead of mocking a result.
   not actually run.
 - **Availability differs by host.** The Linux development VM has had
   `gmsh`, `cadquery-ocp`, and `ccx` available; the target Windows PC
-  (Dell) fixture — installing `gmsh`/`ccx` there and running a live
-  Gmsh mesh plus a live CalculiX comparison end to end — is still
-  pending. Tool-gated tests skip with a printed reason when a tool is
-  absent; a skip is not a pass.
+  (Dell) fixture has since run: Gmsh 4.12.1 and CalculiX 2.24 were
+  installed there and the live fixture executed (CalculiX cantilever
+  matched within ~0.00002%). Remaining failures from that run: the mesh
+  study did not converge (displacement change 2.4441% > 2% gate) and
+  the Gmsh quality gate failed (32 Tet4 elements below 0.2). A clean
+  alpha rerun after those fixes is still outstanding.
+  Tool-gated tests skip with a printed reason when a tool is absent; a skip is not a pass.
 
 ## 2. Geometry & Topology Limitations
 
@@ -157,11 +160,10 @@ error instead of mocking a result.
   covered by unit tests, but the rendered GUI has not been visually
   verified with screenshots of a loaded results state in the current
   development environment.
-- **Live external-tool fixture pending on the target PC**: a live
-  Gmsh volume mesh and a live CalculiX run compared against Blackbird
-  results on the Dell Windows host have not been completed yet
-  (see §1). Until then, exact-kernel/mesher/oracle behaviour is
-  verified only where those tools were actually present.
+- **Live external-tool fixture ran, convergence outstanding**: the
+  Dell Windows fixture executed with Gmsh 4.12.1 / CalculiX 2.24
+  (see §1), but mesh-study convergence and the Gmsh quality gate
+  failed on that run, and a clean alpha rerun is outstanding.
 - **Teammate alpha pending**: no teammate has yet run an alpha build
   end to end, so first-run usability on a weak machine is unproven.
 
