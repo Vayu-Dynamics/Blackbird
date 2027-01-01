@@ -2576,6 +2576,125 @@ pub struct UnstructuredRansConfig {
     pub use_spalding_wall: bool,
 }
 
+impl Default for UnstructuredRansConfig {
+    fn default() -> Self {
+        Self {
+            model: RansModel::KOmegaSst,
+            reynolds: 1.0e5,
+            freestream_u: 1.0,
+            ref_area: 1.0,
+            ref_chord: 1.0,
+            iterations: 100,
+            moment_ref_m: [0.0; 3],
+            inlet_pressure_pa: None,
+            target_mass_flow: None,
+            use_wall_function: false,
+            scalable_wall_function: false,
+            use_second_order_convection: false,
+            momentum_residual_tol: 0.0,
+            max_iterations: 0,
+            limiter_kind: None,
+            gradient_scheme: None,
+            use_sa_neg: false,
+            use_sst_sust: false,
+            use_spalding_wall: false,
+        }
+    }
+}
+
+/// Serializable, atomic checkpoint/restart snapshot for [`solve_unstructured_rans_with_restart`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RansCheckpoint {
+    pub schema_version: u32,
+    pub cell_count: usize,
+    pub face_count: usize,
+    pub iter_done: usize,
+    pub model: RansModel,
+    pub u: Vec<f64>,
+    pub v: Vec<f64>,
+    pub w: Vec<f64>,
+    pub p: Vec<f64>,
+    pub phi: Vec<f64>,
+    pub p_corr_warm: Vec<f64>,
+    pub nu_t: Vec<f64>,
+    pub nu_tilde: Vec<f64>,
+    pub k: Vec<f64>,
+    pub omega: Vec<f64>,
+    pub residual_history: Vec<f64>,
+    pub continuity_history: Vec<f64>,
+}
+
+impl RansCheckpoint {
+    pub const SCHEMA_VERSION: u32 = 1;
+
+    /// Validates schema version, array lengths, and finiteness against `mesh`.
+    pub fn validate_for(&self, mesh: &UnstructuredFluidMesh) -> Result<(), UnstructuredRansError> {
+        if self.schema_version != Self::SCHEMA_VERSION {
+            return Err(UnstructuredRansError::MshParse(format!(
+                "unsupported RANS checkpoint schema_version {} (expected {})",
+                self.schema_version,
+                Self::SCHEMA_VERSION
+            )));
+        }
+        let n = mesh.cells.len();
+        let nf = mesh.faces.len();
+        if self.cell_count != n || self.face_count != nf {
+            return Err(UnstructuredRansError::MshParse(format!(
+                "checkpoint mesh mismatch: got ({} cells, {} faces), expected ({n}, {nf})",
+                self.cell_count, self.face_count
+            )));
+        }
+        for (name, slice) in [
+            ("u", &self.u),
+            ("v", &self.v),
+            ("w", &self.w),
+            ("p", &self.p),
+            ("p_corr_warm", &self.p_corr_warm),
+            ("nu_t", &self.nu_t),
+            ("nu_tilde", &self.nu_tilde),
+            ("k", &self.k),
+            ("omega", &self.omega),
+        ] {
+            if slice.len() != n || slice.iter().any(|x| !x.is_finite()) {
+                return Err(UnstructuredRansError::MshParse(format!(
+                    "checkpoint field '{name}' invalid (len={}, expected {n})",
+                    slice.len()
+                )));
+            }
+        }
+        if self.phi.len() != nf || self.phi.iter().any(|x| !x.is_finite()) {
+            return Err(UnstructuredRansError::MshParse(format!(
+                "checkpoint field 'phi' invalid (len={}, expected {nf})",
+                self.phi.len()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Writes the checkpoint atomically via sibling temp file + rename.
+    pub fn save_atomic(&self, path: &std::path::Path) -> Result<(), UnstructuredRansError> {
+        let bytes = serde_json::to_vec(self)
+            .map_err(|e| UnstructuredRansError::MshParse(format!("serializing checkpoint: {e}")))?;
+        let tmp = path.with_extension("ckpt.tmp");
+        std::fs::write(&tmp, bytes)
+            .map_err(|e| UnstructuredRansError::MshParse(format!("writing checkpoint temp: {e}")))?;
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+        std::fs::rename(&tmp, path)
+            .map_err(|e| UnstructuredRansError::MshParse(format!("committing checkpoint: {e}")))?;
+        Ok(())
+    }
+
+    /// Loads and validates a saved checkpoint from disk.
+    pub fn load(path: &std::path::Path) -> Result<Self, UnstructuredRansError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| UnstructuredRansError::MshParse(format!("reading checkpoint: {e}")))?;
+        serde_json::from_str(&text)
+            .map_err(|e| UnstructuredRansError::MshParse(format!("parsing checkpoint: {e}")))
+    }
+}
+
 impl UnstructuredRansConfig {
     /// Rejects a non-physical control value by name instead of clamping it.
     pub fn validate(&self) -> Result<(), UnstructuredRansError> {
@@ -2897,6 +3016,29 @@ pub fn solve_unstructured_rans_cancellable_with_hooks(
     cancel: &CancelToken,
     hooks: &RansHooks<'_>,
 ) -> Result<UnstructuredRansResult, UnstructuredRansError> {
+    solve_unstructured_rans_internal(mesh, cfg, cancel, hooks, None, None)
+}
+
+/// Solves unstructured RANS with optional checkpoint restart and atomic output.
+/// Existing public entry points stay bit-identical when both are `None`.
+pub fn solve_unstructured_rans_with_restart(
+    mesh: &UnstructuredFluidMesh,
+    cfg: &UnstructuredRansConfig,
+    cancel: &CancelToken,
+    restart_from: Option<&RansCheckpoint>,
+    checkpoint_out: Option<&std::path::Path>,
+) -> Result<UnstructuredRansResult, UnstructuredRansError> {
+    solve_unstructured_rans_internal(mesh, cfg, cancel, &RansHooks::none(), restart_from, checkpoint_out)
+}
+
+fn solve_unstructured_rans_internal(
+    mesh: &UnstructuredFluidMesh,
+    cfg: &UnstructuredRansConfig,
+    cancel: &CancelToken,
+    hooks: &RansHooks<'_>,
+    restart_from: Option<&RansCheckpoint>,
+    checkpoint_out: Option<&std::path::Path>,
+) -> Result<UnstructuredRansResult, UnstructuredRansError> {
     let hooks = *hooks;
     let n = mesh.cells.len();
     if n == 0 {
@@ -3067,13 +3209,32 @@ pub fn solve_unstructured_rans_cancellable_with_hooks(
     // Warm-start vector for the pressure correction, carried across iterations
     // so PCG starts near the previous correction instead of from zero.
     let mut p_corr_warm = vec![0.0_f64; n];
+    let mut start_iter = 0usize;
+    if let Some(ckpt) = restart_from {
+        ckpt.validate_for(mesh)?;
+        u.copy_from_slice(&ckpt.u);
+        v.copy_from_slice(&ckpt.v);
+        w.copy_from_slice(&ckpt.w);
+        p.copy_from_slice(&ckpt.p);
+        phi.copy_from_slice(&ckpt.phi);
+        p_corr_warm.copy_from_slice(&ckpt.p_corr_warm);
+        turb.nu_t.copy_from_slice(&ckpt.nu_t);
+        turb.nu_tilde.copy_from_slice(&ckpt.nu_tilde);
+        turb.k.copy_from_slice(&ckpt.k);
+        turb.omega.copy_from_slice(&ckpt.omega);
+        residual_history = ckpt.residual_history.clone();
+        continuity_history = ckpt.continuity_history.clone();
+        start_iter = ckpt.iter_done;
+    }
     let sweep_cap = if cfg.momentum_residual_tol > 0.0 && cfg.max_iterations > 0 {
         cfg.max_iterations
     } else {
         cfg.iterations
     };
     let mut converged_to_tolerance = false;
+    let mut last_iter_done = start_iter;
     for _iter in 0..sweep_cap {
+        last_iter_done = start_iter + _iter + 1;
         // Cooperative cancellation: the sweep boundary is the only safe place
         // to stop, because every derived field (face fluxes, momentum
         // coefficients, pressure correction) is rebuilt at the top of a sweep.
@@ -3624,6 +3785,29 @@ pub fn solve_unstructured_rans_cancellable_with_hooks(
             converged_to_tolerance = true;
             break;
         }
+    }
+
+    if let Some(ckpt_path) = checkpoint_out {
+        let ckpt = RansCheckpoint {
+            schema_version: RansCheckpoint::SCHEMA_VERSION,
+            cell_count: n,
+            face_count: mesh.faces.len(),
+            iter_done: last_iter_done,
+            model: cfg.model,
+            u: u.clone(),
+            v: v.clone(),
+            w: w.clone(),
+            p: p.clone(),
+            phi: phi.clone(),
+            p_corr_warm: p_corr_warm.clone(),
+            nu_t: turb.nu_t.clone(),
+            nu_tilde: turb.nu_tilde.clone(),
+            k: turb.k.clone(),
+            omega: turb.omega.clone(),
+            residual_history: residual_history.clone(),
+            continuity_history: continuity_history.clone(),
+        };
+        ckpt.save_atomic(ckpt_path)?;
     }
 
     // S2: surface force and moment on the body. `normal_area` points out of the
@@ -6822,6 +7006,49 @@ mod wave_integration_tests {
         sa_cfg.use_sa_neg = true;
         let r_sa = solve_unstructured_rans(&mesh, &sa_cfg).expect("SA-neg wave integration");
         assert!(r_sa.cd.is_finite() && r_sa.cd > 0.0);
+    }
+
+    #[test]
+    fn checkpoint_restart_matches_uninterrupted_run_exact() {
+        let msh = UnstructuredFluidMesh::block_channel_msh2(16, 8);
+        let mesh = UnstructuredFluidMesh::from_gmsh_msh2(&msh).expect("block mesh");
+        let cfg_full = UnstructuredRansConfig {
+            reynolds: 1.0e3,
+            ref_area: 0.25,
+            ref_chord: 0.25,
+            iterations: 20,
+            ..Default::default()
+        };
+        let full = solve_unstructured_rans(&mesh, &cfg_full).expect("20-iter full");
+
+        let ckpt_path = std::env::temp_dir().join(format!("bb-rans-ckpt-{}.json", std::process::id()));
+        let cfg_half = UnstructuredRansConfig {
+            iterations: 10,
+            ..cfg_full.clone()
+        };
+        let _ = solve_unstructured_rans_with_restart(
+            &mesh,
+            &cfg_half,
+            &CancelToken::never(),
+            None,
+            Some(&ckpt_path),
+        )
+        .expect("first 10 iters");
+        let ckpt = RansCheckpoint::load(&ckpt_path).expect("load checkpoint");
+        assert_eq!(ckpt.iter_done, 10);
+        let resumed = solve_unstructured_rans_with_restart(
+            &mesh,
+            &cfg_half,
+            &CancelToken::never(),
+            Some(&ckpt),
+            None,
+        )
+        .expect("resumed 10 iters");
+        let _ = std::fs::remove_file(&ckpt_path);
+
+        assert!((resumed.cd - full.cd).abs() < 1e-12, "cd {} vs {}", resumed.cd, full.cd);
+        assert!((resumed.cl - full.cl).abs() < 1e-12, "cl {} vs {}", resumed.cl, full.cl);
+        assert_eq!(resumed.residual_history.len(), full.residual_history.len());
     }
 
     #[test]
