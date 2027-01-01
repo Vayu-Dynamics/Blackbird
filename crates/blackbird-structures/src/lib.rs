@@ -28,6 +28,7 @@ pub mod mesh;
 pub mod mesh_provenance;
 pub mod mesh_study;
 pub mod morph;
+pub mod nlfea;
 pub mod nonlinear;
 pub mod optimize;
 pub mod particles;
