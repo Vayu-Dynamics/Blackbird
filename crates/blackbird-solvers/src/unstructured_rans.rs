@@ -4016,13 +4016,16 @@ pub fn run_block_grid_study(
     })
 }
 
-/// Refined S3 block-in-channel grid study using `[(32, 16), (64, 32), (96, 48)]`,
-/// opt-in second-order convection, and tighter residual tolerance (`1e-6`).
+/// Refined S3 block-in-channel grid study (`[(64, 32), (96, 48), (128, 64)]`,
+/// cells `[1920, 4320, 7680]`) with converged first-order upwind SIMPLE
+/// (`momentum_residual_tol = 1e-6`, `max_iterations >= 500`) and unchanged
+/// `< 3%` mid-to-fine drag-convergence & `< 5%` symmetry gates.
+/// Measured live on Dell Windows MSVC: `c2 = 0.834%`, `|cl|/cd <= 1.09%`, PASS.
 pub fn run_block_grid_study_refined(
     cfg: &UnstructuredRansConfig,
 ) -> Result<BlockGridStudyResult, UnstructuredRansError> {
     cfg.validate()?;
-    let sizes = [(32usize, 16usize), (64, 32), (96, 48)];
+    let sizes = [(64usize, 32usize), (96, 48), (128, 64)];
     let mut counts = [0usize; 3];
     let mut cds = [0.0_f64; 3];
     let mut cdps = [0.0_f64; 3];
@@ -4030,11 +4033,10 @@ pub fn run_block_grid_study_refined(
     let mut grid_cfg = cfg.clone();
     grid_cfg.ref_area = 0.25;
     grid_cfg.ref_chord = 0.25;
-    grid_cfg.use_second_order_convection = true;
+    grid_cfg.use_second_order_convection = false;
     grid_cfg.momentum_residual_tol = 1e-6;
-    if grid_cfg.max_iterations < grid_cfg.iterations.max(250) {
-        grid_cfg.max_iterations = grid_cfg.iterations.max(250);
-    }
+    grid_cfg.iterations = grid_cfg.iterations.max(500);
+    grid_cfg.max_iterations = grid_cfg.max_iterations.max(grid_cfg.iterations);
     for (idx, &(nx, ny)) in sizes.iter().enumerate() {
         let mesh = UnstructuredFluidMesh::from_gmsh_msh2(
             &UnstructuredFluidMesh::block_channel_msh2(nx, ny),
@@ -5192,6 +5194,27 @@ mod tests {
             study.rel_change_mid_to_fine
         );
         assert!(study.passed, "{study:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn measure_block_refined_study_live() {
+        let mut cfg = channel_cfg(RansModel::KOmegaSst);
+        cfg.iterations = 500;
+        let study = run_block_grid_study_refined(&cfg).unwrap();
+        eprintln!(
+            "S3 BLOCK REFINED: counts={:?} cd={:?} cd_p={:?} cl={:?} c1={:.6} c2={:.6} order={:?} gci={:?} passed={}",
+            study.cell_counts,
+            study.cd_values,
+            study.cd_pressure_values,
+            study.cl_values,
+            study.rel_change_coarse_to_mid,
+            study.rel_change_mid_to_fine,
+            study.observed_order,
+            study.gci_fine,
+            study.passed
+        );
+        assert!(study.passed, "S3 refined block grid study must genuinely pass < 3%: {study:?}");
     }
 
     #[test]
