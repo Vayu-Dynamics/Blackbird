@@ -1277,6 +1277,8 @@ struct BlackbirdApp {
     console_filter: String,
     /// About dialog open flag.
     about_dialog: bool,
+    /// Start Here / first-model guide window open.
+    start_dialog: bool,
     /// Transient notice shown in the status bar (message, expires_at).
     status_notice: Option<(String, Instant)>,
     /// Text queued for the system clipboard (CopyDiagnostics); drained
@@ -1449,6 +1451,7 @@ impl BlackbirdApp {
             || self.versioning_dialog
             || self.remote_dialog
             || self.about_dialog
+            || self.start_dialog
     }
 
     /// Installs a scene snapshot, remembering the unmodded picture.
@@ -1730,6 +1733,7 @@ impl BlackbirdApp {
             selected_body: None,
             console_filter: String::new(),
             about_dialog: false,
+            start_dialog: true,
             status_notice: None,
             pending_clipboard: None,
             solve_rx: None,
@@ -1824,6 +1828,23 @@ impl BlackbirdApp {
         }
         if let Some(state) = probe_state.as_deref() {
             app.apply_probe_state(state);
+        }
+        // Start Here is the plain first-launch welcome. An explicit file,
+        // proof/screenshot surface, or requested window is already the
+        // user's stated destination, so do not cover it.
+        if run_path.is_some()
+            || scene_path.is_some()
+            || bracket_document.is_some()
+            || rigid_live_flag
+            || app.screenshot_out.is_some()
+            || app.mode_probe.is_some()
+            || probe_state.is_some()
+            || open_materials
+            || open_palette
+            || open_launcher
+            || start_workspace.is_some()
+        {
+            app.start_dialog = false;
         }
         app
     }
@@ -3714,6 +3735,8 @@ impl BlackbirdApp {
             .unwrap_or_else(|| format!("{id:?}"));
         self.action_log.record(label, "");
         match id {
+            A::StartHere => self.start_dialog = true,
+            A::NewAirfoilScene => self.new_airfoil_scene(),
             A::OpenProject => self.project_dialog = Some(ProjectDialogMode::Open),
             A::SaveProject => self.project_dialog = Some(ProjectDialogMode::Save),
             A::Preferences => {
@@ -3905,6 +3928,101 @@ impl BlackbirdApp {
             self.extensions.modded(),
             self.extensions.loaded_count(),
         )
+    }
+
+    /// Start a fresh built-in airfoil scene. Unsaved scene edits are
+    /// never discarded silently: save first, then New.
+    fn new_airfoil_scene(&mut self) {
+        if self.edit_history.is_dirty(&self.demo_scene) {
+            let msg = "New model refused: current scene has unsaved edits — Save Project (Ctrl+S) first, then New.".to_string();
+            self.logs.push(msg.clone());
+            self.set_status_notice(msg);
+            return;
+        }
+        let (snap, scene, range) = first_flight_snapshot(self.colormap.clone());
+        self.stop_live_mode();
+        self.run = None;
+        self.matched_scene = None;
+        self.run_xfoil_ref = None;
+        self.geometry_is_demo = true;
+        self.snapshot_version += 1;
+        self.demo_scene = scene.clone();
+        self.edit_history.reset(&scene);
+        self.adopt_snapshot(snap);
+        self.scalar_range = range;
+        self.selected_body = None;
+        self.last_solve = None;
+        self.solve_state = blackbird_ui::solve_panel::ShellSolveState::Idle;
+        self.workspace = Workspace::Model;
+        self.show_left_panel = true;
+        self.show_right_panel = true;
+        self.show_bottom_panel = false;
+        self.start_dialog = false;
+        self.frame_model();
+        let msg = "New model: built-in NACA 0012 airfoil scene (display only, no solve yet). Edit in Model, then Solve Current Scene (Ctrl+Enter).".to_string();
+        self.logs.push(msg.clone());
+        self.set_status_notice(msg);
+    }
+
+    /// Start Here guide: the first-model paths, all dispatching the
+    /// same registry actions as menu/palette/shortcuts.
+    fn show_start_window(&mut self, ui: &mut egui::Ui) {
+        let t = self.design.tokens();
+        let mut open = self.start_dialog;
+        let mut chosen: Option<ActionId> = None;
+        let mut close = false;
+        egui::Window::new("Start Here — make your first model")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .frame(
+                egui::Frame::window(ui.style())
+                    .fill(t.bg_elevated)
+                    .stroke(egui::Stroke::new(1.0, t.border_strong))
+                    .shadow(t.window_shadow()),
+            )
+            .show(ui, |ui| {
+                ui.set_min_width(430.0);
+                ui.label("Pick a starting point. Nothing here runs a solve or writes a file until you choose Solve or Save.");
+                ui.add_space(6.0);
+                ui_kit::card(ui, &t, self.design.density, |ui| {
+                    ui.strong("1 · Airfoil scene (aero)");
+                    ui.label("Built-in NACA 0012 scene. Edit it in Model/Setup, then Solve Current Scene (Ctrl+Enter) and read Results.");
+                    if ui.button("New Model — Airfoil Scene  (Ctrl+N)").clicked() {
+                        chosen = Some(ActionId::NewAirfoilScene);
+                    }
+                    ui.add_space(6.0);
+                    ui.strong("2 · L-bracket part (structures)");
+                    ui.label("CAD/CAE Bracket Workbench: set dimensions, material, support/load faces, mesh, then Run Structural Analysis there.");
+                    if ui.button("Open CAD/CAE Bracket Workbench…").clicked() {
+                        chosen = Some(ActionId::CadBracketWorkbench);
+                    }
+                    ui.add_space(6.0);
+                    ui.strong("3 · Your existing work");
+                    ui.label("Open a saved project, or save the current scene as one.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Open Project…  (Ctrl+O)").clicked() {
+                            chosen = Some(ActionId::OpenProject);
+                        }
+                        if ui.button("Save Project…  (Ctrl+S)").clicked() {
+                            chosen = Some(ActionId::SaveProject);
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                ui.small("Shortcuts: Ctrl+N new · Ctrl+O open · Ctrl+S save · Ctrl+Enter solve · Ctrl+K command palette. Reopen this guide any time: File or Help → Start Here.");
+                if ui.button("Close — explore the current scene").clicked() {
+                    close = true;
+                }
+            });
+        self.start_dialog = open && !close;
+        if let Some(id) = chosen {
+            if id != ActionId::NewAirfoilScene {
+                self.start_dialog = false;
+            }
+            self.dispatch_action(id);
+        }
     }
 
     /// Frame the model in the viewport (the `F` action). One path for the
@@ -5759,6 +5877,14 @@ impl eframe::App for BlackbirdApp {
                     shortcut_action = Some(ActionId::CommandPalette);
                 } else if i.key_pressed(egui::Key::Escape) && self.palette.open {
                     self.palette.close();
+                } else if i.modifiers.command && !wants_kb && i.key_pressed(egui::Key::N) {
+                    shortcut_action = Some(ActionId::NewAirfoilScene);
+                } else if i.modifiers.command && !wants_kb && i.key_pressed(egui::Key::O) {
+                    shortcut_action = Some(ActionId::OpenProject);
+                } else if i.modifiers.command && !wants_kb && i.key_pressed(egui::Key::S) {
+                    shortcut_action = Some(ActionId::SaveProject);
+                } else if i.modifiers.command && !wants_kb && i.key_pressed(egui::Key::Enter) {
+                    shortcut_action = Some(ActionId::SolveCurrentScene);
                 } else if i.modifiers.command
                     && i.modifiers.shift
                     && i.key_pressed(egui::Key::T)
@@ -5855,8 +5981,10 @@ impl eframe::App for BlackbirdApp {
                             ui.set_min_width(235.0);
                             match cat {
                                 ActionCategory::File => {
-                                    item(ui, "Open Project…", "", None, ActionId::OpenProject);
-                                    item(ui, "Save Project…", "", None, ActionId::SaveProject);
+                                    item(ui, "Start Here…", "", None, ActionId::StartHere);
+                                    item(ui, "New Model — Airfoil Scene", "Ctrl+N", None, ActionId::NewAirfoilScene);
+                                    item(ui, "Open Project…", "Ctrl+O", None, ActionId::OpenProject);
+                                    item(ui, "Save Project…", "Ctrl+S", None, ActionId::SaveProject);
                                     ui.separator();
                                     item(ui, "Versioning…", "", None, ActionId::Versioning);
                                     ui.small(if self.versioning.initialized {
@@ -5916,7 +6044,7 @@ impl eframe::App for BlackbirdApp {
                                     item(ui, "Test Selection…", "", None, ActionId::TestSelection);
                                 }
                                 ActionCategory::Solve => {
-                                    item(ui, "Solve Current Scene", "", None, ActionId::SolveCurrentScene);
+                                    item(ui, "Solve Current Scene", "Ctrl+Enter", None, ActionId::SolveCurrentScene);
                                     item(ui, "Run Demo Suite", "", None, ActionId::RunDemoSuite);
                                     item(ui, "Rigid Bodies (Live)…", "", None, ActionId::RigidBodies);
                                     ui.separator();
@@ -5945,6 +6073,7 @@ impl eframe::App for BlackbirdApp {
                                     ui.small(format!("{} extension(s) loaded", self.extensions.loaded_count()));
                                 }
                                 ActionCategory::Help => {
+                                    item(ui, "Start Here / First Model…", "", None, ActionId::StartHere);
                                     item(ui, "About Project Blackbird", "", None, ActionId::OpenAbout);
                                     item(ui, "Copy Diagnostics", "", None, ActionId::CopyDiagnostics);
                                 }
@@ -6101,6 +6230,9 @@ impl eframe::App for BlackbirdApp {
         }
         if self.about_dialog {
             self.show_about_window(ui);
+        }
+        if self.start_dialog {
+            self.show_start_window(ui);
         }
 
         // The toolbar (`workspace_bar`) click is dispatched just above,
@@ -8676,6 +8808,7 @@ fn test_app(screenshot_out: Option<PathBuf>, run_path: Option<PathBuf>) -> Black
         selected_body: None,
         console_filter: String::new(),
         about_dialog: false,
+        start_dialog: false,
         status_notice: None,
             pending_clipboard: None,
         solve_rx: None,
@@ -8761,6 +8894,28 @@ fn preference_changes_persist_and_failed_save_is_honest() {
     assert!(notice.contains("not saved"), "{notice}");
     assert!(app.logs.iter().any(|l| l.contains("session only")));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn start_here_and_new_model_dispatch_and_dirty_refusal() {
+    use blackbird_ui::workspace::ActionId;
+    let mut app = test_app(None, None);
+    assert!(!app.start_dialog);
+    app.dispatch_action(ActionId::StartHere);
+    assert!(app.start_dialog);
+    assert!(app.any_modal_open());
+    // Dirty scene: New must refuse, not discard edits.
+    app.demo_scene.case_name = "edited".to_string();
+    app.dispatch_action(ActionId::NewAirfoilScene);
+    assert_eq!(app.demo_scene.case_name, "edited");
+    assert!(app.logs.iter().any(|l| l.contains("New model refused")));
+    // Clean scene: New resets to the built-in scene and closes guide.
+    app.edit_history.mark_saved(&app.demo_scene.clone());
+    app.dispatch_action(ActionId::NewAirfoilScene);
+    assert_ne!(app.demo_scene.case_name, "edited");
+    assert!(!app.start_dialog);
+    assert!(!app.edit_history.is_dirty(&app.demo_scene));
+    assert!(app.logs.iter().any(|l| l.contains("New model: built-in NACA 0012")));
 }
 
 #[test]

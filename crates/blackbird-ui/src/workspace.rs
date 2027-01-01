@@ -186,6 +186,8 @@ impl BottomTab {
 /// breaking change for saved layouts/shortcut maps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ActionId {
+    StartHere,
+    NewAirfoilScene,
     OpenProject,
     SaveProject,
     Preferences,
@@ -263,8 +265,10 @@ pub fn default_actions() -> Vec<ActionDef> {
     use crate::design::icons;
     vec![
         // File
-        ActionDef { id: ActionId::OpenProject, label: "Open Project…", category: ActionCategory::File, icon: icons::OPEN, shortcut: "", workspace: None },
-        ActionDef { id: ActionId::SaveProject, label: "Save Project…", category: ActionCategory::File, icon: icons::SAVE, shortcut: "", workspace: None },
+        ActionDef { id: ActionId::StartHere, label: "Start Here…", category: ActionCategory::File, icon: "", shortcut: "", workspace: None },
+        ActionDef { id: ActionId::NewAirfoilScene, label: "New Model — Airfoil Scene", category: ActionCategory::File, icon: "", shortcut: "Ctrl+N", workspace: None },
+        ActionDef { id: ActionId::OpenProject, label: "Open Project…", category: ActionCategory::File, icon: icons::OPEN, shortcut: "Ctrl+O", workspace: None },
+        ActionDef { id: ActionId::SaveProject, label: "Save Project…", category: ActionCategory::File, icon: icons::SAVE, shortcut: "Ctrl+S", workspace: None },
         ActionDef { id: ActionId::Versioning, label: "Versioning…", category: ActionCategory::File, icon: "", shortcut: "", workspace: None },
         // Edit
         ActionDef { id: ActionId::Preferences, label: "Preferences…", category: ActionCategory::Edit, icon: "", shortcut: "", workspace: None },
@@ -308,7 +312,7 @@ pub fn default_actions() -> Vec<ActionDef> {
         ActionDef { id: ActionId::NamedSelections, label: "Named Selections…", category: ActionCategory::Mesh, icon: "", shortcut: "", workspace: Some(Workspace::Mesh) },
         ActionDef { id: ActionId::TestSelection, label: "Test Selection…", category: ActionCategory::Mesh, icon: "", shortcut: "", workspace: None },
         // Solve
-        ActionDef { id: ActionId::SolveCurrentScene, label: "Solve Current Scene", category: ActionCategory::Solve, icon: icons::RUN, shortcut: "", workspace: Some(Workspace::Solve) },
+        ActionDef { id: ActionId::SolveCurrentScene, label: "Solve Current Scene", category: ActionCategory::Solve, icon: icons::RUN, shortcut: "Ctrl+Enter", workspace: Some(Workspace::Solve) },
         ActionDef { id: ActionId::CancelSolve, label: "Cancel Solve", category: ActionCategory::Solve, icon: icons::RUN, shortcut: "", workspace: Some(Workspace::Solve) },
         ActionDef { id: ActionId::RunDemoSuite, label: "Run Demo Suite", category: ActionCategory::Solve, icon: icons::RUN, shortcut: "", workspace: Some(Workspace::Solve) },
         ActionDef { id: ActionId::RigidBodies, label: "Rigid Bodies (Live)…", category: ActionCategory::Solve, icon: "", shortcut: "", workspace: Some(Workspace::Solve) },
@@ -483,7 +487,7 @@ mod tests {
     fn registry_covers_every_menu_item_plus_frame_and_palette() {
         let a = default_actions();
         for id in [
-            ActionId::OpenProject, ActionId::SaveProject, ActionId::Preferences,
+            ActionId::StartHere, ActionId::NewAirfoilScene, ActionId::OpenProject, ActionId::SaveProject, ActionId::Preferences,
             ActionId::MaterialsLibrary, ActionId::NamedSelections, ActionId::TestSelection,
             ActionId::WorkbenchStudio, ActionId::RigidBodies, ActionId::ExtensionsManager,
             ActionId::Versioning, ActionId::RemoteJobs, ActionId::FrameModel,
@@ -568,6 +572,22 @@ mod tests {
         assert!(palette_search(&a, "solve current")
             .iter()
             .any(|d| d.id == ActionId::SolveCurrentScene));
+    }
+
+    #[test]
+    fn start_here_and_new_model_are_registered_with_shortcuts() {
+        let a = default_actions();
+        let start = a.iter().find(|d| d.id == ActionId::StartHere).unwrap();
+        assert_eq!(start.category, ActionCategory::File);
+        assert!(palette_search(&a, "start here").iter().any(|d| d.id == ActionId::StartHere));
+        for (id, shortcut) in [
+            (ActionId::NewAirfoilScene, "Ctrl+N"),
+            (ActionId::OpenProject, "Ctrl+O"),
+            (ActionId::SaveProject, "Ctrl+S"),
+            (ActionId::SolveCurrentScene, "Ctrl+Enter"),
+        ] {
+            assert_eq!(a.iter().find(|d| d.id == id).unwrap().shortcut, shortcut);
+        }
     }
 
     #[test]
