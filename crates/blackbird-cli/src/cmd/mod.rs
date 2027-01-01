@@ -8,3 +8,5 @@
 
 pub mod circuit;
 pub mod cluster;
+pub mod dev;
+pub mod doctor;
