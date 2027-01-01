@@ -31,7 +31,7 @@ The bundle contains: `blackbird(.exe)`, `blackbird-ui(.exe)` (the optional
 desktop GUI), `QUICKSTART.md` (this file), `README.md`, `VERSION.json`,
 `LICENSE` (Apache-2.0), `NOTICE`, `licenses/fonts/OFL.txt` and
 `licenses/fonts/NOTICE.md` (bundled UI fonts, SIL OFL 1.1; UI bundles
-only), and two example scenes in `examples/`. Windows also has `launch-gui.cmd`; Linux has `launch-gui.sh`,
+only), two example scenes in `examples/`, the `materials/*.json` library structures scenes load at runtime, the referenced `docs/` pages (`KNOWN_LIMITATIONS`, `MODULE_MAP`, `VALIDATION_GATES`, `KERNEL_MODS`, `SCRIPTING`), `Mods.md`, and `scripts/examples/polar_sweep.rn`. A `.sha256` sidecar sits next to the archive for download verification. Windows also has `launch-gui.cmd`; Linux has `launch-gui.sh`,
 `blackbird.desktop` and `blackbird.svg`.
 
 Running from a source checkout instead of the bundle? The same scenes live at `crates/blackbird-core/templates/first_flight_naca0012.json` and `cases/wing_vlm_re1e6/scene.json` — substitute those paths below.
