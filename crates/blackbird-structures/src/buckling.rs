@@ -318,9 +318,150 @@ pub fn run_linear_buckling(
         return Err(BucklingError::Solve(SolveError::NoFreeDofs));
     }
     if nf > DENSE_EIGEN_MAX_DOF {
-        return Err(BucklingError::Solve(SolveError::DenseEigenLimitExceeded(
-            nf,
-        )));
+        // Route large buckling systems through sparse Shift-Invert Lanczos
+        // solving (-Kg_ff) * phi = mu * K_ff * phi -> lambda = 1 / mu via
+        // one faer::sparse LU factorization of K_ff (breaks the 600-DOF cap!).
+        let mut triplets = Vec::new();
+        for (li, &gi) in free_dofs.iter().enumerate() {
+            for (lj, &gj) in free_dofs.iter().enumerate() {
+                let v = 0.5
+                    * (sys.k_global[gi * n_dof + gj] + sys.k_global[gj * n_dof + gi]);
+                if v != 0.0 {
+                    triplets.push(faer::sparse::Triplet::new(li, lj, v));
+                }
+            }
+        }
+        let k_mat = faer::sparse::SparseColMat::try_new_from_triplets(nf, nf, &triplets)
+            .map_err(|_| BucklingError::Solve(SolveError::EigenFactorizationFailed))?;
+        let lu = k_mat
+            .sp_lu()
+            .map_err(|_| BucklingError::Solve(SolveError::EigenFactorizationFailed))?;
+        let neg_kg_mul = |v: &[f64]| -> Vec<f64> {
+            let mut out = vec![0.0_f64; nf];
+            for (li, &gi) in free_dofs.iter().enumerate() {
+                let mut sum = 0.0_f64;
+                for (lj, &gj) in free_dofs.iter().enumerate() {
+                    let g = -0.5 * (kg_global[gi * n_dof + gj] + kg_global[gj * n_dof + gi]);
+                    sum += g * v[lj];
+                }
+                out[li] = sum;
+            }
+            out
+        };
+        let k_dot = |u: &[f64], v: &[f64]| -> f64 {
+            let mut acc = 0.0_f64;
+            for (li, &gi) in free_dofs.iter().enumerate() {
+                let mut kv = 0.0_f64;
+                for (lj, &gj) in free_dofs.iter().enumerate() {
+                    kv += 0.5
+                        * (sys.k_global[gi * n_dof + gj] + sys.k_global[gj * n_dof + gi])
+                        * v[lj];
+                }
+                acc += u[li] * kv;
+            }
+            acc
+        };
+        let krylov = (2 * n_modes + 12).max(20).min(nf);
+        let mut q_curr: Vec<f64> = (0..nf).map(|i| 1.0 + 0.07 * ((i % 11) as f64)).collect();
+        let n0 = k_dot(&q_curr, &q_curr).max(0.0).sqrt();
+        if !n0.is_finite() || n0 <= 0.0 {
+            return Err(BucklingError::Solve(SolveError::EigenFactorizationFailed));
+        }
+        for x in &mut q_curr {
+            *x /= n0;
+        }
+        let mut q_prev = vec![0.0_f64; nf];
+        let mut basis: Vec<Vec<f64>> = Vec::with_capacity(krylov);
+        let mut alphas = Vec::with_capacity(krylov);
+        let mut betas = Vec::with_capacity(krylov);
+        let mut beta_prev = 0.0_f64;
+        for step in 0..krylov {
+            basis.push(q_curr.clone());
+            let b_vec = neg_kg_mul(&q_curr);
+            let rhs = Mat::from_fn(nf, 1, |i, _| b_vec[i]);
+            let sol = faer::linalg::solvers::Solve::solve(&lu, &rhs);
+            let mut w: Vec<f64> = (0..nf).map(|i| sol[(i, 0)]).collect();
+            if step > 0 {
+                for (wi, &qp) in w.iter_mut().zip(q_prev.iter()) {
+                    *wi -= beta_prev * qp;
+                }
+            }
+            let alpha = k_dot(&q_curr, &w);
+            alphas.push(alpha);
+            for (wi, &qc) in w.iter_mut().zip(q_curr.iter()) {
+                *wi -= alpha * qc;
+            }
+            for qj in &basis {
+                let h = k_dot(qj, &w);
+                for (wi, &qv) in w.iter_mut().zip(qj.iter()) {
+                    *wi -= h * qv;
+                }
+            }
+            let beta = k_dot(&w, &w).max(0.0).sqrt();
+            if beta <= 1e-13 * alpha.abs().max(1.0) {
+                break;
+            }
+            betas.push(beta);
+            q_prev = q_curr;
+            q_curr = w.into_iter().map(|x| x / beta).collect();
+            beta_prev = beta;
+        }
+        let m_dim = alphas.len();
+        let mut t_mat = Mat::<f64>::zeros(m_dim, m_dim);
+        for i in 0..m_dim {
+            t_mat[(i, i)] = alphas[i];
+            if i + 1 < m_dim && i < betas.len() {
+                t_mat[(i, i + 1)] = betas[i];
+                t_mat[(i + 1, i)] = betas[i];
+            }
+        }
+        let eig = t_mat
+            .self_adjoint_eigen(Side::Lower)
+            .map_err(|_| BucklingError::Solve(SolveError::EigenFactorizationFailed))?;
+        let mu_vals = eig.S().column_vector();
+        let y_vecs = eig.U();
+        let mut pos_modes: Vec<(f64, usize)> = (0..m_dim)
+            .filter_map(|i| {
+                let mu = mu_vals[i];
+                if mu > 1e-12 {
+                    Some((1.0 / mu, i))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        pos_modes.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if pos_modes.is_empty() {
+            return Err(BucklingError::Failed(
+                "no positive compressive buckling modes found".into(),
+            ));
+        }
+        let keep = n_modes.min(pos_modes.len());
+        let mut load_factors = Vec::with_capacity(keep);
+        let mut mode_shapes = Vec::with_capacity(keep);
+        for &(lam, col) in pos_modes.iter().take(keep) {
+            load_factors.push(lam);
+            let mut phi_f = vec![0.0_f64; nf];
+            for (j, qj) in basis.iter().enumerate() {
+                let c = y_vecs[(j, col)];
+                for (pf, &qv) in phi_f.iter_mut().zip(qj.iter()) {
+                    *pf += c * qv;
+                }
+            }
+            let max_a = phi_f.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+            let mut full = vec![0.0_f64; n_dof];
+            for (idx, &gi) in free_dofs.iter().enumerate() {
+                full[gi] = phi_f[idx] / max_a;
+            }
+            mode_shapes.push(full);
+        }
+        let payload = serde_json::to_vec(&(&scene.case_name, &load_factors, &mode_shapes))?;
+        return Ok(BucklingResult {
+            case_name: scene.case_name.clone(),
+            load_factors,
+            mode_shapes,
+            results_hash: sha256_hex(&payload),
+        });
     }
 
     // Solve (-Kg_ff) * phi = mu * K_ff * phi where lambda = 1 / mu
