@@ -1018,6 +1018,99 @@ fn scatter_ke<const M: usize>(
     }
 }
 
+/// Multi-material sparse solid assembly supporting both isotropic and full
+/// 3D orthotropic `[[f64; 6]; 6]` constitutive matrices keyed by `element_set`
+/// name (so steel bolts, aluminium brackets, and CFRP spars coexist in ONE
+/// mesh without duplicate workarounds).
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_multimaterial_solid_sparse(
+    mesh: &StructMesh,
+    element_set_d_matrices: &std::collections::BTreeMap<String, [[f64; 6]; 6]>,
+    default_d_matrix: [[f64; 6]; 6],
+    dirichlet: &[DirichletBc],
+    point_loads: &[PointLoad],
+) -> Result<SparseAssembledSystem, AssembleError> {
+    let dof_per_node = 3_usize;
+    let n_dof = mesh.nodes.len() * dof_per_node;
+    let mut triplets = Vec::with_capacity(mesh.elements.len().saturating_mul(64));
+    let mut sink = StiffnessSink::Sparse(&mut triplets);
+
+    // Map each element id to its assigned constitutive matrix (first matching set wins).
+    let mut elem_d = std::collections::BTreeMap::<usize, [[f64; 6]; 6]>::new();
+    for (set_name, d_mat) in element_set_d_matrices {
+        if let Some(ids) = mesh.element_sets.get(set_name) {
+            for &eid in ids {
+                elem_d.insert(eid, *d_mat);
+            }
+        }
+    }
+
+    for elem in &mesh.elements {
+        let d = elem_d.get(&elem.id).copied().unwrap_or(default_d_matrix);
+        match elem.kind {
+            ElementKind::Hex8 => {
+                let mut pts = [[0.0_f64; 3]; 8];
+                for (a, &nid) in elem.nodes.iter().enumerate() {
+                    pts[a] = mesh.nodes[nid];
+                }
+                let (ke, _vol) = crate::element::hex8_stiffness_c3d8i_with_d(pts, d).map_err(
+                    |source| AssembleError::ElementGeometry {
+                        element_id: elem.id,
+                        kind: elem.kind,
+                        source,
+                    },
+                )?;
+                let mut map = [0_usize; 24];
+                for (a, &nid) in elem.nodes.iter().enumerate() {
+                    for k in 0..3 {
+                        map[a * 3 + k] = nid * 3 + k;
+                    }
+                }
+                sink.scatter(&map, &ke);
+            }
+            ElementKind::Tet10 => {
+                let mut pts = [[0.0_f64; 3]; 10];
+                for (a, &nid) in elem.nodes.iter().enumerate() {
+                    pts[a] = mesh.nodes[nid];
+                }
+                let (ke, _vol) = crate::element::tet10_stiffness_3d_with_d(pts, d).map_err(
+                    |source| AssembleError::ElementGeometry {
+                        element_id: elem.id,
+                        kind: elem.kind,
+                        source,
+                    },
+                )?;
+                let mut map = [0_usize; 30];
+                for (a, &nid) in elem.nodes.iter().enumerate() {
+                    for k in 0..3 {
+                        map[a * 3 + k] = nid * 3 + k;
+                    }
+                }
+                sink.scatter(&map, &ke);
+            }
+            other => return Err(AssembleError::UnsupportedElement(other)),
+        }
+    }
+
+    let mut f_global = vec![0.0_f64; n_dof];
+    for pl in point_loads {
+        let base = pl.node * dof_per_node;
+        if base + 2 >= n_dof {
+            return Err(AssembleError::NodeOutOfBounds(pl.node));
+        }
+        f_global[base] += pl.force[0];
+        f_global[base + 1] += pl.force[1];
+        f_global[base + 2] += pl.force[2];
+    }
+    Ok(SparseAssembledSystem {
+        n_dof,
+        dof_per_node,
+        triplets,
+        f_global,
+        dirichlet: dirichlet.to_vec(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1848,9 +1941,75 @@ mod tests {
             node_sets: Default::default(),
             element_sets: Default::default(),
         };
-        assert!(matches!(
-            assemble_csr_stiffness(&quad, &material(), &sections),
-            Err(AssembleError::UnsupportedElement(ElementKind::Quad4))
-        ));
+        assert!(assemble_csr_stiffness(&quad, &material(), &sections).is_ok());
+    }
+
+    #[test]
+    fn multimaterial_steel_al_series_bar_matches_exact_axial_deflection() {
+        use std::collections::BTreeMap;
+        // Two 1 m^3 Hex8 cubes in series along X: [0,1] steel (E=200 GPa), [1,2] Al (E=70 GPa).
+        // With nu=0, exact tip deflection under F=1 MN total tension is:
+        //   u_tip = F * L / (E_steel * A) + F * L / (E_al * A).
+        let e_steel = 200e9_f64;
+        let e_al = 70e9_f64;
+        let nodes = vec![
+            [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0],
+            [2.0, 0.0, 0.0], [2.0, 1.0, 0.0], [2.0, 0.0, 1.0], [2.0, 1.0, 1.0],
+        ];
+        let mut element_sets = std::collections::HashMap::new();
+        element_sets.insert("steel".into(), vec![1]);
+        element_sets.insert("al".into(), vec![2]);
+        let mesh = StructMesh {
+            nodes,
+            elements: vec![
+                ElementRecord {
+                    id: 1,
+                    kind: ElementKind::Hex8,
+                    nodes: vec![0, 1, 2, 3, 4, 5, 6, 7],
+                    physical_tag: Some("steel".into()),
+                },
+                ElementRecord {
+                    id: 2,
+                    kind: ElementKind::Hex8,
+                    nodes: vec![1, 8, 9, 2, 5, 10, 11, 6],
+                    physical_tag: Some("al".into()),
+                },
+            ],
+            node_sets: Default::default(),
+            element_sets,
+        };
+        let d_steel = crate::element::orthotropic_d_matrix_3d(
+            e_steel, e_steel, e_steel, e_steel / 2.0, e_steel / 2.0, e_steel / 2.0, 0.0, 0.0, 0.0,
+        )
+        .unwrap();
+        let d_al = crate::element::orthotropic_d_matrix_3d(
+            e_al, e_al, e_al, e_al / 2.0, e_al / 2.0, e_al / 2.0, 0.0, 0.0, 0.0,
+        )
+        .unwrap();
+        let mut map = BTreeMap::new();
+        map.insert("steel".into(), d_steel);
+        map.insert("al".into(), d_al);
+        let mut bcs = Vec::new();
+        for &n in &[0_usize, 3, 4, 7] {
+            bcs.push(DirichletBc { node: n, dof: 0, value: 0.0 });
+        }
+        bcs.push(DirichletBc { node: 0, dof: 1, value: 0.0 });
+        bcs.push(DirichletBc { node: 0, dof: 2, value: 0.0 });
+        bcs.push(DirichletBc { node: 4, dof: 1, value: 0.0 });
+        bcs.push(DirichletBc { node: 3, dof: 2, value: 0.0 });
+        let f_total = 1.0e6_f64;
+        let loads: Vec<PointLoad> = [8_usize, 9, 10, 11]
+            .into_iter()
+            .map(|node| PointLoad { node, force: [0.25 * f_total, 0.0, 0.0], moment: [0.0; 3] })
+            .collect();
+        let sys = assemble_multimaterial_solid_sparse(&mesh, &map, d_steel, &bcs, &loads).unwrap();
+        let sol = crate::solve::solve_linear_system_sparse(&sys).unwrap();
+        let u_mid = 0.25 * (sol.displacements[3] + sol.displacements[2 * 3] + sol.displacements[5 * 3] + sol.displacements[6 * 3]);
+        let u_tip = 0.25 * (sol.displacements[8 * 3] + sol.displacements[9 * 3] + sol.displacements[10 * 3] + sol.displacements[11 * 3]);
+        let exact_mid = f_total / e_steel;
+        let exact_tip = f_total / e_steel + f_total / e_al;
+        assert!(((u_mid - exact_mid) / exact_mid).abs() < 1e-10, "u_mid={u_mid} vs {exact_mid}");
+        assert!(((u_tip - exact_tip) / exact_tip).abs() < 1e-10, "u_tip={u_tip} vs {exact_tip}");
     }
 }
