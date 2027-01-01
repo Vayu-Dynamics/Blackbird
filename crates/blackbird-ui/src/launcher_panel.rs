@@ -18,6 +18,90 @@ use blackbird_core::{
     MODULE_REGISTRY,
 };
 
+/// Returns the default OS-appropriate path for `launcher.json` so users never
+/// scatter config files in arbitrary working directories.
+pub fn default_launcher_path() -> String {
+    #[cfg(windows)]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.trim().is_empty() {
+            return format!("{appdata}\\Blackbird\\launcher.json");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            if !xdg.trim().is_empty() {
+                return format!("{xdg}/blackbird/launcher.json");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return format!("{home}/.config/blackbird/launcher.json");
+            }
+        }
+    }
+    "launcher.json".to_string()
+}
+
+/// One external engineering tool probed lazily by the Launcher Doctor strip.
+#[derive(Debug, Clone)]
+pub struct ToolStatus {
+    pub name: &'static str,
+    pub available: bool,
+    pub hint: &'static str,
+}
+
+fn tool_on_path(bin: &str) -> bool {
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path_var) {
+        if dir.join(bin).is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        if dir.join(format!("{bin}.exe")).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Lightweight, non-blocking check for external CAD/CAE binaries (runs once on
+/// Launcher construction, never per frame).
+pub fn probe_external_tools() -> Vec<ToolStatus> {
+    let has_ocp = blackbird_cad::kernel::discover_external_kernel().is_some();
+    let has_gmsh = tool_on_path("gmsh")
+        || std::path::Path::new(".tools/venv/Scripts/gmsh.exe").exists();
+    let has_ccx = tool_on_path("ccx")
+        || std::path::Path::new(".tools/calculix/ccx.exe").exists();
+    vec![
+        ToolStatus {
+            name: "OCCT/FreeCAD",
+            available: has_ocp,
+            hint: "scripts/setup-external-tools.ps1",
+        },
+        ToolStatus {
+            name: "Gmsh",
+            available: has_gmsh,
+            hint: "install Gmsh >= 4.12",
+        },
+        ToolStatus {
+            name: "CalculiX",
+            available: has_ccx,
+            hint: "install ccx >= 2.21",
+        },
+        ToolStatus {
+            name: "SU2_CFD",
+            available: tool_on_path("SU2_CFD"),
+            hint: "Linux/WSL2 external oracle",
+        },
+        ToolStatus {
+            name: "OpenFOAM",
+            available: tool_on_path("simpleFoam"),
+            hint: "Linux/WSL2 external oracle",
+        },
+    ]
+}
+
 /// Launcher window state.
 pub struct LauncherPanel {
     pub selection: LauncherSelection,
@@ -27,6 +111,8 @@ pub struct LauncherPanel {
     pub save_path: String,
     /// Last action result / refusal, shown in the footer.
     pub notice: String,
+    /// Lazily populated external tool probe results (cached, never polled per frame).
+    tools: Option<Vec<ToolStatus>>,
 }
 
 impl Default for LauncherPanel {
@@ -61,8 +147,9 @@ impl LauncherPanel {
         Self {
             selection,
             proposal: None,
-            save_path: "launcher.json".to_string(),
+            save_path: default_launcher_path(),
             notice,
+            tools: None,
         }
     }
 
@@ -131,6 +218,14 @@ impl LauncherPanel {
     }
 
     fn save(&mut self) {
+        if let Some(parent) = std::path::Path::new(&self.save_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    self.notice = format!("Creating config dir {} failed: {e}", parent.display());
+                    return;
+                }
+            }
+        }
         match std::fs::write(&self.save_path, self.selection.to_json()) {
             Ok(()) => {
                 self.notice = format!(
@@ -305,6 +400,23 @@ impl LauncherPanel {
                     if cols[1].button("Reset to Fixed-wing").clicked() {
                         self.apply_profile(LauncherProfile::FixedWing);
                     }
+                    cols[1].separator();
+                    cols[1].heading("External Tools Doctor");
+                    let tools = self.tools.get_or_insert_with(probe_external_tools);
+                    for t in tools.iter() {
+                        cols[1].horizontal(|ui| {
+                            if t.available {
+                                ui.colored_label(egui::Color32::from_rgb(76, 175, 80), "OK");
+                                ui.label(t.name);
+                            } else {
+                                ui.colored_label(egui::Color32::from_gray(150), "--");
+                                ui.label(format!("{} ({})", t.name, t.hint));
+                            }
+                        });
+                    }
+                    if cols[1].small_button("Re-check tools").clicked() {
+                        self.tools = Some(probe_external_tools());
+                    }
                 });
 
                 if !self.notice.is_empty() {
@@ -328,8 +440,9 @@ mod tests {
         let mut panel = LauncherPanel {
             selection: LauncherSelection::from_profile(LauncherProfile::KernelOnly).unwrap(),
             proposal: None,
-            save_path: "launcher.json".into(),
+            save_path: default_launcher_path(),
             notice: String::new(),
+            tools: None,
         };
         panel.toggle("C11", true);
         assert!(panel.selection.is_enabled("B1"));
@@ -348,8 +461,9 @@ mod tests {
                 LauncherSelection::from_profile(LauncherProfile::FixedWing).unwrap(),
                 "wing case opened",
             )),
-            save_path: "launcher.json".into(),
+            save_path: default_launcher_path(),
             notice: String::new(),
+            tools: None,
         }
     }
 
