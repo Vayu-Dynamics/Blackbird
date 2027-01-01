@@ -157,6 +157,8 @@ pub enum UnstructuredRansError {
     /// viewer either rejects or, worse, draws as if it were the solve.
     #[error("VTK legacy export refused: {0}")]
     VtkExport(String),
+    #[error("RANS checkpoint error: {0}")]
+    Checkpoint(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2602,10 +2604,13 @@ impl Default for UnstructuredRansConfig {
     }
 }
 
-/// Serializable, atomic checkpoint/restart snapshot for [`solve_unstructured_rans_with_restart`].
+/// Binary, SHA-256-verified checkpoint/restart snapshot (`BBRANS\x02\x00`)
+/// for [`solve_unstructured_rans_with_restart`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RansCheckpoint {
     pub schema_version: u32,
+    #[serde(default)]
+    pub mesh_sha256: String,
     pub cell_count: usize,
     pub face_count: usize,
     pub iter_done: usize,
@@ -2624,24 +2629,111 @@ pub struct RansCheckpoint {
     pub continuity_history: Vec<f64>,
 }
 
-impl RansCheckpoint {
-    pub const SCHEMA_VERSION: u32 = 1;
+/// Header stored at the front of every binary v2 checkpoint file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RansCheckpointHeader {
+    schema_version: u32,
+    mesh_sha256: String,
+    cell_count: usize,
+    face_count: usize,
+    iter_done: usize,
+    model: RansModel,
+    residual_history: Vec<f64>,
+    continuity_history: Vec<f64>,
+}
 
-    /// Validates schema version, array lengths, and finiteness against `mesh`.
-    pub fn validate_for(&self, mesh: &UnstructuredFluidMesh) -> Result<(), UnstructuredRansError> {
+/// Periodic and cancel-safe checkpoint policy for long CFD runs.
+#[derive(Debug, Clone)]
+pub struct CheckpointPolicy<'a> {
+    pub path: &'a std::path::Path,
+    /// Save atomically every `N` iterations when `Some(N)` (`N >= 1`).
+    pub every_iters: Option<usize>,
+    /// Save atomically when `CancelToken` fires before returning `Cancelled`.
+    pub save_on_cancel: bool,
+}
+
+impl UnstructuredFluidMesh {
+    /// Computes a deterministic SHA-256 fingerprint over node coordinates,
+    /// cell connectivity, and face topology/BCs so checkpoints cannot be loaded
+    /// onto a different mesh that happens to share the same cell/face counts.
+    pub fn mesh_fingerprint_sha256(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(self.dimension.to_le_bytes());
+        h.update((self.nodes.len() as u64).to_le_bytes());
+        for pt in &self.nodes {
+            for &c in pt {
+                h.update(c.to_le_bytes());
+            }
+        }
+        h.update((self.cells.len() as u64).to_le_bytes());
+        for cell in &self.cells {
+            h.update((cell.nodes.len() as u64).to_le_bytes());
+            for &nid in &cell.nodes {
+                h.update((nid as u64).to_le_bytes());
+            }
+        }
+        h.update((self.faces.len() as u64).to_le_bytes());
+        for f in &self.faces {
+            h.update((f.owner as u64).to_le_bytes());
+            h.update((f.neighbor.map(|v| v as u64 + 1).unwrap_or(0)).to_le_bytes());
+            let bc_tag: u8 = match f.bc {
+                None => 0,
+                Some(FluidBcKind::Inlet) => 1,
+                Some(FluidBcKind::PressureInlet) => 2,
+                Some(FluidBcKind::Outlet) => 3,
+                Some(FluidBcKind::MassFlowOutlet) => 4,
+                Some(FluidBcKind::Wall) => 5,
+                Some(FluidBcKind::Symmetry) => 6,
+                Some(FluidBcKind::Farfield) => 7,
+                Some(FluidBcKind::FluidVolume) => 8,
+            };
+            h.update([bc_tag]);
+        }
+        let mut hex = String::with_capacity(64);
+        for b in h.finalize() {
+            let _ = write!(hex, "{b:02x}");
+        }
+        hex
+    }
+}
+
+impl RansCheckpoint {
+    pub const MAGIC: &'static [u8; 8] = b"BBRANS\x02\x00";
+    pub const SCHEMA_VERSION: u32 = 2;
+
+    /// Validates schema version, mesh SHA-256 fingerprint, model, lengths, and finiteness.
+    pub fn validate_for(
+        &self,
+        mesh: &UnstructuredFluidMesh,
+        cfg: &UnstructuredRansConfig,
+    ) -> Result<(), UnstructuredRansError> {
         if self.schema_version != Self::SCHEMA_VERSION {
-            return Err(UnstructuredRansError::MshParse(format!(
-                "unsupported RANS checkpoint schema_version {} (expected {})",
+            return Err(UnstructuredRansError::Checkpoint(format!(
+                "unsupported RANS checkpoint schema_version {} (expected {}; v1 JSON checkpoints are no longer supported)",
                 self.schema_version,
                 Self::SCHEMA_VERSION
+            )));
+        }
+        if self.model != cfg.model {
+            return Err(UnstructuredRansError::Checkpoint(format!(
+                "checkpoint turbulence model mismatch: file has {:?}, config asks for {:?}",
+                self.model, cfg.model
             )));
         }
         let n = mesh.cells.len();
         let nf = mesh.faces.len();
         if self.cell_count != n || self.face_count != nf {
-            return Err(UnstructuredRansError::MshParse(format!(
+            return Err(UnstructuredRansError::Checkpoint(format!(
                 "checkpoint mesh mismatch: got ({} cells, {} faces), expected ({n}, {nf})",
                 self.cell_count, self.face_count
+            )));
+        }
+        let expected_sha = mesh.mesh_fingerprint_sha256();
+        if self.mesh_sha256 != expected_sha {
+            return Err(UnstructuredRansError::Checkpoint(format!(
+                "checkpoint mesh fingerprint mismatch: file has '{}', current mesh is '{expected_sha}'",
+                self.mesh_sha256
             )));
         }
         for (name, slice) in [
@@ -2656,14 +2748,14 @@ impl RansCheckpoint {
             ("omega", &self.omega),
         ] {
             if slice.len() != n || slice.iter().any(|x| !x.is_finite()) {
-                return Err(UnstructuredRansError::MshParse(format!(
+                return Err(UnstructuredRansError::Checkpoint(format!(
                     "checkpoint field '{name}' invalid (len={}, expected {n})",
                     slice.len()
                 )));
             }
         }
         if self.phi.len() != nf || self.phi.iter().any(|x| !x.is_finite()) {
-            return Err(UnstructuredRansError::MshParse(format!(
+            return Err(UnstructuredRansError::Checkpoint(format!(
                 "checkpoint field 'phi' invalid (len={}, expected {nf})",
                 self.phi.len()
             )));
@@ -2671,27 +2763,132 @@ impl RansCheckpoint {
         Ok(())
     }
 
-    /// Writes the checkpoint atomically via sibling temp file + rename.
-    pub fn save_atomic(&self, path: &std::path::Path) -> Result<(), UnstructuredRansError> {
-        let bytes = serde_json::to_vec(self)
-            .map_err(|e| UnstructuredRansError::MshParse(format!("serializing checkpoint: {e}")))?;
-        let tmp = path.with_extension("ckpt.tmp");
-        std::fs::write(&tmp, bytes)
-            .map_err(|e| UnstructuredRansError::MshParse(format!("writing checkpoint temp: {e}")))?;
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
+    fn encode_binary(&self) -> Result<Vec<u8>, UnstructuredRansError> {
+        use sha2::{Digest, Sha256};
+        let header = RansCheckpointHeader {
+            schema_version: self.schema_version,
+            mesh_sha256: self.mesh_sha256.clone(),
+            cell_count: self.cell_count,
+            face_count: self.face_count,
+            iter_done: self.iter_done,
+            model: self.model,
+            residual_history: self.residual_history.clone(),
+            continuity_history: self.continuity_history.clone(),
+        };
+        let hdr_bytes = serde_json::to_vec(&header)
+            .map_err(|e| UnstructuredRansError::Checkpoint(format!("serializing header: {e}")))?;
+        let hdr_len = u32::try_from(hdr_bytes.len())
+            .map_err(|_| UnstructuredRansError::Checkpoint("header exceeds u32".into()))?;
+        let payload_len = (self.cell_count * 9 + self.face_count) * 8;
+        let mut out = Vec::with_capacity(8 + 4 + hdr_bytes.len() + payload_len + 32);
+        out.extend_from_slice(Self::MAGIC);
+        out.extend_from_slice(&hdr_len.to_le_bytes());
+        out.extend_from_slice(&hdr_bytes);
+        let mut hasher = Sha256::new();
+        for slice in [
+            &self.u,
+            &self.v,
+            &self.w,
+            &self.p,
+            &self.p_corr_warm,
+            &self.nu_t,
+            &self.nu_tilde,
+            &self.k,
+            &self.omega,
+            &self.phi,
+        ] {
+            for &val in slice {
+                let b = val.to_le_bytes();
+                hasher.update(b);
+                out.extend_from_slice(&b);
+            }
         }
-        std::fs::rename(&tmp, path)
-            .map_err(|e| UnstructuredRansError::MshParse(format!("committing checkpoint: {e}")))?;
-        Ok(())
+        out.extend_from_slice(&hasher.finalize());
+        Ok(out)
     }
 
-    /// Loads and validates a saved checkpoint from disk.
+    /// Writes the binary v2 checkpoint atomically via `blackbird_core::io::atomic_write_bytes`.
+    pub fn save_atomic(&self, path: &std::path::Path) -> Result<(), UnstructuredRansError> {
+        let bytes = self.encode_binary()?;
+        blackbird_core::io::atomic_write_bytes(path, &bytes)
+            .map_err(|e| UnstructuredRansError::Checkpoint(format!("writing checkpoint: {e}")))
+    }
+
+    /// Loads and integrity-checks a binary v2 checkpoint (magic, length, trailing SHA-256).
     pub fn load(path: &std::path::Path) -> Result<Self, UnstructuredRansError> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| UnstructuredRansError::MshParse(format!("reading checkpoint: {e}")))?;
-        serde_json::from_str(&text)
-            .map_err(|e| UnstructuredRansError::MshParse(format!("parsing checkpoint: {e}")))
+        use sha2::{Digest, Sha256};
+        let bytes = std::fs::read(path)
+            .map_err(|e| UnstructuredRansError::Checkpoint(format!("reading checkpoint: {e}")))?;
+        if bytes.len() < 8 + 4 + 32 || &bytes[..8] != Self::MAGIC {
+            return Err(UnstructuredRansError::Checkpoint(
+                "invalid or legacy RANS checkpoint format (expected BBRANS v2 binary)".into(),
+            ));
+        }
+        let hdr_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let payload_start = 12usize
+            .checked_add(hdr_len)
+            .ok_or_else(|| UnstructuredRansError::Checkpoint("header length overflow".into()))?;
+        if bytes.len() < payload_start + 32 {
+            return Err(UnstructuredRansError::Checkpoint("truncated checkpoint header".into()));
+        }
+        let hdr: RansCheckpointHeader = serde_json::from_slice(&bytes[12..payload_start])
+            .map_err(|e| UnstructuredRansError::Checkpoint(format!("parsing header: {e}")))?;
+        let expected_payload = hdr
+            .cell_count
+            .checked_mul(9)
+            .and_then(|v| v.checked_add(hdr.face_count))
+            .and_then(|v| v.checked_mul(8))
+            .ok_or_else(|| UnstructuredRansError::Checkpoint("payload size overflow".into()))?;
+        let payload_end = payload_start
+            .checked_add(expected_payload)
+            .ok_or_else(|| UnstructuredRansError::Checkpoint("payload offset overflow".into()))?;
+        if bytes.len() != payload_end + 32 {
+            return Err(UnstructuredRansError::Checkpoint(format!(
+                "checkpoint length mismatch: got {} bytes, expected {}",
+                bytes.len(),
+                payload_end + 32
+            )));
+        }
+        let payload = &bytes[payload_start..payload_end];
+        let stored_digest = &bytes[payload_end..payload_end + 32];
+        let actual_digest = Sha256::digest(payload);
+        if actual_digest.as_slice() != stored_digest {
+            return Err(UnstructuredRansError::Checkpoint(
+                "checkpoint SHA-256 integrity mismatch (file corrupted or modified)".into(),
+            ));
+        }
+        let mut cursor = 0usize;
+        let mut read_vec = |len: usize| -> Vec<f64> {
+            let mut v = Vec::with_capacity(len);
+            for _ in 0..len {
+                let chunk: [u8; 8] = payload[cursor..cursor + 8].try_into().unwrap();
+                v.push(f64::from_le_bytes(chunk));
+                cursor += 8;
+            }
+            v
+        };
+        let n = hdr.cell_count;
+        let nf = hdr.face_count;
+        Ok(Self {
+            schema_version: hdr.schema_version,
+            mesh_sha256: hdr.mesh_sha256,
+            cell_count: n,
+            face_count: nf,
+            iter_done: hdr.iter_done,
+            model: hdr.model,
+            u: read_vec(n),
+            v: read_vec(n),
+            w: read_vec(n),
+            p: read_vec(n),
+            p_corr_warm: read_vec(n),
+            nu_t: read_vec(n),
+            nu_tilde: read_vec(n),
+            k: read_vec(n),
+            omega: read_vec(n),
+            phi: read_vec(nf),
+            residual_history: hdr.residual_history,
+            continuity_history: hdr.continuity_history,
+        })
     }
 }
 
@@ -3028,7 +3225,31 @@ pub fn solve_unstructured_rans_with_restart(
     restart_from: Option<&RansCheckpoint>,
     checkpoint_out: Option<&std::path::Path>,
 ) -> Result<UnstructuredRansResult, UnstructuredRansError> {
-    solve_unstructured_rans_internal(mesh, cfg, cancel, &RansHooks::none(), restart_from, checkpoint_out)
+    let policy = checkpoint_out.map(|path| CheckpointPolicy {
+        path,
+        every_iters: None,
+        save_on_cancel: true,
+    });
+    solve_unstructured_rans_internal(
+        mesh,
+        cfg,
+        cancel,
+        &RansHooks::none(),
+        restart_from,
+        policy.as_ref(),
+    )
+}
+
+/// Like [`solve_unstructured_rans_with_restart`], with explicit periodic and
+/// cancel-safe checkpoint saving via [`CheckpointPolicy`].
+pub fn solve_unstructured_rans_with_policy(
+    mesh: &UnstructuredFluidMesh,
+    cfg: &UnstructuredRansConfig,
+    cancel: &CancelToken,
+    restart_from: Option<&RansCheckpoint>,
+    policy: Option<&CheckpointPolicy<'_>>,
+) -> Result<UnstructuredRansResult, UnstructuredRansError> {
+    solve_unstructured_rans_internal(mesh, cfg, cancel, &RansHooks::none(), restart_from, policy)
 }
 
 fn solve_unstructured_rans_internal(
@@ -3037,7 +3258,7 @@ fn solve_unstructured_rans_internal(
     cancel: &CancelToken,
     hooks: &RansHooks<'_>,
     restart_from: Option<&RansCheckpoint>,
-    checkpoint_out: Option<&std::path::Path>,
+    checkpoint_policy: Option<&CheckpointPolicy<'_>>,
 ) -> Result<UnstructuredRansResult, UnstructuredRansError> {
     let hooks = *hooks;
     let n = mesh.cells.len();
@@ -3210,8 +3431,9 @@ fn solve_unstructured_rans_internal(
     // so PCG starts near the previous correction instead of from zero.
     let mut p_corr_warm = vec![0.0_f64; n];
     let mut start_iter = 0usize;
+    let mesh_sha256 = mesh.mesh_fingerprint_sha256();
     if let Some(ckpt) = restart_from {
-        ckpt.validate_for(mesh)?;
+        ckpt.validate_for(mesh, cfg)?;
         u.copy_from_slice(&ckpt.u);
         v.copy_from_slice(&ckpt.v);
         w.copy_from_slice(&ckpt.w);
@@ -3234,16 +3456,39 @@ fn solve_unstructured_rans_internal(
     let mut converged_to_tolerance = false;
     let mut last_iter_done = start_iter;
     for _iter in 0..sweep_cap {
-        last_iter_done = start_iter + _iter + 1;
-        // Cooperative cancellation: the sweep boundary is the only safe place
-        // to stop, because every derived field (face fluxes, momentum
-        // coefficients, pressure correction) is rebuilt at the top of a sweep.
-        // Stopping mid-sweep would return a state no solver would ever hold.
+        // Cooperative cancellation: save an atomic checkpoint when requested so
+        // long runs never lose completed sweeps.
         if cancel.is_cancelled() {
+            if let Some(pol) = checkpoint_policy {
+                if pol.save_on_cancel && last_iter_done > start_iter {
+                    let ckpt = RansCheckpoint {
+                        schema_version: RansCheckpoint::SCHEMA_VERSION,
+                        mesh_sha256: mesh_sha256.clone(),
+                        cell_count: n,
+                        face_count: mesh.faces.len(),
+                        iter_done: last_iter_done,
+                        model: cfg.model,
+                        u: u.clone(),
+                        v: v.clone(),
+                        w: w.clone(),
+                        p: p.clone(),
+                        phi: phi.clone(),
+                        p_corr_warm: p_corr_warm.clone(),
+                        nu_t: turb.nu_t.clone(),
+                        nu_tilde: turb.nu_tilde.clone(),
+                        k: turb.k.clone(),
+                        omega: turb.omega.clone(),
+                        residual_history: residual_history.clone(),
+                        continuity_history: continuity_history.clone(),
+                    };
+                    let _ = ckpt.save_atomic(pol.path);
+                }
+            }
             return Err(UnstructuredRansError::Cancelled {
                 iterations_done: _iter,
             });
         }
+        last_iter_done = start_iter + _iter + 1;
         wall_diag_stats = WallDiag::default();
         // Face velocities (for upwinding) and the corrected face flux.
         let face_vel: Vec<[f64; 3]> = mesh
@@ -3778,6 +4023,33 @@ fn solve_unstructured_rans_internal(
 
         residual_history.push(velocity_change / freestream);
         continuity_history.push(continuity / mass_scale);
+        if let Some(pol) = checkpoint_policy {
+            if let Some(every) = pol.every_iters {
+                if every > 0 && (_iter + 1).is_multiple_of(every) {
+                    let ckpt = RansCheckpoint {
+                        schema_version: RansCheckpoint::SCHEMA_VERSION,
+                        mesh_sha256: mesh_sha256.clone(),
+                        cell_count: n,
+                        face_count: mesh.faces.len(),
+                        iter_done: last_iter_done,
+                        model: cfg.model,
+                        u: u.clone(),
+                        v: v.clone(),
+                        w: w.clone(),
+                        p: p.clone(),
+                        phi: phi.clone(),
+                        p_corr_warm: p_corr_warm.clone(),
+                        nu_t: turb.nu_t.clone(),
+                        nu_tilde: turb.nu_tilde.clone(),
+                        k: turb.k.clone(),
+                        omega: turb.omega.clone(),
+                        residual_history: residual_history.clone(),
+                        continuity_history: continuity_history.clone(),
+                    };
+                    ckpt.save_atomic(pol.path)?;
+                }
+            }
+        }
         if cfg.momentum_residual_tol > 0.0
             && velocity_change / freestream <= cfg.momentum_residual_tol
             && _iter + 1 >= cfg.iterations
@@ -3787,9 +4059,10 @@ fn solve_unstructured_rans_internal(
         }
     }
 
-    if let Some(ckpt_path) = checkpoint_out {
+    if let Some(pol) = checkpoint_policy {
         let ckpt = RansCheckpoint {
             schema_version: RansCheckpoint::SCHEMA_VERSION,
+            mesh_sha256,
             cell_count: n,
             face_count: mesh.faces.len(),
             iter_done: last_iter_done,
@@ -3807,7 +4080,7 @@ fn solve_unstructured_rans_internal(
             residual_history: residual_history.clone(),
             continuity_history: continuity_history.clone(),
         };
-        ckpt.save_atomic(ckpt_path)?;
+        ckpt.save_atomic(pol.path)?;
     }
 
     // S2: surface force and moment on the body. `normal_area` points out of the
@@ -7021,21 +7294,48 @@ mod wave_integration_tests {
         };
         let full = solve_unstructured_rans(&mesh, &cfg_full).expect("20-iter full");
 
-        let ckpt_path = std::env::temp_dir().join(format!("bb-rans-ckpt-{}.json", std::process::id()));
+        let ckpt_path = std::env::temp_dir().join(format!("bb-rans-ckpt-{}.bbrans", std::process::id()));
         let cfg_half = UnstructuredRansConfig {
             iterations: 10,
             ..cfg_full.clone()
         };
-        let _ = solve_unstructured_rans_with_restart(
+        let policy = CheckpointPolicy {
+            path: &ckpt_path,
+            every_iters: Some(5),
+            save_on_cancel: true,
+        };
+        let _ = solve_unstructured_rans_with_policy(
             &mesh,
             &cfg_half,
             &CancelToken::never(),
             None,
-            Some(&ckpt_path),
+            Some(&policy),
         )
-        .expect("first 10 iters");
-        let ckpt = RansCheckpoint::load(&ckpt_path).expect("load checkpoint");
+        .expect("first 10 iters with periodic save");
+        let ckpt = RansCheckpoint::load(&ckpt_path).expect("load binary v2 checkpoint");
+        assert_eq!(ckpt.schema_version, 2);
         assert_eq!(ckpt.iter_done, 10);
+        assert_eq!(ckpt.mesh_sha256, mesh.mesh_fingerprint_sha256());
+
+        // Negative: wrong turbulence model refused.
+        let mut wrong_model = cfg_half.clone();
+        wrong_model.model = RansModel::SpalartAllmaras;
+        assert!(ckpt.validate_for(&mesh, &wrong_model).is_err());
+
+        // Negative: same counts but different geometry refused via SHA-256 mesh hash.
+        let mut altered_mesh = mesh.clone();
+        altered_mesh.nodes[0][0] += 1.0e-3;
+        assert!(ckpt.validate_for(&altered_mesh, &cfg_half).is_err());
+
+        // Negative: single-bit corruption refused via trailing SHA-256 payload digest.
+        let mut raw = std::fs::read(&ckpt_path).expect("read raw checkpoint");
+        let last_payload = raw.len() - 40;
+        raw[last_payload] ^= 0x01;
+        let bad_path = ckpt_path.with_extension("bad.bbrans");
+        std::fs::write(&bad_path, raw).expect("write corrupt");
+        assert!(RansCheckpoint::load(&bad_path).is_err());
+        let _ = std::fs::remove_file(&bad_path);
+
         let resumed = solve_unstructured_rans_with_restart(
             &mesh,
             &cfg_half,
