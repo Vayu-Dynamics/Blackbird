@@ -13,6 +13,14 @@
 > The common report structure is `blackbird_solvers::benchmark::BenchmarkReport`
 > (Phase 3); it preserves gate verdicts without inventing relative errors and
 > serialises unmeasured fields as null. A red gate is never reported as passed.
+>
+> **Validation table**: `blackbird validation-table --format markdown` emits the
+> one-page table (cantilever, NAFEMS LE10, plate-with-hole Kt, NACA 0012 XFoil,
+> S2/S3/S4) with reference / measured / error / verdict per row. CI regenerates it
+> on every run (job `validation-table`, artifact + job summary); live rows are
+> measured by their gates in that run, S2/S3/S4 quote the recorded evidence below
+> and are not re-run, LE10 is NOT RUN (no such case in the repo), and RED rows are
+> shown, not hidden. A checked-in snapshot is `docs/VALIDATION_TABLE.md`.
 
 
 ## Phase 0 / Tier 0–1 Gates
