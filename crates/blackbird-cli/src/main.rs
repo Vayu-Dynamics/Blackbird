@@ -65,25 +65,25 @@ use cli_contract::{attach_verdict, diagnostic, envelope, CliError, EnvelopeInput
 struct Cli {
     /// Extension boot profile: `standard` (default, load everything
     /// discovered), `core` (load nothing), or `auto` (load what a scene names)
-    #[arg(long, global = true, value_name = "PROFILE")]
+    #[arg(long, global = true, help_heading = "Global Options", value_name = "PROFILE")]
     profile: Option<String>,
     /// Load only these extensions (comma-separated ids); refuses an id that
     /// discovery did not find
-    #[arg(long, global = true, value_name = "IDS", value_delimiter = ',')]
+    #[arg(long, global = true, help_heading = "Global Options", value_name = "IDS", value_delimiter = ',')]
     ext: Vec<String>,
     /// Append an extension discovery root (searched after the standard ones)
-    #[arg(long, global = true, value_name = "PATH")]
+    #[arg(long, global = true, help_heading = "Global Options", value_name = "PATH")]
     ext_dir: Vec<PathBuf>,
     /// Personalised launcher selection (`launcher.json`, also
     /// `$BLACKBIRD_LAUNCHER`): validated at boot, refused by name if
     /// invalid; maps to the extension boot profile when `--profile`
     /// is not given, so UI/CLI/MCP/daemon boot the identical selection
-    #[arg(long, global = true, value_name = "FILE")]
+    #[arg(long, global = true, help_heading = "Global Options", value_name = "FILE")]
     launcher: Option<PathBuf>,
     /// Final-error rendering on stderr: `text` (default, anyhow chain)
     /// or `json` (one `bb-cli-error/1` line). Exit codes follow the
     /// taxonomy in docs/CLI_CONTRACT.md either way.
-    #[arg(long, global = true, value_enum, default_value_t = ErrorFormat::Text)]
+    #[arg(long, global = true, help_heading = "Global Options", value_enum, default_value_t = ErrorFormat::Text)]
     error_format: ErrorFormat,
     #[command(subcommand)]
     command: Commands,
@@ -185,18 +185,18 @@ enum Commands {
         action: CadCommands,
     },
     /// Aircraft component model: build, list, and test a named
-    /// parametric assembly (F10)
+    /// parametric assembly
     Aircraft {
         #[command(subcommand)]
         action: AircraftCommands,
     },
     /// Mesh contract: generate, inspect, and validate a Gmsh .msh
-    /// from a scene mesh spec (F11)
+    /// from a scene mesh spec
     Mesh {
         #[command(subcommand)]
         action: MeshCommands,
     },
-    /// Named selections: list, add, and remove geometry selections (F12)
+    /// Named selections: list, add, and remove geometry selections
     Selection {
         #[command(subcommand)]
         action: SelectionCommands,
@@ -235,7 +235,7 @@ enum Commands {
     },
     /// Run 3D horseshoe VLM wing analysis (with optional ground effect).
     /// `--avl <file>` imports an AVL geometry file instead of the
-    /// rectangular wing built from `--span`/`--chord` (F8).
+    /// rectangular wing built from `--span`/`--chord`.
     Vlm {
         /// Import an AVL `.avl` geometry file (all surfaces solved
         /// together); conflicts with --span/--chord
@@ -283,70 +283,67 @@ enum Commands {
         #[arg(long, allow_negative_numbers = true, default_value_t = 25.0)]
         airspeed: f64,
     },
-    /// Run D3Q19 GPU LBM benchmark and report measured MLUPS
+    /// Check external CAD/CAE tools (OCCT, Gmsh, CalculiX, SU2, OpenFOAM) and GPU health
+    Doctor {
+        /// Emit structured JSON instead of a human-readable table
+        #[arg(long)]
+        json: bool,
+    },
+    /// Internal development, proof, and benchmark harnesses (hidden aliases kept for CI)
+    Dev {
+        #[command(subcommand)]
+        action: DevCommands,
+    },
+    /// Hidden backward-compatible alias for `blackbird dev lbm-bench`
+    #[command(hide = true)]
     LbmBench {
-        /// Cubic lattice dimension; odd dims run as requested (the FP16
-        /// buffer is padded by 2 bytes, reported as buffer_padding_bytes)
         #[arg(long, default_value_t = 128)]
         dim: u32,
         #[arg(long, default_value_t = 40)]
         steps: u32,
-        /// Collision operator: srt (default) or trt (magic parameter 3/16)
         #[arg(long, default_value = "srt")]
         collision: String,
-        /// Force FP32 storage even when FP16 is supported (FP16-vs-FP32 gate)
         #[arg(long)]
         force_fp32: bool,
     },
-    /// Job 3 GPU proofs: field readback FP16-vs-FP32, TRT Poiseuille vs analytic,
-    /// periodic pipe + volume force, and velocity-inlet / pressure-outlet duct
+    /// Hidden backward-compatible alias for `blackbird dev lbm-cases`
+    #[command(hide = true)]
     LbmCases {
-        /// Bounded smoke sizes (smaller grids/steps); labelled `quick` in
-        /// the report and NOT the proof gate the full run measures
         #[arg(long)]
         quick: bool,
     },
-    /// Job 4 proofs: sphere/cylinder drag vs published refs, Stokes sphere,
-    /// torque + SI units, and rotating-body re-voxelisation stability
+    /// Hidden backward-compatible alias for `blackbird dev lbm-job4`
+    #[command(hide = true)]
     LbmJob4 {
-        /// Bounded smoke sizes (smaller grids/steps); labelled `quick` in
-        /// the report and NOT the proof gate the full run measures
         #[arg(long)]
         quick: bool,
     },
-    /// Job 5 proofs: tracers in analytic flow, settling sphere vs Stokes,
-    /// neutral buoyancy, two-way momentum balance, Q/streamline data
+    /// Hidden backward-compatible alias for `blackbird dev lbm-job5`
+    #[command(hide = true)]
     LbmJob5 {
-        /// Bounded smoke sizes (smaller grids/steps); labelled `quick` in
-        /// the report and NOT the proof gate the full run measures
         #[arg(long)]
         quick: bool,
     },
-    /// Job 6 proofs: VRAM governor arithmetic, largest-fit cubic lattice,
-    /// and over-limit refusal on the live GPU budget (no kernel runs)
+    /// Hidden backward-compatible alias for `blackbird dev lbm-job6`
+    #[command(hide = true)]
     LbmJob6 {},
-    /// Job 7 proofs: GPU voxelizer vs CPU, marching-cubes surface of a
-    /// solid sphere (volume/area), and Q-field iso-surface data
+    /// Hidden backward-compatible alias for `blackbird dev lbm-job7`
+    #[command(hide = true)]
     LbmJob7 {
-        /// Bounded smoke sizes (smaller grids/steps); labelled `quick` in
-        /// the report and NOT the proof gate the full run measures
         #[arg(long)]
         quick: bool,
     },
-    /// Job 8 proofs: LBM checkpoint/restart. A run split at step k
-    /// (save state, restore, continue) must match one continuous run
-    /// bit for bit, at even and odd split points, FP32 and FP16
+    /// Hidden backward-compatible alias for `blackbird dev lbm-job8`
+    #[command(hide = true)]
     LbmJob8 {
-        /// Bounded smoke sizes (smaller grids/steps); labelled `quick` in
-        /// the report and NOT the proof gate the full run measures
         #[arg(long)]
         quick: bool,
     },
-    /// Job 9 proofs: slab halo exchange vs serial diffusion, multi-GPU
-    /// adapter inventory, and VTK field export round trip
+    /// Hidden backward-compatible alias for `blackbird dev lbm-job9`
+    #[command(hide = true)]
     LbmJob9 {},
-    /// Job 10 truth sweep: re-label all 39 parity rows by measured
-    /// results (cheap gates re-run here; GPU gates named, not re-run)
+    /// Hidden backward-compatible alias for `blackbird dev truth`
+    #[command(hide = true)]
     Truth {},
     /// Build a real drone, airplane or blueprint-airplane: validated parts, one GLB with
     /// names and materials, one STL per part, mass report JSON
@@ -368,7 +365,7 @@ enum Commands {
         #[arg(long)]
         step: bool,
     },
-    /// Run one starter scenario end to end (Job H): vehicle + terrain +
+    /// Run one starter scenario end to end: vehicle + terrain +
     /// wind + ground contact + suspension/gear + the relevant solver.
     /// Writes model.glb, per-part STLs, mass_report.json, a time-series
     /// CSV/JSON, and a text summary into the output directory.
@@ -404,26 +401,20 @@ enum Commands {
         #[command(subcommand)]
         action: StructCommands,
     },
-    /// Run the 6 demo-eligible CPU solvers with tier detection and progress events
+    /// Hidden backward-compatible alias for `blackbird dev demo`
+    #[command(hide = true)]
     Demo {
-        /// Emit single-line JSON progress events on stderr
         #[arg(long)]
         progress: bool,
-        /// Comma-separated subset of demo solvers to run (bounded size
-        /// knob; labelled `subset`, all_passed over the selected only Ã¢â‚¬â€
-        /// not the full demo gate). Default: all six.
         #[arg(long)]
         solvers: Option<String>,
     },
-    /// Emit a single Phase 1 closing JSON report covering tier, 2D realism, progress events, demo, and verify
+    /// Hidden backward-compatible alias for `blackbird dev report`
+    #[command(hide = true)]
     Report {
-        /// Comma-separated verify groups to run (default: all groups;
-        /// unselected groups are labelled skipped and do not count toward
-        /// report_all_green, which is then a subset verdict, labelled so)
         #[arg(long)]
         group: Option<String>,
     },
-    /// Run Phase 0 canonical and airfoil verification gates
     /// Run all 7 roadmap analytical/reference benchmarks and emit JSON or Markdown
     BenchmarkSuite {
         /// Output format: json (default) or markdown
@@ -433,14 +424,12 @@ enum Commands {
         #[arg(long)]
         materials_dir: Option<PathBuf>,
     },
+    /// Run canonical, airfoil, scene, structural, and system verification gates
     Verify {
         /// Comma-separated verify groups to run (default: all groups)
         #[arg(long)]
         group: Option<String>,
-        /// Comma-separated case ids within the canonical/scene/rigid
-        /// groups (bounded size knob; labelled `subset`, all_green over
-        /// the selected cases only Ã¢â‚¬â€ not the full gate). Default: all
-        /// cases in the selected groups. See --list-groups for ids.
+        /// Comma-separated case ids within the canonical/scene/rigid groups
         #[arg(long)]
         cases: Option<String>,
         /// List the verify groups and exit without running anything
@@ -452,7 +441,7 @@ enum Commands {
         #[command(subcommand)]
         action: LiveCommands,
     },
-    /// Phase P4 CFD parity solvers (unstructured Gmsh RANS, external GPU LBM, viscous VLM)
+    /// CFD solvers (unstructured Gmsh RANS, external GPU LBM, viscous VLM)
     Cfd {
         #[command(subcommand)]
         action: CfdCommands,
@@ -463,17 +452,17 @@ enum Commands {
         #[command(subcommand)]
         action: FlightCommands,
     },
-    /// Phase P6 Multiphysics solvers (CHT, FWH/Helmholtz acoustics, Maxwell EMAG, 2-way FSI)
+    /// Multiphysics solvers (CHT, FWH/Helmholtz acoustics, Maxwell EMAG, 2-way FSI)
     Multiphysics {
         #[command(subcommand)]
         action: MultiphysicsCommands,
     },
-    /// Phase P6.5 Parametric DOE & Multi-Objective Optimization
+    /// Parametric DOE & Multi-Objective Optimization
     Opt {
         #[command(subcommand)]
         action: OptCommands,
     },
-    /// Phase P5 Distributed Cluster & Multi-GPU tools
+    /// Distributed cluster & Multi-GPU tools
     Cluster {
         #[command(subcommand)]
         action: ClusterCommands,
@@ -498,7 +487,7 @@ enum Commands {
         #[command(subcommand)]
         action: VcsCommands,
     },
-    /// Serve the remote worker HTTP API (`blackbird-remote`, phase 2)
+    /// Serve the remote worker HTTP API (`blackbird-remote`)
     Worker {
         #[command(subcommand)]
         action: WorkerCommands,
@@ -889,36 +878,128 @@ enum ExtCommands {
     },
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum RansModelArg {
+    Sst,
+    Sa,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum LimiterArg {
+    None,
+    BarthJespersen,
+    Venkat,
+    VanAlbada,
+    NishikawaR3,
+    NishikawaR4,
+    NishikawaR5,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum GradientSchemeArg {
+    Legacy,
+    GreenGauss,
+    QrWls,
+}
+
+#[derive(Subcommand)]
+enum DevCommands {
+    /// Run D3Q19 GPU LBM throughput benchmark (MLUPS)
+    LbmBench {
+        #[arg(long, default_value_t = 128)]
+        dim: u32,
+        #[arg(long, default_value_t = 40)]
+        steps: u32,
+        #[arg(long, default_value = "srt")]
+        collision: String,
+        #[arg(long)]
+        force_fp32: bool,
+    },
+    /// Run LBM channel/duct/FP16 verification cases
+    LbmCases {
+        #[arg(long)]
+        quick: bool,
+    },
+    /// Run LBM sphere/cylinder drag & torque proofs
+    LbmJob4 {
+        #[arg(long)]
+        quick: bool,
+    },
+    /// Run LBM tracer & settling-sphere proofs
+    LbmJob5 {
+        #[arg(long)]
+        quick: bool,
+    },
+    /// Run VRAM governor arithmetic proofs
+    LbmJob6 {},
+    /// Run GPU voxelizer & marching-cubes proofs
+    LbmJob7 {
+        #[arg(long)]
+        quick: bool,
+    },
+    /// Run LBM checkpoint/restart bit-exactness proofs
+    LbmJob8 {
+        #[arg(long)]
+        quick: bool,
+    },
+    /// Run slab halo exchange & multi-GPU inventory proofs
+    LbmJob9 {},
+    /// Re-label parity rows from measured gates
+    Truth {},
+    /// Run demo-eligible CPU solvers with optional progress JSON
+    Demo {
+        #[arg(long)]
+        progress: bool,
+        #[arg(long)]
+        solvers: Option<String>,
+    },
+    /// Emit combined closing JSON report
+    Report {
+        #[arg(long)]
+        group: Option<String>,
+    },
+    /// Benchmark BlockCsr<4> CPU FGMRES vs resident GPU SpMV (wgpu)
+    KrylovBench {
+        /// Number of 4x4 block rows (default 256 -> 1024 DOFs)
+        #[arg(long, default_value_t = 256)]
+        blocks: usize,
+        /// Number of repeated SpMV iterations to time
+        #[arg(long, default_value_t = 50)]
+        iters: usize,
+    },
+}
+
 #[derive(Subcommand)]
 enum CfdCommands {
     /// Run unstructured Gmsh .msh v2 FVM RANS (or built-in channel if --msh is omitted)
     RansUnstructured {
+        /// Path to Gmsh .msh v2 ASCII mesh (uses built-in 16x8 demo channel when omitted)
         #[arg(long)]
         msh: Option<PathBuf>,
+        /// Turbulence closure model
+        #[arg(long, value_enum, default_value_t = RansModelArg::Sst)]
+        model: RansModelArg,
+        /// Reynolds number based on unit chord and freestream speed
         #[arg(long, allow_negative_numbers = true, default_value_t = 1e5)]
         re: f64,
+        /// Number of SIMPLE outer iterations to execute
         #[arg(long, default_value_t = 25)]
         iters: usize,
-        /// Wall treatment. `off` is sublayer diffusion on every wall face;
-        /// `log` is the log law only where the first cell is in the log layer
-        /// (`y+ > 30`); `scalable` keeps the log law bounded by its `y+` limit,
-        /// so it also covers the buffer layer (`y+ ~ 5` and up).
+        /// Wall treatment (`off`, `log`, or `scalable`)
         #[arg(long, value_enum, default_value_t = WallFunctionArg::Off)]
         wall_function: WallFunctionArg,
-        /// Second-order limited-gradient convection instead of first-order
-        /// upwind (momentum and the turbulence scalars).
+        /// Second-order limited-gradient convection instead of first-order upwind
         #[arg(long)]
         second_order: bool,
-        /// Optional smooth slope limiter for 2nd-order convection:
-        /// none, barth-jespersen, venkat, van-albada, nishikawa-r3, nishikawa-r4, nishikawa-r5
-        #[arg(long)]
-        limiter: Option<String>,
+        /// Smooth slope limiter for 2nd-order convection
+        #[arg(long, value_enum)]
+        limiter: Option<LimiterArg>,
         /// Tuning constant `k` for `--limiter venkat` (default 1.0)
         #[arg(long, default_value_t = 1.0)]
         limiter_k: f64,
-        /// Optional gradient reconstruction scheme: legacy, green-gauss, qr-wls
-        #[arg(long)]
-        gradient_scheme: Option<String>,
+        /// Gradient reconstruction scheme
+        #[arg(long, value_enum)]
+        gradient_scheme: Option<GradientSchemeArg>,
         /// Enable SA-neg smooth negative branch
         #[arg(long)]
         sa_neg: bool,
@@ -928,12 +1009,16 @@ enum CfdCommands {
         /// Enable Spalding universal wall law with Nichols-Nelson sublayer switch-off
         #[arg(long)]
         spalding_wall: bool,
-        /// Atomically write a restart checkpoint JSON after the loop completes
+        /// Atomically write a binary v2 restart checkpoint (`BBRANS\x02\x00`)
         #[arg(long)]
         checkpoint_out: Option<PathBuf>,
-        /// Resume from a previously saved RANS checkpoint JSON
+        /// Periodically save checkpoint every N iterations when `--checkpoint-out` is set
+        #[arg(long)]
+        checkpoint_every: Option<usize>,
+        /// Resume from a previously saved binary v2 RANS checkpoint
         #[arg(long)]
         restart_from: Option<PathBuf>,
+        /// Write legacy ASCII VTK cell-data output to this path
         #[arg(long)]
         vtk_out: Option<PathBuf>,
     },
@@ -3616,6 +3701,48 @@ fn dispatch(cli: Cli) -> Result<()> {
                 materials_dir.as_deref(),
             ),
         },
+        Commands::Doctor { json } => cmd::doctor::cmd_doctor(json),
+        Commands::Dev { action } => match action {
+            DevCommands::LbmBench { dim, steps, collision, force_fp32 } => {
+                anyhow::ensure!(
+                    steps >= 1,
+                    "--steps must be at least 1, got 0: a zero-step bench measures no throughput"
+                );
+                anyhow::ensure!(
+                    (steps as usize) <= MAX_CLI_LBM_STEPS,
+                    "--steps {steps} exceeds the {MAX_CLI_LBM_STEPS} step budget: reduce --steps"
+                );
+                let collision = match collision.as_str() {
+                    "srt" => blackbird_gpu::LbmCollision::Srt,
+                    "trt" => blackbird_gpu::LbmCollision::Trt,
+                    other => anyhow::bail!("unknown --collision {other:?} (expected srt or trt)"),
+                };
+                let res = blackbird_gpu::run_lbm_gpu_bench_opts(
+                    dim, dim, dim, steps, force_fp32, collision,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+                Ok(())
+            }
+            DevCommands::LbmCases { quick } => emit_proof_report(lbm_cases_report(quick)?),
+            DevCommands::LbmJob4 { quick } => emit_proof_report(lbm_job4_report(quick)?),
+            DevCommands::LbmJob5 { quick } => emit_proof_report(lbm_job5_report(quick)?),
+            DevCommands::LbmJob6 {} => emit_proof_report(lbm_job6_report()?),
+            DevCommands::LbmJob7 { quick } => emit_proof_report(lbm_job7_report(quick)?),
+            DevCommands::LbmJob8 { quick } => emit_proof_report(lbm_job8_report(quick)?),
+            DevCommands::LbmJob9 {} => {
+                let report = blackbird_cluster::run_job9_report()
+                    .map_err(|e| anyhow::anyhow!("job9 report: {e}"))?;
+                emit_proof_report(serde_json::to_value(&report)?)
+            }
+            DevCommands::Truth {} => {
+                let report = blackbird_cluster::run_truth_sweep()
+                    .map_err(|e| anyhow::anyhow!("truth sweep: {e}"))?;
+                emit_proof_report(serde_json::to_value(&report)?)
+            }
+            DevCommands::Demo { progress, solvers } => cmd_demo(progress, solvers.as_deref()),
+            DevCommands::Report { group } => cmd_report(group.as_deref()),
+            DevCommands::KrylovBench { blocks, iters } => cmd::dev::cmd_krylov_bench(blocks, iters),
+        },
         Commands::Demo { progress, solvers } => cmd_demo(progress, solvers.as_deref()),
         Commands::Report { group } => cmd_report(group.as_deref()),
         Commands::BenchmarkSuite {
@@ -3652,6 +3779,7 @@ fn cmd_cfd(action: CfdCommands) -> Result<()> {
     match action {
         CfdCommands::RansUnstructured {
             msh,
+            model,
             re,
             iters,
             wall_function: wall_fn,
@@ -3663,6 +3791,7 @@ fn cmd_cfd(action: CfdCommands) -> Result<()> {
             sst_sust,
             spalding_wall,
             checkpoint_out,
+            checkpoint_every,
             restart_from,
             vtk_out,
         } => {
@@ -3670,30 +3799,26 @@ fn cmd_cfd(action: CfdCommands) -> Result<()> {
             use blackbird_solvers::limiters::LimiterKind;
             use blackbird_solvers::rans::RansModel;
             use blackbird_solvers::unstructured_rans::{
-                RansCheckpoint, UnstructuredFluidMesh, UnstructuredRansConfig,
-                solve_unstructured_rans_with_restart,
+                CheckpointPolicy, RansCheckpoint, UnstructuredFluidMesh, UnstructuredRansConfig,
+                solve_unstructured_rans_with_policy,
             };
-            let parsed_limiter = match limiter.as_deref() {
-                None | Some("none") => None,
-                Some("barth-jespersen") => Some(LimiterKind::BarthJespersen),
-                Some("venkat") | Some("venkatakrishnan") => {
-                    Some(LimiterKind::Venkatakrishnan { k: limiter_k })
-                }
-                Some("van-albada") => Some(LimiterKind::VanAlbada),
-                Some("nishikawa-r3") => Some(LimiterKind::NishikawaR3),
-                Some("nishikawa-r4") => Some(LimiterKind::NishikawaR4),
-                Some("nishikawa-r5") => Some(LimiterKind::NishikawaR5),
-                Some(other) => anyhow::bail!(
-                    "unknown --limiter '{other}': expected none|barth-jespersen|venkat|van-albada|nishikawa-r3|nishikawa-r4|nishikawa-r5"
-                ),
+            let rans_model = match model {
+                RansModelArg::Sst => RansModel::KOmegaSst,
+                RansModelArg::Sa => RansModel::SpalartAllmaras,
             };
-            let parsed_grad = match gradient_scheme.as_deref() {
-                None | Some("legacy") => None,
-                Some("green-gauss") => Some(GradientScheme::GreenGauss),
-                Some("qr-wls") => Some(GradientScheme::WeightedLeastSquares),
-                Some(other) => anyhow::bail!(
-                    "unknown --gradient-scheme '{other}': expected legacy|green-gauss|qr-wls"
-                ),
+            let parsed_limiter = match limiter {
+                None | Some(LimiterArg::None) => None,
+                Some(LimiterArg::BarthJespersen) => Some(LimiterKind::BarthJespersen),
+                Some(LimiterArg::Venkat) => Some(LimiterKind::Venkatakrishnan { k: limiter_k }),
+                Some(LimiterArg::VanAlbada) => Some(LimiterKind::VanAlbada),
+                Some(LimiterArg::NishikawaR3) => Some(LimiterKind::NishikawaR3),
+                Some(LimiterArg::NishikawaR4) => Some(LimiterKind::NishikawaR4),
+                Some(LimiterArg::NishikawaR5) => Some(LimiterKind::NishikawaR5),
+            };
+            let parsed_grad = match gradient_scheme {
+                None | Some(GradientSchemeArg::Legacy) => None,
+                Some(GradientSchemeArg::GreenGauss) => Some(GradientScheme::GreenGauss),
+                Some(GradientSchemeArg::QrWls) => Some(GradientScheme::WeightedLeastSquares),
             };
             let (msh_str, geometry_source) = match &msh {
                 Some(p) => (
@@ -3731,10 +3856,15 @@ fn cmd_cfd(action: CfdCommands) -> Result<()> {
                 })?),
                 None => None,
             };
-            let res = solve_unstructured_rans_with_restart(
+            let ckpt_policy = checkpoint_out.as_deref().map(|path| CheckpointPolicy {
+                path,
+                every_iters: checkpoint_every,
+                save_on_cancel: true,
+            });
+            let res = solve_unstructured_rans_with_policy(
                 &mesh,
                 &UnstructuredRansConfig {
-                    model: RansModel::KOmegaSst,
+                    model: rans_model,
                     reynolds: re,
                     freestream_u: 1.0,
                     ref_area: 1.0,
@@ -3756,7 +3886,7 @@ fn cmd_cfd(action: CfdCommands) -> Result<()> {
                 },
                 &blackbird_core::CancelToken::never(),
                 ckpt_in.as_ref(),
-                checkpoint_out.as_deref(),
+                ckpt_policy.as_ref(),
             )
             .map_err(|e| anyhow::anyhow!("solving Gmsh mesh ({geometry_source}): {e}"))?;
             if let Some(out) = vtk_out {
@@ -10665,7 +10795,7 @@ fn clap_tree_builds_without_recursing() {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Fixture scene (F12): vlm trainer wing + a mesh declaring group
+    /// Fixture scene: vlm trainer wing + a mesh declaring group
     /// `solid`, one resolving group selection with an assignment and
     /// one dangling component selection.
     fn f12_fixture_scene_json() -> &'static str {
