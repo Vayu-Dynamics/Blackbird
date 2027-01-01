@@ -156,11 +156,342 @@ pub fn solve_linear_system(sys: &AssembledSystem) -> Result<LinearSolveOutput, S
         }
         reactions[i] = ku - sys.f_global[i];
     }
+    for (i, rx) in reactions.iter_mut().enumerate() {
+        if !is_constrained[i] {
+            *rx = 0.0;
+        }
+    }
+    Ok(LinearSolveOutput {
+        displacements: u,
+        reactions,
+    })
+}
+
+/// Solves a sparse-triplet assembled static system `K * u = F` directly in
+/// `O(nnz)` memory without ever materializing a dense `n x n` matrix.
+pub fn solve_linear_system_sparse(
+    sys: &SparseAssembledSystem,
+) -> Result<LinearSolveOutput, SolveError> {
+    let n = sys.n_dof;
+    let mut is_constrained = vec![false; n];
+    let mut prescribed = vec![0.0_f64; n];
+    for bc in &sys.dirichlet {
+        let gdof = bc.node * sys.dof_per_node + bc.dof;
+        if gdof >= n {
+            return Err(SolveError::BcOutOfRange {
+                node: bc.node,
+                dof: bc.dof,
+                gdof,
+                n_dof: n,
+            });
+        }
+        is_constrained[gdof] = true;
+        prescribed[gdof] = bc.value;
+    }
+
+    let mut is_free_idx = vec![usize::MAX; n];
+    let mut free_dofs = Vec::with_capacity(n);
+    for (d, &constrained) in is_constrained.iter().enumerate() {
+        if !constrained {
+            is_free_idx[d] = free_dofs.len();
+            free_dofs.push(d);
+        }
+    }
+    if free_dofs.is_empty() {
+        return Err(SolveError::NoFreeDofs);
+    }
+    let nf = free_dofs.len();
+
+    let mut rhs = vec![0.0_f64; nf];
+    for (li, &gi) in free_dofs.iter().enumerate() {
+        rhs[li] = sys.f_global[gi];
+    }
+    let mut diag = vec![0.0_f64; nf];
+    let mut ff_entries: Vec<(usize, usize, f64)> = Vec::with_capacity(sys.triplets.len());
+    for &(gi, gj, v) in &sys.triplets {
+        let li = is_free_idx[gi];
+        if li == usize::MAX {
+            continue;
+        }
+        if is_constrained[gj] {
+            rhs[li] -= v * prescribed[gj];
+        } else {
+            let lj = is_free_idx[gj];
+            if li == lj {
+                diag[li] += v;
+            }
+            ff_entries.push((li, lj, v));
+        }
+    }
+    for &d in &diag {
+        if d.abs() <= 1e-18 {
+            return Err(SolveError::SingularMatrix);
+        }
+    }
+
+    ff_entries.sort_unstable_by_key(|&(r, c, _)| (r, c));
+    let mut row_ptr = vec![0_usize; nf + 1];
+    let mut col_idx = Vec::with_capacity(ff_entries.len());
+    let mut values = Vec::with_capacity(ff_entries.len());
+    let mut prev_rc: Option<(usize, usize)> = None;
+    for (r, c, v) in ff_entries {
+        if prev_rc == Some((r, c)) {
+            if let Some(last_v) = values.last_mut() {
+                *last_v += v;
+            }
+            continue;
+        }
+        prev_rc = Some((r, c));
+        col_idx.push(c);
+        values.push(v);
+        row_ptr[r + 1] += 1;
+    }
+    for r in 0..nf {
+        row_ptr[r + 1] += row_ptr[r];
+    }
+    let csr = crate::solve_opt::CsrMatrix {
+        n: nf,
+        row_ptr,
+        col_idx,
+        values,
+    };
+    // Hybrid sparse direct LU / PCG router (Phase 2 FEA):
+    // Small/medium systems use exact sparse direct LU; large SPD systems
+    // (`nf > SPARSE_PCG_THRESHOLD_DOF`) route to SSOR-preconditioned CG first
+    // and fall back cleanly to sparse LU if non-SPD or slow to converge.
+    let sol_vec = solve_linear_system_csr_hybrid(&csr, &rhs, SPARSE_PCG_THRESHOLD_DOF)?;
+
+    let mut u = prescribed;
+    for (li, &gi) in free_dofs.iter().enumerate() {
+        let v = sol_vec[li];
+        if !v.is_finite() {
+            return Err(SolveError::NonFiniteSolution);
+        }
+        u[gi] = v;
+    }
+
+    // Reactions R = K * u - F in O(nnz) directly from triplets.
+    let mut reactions = vec![0.0_f64; n];
+    for &(gi, gj, v) in &sys.triplets {
+        if is_constrained[gi] {
+            reactions[gi] += v * u[gj];
+        }
+    }
+    for (i, rx) in reactions.iter_mut().enumerate() {
+        if is_constrained[i] {
+            *rx -= sys.f_global[i];
+        } else {
+            *rx = 0.0;
+        }
+    }
 
     Ok(LinearSolveOutput {
         displacements: u,
         reactions,
     })
+}
+
+/// Free-DOF threshold above which `solve_linear_system_sparse` attempts
+/// SSOR-preconditioned CG before falling back to sparse direct LU.
+pub const SPARSE_PCG_THRESHOLD_DOF: usize = 15_000;
+
+/// Hybrid CSR linear solver: uses `solve_sparse_direct_lu` up to
+/// `pcg_threshold` DOFs, and SSOR-PCG (with direct LU fallback) above it.
+pub fn solve_linear_system_csr_hybrid(
+    csr: &crate::solve_opt::CsrMatrix,
+    rhs: &[f64],
+    pcg_threshold: usize,
+) -> Result<Vec<f64>, SolveError> {
+    if csr.n > pcg_threshold {
+        if let Ok(pre) = crate::solve_opt::SsorPreconditioner::new(csr, 1.2) {
+            if let Ok((x, _iters, _rel)) =
+                crate::solve_opt::solve_csr_pcg(csr, rhs, &pre, 1e-10, csr.n.clamp(500, 20_000))
+            {
+                if x.iter().all(|v| v.is_finite()) {
+                    return Ok(x);
+                }
+            }
+        }
+    }
+    crate::solve_opt::solve_sparse_direct_lu(csr, rhs).map_err(|_| SolveError::SingularMatrix)
+}
+
+/// Sparse Shift-Invert Lanczos generalized eigensolver for large systems
+/// (`K * phi = lambda * M * phi`) that exceed [`DENSE_EIGEN_MAX_DOF`].
+///
+/// Uses `faer::sparse` LU factorization of `(K - sigma * M)` once, then runs
+/// Lanczos iteration with full modified Gram-Schmidt `M`-reorthogonalization
+/// and tridiagonal eigen-decomposition (`faer` symmetric eigensolver) to
+/// extract the `n_modes` eigenvalues closest to `sigma` (lowest positive
+/// frequencies when `sigma = 0.0`).
+pub fn solve_generalized_eigen_sparse(
+    k_csr: &crate::solve_opt::CsrMatrix,
+    m_diag: &[f64],
+    sigma: f64,
+    n_modes: usize,
+) -> Result<(Vec<f64>, Vec<Vec<f64>>), SolveError> {
+    let n = k_csr.n;
+    if n == 0 || m_diag.len() != n {
+        return Err(SolveError::NoFreeDofs);
+    }
+    for &mv in m_diag {
+        if !mv.is_finite() || mv <= 0.0 {
+            return Err(SolveError::EigenFactorizationFailed);
+        }
+    }
+    if n_modes == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    // Build shifted matrix S = K - sigma * diag(M) in faer SparseColMat.
+    let mut triplets = Vec::with_capacity(k_csr.nnz() + n);
+    for (i, &md) in m_diag.iter().enumerate().take(n) {
+        let mut saw_diag = false;
+        for idx in k_csr.row_ptr[i]..k_csr.row_ptr[i + 1] {
+            let j = k_csr.col_idx[idx];
+            let mut val = k_csr.values[idx];
+            if j == i {
+                val -= sigma * md;
+                saw_diag = true;
+            }
+            triplets.push(faer::sparse::Triplet::new(i, j, val));
+        }
+        if !saw_diag && sigma != 0.0 {
+            triplets.push(faer::sparse::Triplet::new(i, i, -sigma * md));
+        }
+    }
+    let s_mat = faer::sparse::SparseColMat::try_new_from_triplets(n, n, &triplets)
+        .map_err(|_| SolveError::EigenFactorizationFailed)?;
+    let lu = s_mat
+        .sp_lu()
+        .map_err(|_| SolveError::EigenFactorizationFailed)?;
+
+    let m_keep = n_modes.min(n);
+    let krylov = (2 * m_keep + 12).max(20).min(n);
+
+    // Deterministic starting vector (M-normalized).
+    let mut q_prev = vec![0.0_f64; n];
+    let mut q_curr: Vec<f64> = (0..n).map(|i| 1.0 + 0.1 * ((i % 7) as f64)).collect();
+    let m_norm = |v: &[f64]| -> f64 {
+        v.iter()
+            .zip(m_diag.iter())
+            .map(|(x, m)| x * m * x)
+            .sum::<f64>()
+            .sqrt()
+    };
+    let m_dot = |u: &[f64], v: &[f64]| -> f64 {
+        u.iter()
+            .zip(v.iter())
+            .zip(m_diag.iter())
+            .map(|((x, y), m)| x * m * y)
+            .sum::<f64>()
+    };
+    let norm0 = m_norm(&q_curr);
+    if !norm0.is_finite() || norm0 <= 0.0 {
+        return Err(SolveError::EigenFactorizationFailed);
+    }
+    for x in &mut q_curr {
+        *x /= norm0;
+    }
+
+    let mut basis: Vec<Vec<f64>> = Vec::with_capacity(krylov);
+    let mut alphas: Vec<f64> = Vec::with_capacity(krylov);
+    let mut betas: Vec<f64> = Vec::with_capacity(krylov);
+    let mut beta_prev = 0.0_f64;
+
+    for step in 0..krylov {
+        basis.push(q_curr.clone());
+        // Apply shift-invert operator w = (K - sigma * M)^{-1} * (M * q_curr)
+        let rhs = Mat::from_fn(n, 1, |i, _| m_diag[i] * q_curr[i]);
+        let sol = faer::linalg::solvers::Solve::solve(&lu, &rhs);
+        let mut w: Vec<f64> = (0..n).map(|i| sol[(i, 0)]).collect();
+        if w.iter().any(|v| !v.is_finite()) {
+            return Err(SolveError::NonFiniteSolution);
+        }
+        if step > 0 {
+            for i in 0..n {
+                w[i] -= beta_prev * q_prev[i];
+            }
+        }
+        let alpha = m_dot(&q_curr, &w);
+        alphas.push(alpha);
+        for i in 0..n {
+            w[i] -= alpha * q_curr[i];
+        }
+        // Full modified Gram-Schmidt M-reorthogonalization (prevents ghost modes)
+        for q_j in &basis {
+            let h = m_dot(q_j, &w);
+            for i in 0..n {
+                w[i] -= h * q_j[i];
+            }
+        }
+        let beta = m_norm(&w);
+        if beta <= 1e-13 * alpha.abs().max(1.0) {
+            break;
+        }
+        betas.push(beta);
+        q_prev = q_curr;
+        q_curr = w.into_iter().map(|x| x / beta).collect();
+        beta_prev = beta;
+    }
+
+    let m_dim = alphas.len();
+    let mut t_mat = Mat::<f64>::zeros(m_dim, m_dim);
+    for i in 0..m_dim {
+        t_mat[(i, i)] = alphas[i];
+        if i + 1 < m_dim && i < betas.len() {
+            t_mat[(i, i + 1)] = betas[i];
+            t_mat[(i + 1, i)] = betas[i];
+        }
+    }
+    let eig = t_mat
+        .self_adjoint_eigen(Side::Lower)
+        .map_err(|_| SolveError::EigenFactorizationFailed)?;
+    let mu_vals = eig.S().column_vector();
+    let y_vecs = eig.U();
+
+    // Recover lambda = sigma + 1 / mu; sort ascending by eigenvalue.
+    let mut recovered: Vec<(f64, usize)> = (0..m_dim)
+        .filter_map(|col| {
+            let mu = mu_vals[col];
+            if !mu.is_finite() || mu.abs() <= 1e-18 {
+                return None;
+            }
+            Some((sigma + 1.0 / mu, col))
+        })
+        .collect();
+    recovered.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut eigenvalues = Vec::with_capacity(m_keep);
+    let mut mode_shapes = Vec::with_capacity(m_keep);
+    for (lam, col) in recovered.into_iter().take(m_keep) {
+        if lam < -1e-8 * lam.abs().max(1.0) {
+            return Err(SolveError::IndefiniteStiffness {
+                mode: eigenvalues.len(),
+                eigenvalue: lam,
+            });
+        }
+        let mut phi = vec![0.0_f64; n];
+        for (j, q_j) in basis.iter().enumerate() {
+            let coeff = y_vecs[(j, col)];
+            for i in 0..n {
+                phi[i] += coeff * q_j[i];
+            }
+        }
+        let max_a = phi.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        if max_a <= 0.0 || !max_a.is_finite() {
+            return Err(SolveError::ZeroModeShape {
+                mode: mode_shapes.len(),
+                max_component: max_a,
+            });
+        }
+        for x in &mut phi {
+            *x /= max_a;
+        }
+        eigenvalues.push(lam.max(0.0));
+        mode_shapes.push(phi);
+    }
+    Ok((eigenvalues, mode_shapes))
 }
 
 /// Solves generalized symmetric eigenvalue problem `K * phi = lambda * M * phi`
@@ -746,5 +1077,59 @@ mod tests {
         let out = solve_linear_system(&sys).unwrap();
         assert_eq!(out.displacements, vec![1.0, 0.5]);
         assert_eq!(out.reactions, vec![1.5, 0.0]);
+    }
+
+    #[test]
+    fn sparse_shift_invert_lanczos_solves_1200_dof_chain_accurately() {
+        // 1D fixed-free spring-mass chain with n = 1,200 DOFs (2x past the old
+        // 600-DOF dense cap). Closed-form eigenvalues:
+        //   lambda_k = 4 * k_s / m * sin^2((2k - 1) * pi / (2 * (2n + 1))).
+        let n = 1_200_usize;
+        let k_s = 1.0e5_f64;
+        let m_i = 2.0_f64;
+        let mut row_ptr = Vec::with_capacity(n + 1);
+        let mut col_idx = Vec::with_capacity(3 * n);
+        let mut values = Vec::with_capacity(3 * n);
+        row_ptr.push(0);
+        for i in 0..n {
+            if i > 0 {
+                col_idx.push(i - 1);
+                values.push(-k_s);
+            }
+            col_idx.push(i);
+            values.push(if i + 1 == n { k_s } else { 2.0 * k_s });
+            if i + 1 < n {
+                col_idx.push(i + 1);
+                values.push(-k_s);
+            }
+            row_ptr.push(col_idx.len());
+        }
+        let csr = crate::solve_opt::CsrMatrix {
+            n,
+            row_ptr,
+            col_idx,
+            values,
+        };
+        let m_diag = vec![m_i; n];
+        let (evals, modes) = solve_generalized_eigen_sparse(&csr, &m_diag, 0.0, 5).unwrap();
+        assert_eq!(evals.len(), 5);
+        assert_eq!(modes.len(), 5);
+        for (idx, &lam) in evals.iter().enumerate() {
+            let k = (idx + 1) as f64;
+            let theta = (2.0 * k - 1.0) * std::f64::consts::PI / (2.0 * (2.0 * n as f64 + 1.0));
+            let exact = 4.0 * k_s / m_i * theta.sin().powi(2);
+            let rel = ((lam - exact) / exact).abs();
+            assert!(rel < 1e-6, "mode {idx}: lam={lam:.6e} exact={exact:.6e} rel={rel:.3e}");
+        }
+        // Exercise hybrid PCG path directly with threshold = 0
+        let rhs: Vec<f64> = (0..n).map(|i| if i + 1 == n { 10.0 } else { 0.0 }).collect();
+        let x_hyb = solve_linear_system_csr_hybrid(&csr, &rhs, 0).unwrap();
+        let x_lu = crate::solve_opt::solve_sparse_direct_lu(&csr, &rhs).unwrap();
+        let max_diff = x_hyb
+            .iter()
+            .zip(x_lu.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(max_diff < 1e-5, "hybrid PCG vs LU max_diff={max_diff:.3e}");
     }
 }
