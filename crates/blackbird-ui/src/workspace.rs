@@ -6,6 +6,11 @@
 //! Workspaces + action registry + command palette model (Slice 2/3,
 //! `docs/UI_DESIGN.md`).
 //!
+//! Role boundary: [`Workspace`] selects the **top-level 6 application tabs**
+//! (`Model`, `Mesh`, `Setup`, `Solve`, `Results`, `Agent`). Inside the `Model`
+//! tab, the CAD/CAE sub-mode selector (`PartDesign`, `SurfaceDesign`,
+//! `Assembly`, `Materials`, etc.) lives in `crate::cad_workspace::WorkspaceId`.
+//!
 //! Pure data, no egui: the shell (`main.rs`) renders from these tables and
 //! dispatches the returned [`ActionId`]s. One table drives menu, toolbar,
 //! the Ctrl+K palette and shortcuts — no orphan buttons. The palette's
