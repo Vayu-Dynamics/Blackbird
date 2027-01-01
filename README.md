@@ -205,10 +205,9 @@ flowchart TB
 | `E5` | Full-wave / antenna electromagnetics | EMAG | Static & eddy current only |
 
 ### Near-Term Priorities
-1. **Resolve red accuracy decisions:** Close or re-scope **S2** (Ladson RANS drag) and **S4** (GPU-LBM cylinder drag). S3 (RANS grid study) passes; keep it green.
+1. **Resolve red accuracy decisions:** Close or re-scope **S2** (Ladson RANS drag) and **S4** (GPU-LBM cylinder drag). **S3** (RANS grid study) is **PASS** (`c2 = 0.834% < 3%`); keep it green.
 2. **Fixed-wing workflow polish:** External AVL numeric parity dataset (`C4`) and end-to-end trainer study → polar → report pipeline.
-3. **Drone / mechatronics learning path:** Add CLI subcommand for `blackbird-circuit` (`E4`) plus a guided motor/ESC scenario.
-4. **Teammate alpha verification (`G15`):** Independent human run of the Windows zip or Linux tarball from [`docs/ALPHA_QUICKSTART.md`](docs/ALPHA_QUICKSTART.md).
+3. **Teammate alpha verification (`G15`):** Independent human run of the Windows zip or Linux tarball from [`docs/ALPHA_QUICKSTART.md`](docs/ALPHA_QUICKSTART.md).
 
 ---
 
