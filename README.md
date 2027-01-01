@@ -11,9 +11,9 @@
 <p align="center">
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" />
   <img alt="Rust 1.98.1" src="https://img.shields.io/badge/rust-1.98.1-orange.svg" />
-  <img alt="Workspace: 21 crates" src="https://img.shields.io/badge/crates-21-2f81f7.svg" />
-  <img alt="Strict breadth: 73.1%" src="https://img.shields.io/badge/strict%20breadth-73.1%25%20(57%2F78)-2ea44f.svg" />
-  <img alt="Weighted breadth: 81.4%" src="https://img.shields.io/badge/weighted%20breadth-81.4%25%20(63.5%2F78)-1f6feb.svg" />
+  <img alt="Workspace: 23 crates" src="https://img.shields.io/badge/crates-23-2f81f7.svg" />
+  <img alt="Strict breadth: 74.4%" src="https://img.shields.io/badge/strict%20breadth-74.4%25%20(58%2F78)-2ea44f.svg" />
+  <img alt="Weighted breadth: 84.6%" src="https://img.shields.io/badge/weighted%20breadth-84.6%25%20(66%2F78)-1f6feb.svg" />
   <img alt="Platforms: Windows & Linux" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-555555.svg" />
 </p>
 
@@ -36,18 +36,18 @@
 
 ## Repository Statistics at a Glance
 
-_Measured directly from `main` (`c2b82b0`) and [`docs/MODULE_MAP.md`](docs/MODULE_MAP.md):_
+_Measured directly from `main` (`53a187a`) and [`docs/MODULE_MAP.md`](docs/MODULE_MAP.md):_
 
 | Metric | Value | Source |
 |---|---:|---|
-| Workspace crates | **21** | `crates/` |
-| Commits on `main` | **1,761** | `git rev-list --count HEAD` |
-| Rust source files | **260** | `git ls-files -- '*.rs'` |
-| Lines of Rust | **275,001** | tracked `.rs` files |
-| WGSL compute & render shaders | **6** (**2,354 lines**) | `git ls-files -- '*.wgsl'` |
-| Code files passing Apache-2.0 header check | **285 / 285** | `scripts/apply_license_headers.py --check` |
+| Workspace crates | **23** | `crates/` |
+| Commits on `main` | **2,046** | `git rev-list --count HEAD` |
+| Rust source files | **308** | `git ls-files -- '*.rs'` |
+| Lines of Rust | **328,832** | `crates/**/*.rs` |
+| WGSL compute & render shaders | **6** | `git ls-files -- '*.wgsl'` |
+| Code files passing Apache-2.0 header check | **336 / 336** | `scripts/apply_license_headers.py --check` |
 | Tracked breadth modules | **78** | [`docs/MODULE_MAP.md`](docs/MODULE_MAP.md) |
-| Modules `DONE` / `PARTIAL` / `MISSING` | **57 / 13 / 8** | [`docs/MODULE_MAP.md`](docs/MODULE_MAP.md) |
+| Modules `DONE` / `PARTIAL` / `MISSING` | **58 / 16 / 4** | [`docs/MODULE_MAP.md`](docs/MODULE_MAP.md) |
 
 ---
 
@@ -56,10 +56,10 @@ _Measured directly from `main` (`c2b82b0`) and [`docs/MODULE_MAP.md`](docs/MODUL
 _Source of truth: [`docs/MODULE_MAP.md`](docs/MODULE_MAP.md) (reproducible via §4 PowerShell snippet). "DONE" measures gated breadth, **not** accuracy parity with ANSYS or CATIA._
 
 ```text
-Strict Breadth   (DONE / 78)               [██████████████░░░░░░]  73.1%  (57 / 78)
-Weighted Breadth ((DONE + 0.5×PARTIAL)/78) [████████████████░░░░]  81.4%  (63.5 / 78)
-In Progress      (PARTIAL / 78)            [███░░░░░░░░░░░░░░░░░]  16.7%  (13 / 78)
-Still Left       (MISSING / 78)            [██░░░░░░░░░░░░░░░░░░]  10.3%  (8 / 78)
+Strict Breadth   (DONE / 78)               [███████████████░░░░░]  74.4%  (58 / 78)
+Weighted Breadth ((DONE + 0.5×PARTIAL)/78) [█████████████████░░░]  84.6%  (66 / 78)
+In Progress      (PARTIAL / 78)            [████░░░░░░░░░░░░░░░░]  20.5%  (16 / 78)
+Still Left       (MISSING / 78)            [█░░░░░░░░░░░░░░░░░░░]   5.1%  (4 / 78)
 ```
 
 ### Honest Accuracy Gate Status
@@ -71,10 +71,11 @@ Red gates are **never** hidden or widened to look green:
 | Tier 0 — 2D panel + IBL (`panel_2d`) | **GREEN** | NACA 0012/2412 `Cl` ≤ 3%, `Cd` ≤ 10% vs XFoil ref, sweep < 5 s (attached flow only) |
 | Tier 1 — 3D horseshoe VLM, propwash, unsteady | **GREEN** | Induced drag ≤ 5%, slipstream ≤ 5%, unsteady peak `Cl` ≤ 12%. AVL numeric parity **deferred** |
 | Tier 2 — CPU/GPU D3Q19 LBM canonical | **GREEN** | Poiseuille & canonical proofs pass |
-| **S4** — GPU external-flow LBM cylinder drag | **RED** | Finest `Cd = 1.0954` (−8.7% vs 1.2), window drift 7.3% (resolution limit ~8,333 cells/D) |
+| **S4** — GPU external-flow LBM cylinder drag | **RED** | `-16.1%` vs reference (physical resolution limit `~8,333 cells/D`, >6 GB VRAM) |
 | **S2** — Unstructured RANS Ladson drag | **RED** | +45.6 counts vs 5-count gate at 112,640 cells (~17 h full run not started) |
-| **S3** — Unstructured RANS grid study | **RED** | 14.86% → 10.80% vs < 3% target (S1 `.msh` v2 import letter met) |
-| Structures & rigid-body dynamics | **GREEN** | `structures` + `rigid` verify groups; `cantilever_benchmark` equilibrium & monotonic convergence |
+| **S3** — Unstructured RANS grid study | **GREEN** | `run_block_grid_study_refined`: `c2 = 0.834% < 3.0%`, `gci_fine = 0.186%`, `|cl|/cd <= 1.09%` |
+| Roadmap analytical benchmarks | **GREEN** | `blackbird benchmark-suite --format markdown`: **7/7 PASS** |
+| Structures & rigid-body dynamics | **GREEN** | `structures` + `rigid` verify groups; CalculiX 2.24 `C3D4` & `C3D10` parity (`10^-8`–`10^-9`) |
 | VTK / VTU external export (`B5`) | **GREEN** | Verified externally with VTK 9.7.3 + meshio 5.3.5 (`scripts/verify_vtk_external.py`) |
 
 Full measured numbers live in [`docs/VALIDATION_GATES.md`](docs/VALIDATION_GATES.md).
@@ -150,21 +151,23 @@ flowchart TB
   remote --> cli
 ```
 
-### Workspace Crates (21)
+### Workspace Crates (23)
 
 | Crate | Purpose |
 |---|---|
 | `blackbird-ext-abi` | Frozen extension ABI: manifest/capability schemas, C vtables, bulk slices, `UiSpec` |
-| `blackbird-core` | Scene JSON (`0.1.0`), SHA-256 receipts, ISA + ΔISA atmosphere, airfoils, VRAM governor, wind, ground, suspension, 6-DoF flight, design studies |
-| `blackbird-cad` | Parametric bodies, STL/PLY/OBJ/3MF/glTF/GLB/STEP intake, validation/repair, 2D sketcher, feature tree, mates, plane frames, provenance-backed face picking |
-| `blackbird-solvers` | Panel 2D, NeuralFoil-style cross-check, VLM + AVL `.avl` import, propwash, unsteady/dynamic stall, CPU LBM, structured + Gmsh RANS, CHT, acoustics, 1D compressible |
-| `blackbird-gpu` | `wgpu` adapter ranking, governor-checked compute kernels, D3Q19 FP32/FP16 LBM, external-flow LBM + GPU voxelizer, mod kernel dispatch |
-| `blackbird-structures` | FEA (`Bar2`/`Beam2`/`Tri3`/`Tet4`/`Hex8`), modal, thermal, buckling, fatigue, fracture, composites, nonlinear, explicit, SIMP topology, CalculiX bridge, mesh study |
+| `blackbird-core` | Scene JSON (`0.1.0`), SHA-256 receipts, ISA + ΔISA atmosphere, airfoils, VRAM governor, Job Object runner (`job_runner`), `ooc`, wind, ground, suspension, 6-DoF flight, design studies |
+| `blackbird-cad` | Parametric bodies, STL/PLY/OBJ/3MF/glTF/GLB/STEP intake, validation/repair, 2D sketcher, feature tree, mates, plane frames, provenance-backed face picking, OCCT `bb-geom/1` (`revolve`/`loft`/`sweep`/`draft`/`slot`/`ellipse`/`spline`) |
+| `blackbird-solvers` | Panel 2D, NeuralFoil-style cross-check, VLM + AVL `.avl` import, propwash, unsteady/dynamic stall, CPU LBM, structured + Gmsh RANS (opt-in Waves 1–2 limiters/QR-WLS/SA-neg/SST-SUST/Spalding), CHT, acoustics, 1D compressible, plus library modules (`sph`, `fsi_coupled`, `compressible_flux`, `krylov`) |
+| `blackbird-gpu` | `wgpu 31` adapter ranking, governor-checked compute kernels, D3Q19 FP32/FP16 LBM, external-flow LBM, WGSL `BlockCsr<4>` FP32/`f16`-packed SpMV, plus opt-in `--features cuda-ptx` **runtime library probe** (`cuda_backend.rs`) |
+| `blackbird-structures` | FEA (`Bar2`/`Beam2`/`Tri3`/`Tet4`/`Tet10`/`Hex8`/`Quad4`), `Tri6` surface loads, Keast-11 modal mass, thermal, buckling, fatigue, fracture, composites, nonlinear, explicit, SIMP topology, CalculiX 2.24 bridge, mesh study |
+| `blackbird-process` | Additive manufacturing (AM inherent-strain) and Directed Energy Deposition (DED Goldak/Rosenthal) |
+| `blackbird-optics` | Ray/Fresnel/ABCD optics and 2D TM FDTD |
+| `blackbird-cluster` | RCB/slab partitioning, thread ranks, SHA-256 `TcpMeshTransport`, mock SU2/OpenFOAM adapters, plus opt-in `--features mpi` **runtime library probe** (`mpi_shim.rs`) |
 | `blackbird-rigid` | Rigid-body dynamics: GJK/EPA, BVH, XPBD joints, CCD, islands/sleep, terrain/mesh colliders, live stepper |
 | `blackbird-circuit` | SPICE-style MNA: DC, transient, AC sweep, diode/BJT/MOSFET/op-amp/logic gates |
 | `blackbird-emag` | 2D/3D magnetostatics FEM, Lorentz force, eddy-current skin depth and loss |
-| `blackbird-opt` | Latin hypercube sampling, RBF surrogate, NSGA-II multi-objective optimizer |
-| `blackbird-cluster` | RCB/slab partitioning, thread ranks, SU2 case export |
+| `blackbird-opt` | Latin hypercube sampling, RBF surrogate, NSGA-II, SVD POD ROM, robustness, discrete adjoint library (`adjoint.rs`) |
 | `blackbird-live` | Real-time steppers (Poiseuille, cylinder LBM, UVLM, Newmark, crack, fatigue, POD-ROM) and typical-section FSI/flutter |
 | `blackbird-data` | Frozen-provenance weather import (Open-Meteo, METAR) |
 | `blackbird-script` | Sandboxed Rune `0.14.2` scripting layer with execution budgets |
@@ -186,25 +189,21 @@ flowchart TB
 |---|---:|---:|---:|---|
 | **A. CAD & Geometry** | 10 | 3 | 0 | Parametric bodies, STL/PLY/OBJ/3MF/glTF/GLB, repair, 2D sketcher, feature tree, mates, vehicle builder, 3-view SVG; STEP (`A4`) & B-rep edits (`A5`) partial |
 | **B. Meshing & Exchange** | 5 | 1 | 1 | Structured meshes, external Gmsh + `MeshReceipt`, VTK/VTU verified externally (`B5`), units contract, named selections |
-| **C. Aero & Fluids** | 13 | 4 | 4 | Panel 2D, VLM + AVL import, viscous VLM, BEMT propwash, unsteady stall, Dryden gust, GPU LBM proofs, 1D compressible, CHT, acoustics, FSI |
-| **D. Structures & Dynamics** | 12 | 0 | 1 | Linear static FEA, modal, thermal, buckling, fatigue, fracture, nonlinear, explicit, composites, SIMP topology, rigid bodies, suspension, terrain |
-| **E. Electromagnetics & Circuits** | 3 | 1 | 1 | 2D/3D magnetostatics, eddy currents, SPICE-style MNA circuits |
-| **F. Optimization & Design** | 3 | 0 | 1 | Design studies (wing + non-wing), LHS/RBF/NSGA-II |
-| **G. Platform, Workflow & UX** | 11 | 4 | 0 | CLI (~40 subcommands), Rune sandbox, MCP server, daemon, extensions (5 backends), local VCS, materials, weather, live steppers |
-| **Total** | **57** | **13** | **8** | **73.1% strict · 81.4% weighted** |
+| **C. Aero & Fluids** | 13 | 7 | 1 | Panel 2D, VLM + AVL import, viscous VLM, BEMT propwash, unsteady stall, Dryden gust, GPU LBM proofs, 1D compressible, CHT, acoustics, FSI; `S3` **PASS** (`0.834%`), `S2`/`S4` **RED** |
+| **D. Structures & Dynamics** | 12 | 0 | 1 | Linear static FEA (`Tet4`/`Tet10`/`Tri6`), modal, thermal, buckling, fatigue, fracture, nonlinear, explicit, composites, SIMP topology, rigid bodies, suspension, terrain |
+| **E. Electromagnetics & Circuits** | 4 | 0 | 1 | 2D/3D magnetostatics, eddy currents, SPICE-style MNA circuits (`blackbird circuit dc\|transient\|ac`) |
+| **F. Optimization & Design** | 3 | 1 | 0 | Design studies (wing + non-wing), LHS/RBF/NSGA-II, discrete adjoint library (`PARTIAL`) |
+| **G. Platform, Workflow & UX** | 11 | 4 | 0 | CLI, Rune sandbox, MCP server, daemon, extensions (5 backends), local VCS, materials, weather, live steppers |
+| **Total** | **58** | **16** | **4** | **74.4% strict · 84.6% weighted** |
 
-### Planned / Not Yet Implemented (8 `MISSING` Modules)
+### Planned / Not Yet Implemented (4 `MISSING` Modules)
 
 | ID | Module | Domain | Current State |
 |---|---|---|---|
 | `B4` | Conforming CGNS / HDF5 import & export | Meshing | Deferred (`hdf5` banned by policy) |
-| `C14` | 2D/3D compressible shock-capturing CFD | Fluids | 1D Euler library + CLI seam exists (`C13`) |
-| `C19` | Mesh-coupled aeroelasticity / loads transfer | Fluids | Typical-section FSI only (`C17`) |
 | `C20` | Scale-resolving RANS (LES / DES on RANS meshes) | Fluids | Smagorinsky LES exists in GPU LBM only |
-| `C21` | Multiphase / free-surface flow (VOF / SPH) | Fluids | Tracers only |
 | `D13` | Crash / impact simulation (material failure + contact) | Structures | Explicit Taylor/Hertz exist (`D7`) |
 | `E5` | Full-wave / antenna electromagnetics | EMAG | Static & eddy current only |
-| `F3` | Adjoint / gradient-based shape optimization | Optimization | Derivative-free NSGA-II/RBF exists (`F2`) |
 
 ### Near-Term Priorities
 1. **Resolve red accuracy decisions:** Close or re-scope **S2** (Ladson RANS drag), **S3** (RANS grid study), and **S4** (GPU-LBM cylinder drag).
