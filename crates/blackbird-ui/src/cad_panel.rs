@@ -1941,14 +1941,15 @@ impl CadPanelState {
             match record.results_path.as_deref() {
                 None => restore_failure = Some("record has no results_path".to_string()),
                 Some(results_path) => {
-                    let raw_path = std::path::PathBuf::from(results_path);
-                    let resolved = if raw_path.is_absolute() {
-                        raw_path
-                    } else {
-                        path.parent()
-                            .unwrap_or_else(|| std::path::Path::new("."))
-                            .join(raw_path)
-                    };
+                    let candidates =
+                        crate::bracket_results::results_path_candidates(path, results_path);
+                    let resolved = candidates
+                        .iter()
+                        .find(|candidate| candidate.is_file())
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            candidates.first().cloned().unwrap_or_default()
+                        });
                     match WorkflowResults::load(&resolved) {
                         Ok(loaded) => {
                             let loaded_run_id = loaded
@@ -1979,8 +1980,13 @@ impl CadPanelState {
                             }
                         }
                         Err(err) => {
+                            let tried = candidates
+                                .iter()
+                                .map(|c| c.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ");
                             restore_failure = Some(format!(
-                                "results file '{}' could not be loaded: {err}",
+                                "results file '{}' could not be loaded: {err} (tried: {tried})",
                                 resolved.display()
                             ));
                         }
@@ -4648,6 +4654,74 @@ mod tests {
         ));
         assert!(panel.loaded_results.is_some());
         assert_eq!(panel.results_path_text, results_file.display().to_string());
+
+        // Regression: document in a subdir, results under a sibling
+        // target/ tree, stored path repo-root relative (the live
+        // examples/structural/l_bracket + target/structural/... layout).
+        // Reopen must restore CURRENT, not mangle the path onto the
+        // document directory.
+        let target_results = dir.join("target/structural/l_bracket/jobs/1/results.json");
+        std::fs::create_dir_all(target_results.parent().unwrap()).unwrap();
+        std::fs::copy(&results_file, &target_results).unwrap();
+        let subdir_doc = dir.join("examples/structural/l_bracket/saved_bracket.bbdoc.json");
+        std::fs::create_dir_all(subdir_doc.parent().unwrap()).unwrap();
+        install(
+            &mut panel,
+            Some(binding.clone()),
+            Some("target/structural/l_bracket/jobs/1/results.json"),
+        );
+        panel.save_document(&subdir_doc).unwrap();
+        panel.open_document(&subdir_doc).unwrap();
+        assert!(
+            matches!(panel.analysis_status, AnalysisStatus::Current { .. }),
+            "{:?}",
+            panel.analysis_status
+        );
+        assert!(panel.loaded_results.is_some());
+        assert_eq!(
+            panel.results_path_text,
+            target_results.display().to_string()
+        );
+
+        // Same layout with a mismatched results_hash stays Stale
+        // (fail-closed gate preserved).
+        install(
+            &mut panel,
+            Some(binding.clone()),
+            Some("target/structural/l_bracket/jobs/1/results.json"),
+        );
+        panel
+            .doc
+            .engineering
+            .as_mut()
+            .unwrap()
+            .last_analysis
+            .as_mut()
+            .unwrap()
+            .results_hash = "mismatched-hash".into();
+        panel
+            .doc
+            .engineering
+            .as_mut()
+            .unwrap()
+            .last_analysis
+            .as_mut()
+            .unwrap()
+            .binding
+            .as_mut()
+            .unwrap()
+            .results_hash = "mismatched-hash".into();
+        panel.save_document(&subdir_doc).unwrap();
+        panel.open_document(&subdir_doc).unwrap();
+        assert!(
+            matches!(
+                panel.analysis_status,
+                AnalysisStatus::Stale { .. } | AnalysisStatus::StaleBound { .. }
+            ),
+            "{:?}",
+            panel.analysis_status
+        );
+        assert!(panel.loaded_results.is_none());
 
         // Bound+matching record with no results_path fails closed: never
         // Current without numbers; the reason names the missing field.

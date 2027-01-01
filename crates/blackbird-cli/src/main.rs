@@ -7430,6 +7430,31 @@ fn cmd_document_preflight(file: &Path, materials_dir: Option<&Path>) -> Result<(
 
 /// Freshness derivation shared by `document freshness` and
 /// `document results`. Returns (data, diagnostics, status).
+/// Stored `results_path` is launch-cwd/repo-root relative while the
+/// document lives in a subdir; try cwd as-is, beside the document, then
+/// each document-directory ancestor. First existing file wins; the
+/// run_id/results_hash check downstream still gates freshness.
+fn resolve_stored_results_path(doc_path: &Path, results_path: &str) -> PathBuf {
+    let p = PathBuf::from(results_path);
+    if p.is_absolute() {
+        return p;
+    }
+    let mut candidates = vec![p.clone()];
+    if let Some(doc_dir) = doc_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        for ancestor in doc_dir.ancestors() {
+            let candidate = ancestor.join(&p);
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+    }
+    candidates
+        .iter()
+        .find(|candidate| candidate.is_file())
+        .cloned()
+        .unwrap_or(p)
+}
+
 fn document_freshness(
     file: &Path,
     loaded: &LoadedDocument,
@@ -7461,11 +7486,10 @@ fn document_freshness(
     };
     let results_path = match results_override {
         Some(p) => Some(p.to_path_buf()),
-        None => record.results_path.as_ref().map(|rel| {
-            file.parent()
-                .map(|dir| dir.join(rel))
-                .unwrap_or_else(|| PathBuf::from(rel))
-        }),
+        None => record
+            .results_path
+            .as_ref()
+            .map(|rel| resolve_stored_results_path(file, rel)),
     };
     // Record consultation (analysis-record binding): the persisted
     // record is judged against the live document before the results

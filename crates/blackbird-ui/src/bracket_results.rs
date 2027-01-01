@@ -1508,17 +1508,41 @@ pub fn format_results_compare_summary(
     serde_json::to_string_pretty(&diff).unwrap_or_else(|e| format!("comparison error: {e}"))
 }
 
-fn resolve_results_path(doc_path: &Path, results_path: &str) -> PathBuf {
+/// Candidate locations for a stored `results_path`, in order.
+///
+/// The stored path is written relative to the launch cwd / repo root
+/// (e.g. `target/structural/l_bracket/jobs/1/results.json`), while the
+/// document itself lives in a subdir (e.g.
+/// `examples/structural/l_bracket/saved_bracket.bbdoc.json`), so joining
+/// the stored path onto the document directory alone mangles it. Try, in
+/// order: as-is relative to cwd, beside the document, then relative to
+/// each ancestor of the document directory (document inside the repo,
+/// launched from elsewhere). Callers still gate restore on
+/// run_id + results_hash, so a wrong candidate cannot fake CURRENT.
+pub(crate) fn results_path_candidates(doc_path: &Path, results_path: &str) -> Vec<PathBuf> {
     let p = PathBuf::from(results_path);
     if p.is_absolute() {
-        p
-    } else {
-        doc_path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-            .join(p)
+        return vec![p];
     }
+    let mut candidates = vec![p.clone()];
+    if let Some(doc_dir) = doc_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        for ancestor in doc_dir.ancestors() {
+            let candidate = ancestor.join(&p);
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+    }
+    candidates
+}
+
+fn resolve_results_path(doc_path: &Path, results_path: &str) -> PathBuf {
+    let candidates = results_path_candidates(doc_path, results_path);
+    candidates
+        .iter()
+        .find(|candidate| candidate.is_file())
+        .cloned()
+        .unwrap_or_else(|| candidates.into_iter().next().unwrap_or_default())
 }
 
 fn read_document(path: &Path) -> Result<CadDocument, BracketViewError> {
