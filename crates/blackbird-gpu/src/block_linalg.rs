@@ -237,9 +237,61 @@ struct Block4Params {
     _pad2: u32,
 }
 
+use std::sync::OnceLock;
+
+struct GpuBlockContext {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipe_f32: wgpu::ComputePipeline,
+    pipe_f16: wgpu::ComputePipeline,
+}
+
+static GPU_BLOCK_CTX: OnceLock<Result<GpuBlockContext, String>> = OnceLock::new();
+
+fn cached_block_ctx() -> Result<&'static GpuBlockContext, GpuError> {
+    let res = GPU_BLOCK_CTX.get_or_init(|| {
+        let instance = wgpu::Instance::default();
+        let adapter = block_on_ready(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|_| "no suitable GPU adapter found via wgpu".to_string())?;
+        let (device, queue, _f16) =
+            request_compute_device(&adapter).map_err(|e| e.to_string())?;
+        let make_pipe = |label: &str, wgsl: &str| {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: None,
+                module: &shader,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let pipe_f32 = make_pipe("bb_block4_spmv_f32", BLOCK4_SPMV_WGSL);
+        let pipe_f16 = make_pipe("bb_block4_spmv_f16", BLOCK4_SPMV_F16_PACKED_WGSL);
+        Ok(GpuBlockContext {
+            device,
+            queue,
+            pipe_f32,
+            pipe_f16,
+        })
+    });
+    match res {
+        Ok(ctx) => Ok(ctx),
+        Err(msg) if msg.contains("no suitable GPU adapter") => Err(GpuError::NoAdapter),
+        Err(msg) => Err(GpuError::DeviceRequest(msg.clone())),
+    }
+}
+
 fn dispatch_block4_spmv_raw(
-    label: &'static str,
-    wgsl: &'static str,
+    use_f16: bool,
     n_block_rows: usize,
     row_ptr: &[u32],
     col_idx: &[u32],
@@ -249,19 +301,10 @@ fn dispatch_block4_spmv_raw(
     if n_block_rows == 0 {
         return Ok(Vec::new());
     }
-    let instance = wgpu::Instance::default();
-    let adapter = block_on_ready(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        force_fallback_adapter: false,
-        compatible_surface: None,
-        apply_limit_buckets: false,
-    }))
-    .map_err(|_| GpuError::NoAdapter)?;
-    let (device, queue, _f16) = request_compute_device(&adapter)?;
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-    });
+    let ctx = cached_block_ctx()?;
+    let device = &ctx.device;
+    let queue = &ctx.queue;
+    let pipeline = if use_f16 { &ctx.pipe_f16 } else { &ctx.pipe_f32 };
     let params = Block4Params {
         n_block_rows: n_block_rows as u32,
         _pad0: 0,
@@ -306,14 +349,6 @@ fn dispatch_block4_spmv_raw(
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("b4_pipe"),
-        layout: None,
-        module: &shader,
-        entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("b4_bg"),
         layout: &pipeline.get_bind_group_layout(0),
@@ -334,7 +369,7 @@ fn dispatch_block4_spmv_raw(
             label: Some("b4_pass"),
             timestamp_writes: None,
         });
-        pass.set_pipeline(&pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups((n_block_rows as u32).div_ceil(64), 1, 1);
     }
@@ -364,7 +399,7 @@ fn dispatch_block4_spmv_raw(
     Ok(out)
 }
 
-/// Runs `4x4` block-CSR SpMV in FP32 on the `wgpu` compute device.
+/// Runs `4x4` block-CSR SpMV in FP32 on the cached `wgpu` compute device.
 pub fn gpu_block4_spmv_f32(
     n_block_rows: usize,
     row_ptr: &[u32],
@@ -374,8 +409,7 @@ pub fn gpu_block4_spmv_f32(
 ) -> Result<Vec<f32>, GpuError> {
     validate_block4_inputs(n_block_rows, row_ptr, col_idx, values.len(), 16, x)?;
     dispatch_block4_spmv_raw(
-        "bb_block4_spmv_f32",
-        BLOCK4_SPMV_WGSL,
+        false,
         n_block_rows,
         row_ptr,
         col_idx,
@@ -385,7 +419,7 @@ pub fn gpu_block4_spmv_f32(
 }
 
 /// Runs `4x4` block-CSR SpMV with `f16`-packed matrix entries (FP32 accumulation)
-/// on the `wgpu` compute device, halving matrix VRAM bandwidth.
+/// on the cached `wgpu` compute device, halving matrix VRAM bandwidth.
 pub fn gpu_block4_spmv_f16_packed(
     n_block_rows: usize,
     row_ptr: &[u32],
@@ -396,8 +430,7 @@ pub fn gpu_block4_spmv_f16_packed(
     validate_block4_inputs(n_block_rows, row_ptr, col_idx, values_f32.len(), 16, x)?;
     let packed = pack_f32_to_f16_u32(values_f32)?;
     dispatch_block4_spmv_raw(
-        "bb_block4_spmv_f16",
-        BLOCK4_SPMV_F16_PACKED_WGSL,
+        true,
         n_block_rows,
         row_ptr,
         col_idx,
