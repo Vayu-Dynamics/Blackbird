@@ -4954,6 +4954,9 @@ fn circuit_cli_solves_dc_transient_and_ac_and_refuses_bad_ranges() {
     assert!((v1 - 5.0).abs() < 1e-9, "expected V(1)=5.0 V, got {v1}");
     assert!((v2 - 2.5).abs() < 1e-9, "expected V(2)=2.5 V, got {v2}");
     assert!((iv1 + 0.0025).abs() < 1e-9, "expected I(V1)=-2.5 mA, got {iv1}");
+    assert_eq!(dc["node_labels"][0], "V(1)");
+    assert_eq!(dc["node_labels"][1], "V(2)");
+    assert!((dc["voltages_by_node"]["2"].as_f64().unwrap() - 2.5).abs() < 1e-9);
 
     let tr = assert_ok(
         &run(
