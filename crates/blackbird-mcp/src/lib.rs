@@ -3256,6 +3256,11 @@ impl McpServer {
                         use_second_order_convection: false,
                         momentum_residual_tol: 0.0,
                         max_iterations: 0,
+                        limiter_kind: None,
+                        gradient_scheme: None,
+                        use_sa_neg: false,
+                        use_sst_sust: false,
+                        use_spalding_wall: false,
                     },
                 )
                 .map_err(|e| e.to_string())?;
