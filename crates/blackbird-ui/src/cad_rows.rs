@@ -301,8 +301,8 @@ pub fn equilibrium_rows(report: Option<&EquilibriumReport>) -> Vec<DisplayRow> {
 /// and carry no such suspicion, still render as recorded).
 ///
 /// The sole producer (the structural workflow) also guarantees a
-/// non-blank part id and material name, a non-empty `tet4` mesh
-/// (the only family it meshes with), and at least one named fixed
+/// non-blank part id and material name, a non-empty `tet4`/`tet10`
+/// mesh (linear, or quadratic at element_order 2), and at least one named fixed
 /// and load face resolved to fixed nodes / point loads — the
 /// workflow loader refuses a saved file breaking the part, family
 /// or face-name pins. A record breaking those invariants is
@@ -404,13 +404,16 @@ pub fn provenance_rows(provenance: Option<&AnalysisProvenance>) -> Vec<DisplayRo
         } else {
             row("Material", p.material.name.clone(), RowTone::Neutral)
         },
-        if p.mesh_node_count == 0 || p.mesh_element_count == 0 || p.mesh_element_family != "tet4" {
+        if p.mesh_node_count == 0
+            || p.mesh_element_count == 0
+            || !matches!(p.mesh_element_family.as_str(), "tet4" | "tet10")
+        {
             row(
                 "Mesh",
                 "UNAVAILABLE — recorded mesh counts/family are \
                  inconsistent (node or element count is zero, or \
-                 element family is not 'tet4', the only family this \
-                 workflow meshes with); counts, family and size not \
+                 element family is not 'tet4'/'tet10', the families \
+                 this workflow meshes with); counts, family and size not \
                  shown as fact.",
                 RowTone::Warning,
             )
@@ -628,7 +631,7 @@ pub fn mesh_provenance_rows(
             *count > 0
                 && matches!(
                     kind.as_str(),
-                    "bar2" | "beam2" | "tri3" | "quad4" | "tet4" | "hex8"
+                    "bar2" | "beam2" | "tri3" | "tri6" | "quad4" | "tet4" | "tet10" | "hex8"
                 )
         })
         && p.element_counts_by_kind
@@ -658,7 +661,7 @@ pub fn mesh_provenance_rows(
             let mut seen = BTreeSet::new();
             sets.iter().any(|set| !seen.insert(set.name.as_str()))
         };
-    let boundary_kind_count = ["tri3", "quad4"].iter().fold(0_usize, |sum, kind| {
+    let boundary_kind_count = ["tri3", "tri6", "quad4"].iter().fold(0_usize, |sum, kind| {
         sum.saturating_add(p.element_counts_by_kind.get(*kind).copied().unwrap_or(0))
     });
     let group_boundary_sum = p.physical_groups.iter().fold(0_usize, |sum, group| {
@@ -672,7 +675,12 @@ pub fn mesh_provenance_rows(
             .any(|boundary| !boundary_ids.insert(boundary.element_id))
         && p.boundary_elements
             .iter()
-            .all(|boundary| matches!(boundary.kind, ElementKind::Tri3 | ElementKind::Quad4))
+            .all(|boundary| {
+                matches!(
+                    boundary.kind,
+                    ElementKind::Tri3 | ElementKind::Tri6 | ElementKind::Quad4
+                )
+            })
         && p.boundary_elements.len() == boundary_kind_count
         && group_boundary_sum <= p.boundary_elements.len()
         && p.boundary_elements
@@ -5651,7 +5659,7 @@ mod tests {
     #[test]
     fn provenance_producer_impossible_identity_mesh_and_faces_render_unavailable() {
         // The sole producer (the structural workflow) records a
-        // non-blank part and material, a non-empty tet4 mesh, and
+        // non-blank part and material, a non-empty tet4/tet10 mesh, and
         // at least one named fixed and load face resolved to fixed
         // nodes / point loads; the workflow loader refuses a saved
         // file breaking the part/family/face-name pins. A record
@@ -5676,6 +5684,16 @@ mod tests {
             assert_eq!(by_label(&rows, label).value, value, "{label}");
             assert_eq!(by_label(&rows, label).tone, RowTone::Neutral, "{label}");
         }
+        // A quadratic (element_order 2) run records tet10 provenance;
+        // it renders as fact, not UNAVAILABLE.
+        let mut tet10 = naming_provenance();
+        tet10.mesh_element_family = "tet10".into();
+        let rows = provenance_rows(Some(&tet10));
+        assert_eq!(
+            by_label(&rows, "Mesh").value,
+            "8 nodes, 4 elements (tet10, global size 0.0050 m)"
+        );
+        assert_eq!(by_label(&rows, "Mesh").tone, RowTone::Neutral);
 
         let part_unavailable = "UNAVAILABLE — recorded part id is blank; \
              the solved part cannot be established and is not assumed.";
@@ -5684,8 +5702,8 @@ mod tests {
              and is not assumed.";
         let mesh_unavailable = "UNAVAILABLE — recorded mesh counts/family \
              are inconsistent (node or element count is zero, or element \
-             family is not 'tet4', the only family this workflow meshes \
-             with); counts, family and size not shown as fact.";
+             family is not 'tet4'/'tet10', the families this workflow \
+             meshes with); counts, family and size not shown as fact.";
         let fixed_unavailable = "UNAVAILABLE — recorded fixed faces are \
              inconsistent (no fixed face named, a fixed face name is \
              blank, fixed node count is zero, or it exceeds the mesh \
