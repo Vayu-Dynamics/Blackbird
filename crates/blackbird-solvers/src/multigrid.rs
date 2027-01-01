@@ -137,10 +137,13 @@ pub struct FullMgMonitor {
 }
 
 impl FullMgMonitor {
-    pub fn observe(&mut self, log10_res: f64) -> FullMgPromoteReason {
+    pub fn observe(&mut self, log10_res: f64) -> Result<FullMgPromoteReason, &'static str> {
+        if !self.stall_ratio_tol.is_finite() || self.stall_ratio_tol <= 0.0 {
+            return Err("stall_ratio_tol must be finite and strictly positive");
+        }
         let start = *self.start_log10.get_or_insert(log10_res);
         if log10_res <= start - self.target_drop_decades.abs() {
-            return FullMgPromoteReason::Convergence;
+            return Ok(FullMgPromoteReason::Convergence);
         }
         if let Some(prev) = self.prev_log10 {
             if log10_res - prev >= self.stall_ratio_tol.log10() {
@@ -149,11 +152,11 @@ impl FullMgMonitor {
                 self.stall_count = 0;
             }
             if self.stall_iters_limit > 0 && self.stall_count >= self.stall_iters_limit {
-                return FullMgPromoteReason::Stagnation;
+                return Ok(FullMgPromoteReason::Stagnation);
             }
         }
         self.prev_log10 = Some(log10_res);
-        FullMgPromoteReason::None
+        Ok(FullMgPromoteReason::None)
     }
 }
 
@@ -202,7 +205,10 @@ mod tests {
             stall_ratio_tol: 0.99,
             stall_iters_limit: 2,
         };
-        assert_eq!(mon.observe(-1.0), FullMgPromoteReason::None);
-        assert_eq!(mon.observe(-3.1), FullMgPromoteReason::Convergence);
+        assert_eq!(mon.observe(-1.0).unwrap(), FullMgPromoteReason::None);
+        assert_eq!(mon.observe(-3.1).unwrap(), FullMgPromoteReason::Convergence);
+        let mut bad = mon;
+        bad.stall_ratio_tol = 0.0;
+        assert!(bad.observe(-2.0).is_err());
     }
 }
