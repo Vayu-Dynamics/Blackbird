@@ -17,6 +17,7 @@ pub mod compressible;
 pub mod compressible_flux;
 pub mod d2q9_mrt;
 pub mod demo;
+pub mod edge_reduce;
 pub mod extension;
 pub mod fsi_coupled;
 pub mod gradients;
