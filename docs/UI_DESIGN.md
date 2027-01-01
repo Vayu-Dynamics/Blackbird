@@ -82,12 +82,32 @@ Controlled per frame via `ViewportCallback` uniforms (`grade`, `backdrop`):
 ## Screenshot CLI Flags
 
 ```text
+blackbird-ui [file.json]            positional: saved run / project / scene, routed by content
+--scene <scene.json>                open a scene (no solve)
+--run <run.json>                    open a saved run
+--bracket-doc <document.json>       structural results document
 --theme dark|light
 --ui-scale 0.85..=2.0
 --density compact|comfortable
 --backdrop match_theme|studio_dark|studio_light|outdoor_sky
 --workspace Model|Mesh|Setup|Solve|Results|Agent
 --open-palette
+--open-launcher
+--open-materials [--select-material <name>]
+--probe-state solve-running|invalid-input|stale-results|save-reopen
+--camera-azimuth <deg> --camera-elevation <deg>
 --screenshot-size WxH
 --screenshot-out <path.png>
+--version | --help                  headless, no window
 ```
+
+Arguments are strict: an unknown flag, a value flag without a value, a
+second positional file, or a bogus enum/scale value refuses by name
+with exit code 2 before any window opens. `--screenshot-out` writes a
+verified PNG (non-blank frame, file exists, plausible size; any stale
+file at the path is removed first) and prints
+`blackbird-ui: screenshot <path> (WxH, N bytes)`; a blank frame or a
+failed write exits 3 with a named `screenshot_*` error. A GUI that
+cannot start (no display/GPU adapter) exits 1 with guidance. A
+headless screenshot therefore needs Xvfb plus a software Vulkan/GL
+adapter (Mesa lavapipe/llvmpipe) and `libxkbcommon-x11` on Linux.
