@@ -635,7 +635,7 @@ pub fn validation_table(
     // docs/KNOWN_LIMITATIONS.md: c2 = 0.834%, gci_fine = 0.186%.
     rows.push(row(
         "s3_grid_study",
-        "S3: unstructured RANS grid study (block in channel, refined)",
+        "S3: block-in-channel unstructured RANS grid study (refined)",
         "mid-to-fine Cd change c2 < 3%".to_string(),
         "c2 = 0.834%, gci_fine = 0.186%".to_string(),
         "c2 = 0.834%".to_string(),
@@ -646,15 +646,17 @@ pub fn validation_table(
             .to_string(),
     ));
 
-    // S4 — GPU LBM cylinder drag. Recorded 2026-12-11 Dell RTX 3050
-    // study (docs/VALIDATION_GATES.md, cylinder grid study): longest
-    // window on the finest grid Cd = 1.0954, drift 7.3%.
+    // S4 — GPU LBM cylinder drag. Recorded Dell RTX 3050 study
+    // (docs/VALIDATION_GATES.md, cylinder grid study): settled headline
+    // is the 16,000-step window, Cd = 1.0066, drift 3.3% (-16.1% vs 1.2).
+    // The 8,000-step Cd = 1.0954 (-8.7%, drift 7.3%) is a superseded
+    // transient, kept only in the step-count table there.
     rows.push(row(
         "s4_cylinder_drag",
         "S4: GPU LBM cylinder drag (Re = 25,000)",
         "Cd = 1.2 (published)".to_string(),
-        "Cd = 1.0954 (20 cells/D, 8000 steps, window drift 7.3%)".to_string(),
-        "-8.7%".to_string(),
+        "Cd = 1.0066 (20 cells/D, 16000 steps, window drift 3.3%)".to_string(),
+        "-16.1%".to_string(),
         "within 5%",
         "RED",
         "recorded 2026-12-11, docs/VALIDATION_GATES.md; not re-run in CI \
@@ -689,10 +691,10 @@ pub fn format_validation_table_markdown(rows: &[ValidationRow]) -> String {
     out.push_str(
         "\nNotes: `docs/VALIDATION_GATES.md` (header) and `SESSION/55_60/FINAL_REPORT.md` \
          still describe the older GPU-wing S3 study as RED; the S3 row above follows the \
-         current block-in-channel definition in `README.md` / `docs/MODULE_MAP.md`. \
-         `README.md` quotes S4 as -16.1% while the detailed study in \
-         `docs/VALIDATION_GATES.md` gives Cd = 1.0954 vs 1.2 (-8.7%); the table uses the \
-         detailed study and the discrepancy is unreconciled.\n",
+         current block-in-channel definition in `README.md` / `docs/MODULE_MAP.md`; \
+         the GPU-wing and Ladson grid studies are still not met. The S4 headline is the \
+         settled 16,000-step value Cd = 1.0066 (-16.1%, drift 3.3%); the 8,000-step \
+         Cd = 1.0954 (-8.7%) is a superseded transient.\n",
     );
     out
 }
@@ -849,7 +851,9 @@ mod tests {
         assert_eq!(get("s2_ladson_drag").verdict, "RED");
         assert!(get("s2_ladson_drag").error.contains("+45.6"));
         assert_eq!(get("s4_cylinder_drag").verdict, "RED");
-        assert!(get("s4_cylinder_drag").measured.contains("1.0954"));
+        assert!(get("s4_cylinder_drag").measured.contains("1.0066"));
+        assert_eq!(get("s4_cylinder_drag").error, "-16.1%");
+        assert!(get("s3_grid_study").case.contains("block-in-channel"));
         assert_eq!(get("s3_grid_study").verdict, "PASS");
         for id in ["s2_ladson_drag", "s3_grid_study", "s4_cylinder_drag"] {
             assert!(
