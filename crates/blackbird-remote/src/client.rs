@@ -214,7 +214,7 @@ impl WorkerClient {
                 .call(),
         )?;
         match status {
-            200 => Ok((parse_result_bundle(&body)?, body)),
+            200 => Ok((parse_result_bundle(job_id, &body)?, body)),
             202 => {
                 if let Some(err) = result_duplicate_key_error(&url, &body) {
                     return Err(err);
@@ -318,11 +318,28 @@ fn parse_submit_response(url: &str, body: &str) -> Result<String, RemoteError> {
         .ok_or_else(|| RemoteError::BadResultBundle("submit response has no job_id".to_string()))
 }
 
-/// Parses a result-bundle body. Split out of `result` so the parse
-/// contract is testable without a live worker.
-fn parse_result_bundle(body: &str) -> Result<ResultBundle, RemoteError> {
+/// Parses a result-bundle body for the job that was requested. Split
+/// out of `result` so the parse contract is testable without a live
+/// worker. The envelope `job_id` must name the requested job and the
+/// receipt `run_id` must name the same job: a bundle for a different
+/// job is refused rather than handed back as this job's results.
+fn parse_result_bundle(expected_job_id: &str, body: &str) -> Result<ResultBundle, RemoteError> {
     let bundle: ResultBundle = serde_json::from_str(body)
         .map_err(|e| RemoteError::BadResultBundle(format!("result bundle is malformed: {e}")))?;
+    if bundle.job_id != expected_job_id {
+        return Err(RemoteError::BadResultBundle(format!(
+            "result bundle names job `{}` but job `{expected_job_id}` was requested; \
+             refusing another job's results",
+            bundle.job_id
+        )));
+    }
+    if bundle.receipt.run_id != bundle.job_id {
+        return Err(RemoteError::BadResultBundle(format!(
+            "result bundle for job `{}` carries a receipt for run `{}`; the receipt \
+             must name the same job as the envelope",
+            bundle.job_id, bundle.receipt.run_id
+        )));
+    }
     // `results` is a free-form `Value`: duplicate keys inside it have
     // already last-won, and the receipt hash is recomputed over the
     // survivor, so a crafted envelope with two values for one coefficient
@@ -644,7 +661,7 @@ mod tests {
 
     fn bundle_json(results: &str) -> String {
         format!(
-            r#"{{"job_id":"job-1","receipt":{{"run_id":"r1","scene_hash":"s","solver_version":"0","seed":1,"host_gpu":"cpu","status":"completed","results_hash":"h","headline_coefficients":{{"cl":0.5,"cd":0.01,"cm":0.0,"attached_flow":true}}}},"results":{results},"artifacts":[]}}"#
+            r#"{{"job_id":"job-1","receipt":{{"run_id":"job-1","scene_hash":"s","solver_version":"0","seed":1,"host_gpu":"cpu","status":"completed","results_hash":"h","headline_coefficients":{{"cl":0.5,"cd":0.01,"cm":0.0,"attached_flow":true}}}},"results":{results},"artifacts":[]}}"#
         )
     }
 
@@ -699,18 +716,61 @@ mod tests {
     fn result_bundle_refuses_duplicate_json_keys() {
         // Duplicate nested in `results` (a `Value`, so serde last-wins and
         // the hash check would only ever see the survivor).
-        let err = parse_result_bundle(&bundle_json(r#"{"cl":0.1,"cl":0.5}"#)).unwrap_err();
+        let err = parse_result_bundle("job-1", &bundle_json(r#"{"cl":0.1,"cl":0.5}"#)).unwrap_err();
         assert!(err.to_string().contains("duplicate JSON key `cl`"), "{err}");
         // Escaped spelling of the same key collides too.
-        let err = parse_result_bundle(&bundle_json(r#"{"cl":0.1,"\u0063l":0.5}"#)).unwrap_err();
+        let err =
+            parse_result_bundle("job-1", &bundle_json(r#"{"cl":0.1,"\u0063l":0.5}"#)).unwrap_err();
         assert!(err.to_string().contains("duplicate JSON key `cl`"), "{err}");
         // Controls: same key in sibling objects, duplicate-looking text in
         // a string value, and a clean bundle all parse.
-        parse_result_bundle(&bundle_json(
-            r#"{"a":{"cl":0.1},"b":{"cl":0.5},"note":"\"cl\":0.1,\"cl\":0.5"}"#,
-        ))
+        parse_result_bundle(
+            "job-1",
+            &bundle_json(r#"{"a":{"cl":0.1},"b":{"cl":0.5},"note":"\"cl\":0.1,\"cl\":0.5"}"#),
+        )
         .unwrap();
-        parse_result_bundle(&bundle_json(r#"{"cl":0.5}"#)).unwrap();
+        parse_result_bundle("job-1", &bundle_json(r#"{"cl":0.5}"#)).unwrap();
+    }
+
+    #[test]
+    fn result_bundle_for_a_different_job_is_refused() {
+        // The parse funnel itself refuses a mismatched envelope, a
+        // mismatched receipt run_id, and accepts a matching bundle.
+        let err = parse_result_bundle("job-2", &bundle_json(r#"{"cl":0.5}"#)).unwrap_err();
+        assert!(matches!(err, RemoteError::BadResultBundle(_)), "{err}");
+        assert!(err.to_string().contains("job-2"), "{err}");
+        assert!(err.to_string().contains("job-1"), "{err}");
+        let mismatched_run =
+            bundle_json(r#"{"cl":0.5}"#).replace(r#""run_id":"job-1""#, r#""run_id":"r1""#);
+        let err = parse_result_bundle("job-1", &mismatched_run).unwrap_err();
+        assert!(matches!(err, RemoteError::BadResultBundle(_)), "{err}");
+        assert!(err.to_string().contains("r1"), "{err}");
+        assert!(err.to_string().contains("job-1"), "{err}");
+        parse_result_bundle("job-1", &bundle_json(r#"{"cl":0.5}"#)).unwrap();
+
+        // Envelope names a different job than the one requested: the
+        // client must not hand back another job's results as this job's.
+        let client = canned_client(200, &bundle_json(r#"{"cl":0.5}"#));
+        let err = client.result("job-2").unwrap_err();
+        assert!(matches!(err, RemoteError::BadResultBundle(_)), "{err}");
+        assert!(err.to_string().contains("job-2"), "{err}");
+        assert!(err.to_string().contains("job-1"), "{err}");
+
+        // Envelope matches but the receipt's run_id names a different
+        // run than the envelope job.
+        let mismatched_run =
+            bundle_json(r#"{"cl":0.5}"#).replace(r#""run_id":"job-1""#, r#""run_id":"r1""#);
+        let client = canned_client(200, &mismatched_run);
+        let err = client.result("job-1").unwrap_err();
+        assert!(matches!(err, RemoteError::BadResultBundle(_)), "{err}");
+        assert!(err.to_string().contains("r1"), "{err}");
+        assert!(err.to_string().contains("job-1"), "{err}");
+
+        // Control: envelope and receipt both name the requested job.
+        let client = canned_client(200, &bundle_json(r#"{"cl":0.5}"#));
+        let (bundle, _body) = client.result("job-1").unwrap();
+        assert_eq!(bundle.job_id, "job-1");
+        assert_eq!(bundle.receipt.run_id, "job-1");
     }
 
     #[test]
