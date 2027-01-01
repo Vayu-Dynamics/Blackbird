@@ -12,7 +12,10 @@
 pub mod aircraft;
 pub mod cancel;
 pub mod design_study;
+pub mod doctor;
 pub mod execution;
+pub mod f16;
+pub mod io;
 pub mod job_runner;
 pub mod affinity;
 pub mod ooc;
