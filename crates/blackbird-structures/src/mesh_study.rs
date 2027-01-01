@@ -992,6 +992,59 @@ pub fn run_mesh_study(
     Ok(report)
 }
 
+/// Formats a Gmsh ASCII `.pos` scalar-point (`SP`) background sizing field
+/// driven by ZZ-SPR elemental energy-norm error indicators `eta_e`.
+///
+/// Each sample is `(centroid_m, current_h_m, error_indicator)`. Target size
+/// follows `h_new = h_cur * (target_error / error_indicator)` clamped into
+/// `[h_min_m, h_max_m]`, driving localized h-refinement strictly at high-error
+/// features (fillets, holes, corners) without uniform global shrinking.
+pub fn format_gmsh_adaptive_pos_field(
+    view_name: &str,
+    samples: &[([f64; 3], f64, f64)],
+    h_min_m: f64,
+    h_max_m: f64,
+    target_error: f64,
+) -> Result<String, MeshStudyError> {
+    if samples.is_empty() {
+        return Err(MeshStudyError::InvalidConfig {
+            field: "samples",
+            reason: "adaptive .pos field requires at least one element sample".into(),
+        });
+    }
+    if !(h_min_m.is_finite()
+        && h_max_m.is_finite()
+        && h_min_m > 0.0
+        && h_max_m >= h_min_m
+        && target_error.is_finite()
+        && target_error > 0.0)
+    {
+        return Err(MeshStudyError::InvalidConfig {
+            field: "h_bounds",
+            reason: "adaptive .pos bounds must satisfy 0 < h_min_m <= h_max_m and target_error > 0"
+                .into(),
+        });
+    }
+    let mut out = format!("View \"{view_name}\" {{\n");
+    for &(c, h_cur, err) in samples {
+        if !h_cur.is_finite() || h_cur <= 0.0 || !err.is_finite() || err < 0.0 {
+            return Err(MeshStudyError::InvalidConfig {
+                field: "samples",
+                reason: "adaptive .pos sample has non-finite or non-positive size/negative error"
+                    .into(),
+            });
+        }
+        let h_new = if err == 0.0 {
+            h_max_m
+        } else {
+            (h_cur * (target_error / err)).clamp(h_min_m, h_max_m)
+        };
+        out.push_str(&format!("  SP({},{},{}){{{}}};\n", c[0], c[1], c[2], h_new));
+    }
+    out.push_str("};\n");
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1793,5 +1846,18 @@ mod tests {
         assert!(centroid.is_none());
         // No element stresses: nothing recorded.
         assert_eq!(peak_stress_location(&mesh, &[]), (None, None));
+    }
+
+    #[test]
+    fn adaptive_pos_sizing_field_refines_high_error_elements_only() {
+        let samples = vec![
+            ([0.0, 0.0, 0.0], 0.01_f64, 1.0_f64),   // high error -> shrink to h_min
+            ([0.1, 0.0, 0.0], 0.01_f64, 0.01_f64),  // low error -> coarsen toward h_max
+        ];
+        let pos = format_gmsh_adaptive_pos_field("zz_amr", &samples, 0.002, 0.02, 0.1).unwrap();
+        assert!(pos.contains("View \"zz_amr\""));
+        assert!(pos.contains("SP(0,0,0){0.002}"));
+        assert!(pos.contains("SP(0.1,0,0){0.02}"));
+        assert!(format_gmsh_adaptive_pos_field("bad", &[], 0.002, 0.02, 0.1).is_err());
     }
 }
