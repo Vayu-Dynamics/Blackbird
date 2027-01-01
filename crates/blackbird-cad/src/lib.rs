@@ -767,6 +767,7 @@ fn zip_model_entry(path: &Path, raw: &[u8]) -> Result<(String, Vec<u8>), CadErro
             break None;
         }
         let method = need(u16le(raw, p + 10), path)?;
+        let expected_crc = need(u32le(raw, p + 16), path)?;
         let comp_size = need(u32le(raw, p + 20), path)? as usize;
         let name_len = need(u16le(raw, p + 28), path)? as usize;
         let extra_len = need(u16le(raw, p + 30), path)? as usize;
@@ -776,10 +777,10 @@ fn zip_model_entry(path: &Path, raw: &[u8]) -> Result<(String, Vec<u8>), CadErro
         let name = String::from_utf8_lossy(name_bytes).into_owned();
         p += 46 + name_len + extra_len + comment_len;
         if name.to_ascii_lowercase().ends_with(".model") {
-            break Some((name, method, comp_size, local_offset));
+            break Some((name, method, expected_crc, comp_size, local_offset));
         }
     };
-    let (name, method, comp_size, local_offset) =
+    let (name, method, expected_crc, comp_size, local_offset) =
         entry.ok_or_else(|| parse_err(path, "3MF package has no model part"))?;
 
     // Local header: PK\x03\x04, name len at +26, extra len at +28.
@@ -802,7 +803,29 @@ fn zip_model_entry(path: &Path, raw: &[u8]) -> Result<(String, Vec<u8>), CadErro
             ))
         }
     };
+    let actual_crc = crc32_ieee(&data);
+    if actual_crc != expected_crc {
+        return Err(parse_err(
+            path,
+            format!(
+                "3MF entry '{name}' CRC-32 mismatch (expected {expected_crc:#010x}, got {actual_crc:#010x})"
+            ),
+        ));
+    }
     Ok((name, data))
+}
+
+/// Standard IEEE-802.3 CRC-32 used by ZIP / 3MF OPC containers.
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
 }
 
 /// Reads a 3MF core model document in build coordinates.
@@ -4181,6 +4204,20 @@ mod tests {
         assert!(err.to_string().contains("component cycle"), "{err}");
     }
 
+    #[test]
+    fn a_3mf_with_corrupt_crc32_is_refused_loudly() {
+        let model = "<model unit=\"meter\"><resources><object id=\"1\" type=\"model\"><mesh><vertices><vertex x=\"0\" y=\"0\" z=\"0\"/><vertex x=\"1\" y=\"0\" z=\"0\"/><vertex x=\"1\" y=\"1\" z=\"0\"/><vertex x=\"0\" y=\"1\" z=\"0\"/><vertex x=\"0\" y=\"0\" z=\"1\"/><vertex x=\"1\" y=\"0\" z=\"1\"/><vertex x=\"1\" y=\"1\" z=\"1\"/><vertex x=\"0\" y=\"1\" z=\"1\"/></vertices><triangles><triangle v1=\"0\" v2=\"2\" v3=\"1\"/><triangle v1=\"0\" v2=\"3\" v3=\"2\"/><triangle v1=\"4\" v2=\"5\" v3=\"6\"/><triangle v1=\"4\" v2=\"6\" v3=\"7\"/><triangle v1=\"0\" v2=\"1\" v3=\"5\"/><triangle v1=\"0\" v2=\"5\" v3=\"4\"/><triangle v1=\"2\" v2=\"3\" v3=\"7\"/><triangle v1=\"2\" v2=\"7\" v3=\"6\"/><triangle v1=\"0\" v2=\"4\" v3=\"7\"/><triangle v1=\"0\" v2=\"7\" v3=\"3\"/><triangle v1=\"1\" v2=\"2\" v3=\"6\"/><triangle v1=\"1\" v2=\"6\" v3=\"5\"/></triangles></mesh></object></resources><build><item objectid=\"1\"/></build></model>";
+        let mut zip_bytes = build_test_zip(model, 0);
+        // Flip one byte in the stored XML payload so CRC-32 mismatches.
+        if let Some(pos) = zip_bytes.windows(5).position(|w| w == b"meter") {
+            zip_bytes[pos] = b'M';
+        }
+        let path = temp_path("corrupt_crc.3mf");
+        std::fs::write(&path, &zip_bytes).unwrap();
+        let err = load_and_validate_mesh(&path, CadUnits::Meters).unwrap_err();
+        assert!(err.to_string().contains("CRC-32 mismatch"), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
     fn write_cube_obj(name: &str, vertices: &[[f64; 3]], faces: &[String]) -> std::path::PathBuf {
         let path = temp_path(name);
         let mut text = String::new();
@@ -4346,7 +4383,7 @@ mod tests {
         } else {
             raw.to_vec()
         };
-        let crc: u32 = 0; // the reader ignores CRC values
+        let crc: u32 = crc32_ieee(raw);
         let mut zip: Vec<u8> = Vec::new();
         // Local header.
         zip.extend_from_slice(b"PK\x03\x04");
