@@ -11,3 +11,5 @@ Thumbs.db
 /artifacts/
 # Optional local external-tool virtual environment (scripts/setup-external-tools.ps1).
 /.tools/
+# Local read-only upstream study checkouts (never commit LGPL/GPL source).
+/study/SU2/
