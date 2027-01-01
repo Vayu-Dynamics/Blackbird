@@ -10483,7 +10483,15 @@ mod tests {
             "expected headline-maxima integrity error, got: {err}"
         );
         // Self-consistent headline+row tamper is also caught by the receipt check.
-        raw["run"]["results"]["nodal_displacements_m"] = serde_json::json!([[999.0, 0.0, 0.0]]);
+        // Keep the row count at the embedded mesh's 4 nodes and the
+        // fixed node 0 at zero so the shape/support validations pass
+        // and the receipt check is the refusal under test.
+        raw["run"]["results"]["nodal_displacements_m"] = serde_json::json!([
+            [0.0, 0.0, 0.0],
+            [999.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0]
+        ]);
         std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
         let err = WorkflowResults::load(&path)
             .expect_err("receipt mismatch must also be refused on load")
