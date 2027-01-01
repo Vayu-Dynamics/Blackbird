@@ -9,6 +9,7 @@ license.workspace = true
 # duplicating section formulas in the CAD builders. Core does not depend on
 # blackbird-cad, so this adds no cycle.
 blackbird-core = { path = "../blackbird-core" }
+faer.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
