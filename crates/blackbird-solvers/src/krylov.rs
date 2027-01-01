@@ -178,55 +178,7 @@ fn mul_block<const B: usize>(a: &[[f64; B]; B], b: &[[f64; B]; B]) -> [[f64; B];
     c
 }
 
-/// Pure-Rust IEEE-754 binary16 encode/decode (round-to-nearest-even, zero extra deps).
-#[inline]
-pub fn f32_to_f16_bits(val: f32) -> u16 {
-    let bits = val.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let mant = bits & 0x007f_ffff;
-    if exp == 255 {
-        return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
-    }
-    let new_exp = exp - 127 + 15;
-    if new_exp >= 31 {
-        return sign | 0x7c00;
-    }
-    if new_exp <= 0 {
-        if new_exp < -10 {
-            return sign;
-        }
-        let m = (mant | 0x0080_0000) >> (1 - new_exp);
-        return sign | ((m + 0x0000_1000) >> 13) as u16;
-    }
-    sign | ((new_exp as u16) << 10) | ((mant + 0x0000_1000) >> 13) as u16
-}
-
-#[inline]
-pub fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = ((bits & 0x8000) as u32) << 16;
-    let exp = (bits >> 10) & 0x1f;
-    let mant = (bits & 0x03ff) as u32;
-    if exp == 0 {
-        if mant == 0 {
-            return f32::from_bits(sign);
-        }
-        let mut e = -14i32;
-        let mut m = mant;
-        while (m & 0x0400) == 0 {
-            m <<= 1;
-            e -= 1;
-        }
-        m &= 0x03ff;
-        let out_exp = ((e + 127) as u32) << 23;
-        f32::from_bits(sign | out_exp | (m << 13))
-    } else if exp == 31 {
-        f32::from_bits(sign | 0x7f80_0000 | (mant << 13))
-    } else {
-        let out_exp = ((exp as i32 - 15 + 127) as u32) << 23;
-        f32::from_bits(sign | out_exp | (mant << 13))
-    }
-}
+pub use blackbird_core::f16::{f16_bits_to_f32, f32_to_f16_bits};
 
 /// Trait implemented by all Blackbird block preconditioners.
 pub trait BlockPreconditioner<const B: usize> {
