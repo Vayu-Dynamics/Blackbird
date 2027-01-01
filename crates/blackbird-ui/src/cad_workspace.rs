@@ -5,6 +5,10 @@
 
 //! Milestone 8: headless CAD/CAE workspace model for the UI.
 //!
+//! Role boundary: [`WorkspaceId`] is the **CAD/CAE sub-mode selector**
+//! inside the top-level `crate::workspace::Workspace::Model` tab — it is not a
+//! replacement for the 6-tab shell in `crate::workspace`.
+//!
 //! This is a UI data model only: it describes the additive CAD/CAE
 //! workspaces and holds selection state; it performs no geometry, meshing or
 //! solver work. Actions are library/CLI-equivalent identifiers for the UI
