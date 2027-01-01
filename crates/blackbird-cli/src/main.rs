@@ -51,6 +51,7 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 
 mod cli_contract;
+mod cmd;
 use cli_contract::{attach_verdict, diagnostic, envelope, CliError, EnvelopeInput, ErrorFormat};
 
 // Every signed numeric flag carries `allow_negative_numbers`: without
@@ -908,6 +909,31 @@ enum CfdCommands {
         /// upwind (momentum and the turbulence scalars).
         #[arg(long)]
         second_order: bool,
+        /// Optional smooth slope limiter for 2nd-order convection:
+        /// none, barth-jespersen, venkat, van-albada, nishikawa-r3, nishikawa-r4, nishikawa-r5
+        #[arg(long)]
+        limiter: Option<String>,
+        /// Tuning constant `k` for `--limiter venkat` (default 1.0)
+        #[arg(long, default_value_t = 1.0)]
+        limiter_k: f64,
+        /// Optional gradient reconstruction scheme: legacy, green-gauss, qr-wls
+        #[arg(long)]
+        gradient_scheme: Option<String>,
+        /// Enable SA-neg smooth negative branch
+        #[arg(long)]
+        sa_neg: bool,
+        /// Enable SST-SUST ambient sustaining terms
+        #[arg(long)]
+        sst_sust: bool,
+        /// Enable Spalding universal wall law with Nichols-Nelson sublayer switch-off
+        #[arg(long)]
+        spalding_wall: bool,
+        /// Atomically write a restart checkpoint JSON after the loop completes
+        #[arg(long)]
+        checkpoint_out: Option<PathBuf>,
+        /// Resume from a previously saved RANS checkpoint JSON
+        #[arg(long)]
+        restart_from: Option<PathBuf>,
         #[arg(long)]
         vtk_out: Option<PathBuf>,
     },
@@ -3606,8 +3632,8 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Flight { action } => cmd_flight(action),
         Commands::Multiphysics { action } => cmd_multiphysics(action),
         Commands::Opt { action } => cmd_opt(action),
-        Commands::Cluster { action } => cmd_cluster(action),
-        Commands::Circuit { action } => cmd_circuit(action),
+        Commands::Cluster { action } => cmd::cluster::run(action),
+        Commands::Circuit { action } => cmd::circuit::run(action),
     }
 }
 
@@ -3630,11 +3656,44 @@ fn cmd_cfd(action: CfdCommands) -> Result<()> {
             iters,
             wall_function: wall_fn,
             second_order,
+            limiter,
+            limiter_k,
+            gradient_scheme,
+            sa_neg,
+            sst_sust,
+            spalding_wall,
+            checkpoint_out,
+            restart_from,
             vtk_out,
         } => {
+            use blackbird_solvers::gradients::GradientScheme;
+            use blackbird_solvers::limiters::LimiterKind;
             use blackbird_solvers::rans::RansModel;
             use blackbird_solvers::unstructured_rans::{
-                UnstructuredFluidMesh, UnstructuredRansConfig, solve_unstructured_rans,
+                RansCheckpoint, UnstructuredFluidMesh, UnstructuredRansConfig,
+                solve_unstructured_rans_with_restart,
+            };
+            let parsed_limiter = match limiter.as_deref() {
+                None | Some("none") => None,
+                Some("barth-jespersen") => Some(LimiterKind::BarthJespersen),
+                Some("venkat") | Some("venkatakrishnan") => {
+                    Some(LimiterKind::Venkatakrishnan { k: limiter_k })
+                }
+                Some("van-albada") => Some(LimiterKind::VanAlbada),
+                Some("nishikawa-r3") => Some(LimiterKind::NishikawaR3),
+                Some("nishikawa-r4") => Some(LimiterKind::NishikawaR4),
+                Some("nishikawa-r5") => Some(LimiterKind::NishikawaR5),
+                Some(other) => anyhow::bail!(
+                    "unknown --limiter '{other}': expected none|barth-jespersen|venkat|van-albada|nishikawa-r3|nishikawa-r4|nishikawa-r5"
+                ),
+            };
+            let parsed_grad = match gradient_scheme.as_deref() {
+                None | Some("legacy") => None,
+                Some("green-gauss") => Some(GradientScheme::GreenGauss),
+                Some("qr-wls") => Some(GradientScheme::WeightedLeastSquares),
+                Some(other) => anyhow::bail!(
+                    "unknown --gradient-scheme '{other}': expected legacy|green-gauss|qr-wls"
+                ),
             };
             let (msh_str, geometry_source) = match &msh {
                 Some(p) => (
@@ -3666,7 +3725,13 @@ fn cmd_cfd(action: CfdCommands) -> Result<()> {
             let mesh = UnstructuredFluidMesh::from_gmsh_msh2(&msh_str).map_err(|e| {
                 anyhow::anyhow!("parsing Gmsh mesh ({geometry_source}): {e}")
             })?;
-            let res = solve_unstructured_rans(
+            let ckpt_in = match &restart_from {
+                Some(p) => Some(RansCheckpoint::load(p).map_err(|e| {
+                    anyhow::anyhow!("loading RANS checkpoint '{}': {e}", p.display())
+                })?),
+                None => None,
+            };
+            let res = solve_unstructured_rans_with_restart(
                 &mesh,
                 &UnstructuredRansConfig {
                     model: RansModel::KOmegaSst,
@@ -3683,12 +3748,15 @@ fn cmd_cfd(action: CfdCommands) -> Result<()> {
                     use_second_order_convection: second_order,
                     momentum_residual_tol: 0.0,
                     max_iterations: 0,
-                    limiter_kind: None,
-                    gradient_scheme: None,
-                    use_sa_neg: false,
-                    use_sst_sust: false,
-                    use_spalding_wall: false,
+                    limiter_kind: parsed_limiter,
+                    gradient_scheme: parsed_grad,
+                    use_sa_neg: sa_neg,
+                    use_sst_sust: sst_sust,
+                    use_spalding_wall: spalding_wall,
                 },
+                &blackbird_core::CancelToken::never(),
+                ckpt_in.as_ref(),
+                checkpoint_out.as_deref(),
             )
             .map_err(|e| anyhow::anyhow!("solving Gmsh mesh ({geometry_source}): {e}"))?;
             if let Some(out) = vtk_out {
@@ -4476,205 +4544,6 @@ fn cmd_opt(action: OptCommands) -> Result<()> {
                 "rbf_pred_at_opt": rbf.predict(&[0.3, 0.7]).map_err(|e| anyhow::anyhow!("{e}"))?,
                 "pareto_front_0": front0,
             }))?);
-            Ok(())
-        }
-    }
-}
-
-fn cmd_circuit(action: CircuitCommands) -> Result<()> {
-    #[derive(serde::Deserialize)]
-    struct CircuitNetlist {
-        n_nodes: usize,
-        elements: Vec<blackbird_circuit::Element>,
-    }
-    let load_circuit = |path: &Path| -> Result<blackbird_circuit::Circuit> {
-        let text = read_input(path, "circuit netlist")?;
-        let net: CircuitNetlist = serde_json::from_str(&text)
-            .with_context(|| format!("parsing circuit netlist '{}'", path.display()))?;
-        anyhow::ensure!(net.n_nodes >= 1, "netlist n_nodes must be >= 1");
-        let mut c = blackbird_circuit::Circuit::new(net.n_nodes);
-        for el in net.elements {
-            c.add(el);
-        }
-        Ok(c)
-    };
-    match action {
-        CircuitCommands::Dc { netlist } => {
-            let circuit = load_circuit(&netlist)?;
-            let voltages_v = circuit.dc_operating_point()?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "analysis": "dc",
-                    "n_nodes": circuit.n_nodes,
-                    "mna_solution": voltages_v,
-                    "note": "entries 0..n_nodes-1 are node voltages [V] (ground node 0 excluded); trailing entries are branch currents [A]",
-                }))?
-            );
-            Ok(())
-        }
-        CircuitCommands::Transient {
-            netlist,
-            t_stop_s,
-            dt_s,
-        } => {
-            anyhow::ensure!(t_stop_s.is_finite() && t_stop_s > 0.0, "--t-stop-s must be > 0");
-            anyhow::ensure!(
-                dt_s.is_finite() && dt_s > 0.0 && dt_s <= t_stop_s,
-                "--dt-s must be finite and in (0, t_stop_s]"
-            );
-            let steps = (t_stop_s / dt_s).ceil() as usize;
-            anyhow::ensure!(steps <= 100_000, "transient exceeds 100,000 steps (got {steps})");
-            let circuit = load_circuit(&netlist)?;
-            let mut state = blackbird_circuit::TransientState::new();
-            let mut trace = Vec::with_capacity(steps);
-            for _ in 0..steps {
-                let v = circuit.transient_step(
-                    &mut state,
-                    dt_s,
-                    blackbird_circuit::Integration::BackwardEuler,
-                )?;
-                trace.push(serde_json::json!({ "t_s": state.time(), "mna_solution": v }));
-            }
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "analysis": "transient",
-                    "dt_s": dt_s,
-                    "steps": steps,
-                    "trace": trace,
-                }))?
-            );
-            Ok(())
-        }
-        CircuitCommands::Ac {
-            netlist,
-            f_start_hz,
-            f_stop_hz,
-            points,
-        } => {
-            anyhow::ensure!(f_start_hz.is_finite() && f_start_hz > 0.0, "--f-start-hz must be > 0");
-            anyhow::ensure!(
-                f_stop_hz.is_finite() && f_stop_hz > f_start_hz,
-                "--f-stop-hz must exceed --f-start-hz"
-            );
-            anyhow::ensure!((2..=10_000).contains(&points), "--points must be in 2..=10000");
-            let circuit = load_circuit(&netlist)?;
-            let log_lo = f_start_hz.ln();
-            let log_hi = f_stop_hz.ln();
-            let freqs: Vec<f64> = (0..points)
-                .map(|i| (log_lo + (log_hi - log_lo) * (i as f64) / ((points - 1) as f64)).exp())
-                .collect();
-            let resp = circuit.ac_sweep(&freqs)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "analysis": "ac",
-                    "frequencies_hz": freqs,
-                    "response_re_im": resp,
-                }))?
-            );
-            Ok(())
-        }
-    }
-}
-
-fn cmd_cluster(action: ClusterCommands) -> Result<()> {
-    match action {
-        ClusterCommands::Inventory => {
-            let inv = blackbird_cluster::probe_multi_gpu_inventory();
-            println!("{}", serde_json::to_string_pretty(&inv)?);
-            Ok(())
-        }
-        ClusterCommands::MpiProbe => {
-            let report = blackbird_cluster::probe_mpi_runtime();
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            Ok(())
-        }
-        ClusterCommands::Partition { nx, ny, nz, ranks } => {
-            // The library caps ranks at nx and maps 0 to 1 (documented for
-            // programmatic callers who read len()); a CLI user typing
-            // --ranks 0 or --nx 0 asked for a partition that does not
-            // exist and must be told, not handed a different one.
-            for (flag, value) in [("--nx", nx), ("--ny", ny), ("--nz", nz), ("--ranks", ranks)] {
-                anyhow::ensure!(value >= 1, "{flag} must be at least 1, got {value}");
-            }
-            anyhow::ensure!(
-                ranks <= nx,
-                "--ranks {ranks} exceeds --nx {nx}: every slab must own at least one x-plane"
-            );
-            // Resource cap (adversarial cycle 8): the partition prints
-            // one JSON row per rank, so an absurd rank count is an
-            // absurd allocation/stdout, not a partition.
-            anyhow::ensure!(
-                ranks <= MAX_CLI_CLUSTER_RANKS,
-                "--ranks {ranks} exceeds the {MAX_CLI_CLUSTER_RANKS} rank \
-                 budget (one output row per rank): reduce --ranks"
-            );
-            let slabs = blackbird_cluster::partition_lbm_slabs(nx, ny, nz, ranks);
-            println!("{}", serde_json::to_string_pretty(&slabs)?);
-            Ok(())
-        }
-        ClusterCommands::Su2Check {
-            config_file,
-            history,
-            target_rms_rho,
-        } => {
-            let text = read_input(&config_file, "SU2 config")?;
-            anyhow::ensure!(!text.trim().is_empty(), "SU2 config is empty");
-            let parsed_history = if let Some(hist_path) = history {
-                let htext = read_input(&hist_path, "SU2 history CSV")?;
-                Some(blackbird_cluster::su2_adapter::parse_su2_history_csv(
-                    &htext,
-                    target_rms_rho,
-                )?)
-            } else {
-                None
-            };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "config_file": config_file,
-                    "config_bytes": text.len(),
-                    "history": parsed_history,
-                }))?
-            );
-            Ok(())
-        }
-        ClusterCommands::OpenfoamCheck {
-            case_dir,
-            log,
-            residual_tol,
-        } => {
-            let control_dict = case_dir.join("system/controlDict");
-            let fv_schemes = case_dir.join("system/fvSchemes");
-            let has_control = control_dict.is_file();
-            let has_schemes = fv_schemes.is_file();
-            anyhow::ensure!(
-                has_control && has_schemes,
-                "OpenFOAM case '{}' missing system/controlDict ({has_control}) or system/fvSchemes ({has_schemes})",
-                case_dir.display()
-            );
-            let parsed_log = if let Some(log_path) = log {
-                let ltext = read_input(&log_path, "OpenFOAM log")?;
-                let (entries, converged) =
-                    blackbird_cluster::openfoam_adapter::parse_openfoam_log_residuals(
-                        &ltext,
-                        residual_tol,
-                    )?;
-                Some(serde_json::json!({ "entries": entries, "converged": converged }))
-            } else {
-                None
-            };
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "case_dir": case_dir,
-                    "control_dict": has_control,
-                    "fv_schemes": has_schemes,
-                    "log": parsed_log,
-                }))?
-            );
             Ok(())
         }
     }
