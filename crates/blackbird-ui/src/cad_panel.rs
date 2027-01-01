@@ -2423,7 +2423,19 @@ impl CadPanelState {
             );
         });
         ui.add_space(4.0);
-        self.sketch.ui(ui);
+        // Build Extrude inside the sketcher validates there and asks
+        // us (the document owner) to add the feature — same path as
+        // the button above, so it can no longer print "ready" and
+        // add nothing.
+        if self.sketch.ui(ui) {
+            match self.extrude_sketch_into_doc("SketchExtrude") {
+                Ok(_) => self.sketch.message = self.last_message.clone(),
+                Err(e) => {
+                    self.sketch.message = e.clone();
+                    self.last_error = Some(e);
+                }
+            }
+        }
     }
 
     fn draw_feature_tree_tab(&mut self, ui: &mut egui::Ui, t: &Tokens, density: Density) {

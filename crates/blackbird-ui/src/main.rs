@@ -646,6 +646,39 @@ fn first_flight_snapshot(colormap: ColorMap) -> (Arc<DisplaySnapshot>, CaseScene
     (Arc::new(snap), scene, range)
 }
 
+/// Parse a typed file path from a dialog text field. Empty input is
+/// a named refusal the caller must surface — previously Open/Save
+/// Project and Open Run silently ignored an empty path, so the
+/// click looked dead.
+fn path_from_text(text: &str, what: &str) -> Result<PathBuf, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "path_empty: type a {what} file path first (no file picker yet)"
+        ));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+#[cfg(test)]
+mod path_from_text_tests {
+    use super::path_from_text;
+    use std::path::PathBuf;
+
+    #[test]
+    fn empty_typed_path_refuses_by_name_instead_of_silent_noop() {
+        for text in ["", "   ", "\t"] {
+            let err = path_from_text(text, "project").unwrap_err();
+            assert!(err.contains("path_empty"), "{err}");
+            assert!(err.contains("project"), "{err}");
+        }
+        assert_eq!(
+            path_from_text("  runs/a.json ", "run").unwrap(),
+            PathBuf::from("runs/a.json")
+        );
+    }
+}
+
 /// Which project dialog is open, if any. No file picker dependency:
 /// the user types the project path into a text field.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -5907,9 +5940,13 @@ impl eframe::App for BlackbirdApp {
                 ui.text_edit_singleline(&mut self.project_path_text);
                 ui.horizontal(|ui| {
                     if ui.button(button).clicked() {
-                        let p = PathBuf::from(self.project_path_text.trim());
-                        if !p.as_os_str().is_empty() {
-                            project_action = Some((mode, p));
+                        match path_from_text(&self.project_path_text, "project") {
+                            Ok(p) => project_action = Some((mode, p)),
+                            Err(e) => {
+                                // Keep the dialog open; say why.
+                                self.logs.push(e.clone());
+                                self.set_status_notice(e);
+                            }
                         }
                     }
                     if ui.button("Cancel").clicked() {
@@ -6427,16 +6464,21 @@ impl eframe::App for BlackbirdApp {
                             // Model Tree Card (real DisplaySnapshot::bodies)
                             ui_kit::collapsible_card(ui, "card_model_tree", "Model Tree", true, &t, density, |ui| {
                                 if self.snapshot.bodies.is_empty() {
-                                    ui.horizontal(|ui| {
-                                        ui.label(egui::RichText::new(icons::BODY).color(t.accent).size(11.0));
-                                        ui.label(egui::RichText::new("Wing Section (display)").size(12.0).color(t.text_primary));
-                                    });
+                                    // Honest empty state: no fake body row.
+                                    ui.label(
+                                        egui::RichText::new("No bodies in scene")
+                                            .size(12.0)
+                                            .color(t.text_muted),
+                                    );
                                 } else {
                                     for body in &self.snapshot.bodies {
                                         let is_sel = self.selected_body.as_deref() == Some(body.name.as_str());
                                         let row_resp = ui.horizontal(|ui| {
+                                            // Body glyph, not an eye: this row
+                                            // selects, it does not toggle
+                                            // visibility.
                                             ui.label(
-                                                egui::RichText::new(icons::EYE)
+                                                egui::RichText::new(icons::BODY)
                                                     .color(if is_sel { t.accent } else { t.text_muted })
                                                     .size(11.0),
                                             );
@@ -6682,9 +6724,12 @@ impl eframe::App for BlackbirdApp {
                                         self.probe_rects.open_run = Some(open_resp.rect);
                                     }
                                     if open_resp.clicked() {
-                                        let p = PathBuf::from(self.run_path_text.trim());
-                                        if !p.as_os_str().is_empty() {
-                                            self.open_run_file(&p);
+                                        match path_from_text(&self.run_path_text, "run") {
+                                            Ok(p) => self.open_run_file(&p),
+                                            Err(e) => {
+                                                self.logs.push(e.clone());
+                                                self.set_status_notice(e);
+                                            }
                                         }
                                     }
                                 });

@@ -31,6 +31,10 @@ pub struct SketchViewState {
     pub selected_constraint: Option<u64>,
     /// Last save/open path.
     pub path: Option<PathBuf>,
+    /// Editable save-path text shown beside the Save button. Kept in
+    /// sync with `path` on save/open; empty means Save refuses by name
+    /// instead of silently doing nothing.
+    pub path_buffer: String,
     /// Last status / error message shown in the panel.
     pub message: String,
     /// Extrude depth text buffer (metres).
@@ -53,6 +57,7 @@ impl SketchViewState {
             dimension_buffer: String::new(),
             selected_constraint: None,
             path: None,
+            path_buffer: String::new(),
             message: String::new(),
             extrude_depth_buffer: "0.01".to_string(),
             symmetric_extrude: false,
@@ -283,10 +288,25 @@ impl SketchViewState {
         }
     }
 
+    /// Save using the path typed beside the Save button. An empty or
+    /// whitespace-only buffer is refused by name (and shown in the
+    /// panel message) rather than the click being silently ignored.
+    pub fn save_from_buffer(&mut self) -> Result<(), String> {
+        let trimmed = self.path_buffer.trim();
+        if trimmed.is_empty() {
+            let msg = "sketch_save_path_empty: type a sketch file path before Save".to_string();
+            self.note_err(&msg);
+            return Err(msg);
+        }
+        let path = PathBuf::from(trimmed);
+        self.save(&path)
+    }
+
     pub fn save(&mut self, path: &Path) -> Result<(), String> {
         match self.editor.save_json(path) {
             Ok(()) => {
                 self.path = Some(path.to_path_buf());
+                self.path_buffer = path.display().to_string();
                 self.message = format!("saved {}", path.display());
                 Ok(())
             }
@@ -303,6 +323,7 @@ impl SketchViewState {
             Ok(editor) => {
                 let mut state = Self::with_editor(editor);
                 state.path = Some(path.to_path_buf());
+                state.path_buffer = path.display().to_string();
                 state.message = format!("opened {}", path.display());
                 Ok(state)
             }
@@ -312,6 +333,10 @@ impl SketchViewState {
 
     pub fn reset(&mut self) {
         self.editor = SketchEditor::default();
+        // A new sketch must not inherit the previous file path: Save
+        // would otherwise silently overwrite the old sketch file.
+        self.path = None;
+        self.path_buffer.clear();
         self.selected_constraint = None;
         self.dimension_buffer.clear();
         self.message = "new sketch".into();
@@ -395,7 +420,13 @@ impl SketchViewState {
     // ------------------------------------------------------------------
 
     /// Renders the toolbar, canvas, entity/constraint lists and diagnostics.
-    pub fn ui(&mut self, ui: &mut egui::Ui) {
+    ///
+    /// Returns `true` when the user clicked Build Extrude and the
+    /// profile/depth validated: the caller (which owns the CAD
+    /// document) must add the feature. The button previously built
+    /// the operation, discarded it, and only printed "ready".
+    pub fn ui(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut build_extrude_requested = false;
         ui.horizontal_wrapped(|ui| {
             for tool in SketchTool::all() {
                 let selected = self.editor.tool == tool;
@@ -418,10 +449,13 @@ impl SketchViewState {
             if ui.button("New").clicked() {
                 self.reset();
             }
+            ui.add(
+                egui::TextEdit::singleline(&mut self.path_buffer)
+                    .hint_text("path/to/sketch.json")
+                    .desired_width(180.0),
+            );
             if ui.button("Save").clicked() {
-                if let Some(p) = self.path.clone() {
-                    let _ = self.save(&p);
-                }
+                let _ = self.save_from_buffer();
             }
         });
 
@@ -444,7 +478,15 @@ impl SketchViewState {
             ui.add(egui::TextEdit::singleline(&mut self.extrude_depth_buffer).desired_width(60.0));
             ui.checkbox(&mut self.symmetric_extrude, "Symmetric");
             if ui.button("Build Extrude").clicked() {
-                let _ = self.extrude_from_buffer();
+                match self.extrude_from_buffer() {
+                    Ok(_) => {
+                        self.message = "extrude validated; adding feature to document".into();
+                        build_extrude_requested = true;
+                    }
+                    Err(_) => {
+                        // Reason already in `message`, shown below.
+                    }
+                }
             }
         });
 
@@ -623,6 +665,7 @@ impl SketchViewState {
                 ui.colored_label(egui::Color32::from_rgb(230, 110, 110), format!("constraint {id} invalid"));
             }
         }
+        build_extrude_requested
     }
 }
 
@@ -797,6 +840,39 @@ mod tests {
         s.reset();
         assert!(s.editor.profile.points.is_empty());
         let _ = out;
+    }
+
+    #[test]
+    fn save_button_path_refuses_empty_and_round_trips_typed_path() {
+        let mut s = state();
+        // Empty / whitespace path: named refusal, shown in panel message.
+        let err = s.save_from_buffer().unwrap_err();
+        assert!(err.contains("sketch_save_path_empty"), "{err}");
+        assert!(s.message.contains("sketch_save_path_empty"));
+        s.path_buffer = "   ".into();
+        assert!(s.save_from_buffer().is_err());
+        assert!(s.path.is_none());
+
+        // Typed path actually saves and syncs path + buffer.
+        let _ = rect_at(&mut s, [0.0, 0.0], [0.02, 0.01]);
+        let dir = std::env::temp_dir().join(format!("bb_sketch_save_btn_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("typed.json");
+        s.path_buffer = format!("  {}  ", path.display());
+        s.save_from_buffer().unwrap();
+        assert_eq!(s.path.as_deref(), Some(path.as_path()));
+        assert_eq!(s.path_buffer, path.display().to_string());
+        assert!(path.exists());
+        let reopened = SketchViewState::open(&path).unwrap();
+        assert_eq!(reopened.path_buffer, path.display().to_string());
+
+        // New sketch drops the inherited path instead of overwriting it.
+        s.reset();
+        assert!(s.path.is_none());
+        assert!(s.path_buffer.is_empty());
+        assert!(s.save_from_buffer().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
