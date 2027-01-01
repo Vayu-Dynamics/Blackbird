@@ -1,6 +1,6 @@
 # Known Limitations — Project Blackbird
 
-- **Updated:** 2027-01-01 (section 1 fixture status; other sections as dated in text)
+- **Updated:** 2027-01-01 (section 1 fixture status; S3 PASS, Tet10 supported; other sections as dated in text)
 
 This file records what the current code does **not** do, or does only
 under stated conditions. It makes no overall maturity-percentage claim;
@@ -78,9 +78,12 @@ error instead of mocking a result.
 
 ## 3. Numerical & Convergence Limitations
 
-- **Accuracy gates `S2`, `S3`, `S4` remain RED**: unchanged. See
-  `docs/VALIDATION_GATES.md` for the measured state; nothing in the
-  CAD/structures work above moves these aerodynamic gates.
+- **Accuracy gates `S2` and `S4` remain RED; `S3` is PASS**: S3
+  block-in-channel measured `c2 = 0.834% < 3%`
+  (`run_block_grid_study_refined`; see C10 in `docs/MODULE_MAP.md`).
+  S2 (Ladson drag, +45.6 counts vs the 5-count gate) and S4 (GPU-LBM
+  cylinder drag) are unchanged and remain red; nothing in the
+  CAD/structures work above moves those two gates.
 - **Richardson extrapolation / GCI**: the refinement ratio now prefers
   measured characteristic size. When the last three mesh-study levels
   all carry `characteristic_size_m`, `compute_richardson_from_h`
@@ -126,18 +129,34 @@ error instead of mocking a result.
 
 ## 4. Element & Mesh-Quality Limitations
 
-- **Supported structural elements** are `Bar2`, `Beam2`, `Tri3`,
-  `Quad4`, `Tet4`, and `Hex8`. `Tet10`, `Hex20`, `Wedge6`, and
-  `Pyramid5` are refused by name
+- **Supported structural elements** in `blackbird-structures` are
+  `Bar2`, `Beam2`, `Tri3`, `Quad4`, `Tet4`, `Tet10`, and `Hex8`, with
+  `Tri6` as a quadratic surface-load element (no `Tri6` volume
+  formulation). `Tet10` has a stiffness/mass/stress formulation
+  (`tet10_stiffness_3d`, `tet10_mass_3d` in
+  `crates/blackbird-structures/src/element.rs`), is assembled in
+  `assemble.rs`, is read from Gmsh (`etype=11`) and produced by the
+  STEP mesher at `element_order = 2` (`Tet10`/`Tri6` in
+  `step_mesh.rs`), and exports to CalculiX as `C3D10`
+  (`calculix.rs`). Remaining `Tet10` limits: the CAD mesh-policy layer
+  still refuses it by name
   (`MeshElementType::unsupported_reason` in
-  `crates/blackbird-cad/src/mesh_pipeline.rs`): no structural
-  formulation exists for them yet, so quadratic-element accuracy is
-  not available — use `Tet4`/`Hex8` with refinement.
+  `crates/blackbird-cad/src/mesh_pipeline.rs`, whose stated reason —
+  that no `Tet10` formulation exists — is stale), and the CLI
+  mesh-quality path still maps `Tet10`→`Tet4` and `Tri6`→`Tri3`
+  (`crates/blackbird-cli/src/main.rs`) instead of scoring them as
+  quadratic elements. `Hex20`, `Wedge6`, and `Pyramid5` are still
+  refused by name: no structural formulation exists for them yet —
+  use `Tet4`/`Tet10`/`Hex8` with refinement.
 - **Mesh-quality metrics** (`StructMesh::quality_report` in
   `crates/blackbird-structures/src/mesh.rs`) now cover every supported
   kind, each with its own measure:
   - `Tet4`: mean-ratio quality `q` (positive-volume elements only;
     inverted/degenerate elements are counted, not scored).
+  - `Tet10`: sampled minimum scaled Jacobian
+    (`tet10_scaled_jacobian_min`, corner/mid-edge/Gauss samples), with
+    Jacobian validation (`tet10_validate_jacobian`) governing
+    inversion refusal in `StructMesh::validate`.
   - `Hex8`: corner scaled Jacobian (minimum over 8 corners).
   - `Tri3`: mean-ratio quality `q`.
   - `Quad4`: corner scaled Jacobian (minimum over 4 corners).
@@ -145,7 +164,7 @@ error instead of mocking a result.
     longest/shortest element IDs); length alone says nothing about
     slenderness or buckling without the cross-section, so no warning
     threshold is invented for line elements.
-  - Edge aspect ratio covers `Tet4`/`Hex8`/`Tri3`/`Quad4`; line
+  - Edge aspect ratio covers `Tet4`/`Tet10`/`Hex8`/`Tri3`/`Tri6`/`Quad4`; line
     elements are not aspect-ratio measured.
   Limits that remain: the `Hex8`/`Quad4` scaled Jacobians are
   corner-only metrics — interior distortion between corners is not
