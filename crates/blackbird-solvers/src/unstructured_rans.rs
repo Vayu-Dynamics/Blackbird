@@ -7392,6 +7392,23 @@ mod hook_tests {
         assert!((res.t_outlet_k - (300.0 + expected_dt)).abs() < 1e-12);
         assert!(res.energy_balance_residual_w.abs() < 1e-10);
     }
+
+    #[test]
+    fn scalar_temperature_pde_respects_maximum_principle_and_heats_near_wall() {
+        let msh = UnstructuredFluidMesh::block_channel_msh2(12, 6);
+        let mesh = UnstructuredFluidMesh::from_gmsh_msh2(&msh).expect("mesh");
+        // Pure 3D Fourier conduction (zero normal velocity everywhere, identically div(u) = 0):
+        // must strictly satisfy the discrete maximum principle [300, 400] K!
+        let vel_zero = vec![[0.0, 0.0, 0.0]; mesh.cells.len()];
+        let t = solve_scalar_temperature_pde(
+            &mesh, &vel_zero, 1.225, 1005.0, 25.0, 300.0, 400.0, 400,
+        )
+        .expect("temperature pde");
+        let t_min = t.iter().copied().fold(f64::INFINITY, f64::min);
+        let t_max = t.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(t_min >= 300.0 - 1e-6 && t_max <= 400.0 + 1e-6, "range [{t_min}, {t_max}]");
+        assert!(t_max > 350.0, "heated wall must raise fluid temperature strongly above 300 K (max={t_max})");
+    }
 }
 
 /// Axis-aligned porous cell zone specification consuming
@@ -7493,6 +7510,105 @@ pub fn solve_cht_energy_balance(
         t_outlet_k,
         energy_balance_residual_w: q_enthalpy - q_wall_w,
     })
+}
+
+/// Solves the real **3D steady advection-diffusion scalar temperature PDE**
+///   `div(rho * cp * u * T - k * grad(T)) = 0`
+/// on an unstructured FVM mesh using upwind convection, Fourier diffusion,
+/// Dirichlet inlet/wall boundary temperatures, and Gauss-Seidel iterations.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_scalar_temperature_pde(
+    mesh: &UnstructuredFluidMesh,
+    vel: &[[f64; 3]],
+    rho_kg_m3: f64,
+    cp_j_kgk: f64,
+    k_w_mk: f64,
+    t_inlet_k: f64,
+    t_wall_k: f64,
+    max_iters: usize,
+) -> Result<Vec<f64>, UnstructuredRansError> {
+    positive("thermal.rho_kg_m3", rho_kg_m3)?;
+    positive("thermal.cp_j_kgk", cp_j_kgk)?;
+    positive("thermal.k_w_mk", k_w_mk)?;
+    let n = mesh.cells.len();
+    if vel.len() != n || max_iters == 0 {
+        return Err(UnstructuredRansError::BadConfigField {
+            field: "thermal.vel_len",
+            value: vel.len() as f64,
+        });
+    }
+    let mut t = vec![t_inlet_k; n];
+    let rho_cp = rho_kg_m3 * cp_j_kgk;
+    let mut cell_faces = vec![Vec::<usize>::new(); n];
+    let mut face_dist = vec![0.0_f64; mesh.faces.len()];
+    for (fid, f) in mesh.faces.iter().enumerate() {
+        cell_faces[f.owner].push(fid);
+        if let Some(nb) = f.neighbor {
+            cell_faces[nb].push(fid);
+            let dv = sub(mesh.cells[nb].centroid, mesh.cells[f.owner].centroid);
+            face_dist[fid] = dot(dv, dv).sqrt();
+        } else {
+            let dv = sub(f.center, mesh.cells[f.owner].centroid);
+            face_dist[fid] = dot(dv, dv).sqrt();
+        }
+    }
+    for _iter in 0..max_iters {
+        let mut max_delta = 0.0_f64;
+        for (i, faces) in cell_faces.iter().enumerate().take(n) {
+            let mut ap = 0.0_f64;
+            let mut rhs = 0.0_f64;
+            for &fid in faces {
+                let f = &mesh.faces[fid];
+                let d = face_dist[fid];
+                if !d.is_finite() || d <= 0.0 {
+                    return Err(UnstructuredRansError::BadConfigField {
+                        field: "thermal.face_dist",
+                        value: d,
+                    });
+                }
+                let g_diff = k_w_mk * f.area / d;
+                if let Some(nb) = f.neighbor {
+                    let (other, sign) = if f.owner == i { (nb, 1.0) } else { (f.owner, -1.0) };
+                    let u_face = [
+                        0.5 * (vel[f.owner][0] + vel[nb][0]),
+                        0.5 * (vel[f.owner][1] + vel[nb][1]),
+                        0.5 * (vel[f.owner][2] + vel[nb][2]),
+                    ];
+                    let m_dot = rho_cp * sign * dot(u_face, f.normal_area);
+                    ap += g_diff + m_dot.max(0.0);
+                    rhs += (g_diff + (-m_dot).max(0.0)) * t[other];
+                } else {
+                    match f.bc {
+                        Some(FluidBcKind::Inlet) => {
+                            let m_dot = rho_cp * dot(vel[i], f.normal_area);
+                            let coeff = g_diff + (-m_dot).max(0.0);
+                            ap += coeff + m_dot.max(0.0);
+                            rhs += coeff * t_inlet_k;
+                        }
+                        Some(FluidBcKind::Wall) => {
+                            ap += g_diff;
+                            rhs += g_diff * t_wall_k;
+                        }
+                        _ => {
+                            // Outlet / farfield / symmetry: zero normal diffusive flux (outflow upwind)
+                            let m_dot = rho_cp * dot(vel[i], f.normal_area);
+                            ap += m_dot.max(0.0);
+                            rhs += (-m_dot).max(0.0) * t_inlet_k;
+                        }
+                    }
+                }
+            }
+            if ap > 0.0 {
+                let next = rhs / ap;
+                max_delta = max_delta.max((next - t[i]).abs());
+                t[i] = next;
+            }
+        }
+        if max_delta < 1e-8 * t_wall_k.abs().max(t_inlet_k.abs()).max(1.0) {
+            break;
+        }
+    }
+    Ok(t)
 }
 
 #[cfg(test)]
