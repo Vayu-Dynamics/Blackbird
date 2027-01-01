@@ -652,6 +652,38 @@ fn wait_for_worker(
     }
 }
 
+/// Make `path` absolute against the current directory without touching
+/// the filesystem (no canonicalize, so no verbatim prefix on Windows and
+/// not-yet-created outputs work). The Gmsh worker runs with its cwd set
+/// to the job directory, so every path handed to it — script, request,
+/// response, STEP input, mesh output — must be absolute, or a
+/// repo-root-relative path resolves inside the job dir and Python dies
+/// with "can't open file ... No such file or directory" (os error 2).
+fn absolutize(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::path::absolute(path).unwrap_or_else(|_| {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    })
+}
+
+/// Last ~2000 chars of worker stderr, for a named failure that shows
+/// what Python actually said instead of a bare I/O error.
+fn stderr_tail(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let text = text.trim_end();
+    let start = text
+        .char_indices()
+        .rev()
+        .nth(1999)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    text[start..].to_string()
+}
+
 fn find_worker_script() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("BLACKBIRD_GMSH_WORKER") {
         let p = PathBuf::from(path);
@@ -952,6 +984,21 @@ pub fn generate_volume_mesh_from_step_with_controls(
             "scripts/bb_gmsh_worker.py was not found; set BLACKBIRD_GMSH_WORKER or run from the repository root".into(),
         )
     })?;
+    // The worker's cwd is the job directory (see below), so absolutize
+    // every path it receives before spawning; relative paths would
+    // resolve inside the job dir, not the repo root.
+    let input_step_abs = absolutize(input_step);
+    let out_msh_abs = absolutize(out_msh);
+    let worker = absolutize(&worker);
+    // A relative interpreter path (e.g. .tools/venv/...) breaks the
+    // same way under the job-dir cwd; a bare name stays a PATH lookup.
+    let python = if Path::new(&python).components().count() > 1 {
+        absolutize(Path::new(&python)).display().to_string()
+    } else {
+        python
+    };
+    let input_step = &input_step_abs;
+    let out_msh = &out_msh_abs;
     if let Some(parent) = out_msh.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|source| MeshError::Io {
@@ -1026,10 +1073,22 @@ pub fn generate_volume_mesh_from_step_with_controls(
             "could not run Gmsh worker '{python}': {other}"
         )),
     })?;
-    let response_text = std::fs::read_to_string(&response_path).map_err(|e| MeshError::Io {
-        path: response_path.display().to_string(),
-        source: e,
-    })?;
+    let response_text = match std::fs::read_to_string(&response_path) {
+        Ok(text) => text,
+        Err(e) => {
+            // No response file: the worker died before writing one
+            // (e.g. Python could not open the script). Name it as a
+            // Gmsh failure with the stderr tail, not a bare I/O error.
+            return Err(MeshError::GmshFailed {
+                code: outcome.exit_code.unwrap_or(-1),
+                stderr: format!(
+                    "Gmsh worker wrote no response at '{}' ({e}); worker stderr tail:\n{}",
+                    response_path.display(),
+                    stderr_tail(&outcome.stderr)
+                ),
+            });
+        }
+    };
     let response: WorkerResponse = serde_json::from_str(&response_text)
         .map_err(|e| MeshError::MshParse(format!("Gmsh worker response is not valid JSON: {e}")))?;
     if response.protocol != MESH_PROTOCOL {
@@ -1038,15 +1097,23 @@ pub fn generate_volume_mesh_from_step_with_controls(
             response.protocol
         )));
     }
-    if !response.ok {
+    if !response.ok || outcome.exit_code != Some(0) {
         let detail = response
             .error
             .clone()
-            .unwrap_or_else(|| "worker reported failure".into());
-        let stderr_tail = response.traceback.clone().unwrap_or_default();
+            .unwrap_or_else(|| {
+                format!(
+                    "worker exited with code {:?} without reporting success",
+                    outcome.exit_code
+                )
+            });
+        let traceback = response.traceback.clone().unwrap_or_default();
         return Err(MeshError::GmshFailed {
             code: outcome.exit_code.unwrap_or(-1),
-            stderr: format!("{detail}\n{stderr_tail}"),
+            stderr: format!(
+                "{detail}\n{traceback}\nworker stderr tail:\n{}",
+                stderr_tail(&outcome.stderr)
+            ),
         });
     }
     let raw = std::fs::read_to_string(out_msh).map_err(|source| MeshError::Io {
@@ -1612,6 +1679,34 @@ mod tests {
     #[test]
     fn protocol_constant_matches_worker() {
         assert_eq!(MESH_PROTOCOL, "bb-mesh/1");
+    }
+
+    #[test]
+    fn absolutize_makes_worker_paths_absolute() {
+        // Regression: worker cwd is the job dir, so repo-root-relative
+        // script/request/response/input/output paths must be absolutized
+        // before spawn or Python cannot find bb_gmsh_worker.py.
+        for rel in [
+            "scripts/bb_gmsh_worker.py",
+            "target/structural/l_bracket/jobs/1/mesh.mesh-request.json",
+            "target/structural/l_bracket/jobs/1/mesh.mesh-response.json",
+            "target/structural/l_bracket/jobs/1/input.step",
+            "target/structural/l_bracket/jobs/1/mesh.msh",
+        ] {
+            let abs = absolutize(Path::new(rel));
+            assert!(abs.is_absolute(), "{rel} -> {}", abs.display());
+            assert!(abs.ends_with(rel), "{rel} -> {}", abs.display());
+        }
+        let already = absolutize(Path::new("/tmp/x/mesh.msh"));
+        assert_eq!(already, PathBuf::from("/tmp/x/mesh.msh"));
+    }
+
+    #[test]
+    fn stderr_tail_keeps_the_end_and_trims() {
+        assert_eq!(stderr_tail(b"boom\n"), "boom");
+        let long = vec![b'a'; 5000];
+        assert_eq!(stderr_tail(&long).len(), 2000);
+        assert_eq!(stderr_tail(b""), "");
     }
 
     #[test]
