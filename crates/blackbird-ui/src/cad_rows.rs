@@ -11416,6 +11416,7 @@ mod tests {
                 axial_strain: 0.0,
                 axial_stress_pa: axial,
                 von_mises_pa: von_mises,
+                centre_von_mises_pa: Some(von_mises),
                 principal_stresses_pa,
                 tresca_pa,
                 voigt_stress_pa,

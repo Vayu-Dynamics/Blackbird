@@ -59,6 +59,7 @@ fn element_result(element_id: usize, von_mises_pa: f64) -> ElementStressResult {
         axial_strain: 1e-4,
         axial_stress_pa: von_mises_pa,
         von_mises_pa,
+        centre_von_mises_pa: Some(von_mises_pa),
         principal_stresses_pa: [von_mises_pa, 0.0, 0.0],
         tresca_pa: von_mises_pa,
         voigt_stress_pa: [von_mises_pa, 0.0, 0.0, 0.0, 0.0, 0.0],

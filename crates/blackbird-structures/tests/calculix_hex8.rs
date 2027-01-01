@@ -15,12 +15,12 @@
 //! displacements must agree to the ~7-significant-digit precision of
 //! the ccx `.dat` file in both tension and bending; the 1% bounds below
 //! are guards against a deck/scene mismatch, not fitted to the
-//! measurement. Stress peaks need care: Blackbird reports Hex8
-//! element-centre stress, ccx reports integration-point stresses, so
-//! the ccx peak (nearer the outer fibre / fixed face) reads higher.
-//! The like-for-like stress check averages each element's ccx
-//! integration-point stress components -- for a trilinear element that
-//! average is the centre value -- and compares von Mises of that.
+//! measurement. Stress peaks are like-for-like: Blackbird's headline
+//! Hex8 peak is the maximum over the element Gauss points, ccx reports
+//! integration-point stresses, so the peaks compare directly. The
+//! centre value Blackbird keeps separately is checked against each
+//! element's ccx integration-point stress components averaged -- for a
+//! trilinear element that average is the centre value.
 //!
 //! Skips with an explicit reason when no `ccx` is found
 //! (`BLACKBIRD_CCX` or PATH); never substitutes a mock.
@@ -109,6 +109,9 @@ struct Comparison {
     /// Max over elements of von Mises of the element's integration-point
     /// averaged ccx stress (the centre-value equivalent).
     ccx_centre_max_vm_pa: f64,
+    /// Blackbird's separately reported centre-value peak.
+    blackbird_centre_max_vm_pa: f64,
+    centre_vm_rel: f64,
     vm_rel: f64,
     ccx_force_sum_n: [f64; 3],
     element_count: usize,
@@ -142,7 +145,7 @@ fn compare(scene: &StructScene, tag: &str) -> Option<Comparison> {
     let ccx_peak_vm = ccx_results
         .max_von_mises_pa
         .expect("ccx .dat must report element stresses");
-    // Like-for-like with Blackbird's element-centre stress: average each
+    // Centre check: average each
     // element's integration-point stress components, then von Mises.
     let mut centre_vm_by_element = vec![[0.0_f64; 6]; scene.mesh.elements.len()];
     let mut ip_count = vec![0_usize; scene.mesh.elements.len()];
@@ -164,8 +167,15 @@ fn compare(scene: &StructScene, tag: &str) -> Option<Comparison> {
         .zip(ip_count.iter())
         .map(|(sum, &n)| von_mises_pa(sum.map(|v| v / n as f64)))
         .fold(0.0_f64, f64::max);
-    let vm_rel =
-        (ccx_centre_max_vm - blackbird.max_von_mises_pa).abs() / blackbird.max_von_mises_pa;
+    // Headline peaks: Gauss/integration-point max on both sides.
+    let vm_rel = (ccx_peak_vm - blackbird.max_von_mises_pa).abs() / blackbird.max_von_mises_pa;
+    let blackbird_centre_max_vm = blackbird
+        .element_stresses
+        .iter()
+        .filter_map(|e| e.centre_von_mises_pa)
+        .fold(0.0_f64, f64::max);
+    let centre_vm_rel =
+        (ccx_centre_max_vm - blackbird_centre_max_vm).abs() / blackbird_centre_max_vm;
     let worst_node_rel = ccx_results
         .nodal_displacements_m
         .iter()
@@ -176,17 +186,19 @@ fn compare(scene: &StructScene, tag: &str) -> Option<Comparison> {
         })
         .fold(0.0_f64, f64::max);
     eprintln!(
-        "calculix hex8 {tag}: elements={} nodes={} blackbird maxU={:.6e} m centreMaxVM={:.6e} Pa; ccx ({}) maxU={:.6e} m ipPeakVM={:.6e} Pa centreMaxVM={:.6e} Pa; rel diff disp={:.3e} centreVM={:.3e} worst-node={:.3e}",
+        "calculix hex8 {tag}: elements={} nodes={} blackbird maxU={:.6e} m gaussPeakVM={:.6e} Pa centreMaxVM={:.6e} Pa; ccx ({}) maxU={:.6e} m ipPeakVM={:.6e} Pa centreMaxVM={:.6e} Pa; rel diff disp={:.3e} peakVM={:.3e} centreVM={:.3e} worst-node={:.3e}",
         scene.mesh.elements.len(),
         scene.mesh.nodes.len(),
         blackbird.max_displacement_m,
         blackbird.max_von_mises_pa,
+        blackbird_centre_max_vm,
         ccx.display(),
         ccx_results.max_displacement_m,
         ccx_peak_vm,
         ccx_centre_max_vm,
         disp_rel,
         vm_rel,
+        centre_vm_rel,
         worst_node_rel,
     );
     let comparison = Comparison {
@@ -196,6 +208,8 @@ fn compare(scene: &StructScene, tag: &str) -> Option<Comparison> {
         worst_node_rel,
         blackbird_max_vm_pa: blackbird.max_von_mises_pa,
         ccx_centre_max_vm_pa: ccx_centre_max_vm,
+        blackbird_centre_max_vm_pa: blackbird_centre_max_vm,
+        centre_vm_rel,
         vm_rel,
         ccx_force_sum_n: ccx_results
             .force_sum_n
@@ -237,9 +251,15 @@ fn hex8_tension_block_agrees_with_calculix() {
     );
     assert!(
         c.vm_rel < 0.02,
-        "ccx (IP-averaged centre) vs Blackbird max von Mises rel diff {:.3e} exceeds 2% (blackbird {:.6e} Pa, ccx {:.6e} Pa)",
+        "ccx integration-point peak vs Blackbird Gauss peak von Mises rel diff {:.3e} exceeds 2% (blackbird {:.6e} Pa)",
         c.vm_rel,
-        c.blackbird_max_vm_pa,
+        c.blackbird_max_vm_pa
+    );
+    assert!(
+        c.centre_vm_rel < 0.02,
+        "ccx (IP-averaged centre) vs Blackbird centre von Mises rel diff {:.3e} exceeds 2% (blackbird {:.6e} Pa, ccx {:.6e} Pa)",
+        c.centre_vm_rel,
+        c.blackbird_centre_max_vm_pa,
         c.ccx_centre_max_vm_pa
     );
     assert!(
@@ -281,9 +301,15 @@ fn hex8_cantilever_agrees_with_calculix() {
     );
     assert!(
         c.vm_rel < 0.02,
-        "ccx (IP-averaged centre) vs Blackbird max von Mises rel diff {:.3e} exceeds 2% (blackbird {:.6e} Pa, ccx {:.6e} Pa)",
+        "ccx integration-point peak vs Blackbird Gauss peak von Mises rel diff {:.3e} exceeds 2% (blackbird {:.6e} Pa)",
         c.vm_rel,
-        c.blackbird_max_vm_pa,
+        c.blackbird_max_vm_pa
+    );
+    assert!(
+        c.centre_vm_rel < 0.02,
+        "ccx (IP-averaged centre) vs Blackbird centre von Mises rel diff {:.3e} exceeds 2% (blackbird {:.6e} Pa, ccx {:.6e} Pa)",
+        c.centre_vm_rel,
+        c.blackbird_centre_max_vm_pa,
         c.ccx_centre_max_vm_pa
     );
     assert!(

@@ -19,8 +19,9 @@ use crate::assemble::{
     ConstraintPreset, DirichletBc, DistributedBeamLoad, FacePressureLoad, PointLoad, SectionConfig,
 };
 use crate::element::{
-    bar2_recover_axial, beam2_recover_max_stress, hex8_recover_center_stress, stress_invariants,
-    tet10_recover_center_stress, tet4_recover_stress, tri3_shell_recover_stress, ElementError,
+    bar2_recover_axial, beam2_recover_max_stress, hex8_recover_center_stress,
+    hex8_recover_gauss_stresses, stress_invariants, tet10_recover_center_stress,
+    tet10_recover_gauss_stresses, tet4_recover_stress, tri3_shell_recover_stress, ElementError,
 };
 use crate::material::{load_material, MaterialError, MaterialRecord};
 use crate::mesh::{ElementKind, ElementRecord, MeshError, StructMesh};
@@ -218,10 +219,45 @@ pub struct ElementStressResult {
     pub element_id: usize,
     pub axial_strain: f64,
     pub axial_stress_pa: f64,
+    /// Element peak von Mises stress. For Tet10/Hex8 this is the maximum
+    /// over the element's Gauss (integration) points — the same points
+    /// CalculiX reports — with `voigt_stress_pa`, principals, Tresca and
+    /// axial stress all taken from that argmax point. It is still below
+    /// a nodal-extrapolated surface peak in bending; it is not labelled
+    /// as one. For constant-stress kinds it is that constant value.
     pub von_mises_pa: f64,
+    /// Von Mises stress at the element centre, kept as a separate
+    /// labelled quantity: in bending the centre sits near the neutral
+    /// axis and can read an order of magnitude below `von_mises_pa`, so
+    /// it must never headline a peak, FoS or convergence quantity.
+    /// Equals `von_mises_pa` for constant-stress kinds. `None` in
+    /// results written before this field existed (unrecorded, not zero).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centre_von_mises_pa: Option<f64>,
     pub principal_stresses_pa: [f64; 3],
     pub tresca_pa: f64,
     pub voigt_stress_pa: [f64; 6],
+}
+
+/// Pick the Gauss point with maximum von Mises as the element's reported
+/// stress tensor, returning `(voigt, von_mises, centre_von_mises)`. The
+/// whole tensor comes from the argmax point so the derived invariants
+/// stay mutually consistent (validation recomputes them from the Voigt
+/// row). For straight-sided elements the Gauss max is never below the
+/// centre value: von Mises is a convex norm of an affine stress field
+/// and the Gauss points average/symmetrise to the centre.
+fn gauss_peak_voigt(centre: [f64; 6], gauss: &[[f64; 6]]) -> ([f64; 6], f64, f64) {
+    let centre_vm = stress_invariants(centre).0;
+    let mut best = centre;
+    let mut best_vm = centre_vm;
+    for point in gauss {
+        let vm = stress_invariants(*point).0;
+        if vm > best_vm {
+            best = *point;
+            best_vm = vm;
+        }
+    }
+    (best, best_vm, centre_vm)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -349,6 +385,19 @@ pub fn validate_struct_results(results: &StructResults) -> Result<(), RecoverErr
             &format!("element {} von_mises_pa", e.element_id),
             e.von_mises_pa,
         )?;
+        if let Some(centre_vm) = e.centre_von_mises_pa {
+            finite(
+                &format!("element {} centre_von_mises_pa", e.element_id),
+                centre_vm,
+            )?;
+            if centre_vm < 0.0 {
+                return Err(RecoverError::InconsistentResult(format!(
+                    "element {} centre_von_mises_pa = {centre_vm} is negative; \
+                     a von Mises stress cannot be",
+                    e.element_id
+                )));
+            }
+        }
         finite(&format!("element {} tresca_pa", e.element_id), e.tresca_pa)?;
         for (d, x) in e.principal_stresses_pa.iter().enumerate() {
             finite(
@@ -538,6 +587,7 @@ pub fn run_struct_scene_with_material(
                 )?;
                 let voigt = [stress, 0.0, 0.0, 0.0, 0.0, 0.0];
                 let (vm, prin, tresca) = stress_invariants(voigt);
+                let centre_vm = vm;
                 max_abs_axial_stress_pa = max_abs_axial_stress_pa.max(stress.abs());
                 max_von_mises_pa = max_von_mises_pa.max(vm);
                 element_stresses.push(ElementStressResult {
@@ -545,6 +595,7 @@ pub fn run_struct_scene_with_material(
                     axial_strain: strain,
                     axial_stress_pa: stress,
                     von_mises_pa: vm,
+                    centre_von_mises_pa: Some(centre_vm),
                     principal_stresses_pa: prin,
                     tresca_pa: tresca,
                     voigt_stress_pa: voigt,
@@ -570,6 +621,7 @@ pub fn run_struct_scene_with_material(
                 )?;
                 let voigt = [sigma, 0.0, 0.0, 0.0, 0.0, 0.0];
                 let (vm, prin, tresca) = stress_invariants(voigt);
+                let centre_vm = vm;
                 max_abs_axial_stress_pa = max_abs_axial_stress_pa.max(sigma.abs());
                 max_von_mises_pa = max_von_mises_pa.max(vm);
                 element_stresses.push(ElementStressResult {
@@ -577,6 +629,7 @@ pub fn run_struct_scene_with_material(
                     axial_strain: sigma / el.e_pa,
                     axial_stress_pa: sigma,
                     von_mises_pa: vm,
+                    centre_von_mises_pa: Some(centre_vm),
                     principal_stresses_pa: prin,
                     tresca_pa: tresca,
                     voigt_stress_pa: voigt,
@@ -597,6 +650,7 @@ pub fn run_struct_scene_with_material(
                 }
                 let voigt = tet4_recover_stress(pts, u12, el.e_pa, el.nu)?;
                 let (vm, prin, tresca) = stress_invariants(voigt);
+                let centre_vm = vm;
                 max_abs_axial_stress_pa = max_abs_axial_stress_pa.max(voigt[0].abs());
                 max_von_mises_pa = max_von_mises_pa.max(vm);
                 element_stresses.push(ElementStressResult {
@@ -604,6 +658,7 @@ pub fn run_struct_scene_with_material(
                     axial_strain: voigt[0] / el.e_pa,
                     axial_stress_pa: voigt[0],
                     von_mises_pa: vm,
+                    centre_von_mises_pa: Some(centre_vm),
                     principal_stresses_pa: prin,
                     tresca_pa: tresca,
                     voigt_stress_pa: voigt,
@@ -618,8 +673,10 @@ pub fn run_struct_scene_with_material(
                         u30[a * 3 + d] = sol.displacements[nid * dof_per_node + d];
                     }
                 }
-                let voigt = tet10_recover_center_stress(pts, u30, el.e_pa, el.nu)?;
-                let (vm, prin, tresca) = stress_invariants(voigt);
+                let centre = tet10_recover_center_stress(pts, u30, el.e_pa, el.nu)?;
+                let gauss = tet10_recover_gauss_stresses(pts, u30, el.e_pa, el.nu)?;
+                let (voigt, vm, centre_vm) = gauss_peak_voigt(centre, &gauss);
+                let (_, prin, tresca) = stress_invariants(voigt);
                 max_abs_axial_stress_pa = max_abs_axial_stress_pa.max(voigt[0].abs());
                 max_von_mises_pa = max_von_mises_pa.max(vm);
                 element_stresses.push(ElementStressResult {
@@ -627,6 +684,7 @@ pub fn run_struct_scene_with_material(
                     axial_strain: voigt[0] / el.e_pa,
                     axial_stress_pa: voigt[0],
                     von_mises_pa: vm,
+                    centre_von_mises_pa: Some(centre_vm),
                     principal_stresses_pa: prin,
                     tresca_pa: tresca,
                     voigt_stress_pa: voigt,
@@ -641,8 +699,10 @@ pub fn run_struct_scene_with_material(
                         u24[a * 3 + d] = sol.displacements[nid * dof_per_node + d];
                     }
                 }
-                let voigt = hex8_recover_center_stress(pts, u24, el.e_pa, el.nu)?;
-                let (vm, prin, tresca) = stress_invariants(voigt);
+                let centre = hex8_recover_center_stress(pts, u24, el.e_pa, el.nu)?;
+                let gauss = hex8_recover_gauss_stresses(pts, u24, el.e_pa, el.nu)?;
+                let (voigt, vm, centre_vm) = gauss_peak_voigt(centre, &gauss);
+                let (_, prin, tresca) = stress_invariants(voigt);
                 max_abs_axial_stress_pa = max_abs_axial_stress_pa.max(voigt[0].abs());
                 max_von_mises_pa = max_von_mises_pa.max(vm);
                 element_stresses.push(ElementStressResult {
@@ -650,6 +710,7 @@ pub fn run_struct_scene_with_material(
                     axial_strain: voigt[0] / el.e_pa,
                     axial_stress_pa: voigt[0],
                     von_mises_pa: vm,
+                    centre_von_mises_pa: Some(centre_vm),
                     principal_stresses_pa: prin,
                     tresca_pa: tresca,
                     voigt_stress_pa: voigt,
@@ -678,6 +739,7 @@ pub fn run_struct_scene_with_material(
                     thickness,
                 )?;
                 let (vm, prin, tresca) = stress_invariants(voigt);
+                let centre_vm = vm;
                 max_abs_axial_stress_pa = max_abs_axial_stress_pa.max(voigt[0].abs());
                 max_von_mises_pa = max_von_mises_pa.max(vm);
                 element_stresses.push(ElementStressResult {
@@ -685,6 +747,7 @@ pub fn run_struct_scene_with_material(
                     axial_strain: eps_axial,
                     axial_stress_pa: voigt[0],
                     von_mises_pa: vm,
+                    centre_von_mises_pa: Some(centre_vm),
                     principal_stresses_pa: prin,
                     tresca_pa: tresca,
                     voigt_stress_pa: voigt,
@@ -1113,6 +1176,7 @@ mod tests {
             axial_strain: -6.0e-4,
             axial_stress_pa: sigma,
             von_mises_pa: sigma.abs(),
+            centre_von_mises_pa: Some(sigma.abs()),
             principal_stresses_pa: [sigma.max(0.0), 0.0, sigma.min(0.0)],
             tresca_pa: sigma.abs(),
             voigt_stress_pa: [sigma, 0.0, 0.0, 0.0, 0.0, 0.0],
@@ -1304,5 +1368,64 @@ mod tests {
         assert_eq!(scene.mesh.node_sets["fixed"], vec![0]);
         assert_eq!(scene.mesh.element_sets["fixed"], vec![0]);
         assert_eq!(scene.point_loads.len(), 2);
+    }
+
+    #[test]
+    fn hex8_bending_peak_is_gauss_point_stress_not_neutral_axis_centre() {
+        // One Hex8 through the thickness of a cantilever (L=1, b=0.05,
+        // h=0.10, P=1000 N): beam-theory surface stress is 12 MPa, the
+        // element centre sits on the neutral axis where bending stress
+        // vanishes (centre VM is shear-only, ~0.5 MPa), and the Gauss
+        // points sit at z = +/-h/(2*sqrt(3)) where bending stress is
+        // ~0.58 of surface. A headline peak read at the centre therefore
+        // under-reports the element's own integration-point peak by an
+        // order of magnitude; the reported peak must be the Gauss max.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mesh = crate::mesh::generate_hex8_box(1.0, 0.05, 0.10, 10, 1, 1).unwrap();
+        let fixed = mesh.node_sets["x_min"].clone();
+        let tip = mesh.node_sets["x_max"].clone();
+        let scene = StructScene {
+            schema_version: "0.1.0".into(),
+            case_name: "hex8-bending-peak".into(),
+            seed: 0,
+            analysis: StructAnalysisKind::LinearStatic,
+            material: "Steel 4340".into(),
+            bar_area_m2: 1.0e-4,
+            sections: SectionConfig::default(),
+            mesh,
+            dirichlet_bcs: Vec::new(),
+            constraint_presets: vec![ConstraintPreset::Fixed { nodes: fixed }],
+            point_loads: tip
+                .iter()
+                .map(|&node| PointLoad {
+                    node,
+                    force: [0.0, 0.0, -1000.0 / tip.len() as f64],
+                    moment: [0.0; 3],
+                })
+                .collect(),
+            beam_loads: Vec::new(),
+            face_pressures: Vec::new(),
+            aero_field: None,
+            gravity_mps2: None,
+            centrifugal: None,
+        };
+        let out = run_struct_scene(&scene, Some(&root.join("materials"))).unwrap();
+        let surface_pa = 1.2e7_f64;
+        let centre_peak = out
+            .results
+            .element_stresses
+            .iter()
+            .filter_map(|e| e.centre_von_mises_pa)
+            .fold(0.0_f64, f64::max);
+        assert!(
+            centre_peak < 0.1 * surface_pa,
+            "centre peak {centre_peak:.3e} Pa should stay the neutral-axis value"
+        );
+        assert!(
+            out.results.max_von_mises_pa > 0.3 * surface_pa,
+            "reported peak {:.3e} Pa is centre/neutral-axis stress, not the \
+             Gauss-point peak (beam surface {surface_pa:.3e} Pa)",
+            out.results.max_von_mises_pa
+        );
     }
 }

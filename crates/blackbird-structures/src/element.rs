@@ -1915,15 +1915,15 @@ pub fn hex8_stiffness_3d(
     Ok((ke, vol))
 }
 
-pub fn hex8_recover_center_stress(
-    pts: [[f64; 3]; 8],
-    u24: [f64; 24],
-    e_pa: f64,
-    nu: f64,
+fn hex8_stress_at(
+    pts: &[[f64; 3]; 8],
+    u24: &[f64; 24],
+    d: &[[f64; 6]; 6],
+    xi: f64,
+    eta: f64,
+    zeta: f64,
 ) -> Result<[f64; 6], ElementError> {
-    hex8_validate_sampled_jacobian(&pts)?;
-    let (b, _det) = hex8_b_matrix(&pts, 0.0, 0.0, 0.0)?;
-    let d = isotropic_d_matrix_3d(e_pa, nu);
+    let (b, _det) = hex8_b_matrix(pts, xi, eta, zeta)?;
     let mut strain = [0.0_f64; 6];
     for r in 0..6 {
         for c in 0..24 {
@@ -1937,6 +1937,47 @@ pub fn hex8_recover_center_stress(
         }
     }
     Ok(stress)
+}
+
+/// Voigt stress at the Hex8 element centre (natural origin). The centre
+/// is not an integration point; in bending it sits on the neutral axis,
+/// so this value alone must not headline a peak (see
+/// [`hex8_recover_gauss_stresses`]).
+pub fn hex8_recover_center_stress(
+    pts: [[f64; 3]; 8],
+    u24: [f64; 24],
+    e_pa: f64,
+    nu: f64,
+) -> Result<[f64; 6], ElementError> {
+    hex8_validate_sampled_jacobian(&pts)?;
+    let d = isotropic_d_matrix_3d(e_pa, nu);
+    hex8_stress_at(&pts, &u24, &d, 0.0, 0.0, 0.0)
+}
+
+/// Recover Voigt stress at each of the 8 Gauss points (`+/-1/sqrt(3)` per
+/// axis) of a `Hex8` — the same points `hex8_stiffness_3d` integrates and
+/// CalculiX C3D8 reports. The Gauss-point maximum von Mises is the
+/// element peak recovery reports; the centre value is kept separately.
+pub fn hex8_recover_gauss_stresses(
+    pts: [[f64; 3]; 8],
+    u24: [f64; 24],
+    e_pa: f64,
+    nu: f64,
+) -> Result<[[f64; 6]; 8], ElementError> {
+    hex8_validate_sampled_jacobian(&pts)?;
+    let d = isotropic_d_matrix_3d(e_pa, nu);
+    let gp = 1.0 / 3.0_f64.sqrt();
+    let mut out = [[0.0_f64; 6]; 8];
+    let mut idx = 0;
+    for xi in [-gp, gp] {
+        for eta in [-gp, gp] {
+            for zeta in [-gp, gp] {
+                out[idx] = hex8_stress_at(&pts, &u24, &d, xi, eta, zeta)?;
+                idx += 1;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Returns `(von_mises, [sigma1, sigma2, sigma3], tresca)` for Voigt stress
@@ -2813,5 +2854,58 @@ mod tests {
             let cond = tet4_jacobian_condition(pts).expect("cond");
             assert!((cond - 3.0).abs() < 1e-12, "scaled orthogonal tet4 cond={cond}");
         }
+    }
+
+    #[test]
+    fn hex8_gauss_recovery_matches_centre_for_constant_stress_and_exceeds_it_in_bending() {
+        // Unit cube, bending displacement u_x = -k*(x-0.5)*(y-0.5): strain
+        // eps_xx = -k*(y-0.5) vanishes at the centre plane y=0.5 and is
+        // maximal at the Gauss planes y = 0.5 +/- 1/(2*sqrt(3)).
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ];
+        let k = 1.0e-3_f64;
+        let mut u24 = [0.0_f64; 24];
+        for (a, pt) in pts.iter().enumerate() {
+            u24[a * 3] = -k * (pt[0] - 0.5) * (pt[1] - 0.5);
+        }
+        let centre = hex8_recover_center_stress(pts, u24, 200.0e9, 0.3).unwrap();
+        let gauss = hex8_recover_gauss_stresses(pts, u24, 200.0e9, 0.3).unwrap();
+        let centre_vm = stress_invariants(centre).0;
+        let gauss_vm = gauss
+            .iter()
+            .map(|g| stress_invariants(*g).0)
+            .fold(0.0_f64, f64::max);
+        assert!(
+            gauss_vm > 10.0 * centre_vm.max(1.0),
+            "Gauss peak {gauss_vm:.3e} Pa must exceed centre {centre_vm:.3e} Pa in bending"
+        );
+        // Uniform strain: every Gauss point and the centre agree exactly,
+        // so constant-stress patch behaviour is unchanged.
+        let mut u_const = [0.0_f64; 24];
+        for (a, pt) in pts.iter().enumerate() {
+            u_const[a * 3] = 1.0e-4 * pt[0];
+        }
+        let centre = hex8_recover_center_stress(pts, u_const, 200.0e9, 0.3).unwrap();
+        for point in hex8_recover_gauss_stresses(pts, u_const, 200.0e9, 0.3).unwrap() {
+            for c in 0..6 {
+                assert!(
+                    (point[c] - centre[c]).abs() <= 1.0e-6 * centre[c].abs().max(1.0),
+                    "constant-stress Gauss {point:?} != centre {centre:?}"
+                );
+            }
+        }
+        // The inverted-corner element centre recovery refuses must also
+        // refuse Gauss recovery (same Jacobian certificate).
+        let mut inverted = pts;
+        inverted[6] = [0.5, 0.5, 0.5];
+        assert!(hex8_recover_gauss_stresses(inverted, [0.0; 24], 200.0e9, 0.3).is_err());
     }
 }

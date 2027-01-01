@@ -845,6 +845,7 @@ pub fn run_bar_thermal_stress(
                 axial_strain: total_strain,
                 axial_stress_pa: mech_stress,
                 von_mises_pa: mech_stress.abs(),
+                centre_von_mises_pa: Some(mech_stress.abs()),
                 principal_stresses_pa: [mech_stress.max(0.0), 0.0, mech_stress.min(0.0)],
                 tresca_pa: mech_stress.abs(),
                 voigt_stress_pa: [mech_stress, 0.0, 0.0, 0.0, 0.0, 0.0],
