@@ -1,0 +1,35 @@
+﻿cargo.exe :    Compiling blackbird-core v0.1.0 (F:\Blackbird\crates\blackbird-core)
+At F:\Blackbird\scripts\cargo-msvc.ps1:50 char:1
++ & cargo @CargoArgs
++ ~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling bl...blackbird-core):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+   Compiling blackbird-cad v0.1.0 (F:\Blackbird\crates\blackbird-cad)
+   Compiling blackbird-structures v0.1.0 (F:\Blackbird\crates\blackbird-structures)
+   Compiling blackbird-gpu v0.1.0 (F:\Blackbird\crates\blackbird-gpu)
+   Compiling blackbird-rigid v0.1.0 (F:\Blackbird\crates\blackbird-rigid)
+   Compiling blackbird-solvers v0.1.0 (F:\Blackbird\crates\blackbird-solvers)
+   Compiling blackbird-daemon v0.1.0 (F:\Blackbird\crates\blackbird-daemon)
+   Compiling blackbird-data v0.1.0 (F:\Blackbird\crates\blackbird-data)
+   Compiling blackbird-script v0.1.0 (F:\Blackbird\crates\blackbird-script)
+   Compiling blackbird-live v0.1.0 (F:\Blackbird\crates\blackbird-live)
+   Compiling blackbird-ext-host v0.1.0 (F:\Blackbird\crates\blackbird-ext-host)
+   Compiling blackbird-remote v0.1.0 (F:\Blackbird\crates\blackbird-remote)
+   Compiling blackbird-cluster v0.1.0 (F:\Blackbird\crates\blackbird-cluster)
+   Compiling blackbird-vcs v0.1.0 (F:\Blackbird\crates\blackbird-vcs)
+   Compiling blackbird-ui v0.1.0 (F:\Blackbird\crates\blackbird-ui)
+    Finished `test` profile [optimized + debuginfo] target(s) in 1m 29s
+     Running unittests src\lib.rs (E:\bb-target\debug\deps\blackbird_ui-596940d83394e267.exe)
+
+running 6 tests
+test cad_workspace::tests::analysis_status_detects_stale_geometry_and_setup ... ok
+test cad_workspace::tests::apply_rebind_resolutions_updates_status_and_kernel_id ... ok
+test cad_workspace::tests::boundary_condition_creation_validates_selection_status_kind_and_load ... ok
+test cad_workspace::tests::every_workspace_has_a_unique_descriptor_with_honest_label ... ok
+test cad_workspace::tests::topology_selection_assigns_and_tracks_resolution ... ok
+test cad_workspace::tests::workspace_state_round_trips_and_refuses_bad_values ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 401 filtered out; finished in 0.00s
+
+

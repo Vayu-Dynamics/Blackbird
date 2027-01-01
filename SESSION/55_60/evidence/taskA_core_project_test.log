@@ -1,0 +1,32 @@
+﻿cargo.exe :    Compiling blackbird-core v0.1.0 (F:\Blackbird\crates\blackbird-core)
+At F:\Blackbird\scripts\cargo-msvc.ps1:50 char:1
++ & cargo @CargoArgs
++ ~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling bl...blackbird-core):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+    Finished `test` profile [optimized + debuginfo] target(s) in 22.06s
+     Running unittests src\lib.rs (E:\bb-target\debug\deps\blackbird_core-05245295b88ab3f7.exe)
+
+running 17 tests
+test project::tests::blank_run_ref_fields_rejected_on_load ... ok
+test project::tests::cli_round_trip_summary_matches_scene_hash ... ok
+test project::tests::corrupt_main_load_is_strict_and_recovery_uses_the_backup ... ok
+test project::tests::directory_and_empty_run_file_warn_as_missing ... ok
+test project::tests::duplicate_run_id_and_path_rejected_on_load ... ok
+test project::tests::empty_or_missing_project_name_rejected ... ok
+test project::tests::failed_save_leaves_previous_project_and_backup_intact_and_cleans_tmp ... ok
+test project::tests::failed_save_leaves_previous_project_unchanged ... ok
+test project::tests::preflight_failing_scene_rejected ... ok
+test project::tests::round_trip_first_flight_scene ... ok
+test project::tests::run_path_escape_rejected_and_missing_run_warns ... ok
+test project::tests::save_is_atomic_keeps_a_backup_and_leaves_no_temp_file ... ok
+test project::tests::save_refuses_blank_and_duplicate_run_refs_and_writes_nothing ... ok
+test project::tests::save_rejects_empty_project_name ... ok
+test project::tests::save_rolls_backup_atomically_and_leaves_no_backup_temp ... ok
+test project::tests::test_groups_round_trip ... ok
+test project::tests::unknown_schema_version_rejected ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 205 filtered out; finished in 0.05s
+
+

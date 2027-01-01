@@ -1468,6 +1468,15 @@ fn write_results_atomic(path: &Path, bytes: &[u8]) -> Result<(), WorkflowError> 
         }
         if path.exists() {
             std::fs::copy(path, &bak_tmp).map_err(|e| io(&bak, e))?;
+            // Windows `fs::copy` propagates read-only; clear it on the copy
+            // so the write handle and later rename can replace the backup.
+            let mut perms = std::fs::metadata(&bak_tmp)
+                .map_err(|e| io(&bak, e))?
+                .permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                std::fs::set_permissions(&bak_tmp, perms).map_err(|e| io(&bak, e))?;
+            }
             // `File::open` is read-only; Windows requires write access for
             // `FlushFileBuffers` (`sync_all`).
             std::fs::OpenOptions::new()
@@ -1475,6 +1484,17 @@ fn write_results_atomic(path: &Path, bytes: &[u8]) -> Result<(), WorkflowError> 
                 .open(&bak_tmp)
                 .and_then(|f| f.sync_all())
                 .map_err(|e| io(&bak, e))?;
+            // Replacing an existing read-only backup fails on Windows;
+            // clear the flag first so the rename replaces it.
+            if bak.exists() {
+                let mut bp = std::fs::metadata(&bak)
+                    .map_err(|e| io(&bak, e))?
+                    .permissions();
+                if bp.readonly() {
+                    bp.set_readonly(false);
+                    std::fs::set_permissions(&bak, bp).map_err(|e| io(&bak, e))?;
+                }
+            }
             std::fs::rename(&bak_tmp, &bak).map_err(|e| io(&bak, e))?;
         }
         std::fs::rename(&tmp, path).map_err(|e| io(path, e))?;

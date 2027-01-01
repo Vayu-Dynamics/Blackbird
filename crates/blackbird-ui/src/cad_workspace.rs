@@ -154,6 +154,14 @@ pub enum AnalysisStatus {
     Stale {
         reason: String,
     },
+    /// Hash-driven stale state: bound hashes are retained so reverting an
+    /// edit (or a result-install normalisation) flips the badge back to
+    /// Current instead of staying stale forever.
+    StaleBound {
+        reason: String,
+        geometry_hash: String,
+        setup_hash: String,
+    },
     Failed {
         reason: String,
     },
@@ -164,27 +172,47 @@ pub enum AnalysisStatus {
 }
 
 impl AnalysisStatus {
-    /// Transitions `Current` -> `Stale` whenever geometry or setup hashes change.
+    /// Bidirectional hash-driven freshness: Current -> StaleBound when
+    /// geometry or setup hashes change, and StaleBound -> Current when the
+    /// hashes return to the bound values (an edit reverted). Unchanged
+    /// hashes never flip the state.
     pub fn invalidate_if_changed(&mut self, geometry_hash: &str, setup_hash: &str) {
-        if let Self::Current {
-            geometry_hash: old_g,
-            setup_hash: old_s,
-        } = self
-        {
-            if old_g != geometry_hash {
-                *self = Self::Stale {
-                    reason: "Geometry changed since last analysis; recompute required.".into(),
+        match self {
+            Self::Current {
+                geometry_hash: old_g,
+                setup_hash: old_s,
+            } => {
+                let reason = if old_g != geometry_hash {
+                    "Geometry changed since last analysis; recompute required."
+                } else if old_s != setup_hash {
+                    "Material, mesh, or boundary conditions changed since last analysis."
+                } else {
+                    return;
                 };
-            } else if old_s != setup_hash {
-                *self = Self::Stale {
-                    reason: "Material, mesh, or boundary conditions changed since last analysis.".into(),
+                *self = Self::StaleBound {
+                    reason: reason.into(),
+                    geometry_hash: old_g.clone(),
+                    setup_hash: old_s.clone(),
                 };
             }
+            Self::StaleBound {
+                geometry_hash: bound_g,
+                setup_hash: bound_s,
+                ..
+            } => {
+                if bound_g == geometry_hash && bound_s == setup_hash {
+                    *self = Self::Current {
+                        geometry_hash: geometry_hash.to_string(),
+                        setup_hash: setup_hash.to_string(),
+                    };
+                }
+            }
+            _ => {}
         }
     }
 
     pub fn is_stale(&self) -> bool {
-        matches!(self, Self::Stale { .. })
+        matches!(self, Self::Stale { .. } | Self::StaleBound { .. })
     }
 }
 
@@ -632,6 +660,30 @@ mod tests {
         };
         status2.invalidate_if_changed("g1", "s2");
         assert!(status2.is_stale());
+
+        // Bidirectional: edit flips Current -> stale and revert flips back;
+        // unchanged hashes never flip.
+        let mut status3 = AnalysisStatus::Current {
+            geometry_hash: "g1".into(),
+            setup_hash: "s1".into(),
+        };
+        status3.invalidate_if_changed("g1", "s1");
+        assert!(!status3.is_stale());
+        status3.invalidate_if_changed("g1", "s2");
+        assert!(status3.is_stale());
+        status3.invalidate_if_changed("g1", "s2");
+        assert!(status3.is_stale());
+        status3.invalidate_if_changed("g1", "s1");
+        assert!(!status3.is_stale());
+        assert!(matches!(
+            status3,
+            AnalysisStatus::Current { ref geometry_hash, ref setup_hash }
+                if geometry_hash == "g1" && setup_hash == "s1"
+        ));
+        status3.invalidate_if_changed("g2", "s1");
+        assert!(status3.is_stale());
+        status3.invalidate_if_changed("g1", "s1");
+        assert!(!status3.is_stale());
     }
 
     #[test]

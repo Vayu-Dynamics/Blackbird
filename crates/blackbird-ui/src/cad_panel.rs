@@ -794,7 +794,15 @@ impl CadPanelState {
     }
 
     pub fn setup_hash(&self) -> String {
-        hash_bytes_hex(&serde_json::to_vec(&self.doc.engineering).unwrap_or_default())
+        // `engineering.last_analysis` is result provenance, not setup
+        // input: installing a solved record must not change the setup hash
+        // (which made a freshly solved analysis go STALE immediately).
+        // Normalise it the same way `AnalysisRecord::document_hash_for` does.
+        let mut engineering = self.doc.engineering.clone();
+        if let Some(engineer) = &mut engineering {
+            engineer.last_analysis = None;
+        }
+        hash_bytes_hex(&serde_json::to_vec(&engineering).unwrap_or_default())
     }
 
     pub fn mesh_study_config_hash(&self) -> String {
@@ -1198,6 +1206,7 @@ impl CadPanelState {
                     snapshot: out_snapshot,
                     results_path,
                     results,
+                    record,
                 }),
             ) => {
                 self.results_path_text = results_path.display().to_string();
@@ -1206,6 +1215,15 @@ impl CadPanelState {
                 self.loaded_singular_naming = Some(naming);
                 self.loaded_stress_summary = Some(summary);
                 self.loaded_results = Some(*results);
+                // Install the record the worker's workflow wrote into the
+                // panel's document so provenance persists; setup_hash is
+                // last_analysis-normalised and stays stable.
+                if let Some(record) = record {
+                    if let Some(engineering) = self.doc.engineering.as_mut() {
+                        engineering.last_analysis = Some(record);
+                        self.is_dirty = true;
+                    }
+                }
                 match self.snapshot_freshness(&out_snapshot) {
                     SnapshotFreshness::Current => {
                         self.analysis_status = AnalysisStatus::Current {
@@ -1738,16 +1756,90 @@ impl CadPanelState {
         self.loaded_stress_summary = None;
         self.loaded_singular_naming = None;
         self.mesh_study_report = None;
+        // Auto-restore the record's numbers only when the saved results
+        // file agrees with the record on both run_id and results_hash;
+        // any missing file or mismatch fails closed (numbers stay unloaded).
+        let mut restore_failure: Option<String> = None;
+        if let Some(record) = self
+            .doc
+            .engineering
+            .as_ref()
+            .and_then(|engineering| engineering.last_analysis.as_ref())
+        {
+            match record.results_path.as_deref() {
+                None => restore_failure = Some("record has no results_path".to_string()),
+                Some(results_path) => {
+                    let raw_path = std::path::PathBuf::from(results_path);
+                    let resolved = if raw_path.is_absolute() {
+                        raw_path
+                    } else {
+                        path.parent()
+                            .unwrap_or_else(|| std::path::Path::new("."))
+                            .join(raw_path)
+                    };
+                    match WorkflowResults::load(&resolved) {
+                        Ok(loaded) => {
+                            let loaded_run_id = loaded
+                                .provenance
+                                .as_ref()
+                                .map(|p| p.run_id.as_str())
+                                .unwrap_or(loaded.run.receipt.run_id.as_str());
+                            let loaded_hash = loaded
+                                .provenance
+                                .as_ref()
+                                .map(|p| p.results_hash.as_str())
+                                .unwrap_or(loaded.run.receipt.results_hash.as_str());
+                            if loaded_run_id == record.run_id
+                                && loaded_hash == record.results_hash
+                            {
+                                let (naming, summary) = stress_singularity_summary(&loaded);
+                                self.loaded_singular_naming = Some(naming);
+                                self.loaded_stress_summary = Some(summary);
+                                self.loaded_mesh_quality =
+                                    Some(loaded.scene.mesh.quality_report());
+                                self.results_path_text = resolved.display().to_string();
+                                self.loaded_results = Some(loaded);
+                            } else {
+                                restore_failure = Some(format!(
+                                    "results file run_id/results_hash ({loaded_run_id}/{loaded_hash}) does not match record ({}/{})",
+                                    record.run_id, record.results_hash
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            restore_failure = Some(format!(
+                                "results file '{}' could not be loaded: {err}",
+                                resolved.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         // Reconstruct freshness from the persisted record binding alone
         // (slice 07 §5.2): bound+matching => Current, bound+moved =>
         // Stale naming the axis, legacy unbound => Unverified, no
-        // record => NoAnalysis. Results numbers are not loaded here.
+        // record => NoAnalysis. A Current record whose results could not
+        // be restored fails closed: never Current with no numbers.
         self.analysis_status = match self.doc.analysis_freshness() {
             AnalysisFreshness::NoAnalysis => AnalysisStatus::NoAnalysis,
-            AnalysisFreshness::Current => AnalysisStatus::Current {
-                geometry_hash: self.geometry_hash(),
-                setup_hash: self.setup_hash(),
-            },
+            AnalysisFreshness::Current => {
+                if let Some(reason) = restore_failure {
+                    AnalysisStatus::Stale {
+                        reason: format!("Stored analysis result not restored: {reason}"),
+                    }
+                } else if self.loaded_results.is_none() {
+                    AnalysisStatus::Stale {
+                        reason: "Stored analysis result not restored: no results_path or file."
+                            .to_string(),
+                    }
+                } else {
+                    AnalysisStatus::Current {
+                        geometry_hash: self.geometry_hash(),
+                        setup_hash: self.setup_hash(),
+                    }
+                }
+            }
             AnalysisFreshness::Stale { reasons } => AnalysisStatus::Stale {
                 reason: reasons.join("; "),
             },
@@ -2064,7 +2156,7 @@ impl CadPanelState {
                         let (lbl, tone) = match &self.analysis_status {
                             AnalysisStatus::NoAnalysis => ("NO ANALYSIS", BadgeTone::Neutral),
                             AnalysisStatus::Current { .. } => ("CURRENT", BadgeTone::Success),
-                            AnalysisStatus::Stale { .. } => ("STALE", BadgeTone::Warning),
+                            AnalysisStatus::Stale { .. } | AnalysisStatus::StaleBound { .. } => ("STALE", BadgeTone::Warning),
                             AnalysisStatus::Failed { .. } => ("FAILED", BadgeTone::Error),
                             AnalysisStatus::Unverified { .. } => ("UNVERIFIED", BadgeTone::Warning),
                         };
@@ -2179,7 +2271,21 @@ impl CadPanelState {
             let mut clr_mm = self.l_bracket.edge_clearance_m * 1000.0;
             let mut load_n = self.l_bracket.load_magnitude_n;
 
-            changed |= ui_kit::property_slider(ui, "Base Length", &mut len_mm, 30.0..=200.0, " mm", t).changed();
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Base Length").size(11.5).color(t.text_secondary));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let r = ui.add(
+                            egui::DragValue::new(&mut len_mm)
+                                .range(30.0..=200.0)
+                                .speed(0.5)
+                                .suffix(" mm"),
+                        );
+                        changed |= r.changed();
+                    });
+                });
+            });
             changed |= ui_kit::property_slider(ui, "Base Width", &mut wid_mm, 20.0..=120.0, " mm", t).changed();
             changed |= ui_kit::property_slider(ui, "Base Thickness", &mut bth_mm, 3.0..=30.0, " mm", t).changed();
             changed |= ui_kit::property_slider(ui, "Wall Height", &mut wh_mm, 20.0..=150.0, " mm", t).changed();
@@ -2829,7 +2935,7 @@ impl CadPanelState {
                     ui_kit::status_badge(ui, "CURRENT", BadgeTone::Success, t);
                     ui.monospace(format!("geom={:.12} setup={:.12}", geometry_hash, setup_hash));
                 }
-                AnalysisStatus::Stale { reason } => {
+                AnalysisStatus::Stale { reason } | AnalysisStatus::StaleBound { reason, .. } => {
                     ui_kit::status_badge(ui, "STALE", BadgeTone::Warning, t);
                     ui.label(egui::RichText::new(reason).color(t.warning));
                 }
@@ -4092,7 +4198,7 @@ mod tests {
         panel.save_document(&path).unwrap();
         panel.open_document(&path).unwrap();
         match &panel.analysis_status {
-            AnalysisStatus::Stale { reason } => {
+            AnalysisStatus::Stale { reason } | AnalysisStatus::StaleBound { reason, .. } => {
                 assert!(reason.contains("document"), "{reason}")
             }
             other => panic!("expected Stale, got {other:?}"),
@@ -4235,7 +4341,7 @@ mod tests {
             Some("body-b")
         ));
         match &status {
-            AnalysisStatus::Stale { reason } => {
+            AnalysisStatus::Stale { reason } | AnalysisStatus::StaleBound { reason, .. } => {
                 assert!(reason.contains("exact_body_changed"), "{reason}");
                 assert!(reason.contains("body-a") && reason.contains("body-b"), "{reason}");
             }

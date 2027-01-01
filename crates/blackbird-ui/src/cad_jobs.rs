@@ -278,6 +278,7 @@ pub enum CadJobOutput {
         snapshot: JobSnapshot,
         results_path: PathBuf,
         results: Box<WorkflowResults>,
+        record: Option<blackbird_cad::document_kernel::AnalysisRecord>,
     },
     MeshStudy {
         snapshot: JobSnapshot,
@@ -509,11 +510,18 @@ impl CadJobHandle {
                 cancel,
             ) {
                 Ok(report) => match WorkflowResults::load(&report.results_path) {
-                    Ok(results) => Ok(CadJobOutput::Analysis {
-                        snapshot: worker_snapshot,
-                        results_path: report.results_path,
-                        results: Box::new(results),
-                    }),
+                    Ok(results) => {
+                        let record = doc
+                            .engineering
+                            .as_ref()
+                            .and_then(|engineering| engineering.last_analysis.clone());
+                        Ok(CadJobOutput::Analysis {
+                            snapshot: worker_snapshot,
+                            results_path: report.results_path,
+                            results: Box::new(results),
+                            record,
+                        })
+                    }
                     Err(e) => Err(JobFailure::failed(format!(
                         "Analysis wrote results, but reload failed: {e}"
                     ))),

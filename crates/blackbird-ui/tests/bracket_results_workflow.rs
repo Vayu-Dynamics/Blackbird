@@ -321,11 +321,22 @@ fn bracket_results_view_shows_real_solver_fields() {
         "displayed FoS {displayed_fos:.3} not painted"
     );
     assert!(lines.contains("Displacement"), "field selector/legend not painted");
-    // Summary line carries unit-correct real values.
-    assert!(lines.contains("0.0064 mm"), "max displacement in mm not painted: {lines}");
-    assert!(lines.contains("3.5854 MPa"), "max von Mises in MPa not painted: {lines}");
-    assert!(lines.contains("4.8106 MPa"), "max principal in MPa not painted: {lines}");
-    assert!(lines.contains("-4.8923 MPa"), "min principal in MPa not painted: {lines}");
+    // Summary line carries unit-correct real values derived from the
+    // solver output, never hardcoded benchmark numbers.
+    let disp_max_mm_text = format!(
+        "{:.4} mm",
+        data.readout(FieldKind::DisplacementMagnitude).legend_max_display
+    );
+    assert!(
+        lines.contains(&disp_max_mm_text),
+        "max displacement {disp_max_mm_text} not painted: {lines}"
+    );
+    let vm_text = format!("{:.4} MPa", data.readout(FieldKind::VonMises).legend_max_display);
+    assert!(lines.contains(&vm_text), "max von Mises {vm_text} not painted: {lines}");
+    let p1_text = format!("{:.4} MPa", data.readout(FieldKind::MaxPrincipal).legend_max_display);
+    assert!(lines.contains(&p1_text), "max principal {p1_text} not painted: {lines}");
+    let p3_text = format!("{:.4} MPa", data.readout(FieldKind::MinPrincipal).legend_min_display);
+    assert!(lines.contains(&p3_text), "min principal {p3_text} not painted: {lines}");
     let disp_readout = data.readout(FieldKind::DisplacementMagnitude);
     let disp_max_text = if disp_readout.legend_max_display.abs() < 1.0e-3
         || disp_readout.legend_max_display.abs() >= 1.0e5

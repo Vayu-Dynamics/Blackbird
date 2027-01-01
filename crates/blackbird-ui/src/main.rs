@@ -8516,7 +8516,17 @@ fn empty_test_groups_apply_fresh_app_default_live_off() {
 /// explicitly, so a save/load round-trip preserves it.
 #[test]
 fn test_groups_save_load_round_trip_preserves_selection() {
-    let dir = std::env::temp_dir().join("blackbird_test_groups_roundtrip");
+    // Unique per-run directory: a shared one left a stale .bak behind and
+    // made the second save fail under Windows file-replacement rules.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "blackbird_test_groups_roundtrip_{}_{}",
+        std::process::id(),
+        stamp
+    ));
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("project.blackbird.json");
     // All ten selected (Live on) must survive save -> load, and the
@@ -8524,6 +8534,11 @@ fn test_groups_save_load_round_trip_preserves_selection() {
     let mut app = test_app(None, None);
     app.test_selected = [true; 10];
     app.save_project_file(&path);
+    assert!(
+        path.is_file(),
+        "save_project_file did not write '{}'",
+        path.display()
+    );
     let stored = Project::load(&path)
         .expect("saved project must load")
         .project
@@ -8548,6 +8563,7 @@ fn test_groups_save_load_round_trip_preserves_selection() {
     loaded2.open_project_file(&path);
     assert_eq!(loaded2.test_selected, DEFAULT_TEST_SELECTED);
     let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(Project::backup_path(&path));
     let _ = std::fs::remove_dir(&dir);
 }
 

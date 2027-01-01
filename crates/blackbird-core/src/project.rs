@@ -272,12 +272,28 @@ impl Project {
             }
             if path.exists() {
                 std::fs::copy(path, &backup_tmp)?;
+                // Windows `fs::copy` propagates read-only; clear it on the
+                // copy so the write handle and later rename can replace it.
+                let mut perms = std::fs::metadata(&backup_tmp)?.permissions();
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    std::fs::set_permissions(&backup_tmp, perms)?;
+                }
                 // `File::open` is read-only; Windows requires write access for
                 // `FlushFileBuffers` (`sync_all`).
                 std::fs::OpenOptions::new()
                     .write(true)
                     .open(&backup_tmp)?
                     .sync_all()?;
+                // Replacing an existing read-only backup fails on Windows;
+                // clear the flag first so the rename replaces it.
+                if backup.exists() {
+                    let mut bp = std::fs::metadata(&backup)?.permissions();
+                    if bp.readonly() {
+                        bp.set_readonly(false);
+                        std::fs::set_permissions(&backup, bp)?;
+                    }
+                }
                 std::fs::rename(&backup_tmp, &backup)?;
             }
             std::fs::rename(&tmp, path)?;
