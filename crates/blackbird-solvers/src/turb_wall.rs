@@ -99,7 +99,12 @@ pub fn sa_neg_source_and_nu_eff(
     let fv2 = 1.0 - chi / (1.0 + chi * fv1);
     let inv_k2_d2 = 1.0 / (SA_KAPPA * SA_KAPPA * d2);
     let s_tilde = (vorticity + nu_tilde * fv2 * inv_k2_d2).max(0.3 * vorticity);
-    let r = (nu_tilde * inv_k2_d2 / s_tilde.max(1.0e-30)).min(10.0);
+    let r = if s_tilde > 0.0 {
+        (nu_tilde * inv_k2_d2 / s_tilde).min(10.0)
+    } else {
+        // Per Spalart-Allmaras definition, r saturates at 10 when modified vorticity vanishes.
+        10.0
+    };
     let g = r + SA_CW2 * (r.powi(6) - r);
     let cw3_6 = SA_CW3.powi(6);
     let fw = g * ((1.0 + cw3_6) / (g.powi(6) + cw3_6)).powf(1.0 / 6.0);
