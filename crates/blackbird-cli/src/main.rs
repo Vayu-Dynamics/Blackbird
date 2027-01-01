@@ -211,6 +211,9 @@ enum Commands {
         /// mode). Without it a refused --check-dims exits 6 (budget).
         #[arg(long)]
         demonstrate_refusal: bool,
+        /// Include dynamic CUDA PTX runtime probe report (`blackbird-gpu --features cuda-ptx`)
+        #[arg(long)]
+        cuda: bool,
     },
     /// Detect the hardware tier and print the one-line banner
     Tier,
@@ -473,6 +476,11 @@ enum Commands {
     Cluster {
         #[command(subcommand)]
         action: ClusterCommands,
+    },
+    /// General MNA circuit solver (`blackbird-circuit`, E4)
+    Circuit {
+        #[command(subcommand)]
+        action: CircuitCommands,
     },
     /// Personalised launcher: profiles, module selection, RAM estimate
     Launcher {
@@ -1125,9 +1133,45 @@ enum OptCommands {
 }
 
 #[derive(Subcommand)]
+enum CircuitCommands {
+    /// Solve DC operating point from a JSON netlist
+    Dc {
+        /// Path to JSON netlist (`{ "n_nodes": ..., "elements": [...] }`)
+        netlist: PathBuf,
+    },
+    /// Run backward-Euler transient sweep from a JSON netlist
+    Transient {
+        /// Path to JSON netlist
+        netlist: PathBuf,
+        /// Stop time in seconds (> 0)
+        #[arg(long)]
+        t_stop_s: f64,
+        /// Fixed step size in seconds (> 0, <= t_stop_s)
+        #[arg(long)]
+        dt_s: f64,
+    },
+    /// Run small-signal AC sweep from a JSON netlist
+    Ac {
+        /// Path to JSON netlist
+        netlist: PathBuf,
+        /// Start frequency in Hz (> 0)
+        #[arg(long)]
+        f_start_hz: f64,
+        /// Stop frequency in Hz (> f_start_hz)
+        #[arg(long)]
+        f_stop_hz: f64,
+        /// Number of logarithmically spaced frequency points (>= 2)
+        #[arg(long, default_value_t = 10)]
+        points: usize,
+    },
+}
+
+#[derive(Subcommand)]
 enum ClusterCommands {
     /// Probe multi-GPU adapter inventory
     Inventory,
+    /// Probe optional native MPI runtime shared library (`--features mpi`)
+    MpiProbe,
     /// Partition an LBM domain into X-slabs across N ranks
     Partition {
         #[arg(long, default_value_t = 256)]
@@ -3058,7 +3102,8 @@ fn dispatch(cli: Cli) -> Result<()> {
             check_dims,
             bytes_per_cell,
             demonstrate_refusal,
-        } => cmd_gpu_info(check_dims.as_deref(), bytes_per_cell, demonstrate_refusal),
+            cuda,
+        } => cmd_gpu_info(check_dims.as_deref(), bytes_per_cell, demonstrate_refusal, cuda),
         Commands::Tier => cmd_tier(),
         Commands::Weather { lat, lon, out_dir, from_file } => {
             // Coordinates are refused by flag name before any file or
@@ -3562,6 +3607,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Multiphysics { action } => cmd_multiphysics(action),
         Commands::Opt { action } => cmd_opt(action),
         Commands::Cluster { action } => cmd_cluster(action),
+        Commands::Circuit { action } => cmd_circuit(action),
     }
 }
 
@@ -3637,6 +3683,11 @@ fn cmd_cfd(action: CfdCommands) -> Result<()> {
                     use_second_order_convection: second_order,
                     momentum_residual_tol: 0.0,
                     max_iterations: 0,
+                    limiter_kind: None,
+                    gradient_scheme: None,
+                    use_sa_neg: false,
+                    use_sst_sust: false,
+                    use_spalding_wall: false,
                 },
             )
             .map_err(|e| anyhow::anyhow!("solving Gmsh mesh ({geometry_source}): {e}"))?;
@@ -4430,11 +4481,114 @@ fn cmd_opt(action: OptCommands) -> Result<()> {
     }
 }
 
+fn cmd_circuit(action: CircuitCommands) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct CircuitNetlist {
+        n_nodes: usize,
+        elements: Vec<blackbird_circuit::Element>,
+    }
+    let load_circuit = |path: &Path| -> Result<blackbird_circuit::Circuit> {
+        let text = read_input(path, "circuit netlist")?;
+        let net: CircuitNetlist = serde_json::from_str(&text)
+            .with_context(|| format!("parsing circuit netlist '{}'", path.display()))?;
+        anyhow::ensure!(net.n_nodes >= 1, "netlist n_nodes must be >= 1");
+        let mut c = blackbird_circuit::Circuit::new(net.n_nodes);
+        for el in net.elements {
+            c.add(el);
+        }
+        Ok(c)
+    };
+    match action {
+        CircuitCommands::Dc { netlist } => {
+            let circuit = load_circuit(&netlist)?;
+            let voltages_v = circuit.dc_operating_point()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "analysis": "dc",
+                    "n_nodes": circuit.n_nodes,
+                    "mna_solution": voltages_v,
+                    "note": "entries 0..n_nodes-1 are node voltages [V] (ground node 0 excluded); trailing entries are branch currents [A]",
+                }))?
+            );
+            Ok(())
+        }
+        CircuitCommands::Transient {
+            netlist,
+            t_stop_s,
+            dt_s,
+        } => {
+            anyhow::ensure!(t_stop_s.is_finite() && t_stop_s > 0.0, "--t-stop-s must be > 0");
+            anyhow::ensure!(
+                dt_s.is_finite() && dt_s > 0.0 && dt_s <= t_stop_s,
+                "--dt-s must be finite and in (0, t_stop_s]"
+            );
+            let steps = (t_stop_s / dt_s).ceil() as usize;
+            anyhow::ensure!(steps <= 100_000, "transient exceeds 100,000 steps (got {steps})");
+            let circuit = load_circuit(&netlist)?;
+            let mut state = blackbird_circuit::TransientState::new();
+            let mut trace = Vec::with_capacity(steps);
+            for _ in 0..steps {
+                let v = circuit.transient_step(
+                    &mut state,
+                    dt_s,
+                    blackbird_circuit::Integration::BackwardEuler,
+                )?;
+                trace.push(serde_json::json!({ "t_s": state.time(), "mna_solution": v }));
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "analysis": "transient",
+                    "dt_s": dt_s,
+                    "steps": steps,
+                    "trace": trace,
+                }))?
+            );
+            Ok(())
+        }
+        CircuitCommands::Ac {
+            netlist,
+            f_start_hz,
+            f_stop_hz,
+            points,
+        } => {
+            anyhow::ensure!(f_start_hz.is_finite() && f_start_hz > 0.0, "--f-start-hz must be > 0");
+            anyhow::ensure!(
+                f_stop_hz.is_finite() && f_stop_hz > f_start_hz,
+                "--f-stop-hz must exceed --f-start-hz"
+            );
+            anyhow::ensure!((2..=10_000).contains(&points), "--points must be in 2..=10000");
+            let circuit = load_circuit(&netlist)?;
+            let log_lo = f_start_hz.ln();
+            let log_hi = f_stop_hz.ln();
+            let freqs: Vec<f64> = (0..points)
+                .map(|i| (log_lo + (log_hi - log_lo) * (i as f64) / ((points - 1) as f64)).exp())
+                .collect();
+            let resp = circuit.ac_sweep(&freqs)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "analysis": "ac",
+                    "frequencies_hz": freqs,
+                    "response_re_im": resp,
+                }))?
+            );
+            Ok(())
+        }
+    }
+}
+
 fn cmd_cluster(action: ClusterCommands) -> Result<()> {
     match action {
         ClusterCommands::Inventory => {
             let inv = blackbird_cluster::probe_multi_gpu_inventory();
             println!("{}", serde_json::to_string_pretty(&inv)?);
+            Ok(())
+        }
+        ClusterCommands::MpiProbe => {
+            let report = blackbird_cluster::probe_mpi_runtime();
+            println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
         ClusterCommands::Partition { nx, ny, nz, ranks } => {
@@ -6844,7 +6998,12 @@ fn cmd_aircraft_test(scene_file: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cmd_gpu_info(check_dims: Option<&str>, bytes_per_cell: u64, demonstrate_refusal: bool) -> Result<()> {
+fn cmd_gpu_info(
+    check_dims: Option<&str>,
+    bytes_per_cell: u64,
+    demonstrate_refusal: bool,
+    cuda: bool,
+) -> Result<()> {
     let adapter = probe_gpu()?;
     let budget_check = if let Some(dims_str) = check_dims {
         let parts: Vec<u64> = dims_str
@@ -6863,10 +7022,13 @@ fn cmd_gpu_info(check_dims: Option<&str>, bytes_per_cell: u64, demonstrate_refus
         serde_json::json!({ "status": "not_requested" })
     };
 
-    let out = serde_json::json!({
+    let mut out = serde_json::json!({
         "adapter": adapter,
         "vram_governor": budget_check,
     });
+    if cuda {
+        out["cuda_ptx"] = serde_json::to_value(blackbird_gpu::probe_cuda_ptx())?;
+    }
     let refused = out["vram_governor"]["status"].as_str() == Some("refused");
     println!("{}", serde_json::to_string_pretty(&out)?);
     if refused && !demonstrate_refusal {
@@ -7617,6 +7779,11 @@ fn run_parity_p4_p7_verification() -> serde_json::Value {
         use_second_order_convection: false,
         momentum_residual_tol: 0.0,
         max_iterations: 0,
+        limiter_kind: None,
+        gradient_scheme: None,
+        use_sa_neg: false,
+        use_sst_sust: false,
+        use_spalding_wall: false,
     })
     .map(|r| r.passed)
     .unwrap_or(false);
@@ -7637,6 +7804,11 @@ fn run_parity_p4_p7_verification() -> serde_json::Value {
         use_second_order_convection: false,
         momentum_residual_tol: 0.0,
         max_iterations: 0,
+        limiter_kind: None,
+        gradient_scheme: None,
+        use_sa_neg: false,
+        use_sst_sust: false,
+        use_spalding_wall: false,
     });
     let block_ok = block_study.as_ref().map(|r| r.passed).unwrap_or(false);
     if let Ok(study) = &block_study {
