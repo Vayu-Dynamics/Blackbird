@@ -6727,6 +6727,95 @@ impl eframe::App for BlackbirdApp {
                         .id_salt("inspector_scroll")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
+                            // Workspace focus card: Model/Mesh/Setup share
+                            // panel visibility, so each workspace leads
+                            // with its own real content/actions here —
+                            // switching tabs visibly changes the shell.
+                            ui_kit::collapsible_card(ui, "card_workspace_focus", self.workspace.focus_card_title(), true, &t, density, |ui| {
+                                match self.workspace {
+                                    Workspace::Model => {
+                                        ui.monospace(format!("Case: {}", self.demo_scene.case_name));
+                                        if self.snapshot.bodies.is_empty() {
+                                            ui.small("Section display only — no assembly bodies in this scene.");
+                                        } else {
+                                            ui.monospace(format!("Bodies: {}", self.snapshot.bodies.len()));
+                                        }
+                                        let sz = self.snapshot.bbox_max - self.snapshot.bbox_min;
+                                        ui.monospace(format!("Bounds: {:.2} × {:.2} × {:.2} m", sz.x, sz.y, sz.z));
+                                        ui.small("Select a body in the outliner/viewport to edit it below.");
+                                        if ui_kit::secondary_button(ui, "CAD/CAE Bracket Workbench…", &t, density).clicked() {
+                                            self.dispatch_action(ActionId::CadBracketWorkbench);
+                                        }
+                                        if ui_kit::secondary_button(ui, "Materials Library…", &t, density).clicked() {
+                                            self.dispatch_action(ActionId::MaterialsLibrary);
+                                        }
+                                    }
+                                    Workspace::Mesh => {
+                                        ui.monospace(format!(
+                                            "Display mesh: {} vertices, {} triangles",
+                                            self.snapshot.mesh_vertices.len(),
+                                            self.snapshot.mesh_indices.len() / 3
+                                        ));
+                                        ui.checkbox(&mut self.show_wireframe, "Wireframe (W)");
+                                        match &self.demo_scene.mesh {
+                                            Some(spec) => {
+                                                let blackbird_core::MeshSizeField::Uniform { h_max, h_min } = spec.size_field;
+                                                ui.monospace(format!("Scene Gmsh size: h_max {h_max} m, h_min {}", h_min.map(|v| format!("{v} m")).unwrap_or_else(|| "—".to_string())));
+                                                ui.monospace(format!("Physical groups: {}", spec.physical_groups.len()));
+                                            }
+                                            None => {
+                                                ui.small("This scene carries no Gmsh mesh spec. Bracket sizing/quality lives in the CAD/CAE Bracket Workbench.");
+                                            }
+                                        }
+                                        if ui_kit::secondary_button(ui, "Named Selections…", &t, density).clicked() {
+                                            self.dispatch_action(ActionId::NamedSelections);
+                                        }
+                                        if ui_kit::secondary_button(ui, "Test Selection…", &t, density).clicked() {
+                                            self.dispatch_action(ActionId::TestSelection);
+                                        }
+                                        if ui_kit::secondary_button(ui, "CAD/CAE Bracket Workbench…", &t, density).clicked() {
+                                            self.dispatch_action(ActionId::CadBracketWorkbench);
+                                        }
+                                    }
+                                    Workspace::Setup => {
+                                        let op = &self.demo_scene.operating_point;
+                                        ui.monospace(format!("Case: {}", self.demo_scene.case_name));
+                                        ui.monospace(format!("Solver: {}", self.demo_scene.solver.name()));
+                                        ui.monospace(format!("alpha {:.2} deg · Re {:.3e} · Mach {:.3} · Ncrit {:.1}", op.angle_of_attack_deg, op.reynolds_number, op.mach, op.n_crit));
+                                        ui.small("Operating point comes from the scene file; geometry edits are in Model → Selection.");
+                                        if ui.add_enabled(!self.solve_state.is_active(), egui::Button::new("Solve Current Scene")).clicked() {
+                                            self.dispatch_action(ActionId::SolveCurrentScene);
+                                        }
+                                        if ui_kit::secondary_button(ui, "Preferences…", &t, density).clicked() {
+                                            self.dispatch_action(ActionId::Preferences);
+                                        }
+                                    }
+                                    Workspace::Solve => {
+                                        ui.small("Run control and residuals are in the bottom dock.");
+                                        if ui_kit::secondary_button(ui, "Show Residuals Tab", &t, density).clicked() {
+                                            self.dispatch_action(ActionId::SelectBottomTab(BottomTab::Residuals));
+                                        }
+                                    }
+                                    Workspace::Results => {
+                                        if self.shown_receipt().is_some() {
+                                            ui.small("Receipt headline and gates are in Results & Gates below; Cp is in the bottom dock.");
+                                        } else {
+                                            ui.small("No run open yet — solve the current scene or open a saved run.");
+                                        }
+                                        if ui_kit::secondary_button(ui, "Show Cp Plot Tab", &t, density).clicked() {
+                                            self.dispatch_action(ActionId::SelectBottomTab(BottomTab::CpPlot));
+                                        }
+                                    }
+                                    Workspace::Agent => {
+                                        ui.small("Agent session and script console are in the bottom dock.");
+                                        if ui_kit::secondary_button(ui, "Show Agent Tab", &t, density).clicked() {
+                                            self.dispatch_action(ActionId::SelectBottomTab(BottomTab::Agent));
+                                        }
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+
                             // Results & Gates Card
                             ui_kit::collapsible_card(ui, "card_results_gates", "Results & Gates", true, &t, density, |ui| {
                                 if let Some(r) = self.shown_receipt() {

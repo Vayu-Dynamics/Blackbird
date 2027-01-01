@@ -60,8 +60,8 @@ impl Workspace {
     pub fn hint(&self) -> &'static str {
         match self {
             Workspace::Model => "Geometry, outliner and inspector",
-            Workspace::Mesh => "Sizing, quality and named selections",
-            Workspace::Setup => "Physics, solver settings, accuracy tier",
+            Workspace::Mesh => "Display mesh, wireframe and named selections",
+            Workspace::Setup => "Solver and operating point for the current scene",
             Workspace::Solve => "Run control, residuals and governor meters",
             Workspace::Results => "Contours, probes and saved-run receipts",
             Workspace::Agent => "Agent session, tool calls and script console",
@@ -86,6 +86,22 @@ impl Workspace {
     /// Whether the bottom panel shows residuals (Solve) vs plots (Results).
     pub fn bottom_is_residuals(&self) -> bool {
         matches!(self, Workspace::Solve)
+    }
+
+    /// Title of the workspace focus card at the top of the inspector.
+    /// Model/Mesh/Setup share panel visibility, so this card is what
+    /// makes switching between them visibly change the shell: each
+    /// workspace leads with its own real content and actions (rendered
+    /// in `main.rs`), not the same cards in the same order.
+    pub fn focus_card_title(&self) -> &'static str {
+        match self {
+            Workspace::Model => "Model — geometry",
+            Workspace::Mesh => "Mesh — display mesh & selections",
+            Workspace::Setup => "Setup — solver & operating point",
+            Workspace::Solve => "Solve — run control",
+            Workspace::Results => "Results — receipt & plots",
+            Workspace::Agent => "Agent — session",
+        }
     }
 
     /// Parse a workspace by name (CLI `--workspace <name>`). Case-insensitive,
@@ -450,17 +466,17 @@ mod tests {
                 w.bottom_is_residuals(),
             )
         };
-        // Model/Mesh/Setup share a layout by design; Solve, Results and
-        // Agent must each differ from Model and from each other, so
-        // switching to them visibly changes the shell.
-        assert_eq!(layout(Workspace::Model), layout(Workspace::Mesh));
-        assert_eq!(layout(Workspace::Model), layout(Workspace::Setup));
-        for w in [Workspace::Solve, Workspace::Results, Workspace::Agent] {
-            assert_ne!(layout(w), layout(Workspace::Model), "{w:?} vs Model");
+        // Model/Mesh/Setup share panel visibility, so the focus card
+        // is the visible difference: layout + focus title must differ
+        // for every pair of workspaces, or a tab click does nothing
+        // the user can see.
+        let visible = |w: Workspace| (layout(w), w.focus_card_title());
+        for (i, a) in Workspace::ALL.iter().enumerate() {
+            for b in &Workspace::ALL[i + 1..] {
+                assert_ne!(visible(*a), visible(*b), "{a:?} vs {b:?} look identical");
+                assert_ne!(a.hint(), b.hint(), "{a:?} vs {b:?} hint");
+            }
         }
-        assert_ne!(layout(Workspace::Solve), layout(Workspace::Results));
-        assert_ne!(layout(Workspace::Solve), layout(Workspace::Agent));
-        assert_ne!(layout(Workspace::Results), layout(Workspace::Agent));
     }
 
     #[test]
