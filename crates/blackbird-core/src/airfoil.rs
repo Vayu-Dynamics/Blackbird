@@ -345,7 +345,14 @@ impl Airfoil {
     /// likewise sit at x/c = 0 and the trailing edge at x/c = 1, each
     /// within the same 1%-of-chord tolerance; a file truncated short
     /// of either end is refused rather than solved as a section it
-    /// is not. The upper surface must also stay at or above the lower
+    /// is not. The chord line must likewise sit on the z = 0 datum:
+    /// the leading-edge datum (midpoint of any blunt LE face) within
+    /// 2% of chord of z = 0, and the trailing-edge datum (midpoint
+    /// of the two TE points) within 2% of chord of the leading-edge
+    /// datum, so a section shifted or rotated in z is refused rather
+    /// than solved at an incidence it does not declare; camber
+    /// mid-chord and a blunt face's span are not datum and stay
+    /// legal. The upper surface must also stay at or above the lower
     /// surface, allowing 0.1%-of-chord rounding: a file whose surfaces
     /// cross (negative thickness, e.g. swapped surfaces) is refused
     /// rather than solved as a self-intersecting section, while zero
@@ -504,8 +511,8 @@ impl Airfoil {
         // panels around it, the CST fit anchors its shape functions at
         // it, and CAD lofts scale by the declared chord. A file
         // truncated short of the nose used to parse and solve as a
-        // section whose chord starts mid-airfoil. No z limit: a blunt
-        // vertical leading-edge face at x = 0 is a legal section.
+        // section whose chord starts mid-airfoil. The z datum is
+        // checked with the trailing edge below.
         let foremost = points[le_idx];
         if foremost[0] > X_TOLERANCE {
             return Err(AirfoilError::InvalidDatFormat(format!(
@@ -523,7 +530,8 @@ impl Airfoil {
         // TE gap, and CAD lofts scale by the declared chord. A file
         // truncated short of full chord (on either surface) used to parse
         // and solve as a section it is not. No z-gap limit: a blunt or
-        // open trailing edge is a legal section.
+        // open trailing edge is a legal section; its midpoint is the
+        // TE datum checked next.
         let first = points.first().copied().unwrap_or([0.0, 0.0]);
         let last = points.last().copied().unwrap_or([0.0, 0.0]);
         if first[0] < 1.0 - X_TOLERANCE || last[0] < 1.0 - X_TOLERANCE {
@@ -531,6 +539,34 @@ impl Airfoil {
                 "trailing edge is not at x/c = 1: first point ({}, {}) and last \
                  point ({}, {}) must both reach full chord",
                 first[0], first[1], last[0], last[1]
+            )));
+        }
+
+        // The chord line must sit on the z = 0 datum, mirroring the
+        // x checks above: everything downstream takes incidence and
+        // quarter-chord moments from that datum, so a section shifted
+        // or rotated in z used to parse and solve at an incidence it
+        // does not declare. The datum at each end is a midpoint, not
+        // an endpoint: a blunt LE face or open TE spans a z range
+        // whose centre is the chord line, and camber mid-chord is
+        // not datum at all. The LE datum must sit within 2% of chord
+        // of z = 0 (a shifted section) and the TE datum within 2% of
+        // chord of the LE datum (a rotated one); the TE bound is
+        // relative so a drooped section, whose TE datum sits below
+        // z = 0 by design, stays legal.
+        const Z_DATUM_TOLERANCE: f64 = 0.02;
+        let le_z: Vec<f64> = points
+            .iter()
+            .filter(|point| point[0] == foremost[0])
+            .map(|point| point[1])
+            .collect();
+        let le_datum = (le_z.iter().copied().fold(f64::INFINITY, f64::min)
+            + le_z.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+            / 2.0;
+        let te_datum = (first[1] + last[1]) / 2.0;
+        if le_datum.abs() > Z_DATUM_TOLERANCE || (te_datum - le_datum).abs() > Z_DATUM_TOLERANCE {
+            return Err(AirfoilError::InvalidDatFormat(format!(
+                "chord line is not on the z/c = 0 datum: leading-edge                  datum z/c {le_datum} and trailing-edge datum z/c                  {te_datum} must both sit on it within 2% of chord"
             )));
         }
 
@@ -1029,5 +1065,43 @@ mod tests {
         let lednicer =
             "Test Lednicer\n3. 3.\n0.0 0.0\n0.5 0.05\n1.0 0.0\n0.0 0.0\n0.5 -0.05\n1.0 0.0\n";
         assert_eq!(Airfoil::from_uiuc_dat(lednicer).unwrap().points.len(), 5);
+    }
+
+    #[test]
+    fn uiuc_dat_off_chord_line_datum_is_refused() {
+        // x normalization alone does not pin the chord line to z = 0:
+        // a section shifted or rotated in z used to parse and solve
+        // as if its chord line were the datum, moving the panel
+        // solver's incidence and quarter-chord moment reference.
+        for shifted in [
+            // Selig, whole section shifted +0.1 chord in z.
+            "Test Selig\n1.0 0.1\n0.5 0.15\n0.0 0.1\n0.5 0.05\n0.8 0.08\n1.0 0.1\n",
+            // Selig, rotated about the leading edge: TE datum +0.05.
+            "Test Selig\n1.0 0.05\n0.5 0.075\n0.0 0.0\n0.5 -0.025\n0.8 0.03\n1.0 0.05\n",
+            // Lednicer, whole section shifted -0.1 chord in z.
+            "Test Lednicer\n3. 3.\n0.0 -0.1\n0.5 -0.05\n1.0 -0.1\n0.0 -0.1\n0.5 -0.15\n1.0 -0.1\n",
+        ] {
+            let err = Airfoil::from_uiuc_dat(shifted)
+                .expect_err("an off-datum chord line is refused, not solved as z = 0");
+            assert!(err.to_string().contains("chord line"), "{err}");
+        }
+        // Controls: camber mid-chord is not datum, a blunt LE/TE face
+        // is judged by its midpoint, the drooped section the crossing
+        // check accepts stays legal, and a sub-tolerance shift parses.
+        for legal in [
+            // Cambered: mid-chord z well above 0, LE/TE on datum.
+            "Test Selig\n1.0 0.0\n0.5 0.09\n0.0 0.0\n0.5 0.01\n0.8 0.005\n1.0 0.0\n",
+            // Blunt LE face spanning z = +/-0.03, blunt TE +/-0.03.
+            "Test Selig\n1.0 0.03\n0.5 0.05\n0.0 0.03\n0.0 -0.03\n0.5 -0.05\n1.0 -0.03\n",
+            // Drooped section (LE z = -0.01, TE midpoint -0.025).
+            "Test Selig\n1.0 -0.02\n0.5 0.01\n0.0 -0.01\n0.5 -0.04\n0.8 -0.03\n1.0 -0.03\n",
+            // Shifted +0.01, inside the 2%-of-chord tolerance.
+            "Test Selig\n1.0 0.01\n0.5 0.06\n0.0 0.01\n0.5 -0.04\n0.8 -0.01\n1.0 0.01\n",
+        ] {
+            assert!(
+                Airfoil::from_uiuc_dat(legal).is_ok(),
+                "legal section refused: {legal}"
+            );
+        }
     }
 }
