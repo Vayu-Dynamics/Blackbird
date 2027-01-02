@@ -2032,6 +2032,25 @@ impl CadDocument {
     }
 
     pub fn load_json(json: &str) -> Result<Self, DocumentError> {
+        // Refuse duplicate JSON keys on the raw text, before serde's
+        // last-wins parse silently drops the earlier occurrence (part
+        // parameters and topological-name anchors are maps, so a second
+        // entry would replace the first). Guarding here covers every
+        // caller -- CLI, GUI and tests -- not just callers that
+        // pre-check. `blackbird-cad` already depends on
+        // `blackbird-core`, which re-exports the scanner for exactly
+        // this purpose, so no new crate edge is needed.
+        if let Some((key, line, column)) = blackbird_core::duplicate_json_key(json) {
+            return Err(DocumentError::InvalidParameter {
+                name: "document".into(),
+                message: format!(
+                    "document contains duplicate JSON key `{key}` at line {line}, \
+                     column {column}: serde keeps only the last occurrence, so the \
+                     earlier `{key}` would be silently dropped; keep exactly one \
+                     `{key}` per object"
+                ),
+            });
+        }
         let document: Self =
             serde_json::from_str(json).map_err(|e| DocumentError::InvalidParameter {
                 name: "document".into(),
@@ -3269,6 +3288,27 @@ mod tests {
         value["parts"][0]["features"][0]["mystery"] = serde_json::json!(1);
         let err = CadDocument::load_json(&value.to_string()).unwrap_err();
         assert!(err.to_string().contains("mystery"), "{err}");
+    }
+
+    #[test]
+    fn load_json_refuses_duplicate_keys_by_name() {
+        let (doc, _, _) = doc_with_box();
+        let json = doc.save_json().unwrap();
+        // Duplicate a top-level key in the raw text: serde would keep
+        // only the last `schema_version` and silently drop the first.
+        let dup = json.replacen(
+            "\"schema_version\"",
+            "\"schema_version\": \"0.1.0\", \"schema_version\"",
+            1,
+        );
+        assert_ne!(dup, json, "fixture must actually duplicate the key");
+        let err = CadDocument::load_json(&dup).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("duplicate JSON key `schema_version`"), "{text}");
+        assert!(text.contains("line "), "{text}");
+        assert!(text.contains("column "), "{text}");
+        // The unduplicated document still loads.
+        CadDocument::load_json(&json).unwrap();
     }
 
     #[test]

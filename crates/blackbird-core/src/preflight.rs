@@ -3258,9 +3258,10 @@ fn preflight_core(scene: &CaseScene) -> PreflightReport {
                     ),
                 });
             }
-            if !compressible.diaphragm_fraction.is_finite()
+            if compressible.nozzle.is_none()
+                && (!compressible.diaphragm_fraction.is_finite()
                 || compressible.diaphragm_fraction <= 0.0
-                || compressible.diaphragm_fraction >= 1.0
+                || compressible.diaphragm_fraction >= 1.0)
             {
                 blockers.push(PreflightIssue {
                     code: "bad_compressible_input".to_string(),
@@ -3271,7 +3272,10 @@ fn preflight_core(scene: &CaseScene) -> PreflightReport {
                     ),
                 });
             }
-            for (side, rho, u, p) in [
+            for (side, rho, u, p) in if compressible.nozzle.is_some() {
+                Vec::new()
+            } else {
+                vec![
                 (
                     "left",
                     compressible.rho_left_kg_m3,
@@ -3284,7 +3288,8 @@ fn preflight_core(scene: &CaseScene) -> PreflightReport {
                     compressible.u_right_m_s,
                     compressible.p_right_pa,
                 ),
-            ] {
+                ]
+            } {
                 for (field, value) in [
                     (format!("rho_{side}_kg_m3"), rho),
                     (format!("u_{side}_m_s"), u),
@@ -3311,13 +3316,148 @@ fn preflight_core(scene: &CaseScene) -> PreflightReport {
                     }
                 }
             }
+
+            if let Some(nozzle) = &compressible.nozzle {
+                let bad = |blockers: &mut Vec<PreflightIssue>, message: String| {
+                    blockers.push(PreflightIssue {
+                        code: "bad_nozzle_input".to_string(),
+                        message,
+                    });
+                };
+                let profile = &nozzle.area_profile;
+                if profile.len() < 3 {
+                    bad(
+                        &mut blockers,
+                        format!(
+                            "solver.compressible.nozzle.area_profile has {} station(s): \
+                             a converging-diverging nozzle needs at least 3 (inlet, \
+                             throat, exit)",
+                            profile.len()
+                        ),
+                    );
+                } else {
+                    if profile.first().is_some_and(|pt| pt.x_fraction != 0.0)
+                        || profile.last().is_some_and(|pt| pt.x_fraction != 1.0)
+                    {
+                        bad(
+                            &mut blockers,
+                            "solver.compressible.nozzle.area_profile must start at \
+                             x_fraction 0.0 and end at 1.0 so the inlet and exit \
+                             areas are stated, not extrapolated"
+                                .to_string(),
+                        );
+                    }
+                    for (i, pt) in profile.iter().enumerate() {
+                        if !pt.x_fraction.is_finite()
+                            || !(0.0..=1.0).contains(&pt.x_fraction)
+                            || (i > 0 && pt.x_fraction <= profile[i - 1].x_fraction)
+                        {
+                            bad(
+                                &mut blockers,
+                                format!(
+                                    "solver.compressible.nozzle.area_profile[{i}].x_fraction \
+                                     is {}: stations must be finite, in [0, 1] and strictly \
+                                     increasing",
+                                    pt.x_fraction
+                                ),
+                            );
+                        }
+                        if !pt.area_m2.is_finite() || pt.area_m2 <= 0.0 {
+                            bad(
+                                &mut blockers,
+                                format!(
+                                    "solver.compressible.nozzle.area_profile[{i}].area_m2 is \
+                                     {}: every area must be positive and finite",
+                                    pt.area_m2
+                                ),
+                            );
+                        }
+                    }
+                    if let Some((throat, _)) = profile
+                        .iter()
+                        .enumerate()
+                        .min_by(|a, b| a.1.area_m2.total_cmp(&b.1.area_m2))
+                    {
+                        let falls = profile[..throat]
+                            .windows(2)
+                            .all(|w| w[1].area_m2 <= w[0].area_m2);
+                        let rises = profile[throat..]
+                            .windows(2)
+                            .all(|w| w[1].area_m2 >= w[0].area_m2);
+                        if throat == 0 || throat == profile.len() - 1 || !falls || !rises {
+                            bad(
+                                &mut blockers,
+                                "solver.compressible.nozzle.area_profile has no single \
+                                 interior throat: areas must fall from the inlet to one \
+                                 interior minimum, then rise to the exit"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+                if !nozzle.inlet_total_pressure_pa.is_finite()
+                    || nozzle.inlet_total_pressure_pa <= 0.0
+                {
+                    bad(
+                        &mut blockers,
+                        format!(
+                            "solver.compressible.nozzle.inlet_total_pressure_pa is {}: set \
+                             a positive finite total (stagnation) pressure in Pa",
+                            nozzle.inlet_total_pressure_pa
+                        ),
+                    );
+                }
+                if !nozzle.inlet_total_temperature_k.is_finite()
+                    || nozzle.inlet_total_temperature_k <= 0.0
+                {
+                    bad(
+                        &mut blockers,
+                        format!(
+                            "solver.compressible.nozzle.inlet_total_temperature_k is {}: \
+                             set a positive finite total (stagnation) temperature in K",
+                            nozzle.inlet_total_temperature_k
+                        ),
+                    );
+                }
+                if let Some(back) = nozzle.back_pressure_pa {
+                    if !back.is_finite() || back <= 0.0 {
+                        bad(
+                            &mut blockers,
+                            format!(
+                                "solver.compressible.nozzle.back_pressure_pa is {back}: set \
+                                 a positive finite exit back pressure in Pa, or omit it \
+                                 for a transmissive exit"
+                            ),
+                        );
+                    } else if back >= nozzle.inlet_total_pressure_pa {
+                        bad(
+                            &mut blockers,
+                            format!(
+                                "solver.compressible.nozzle.back_pressure_pa is {back}, at or \
+                                 above the inlet total pressure {}: no flow can be driven \
+                                 through the nozzle",
+                                nozzle.inlet_total_pressure_pa
+                            ),
+                        );
+                    }
+                }
+            }
             warnings.push(PreflightIssue {
                 code: "operating_point_not_consumed".to_string(),
-                message: "solver 'compressible' is a 1D shock-tube Euler solve: it does \
+                message: if compressible.nozzle.is_some() {
+                    "solver 'compressible' with nozzle is a quasi-1D nozzle Euler solve: \
+                     it does not read operating_point (angle of attack, Reynolds number, \
+                     Mach, Ncrit) or an airfoil, and the diaphragm/left/right shock-tube \
+                     states are not consumed. The area profile and inlet total state \
+                     live in solver.compressible.nozzle"
+                        .to_string()
+                } else {
+                    "solver 'compressible' is a 1D shock-tube Euler solve: it does \
                           not read operating_point (angle of attack, Reynolds number, \
                           Mach, Ncrit) or an airfoil. The gas, tube, grid and initial \
                           left/right states live in solver.compressible"
-                    .to_string(),
+                        .to_string()
+                },
             });
         }
         SolverChoice::Structures { scene: struct_scene } => {
@@ -5798,6 +5938,12 @@ mod tests {
             report.warnings
         );
 
+        // A well-formed nozzle validates clean.
+        let report = preflight(&scene(
+            r#"{"nozzle":{"area_profile":[{"x_fraction":0.0,"area_m2":0.002},{"x_fraction":0.4,"area_m2":0.001},{"x_fraction":1.0,"area_m2":0.0017}],"inlet_total_pressure_pa":101325.0,"inlet_total_temperature_k":300.0}}"#,
+        ));
+        assert!(report.ok, "nozzle must validate: {:?}", report.blockers);
+
         for (json, code) in [
             (r#"{"gamma":1.0}"#, "bad_compressible_input"),
             (r#"{"gamma":2.5}"#, "bad_compressible_input"),
@@ -5813,6 +5959,12 @@ mod tests {
             (r#"{"cells":100001}"#, "compressible_grid_budget"),
             (r#"{"max_steps":0}"#, "compressible_grid_budget"),
             (r#"{"max_steps":2000001}"#, "compressible_grid_budget"),
+            (r#"{"nozzle":{"area_profile":[{"x_fraction":0.0,"area_m2":0.002},{"x_fraction":1.0,"area_m2":0.0017}],"inlet_total_pressure_pa":101325.0,"inlet_total_temperature_k":300.0}}"#, "bad_nozzle_input"),
+            (r#"{"nozzle":{"area_profile":[{"x_fraction":0.1,"area_m2":0.002},{"x_fraction":0.4,"area_m2":0.001},{"x_fraction":1.0,"area_m2":0.0017}],"inlet_total_pressure_pa":101325.0,"inlet_total_temperature_k":300.0}}"#, "bad_nozzle_input"),
+            (r#"{"nozzle":{"area_profile":[{"x_fraction":0.0,"area_m2":0.002},{"x_fraction":0.4,"area_m2":0.0},{"x_fraction":1.0,"area_m2":0.0017}],"inlet_total_pressure_pa":101325.0,"inlet_total_temperature_k":300.0}}"#, "bad_nozzle_input"),
+            (r#"{"nozzle":{"area_profile":[{"x_fraction":0.0,"area_m2":0.001},{"x_fraction":0.4,"area_m2":0.002},{"x_fraction":1.0,"area_m2":0.0017}],"inlet_total_pressure_pa":101325.0,"inlet_total_temperature_k":300.0}}"#, "bad_nozzle_input"),
+            (r#"{"nozzle":{"area_profile":[{"x_fraction":0.0,"area_m2":0.002},{"x_fraction":0.4,"area_m2":0.001},{"x_fraction":1.0,"area_m2":0.0017}],"inlet_total_pressure_pa":0.0,"inlet_total_temperature_k":300.0}}"#, "bad_nozzle_input"),
+            (r#"{"nozzle":{"area_profile":[{"x_fraction":0.0,"area_m2":0.002},{"x_fraction":0.4,"area_m2":0.001},{"x_fraction":1.0,"area_m2":0.0017}],"inlet_total_pressure_pa":101325.0,"inlet_total_temperature_k":300.0,"back_pressure_pa":101325.0}}"#, "bad_nozzle_input"),
         ] {
             let report = preflight(&scene(json));
             assert!(!report.ok, "{json} must be refused");

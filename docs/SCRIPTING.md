@@ -47,9 +47,9 @@ Defaults in `ScriptConfig` (`DaemonConfig.scripts`):
 
 ## 4. Examples (`scripts/examples/`)
 
-- [`polar_sweep.rn`](file:///F:/Blackbird/scripts/examples/polar_sweep.rn): Sweeps AoA `5..=15` step `1`, logs the `Cl/Cd` table, and returns `results_hash`.
-- [`refine_and_rerun.rn`](file:///F:/Blackbird/scripts/examples/refine_and_rerun.rn): Runs a polar; if `cl_max` misses target by `> 3%`, updates the operating point and re-runs once.
-- [`custom_wind.rn`](file:///F:/Blackbird/scripts/examples/custom_wind.rn): Defines a log-law wind profile `U(z)` with custom roughness `z0`, applies it to a scene, and submits a run.
+- [`polar_sweep.rn`](../scripts/examples/polar_sweep.rn): Sweeps AoA `5..=15` step `1`, logs the `Cl/Cd` table, and returns `results_hash`.
+- [`refine_and_rerun.rn`](../scripts/examples/refine_and_rerun.rn): Runs a polar; if `cl_max` misses target by `> 3%`, updates the operating point and re-runs once.
+- [`custom_wind.rn`](../scripts/examples/custom_wind.rn): Defines a log-law wind profile `U(z)` with custom roughness `z0`, applies it to a scene, and submits a run.
 
 ## 5. CLI & MCP Usage
 

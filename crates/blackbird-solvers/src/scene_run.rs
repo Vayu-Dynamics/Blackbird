@@ -16,7 +16,10 @@
 use std::cell::RefCell;
 use std::path::Path;
 
-use blackbird_core::scene::{AirfoilSource, HeadlineCoefficients, SolverChoice, sha256_hex};
+use blackbird_core::scene::{
+    AirfoilSource, CompressibleParams, HeadlineCoefficients, NozzleParams, SolverChoice,
+    sha256_hex,
+};
 use blackbird_core::{
     Airfoil, CaseScene, ComponentKind, ComponentParams, EngineKind, LbmParams, RansModelChoice,
     RansWallFunction, RunReceipt, WindField,
@@ -31,7 +34,10 @@ use crate::aircraft::{
     propeller_engine_names,
 };
 use crate::cht::{ChtConfig, solve_conjugate_heat_transfer};
-use crate::compressible::{IdealGas, Primitive, ShockTubeConfig, run_shock_tube};
+use crate::compressible::{
+    Boundary1d, Euler1dConfig, IdealGas, Primitive, Quasi1dArea, ShockTubeConfig, run_1d_euler,
+    run_shock_tube,
+};
 use crate::extension::{parse_solver_answer, SceneExtensionHost};
 use crate::hook_wire::{HookId, HostHooks, HookAddresses, resolve_hook_addresses};
 use crate::neuralfoil::NeuralFoilSurrogate;
@@ -48,6 +54,205 @@ use crate::unstructured_rans::{
     solve_unstructured_rans_cancellable_with_hooks,
 };
 use crate::vlm::{VlmWingConfig, solve_vlm_wing_with_options};
+
+
+/// Isentropic area ratio A/A* at Mach `m` (calorically perfect gas).
+fn nozzle_area_ratio(m: f64, gamma: f64) -> f64 {
+    let expo = (gamma + 1.0) / (2.0 * (gamma - 1.0));
+    (1.0 / m) * ((2.0 / (gamma + 1.0)) * (1.0 + 0.5 * (gamma - 1.0) * m * m)).powf(expo)
+}
+
+/// Inverts the area-Mach relation on the requested branch.
+fn nozzle_mach_from_area_ratio(ratio: f64, supersonic: bool, gamma: f64) -> f64 {
+    let (mut lo, mut hi) = if supersonic { (1.0, 20.0) } else { (1e-8, 1.0) };
+    for _ in 0..120 {
+        let mid = 0.5 * (lo + hi);
+        if (nozzle_area_ratio(mid, gamma) > ratio) == !supersonic {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Isentropic primitive state at Mach `m` from total pressure/temperature.
+fn nozzle_state_at_mach(
+    m: f64,
+    p0_pa: f64,
+    t0_k: f64,
+    gas: &IdealGas,
+) -> Result<Primitive, SceneRunError> {
+    let gamma = gas.gamma;
+    let temp = t0_k / (1.0 + 0.5 * (gamma - 1.0) * m * m);
+    let p = p0_pa * (temp / t0_k).powf(gamma / (gamma - 1.0));
+    let rho = p / (gas.r_gas * temp);
+    let u = m * (gamma * gas.r_gas * temp).sqrt();
+    Primitive::new(rho, u, p).map_err(|e| SceneRunError::Compressible(e.to_string()))
+}
+
+/// Piecewise-linear nozzle area at a length fraction.
+fn nozzle_area_at(nozzle: &NozzleParams, x_fraction: f64) -> f64 {
+    let profile = &nozzle.area_profile;
+    if x_fraction <= profile[0].x_fraction {
+        return profile[0].area_m2;
+    }
+    for w in profile.windows(2) {
+        if x_fraction <= w[1].x_fraction {
+            let t = (x_fraction - w[0].x_fraction) / (w[1].x_fraction - w[0].x_fraction);
+            return w[0].area_m2 + t * (w[1].area_m2 - w[0].area_m2);
+        }
+    }
+    profile[profile.len() - 1].area_m2
+}
+
+/// Quasi-1D nozzle run: choked isentropic initial profile evolved by
+/// `run_1d_euler` with the area source term. Returns the
+/// `compressible` results block; every reported Mach/pressure/mass
+/// flow is measured from the final snapshot, with the isentropic
+/// oracle beside it.
+fn run_nozzle(
+    compressible: &CompressibleParams,
+    nozzle: &NozzleParams,
+    gas: IdealGas,
+) -> Result<Value, SceneRunError> {
+    let gamma = gas.gamma;
+    let throat = nozzle
+        .area_profile
+        .iter()
+        .min_by(|a, b| a.area_m2.total_cmp(&b.area_m2))
+        .expect("preflight refused an empty profile");
+    let (throat_x, a_star) = (throat.x_fraction, throat.area_m2);
+    let cells = compressible.cells;
+    let length = compressible.length_m;
+    let area_at_x = |x_m: f64| nozzle_area_at(nozzle, x_m / length);
+    let quasi = Quasi1dArea::from_function(length, cells, area_at_x)
+        .map_err(|e| SceneRunError::Compressible(e.to_string()))?;
+    let dx = length / cells as f64;
+    let mut initial = Vec::with_capacity(cells);
+    for i in 0..cells {
+        let frac = (i as f64 + 0.5) / cells as f64;
+        let ratio = nozzle_area_at(nozzle, frac) / a_star;
+        let m = nozzle_mach_from_area_ratio(ratio, frac > throat_x, gamma);
+        initial.push(nozzle_state_at_mach(
+            m,
+            nozzle.inlet_total_pressure_pa,
+            nozzle.inlet_total_temperature_k,
+            &gas,
+        )?);
+    }
+    let inlet_mach_oracle =
+        nozzle_mach_from_area_ratio(nozzle_area_at(nozzle, 0.0) / a_star, false, gamma);
+    let inlet = nozzle_state_at_mach(
+        inlet_mach_oracle,
+        nozzle.inlet_total_pressure_pa,
+        nozzle.inlet_total_temperature_k,
+        &gas,
+    )?;
+    let exit_bc = match nozzle.back_pressure_pa {
+        Some(pressure_pa) => Boundary1d::SubsonicOutlet { pressure_pa },
+        None => Boundary1d::Transmissive,
+    };
+    let config = Euler1dConfig {
+        length_m: length,
+        cells,
+        cfl: compressible.cfl,
+        t_end_s: compressible.t_end_s,
+        max_steps: compressible.max_steps,
+        limiter: compressible.limiter,
+    };
+    let snap = run_1d_euler(
+        gas,
+        config,
+        &initial,
+        Boundary1d::FixedState(inlet),
+        exit_bc,
+        Some(quasi.clone()),
+    )
+    .map_err(|e| SceneRunError::Compressible(e.to_string()))?;
+
+    let mach = |w: &Primitive| {
+        w.mach(&gas)
+            .map_err(|e| SceneRunError::Compressible(e.to_string()))
+    };
+    let throat_cell = quasi
+        .cell_area_m2
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let mut mdot_min = f64::INFINITY;
+    let mut mdot_max = f64::NEG_INFINITY;
+    let mut max_mach = 0.0_f64;
+    for (i, w) in snap.primitive.iter().enumerate() {
+        let mdot = w.rho_kg_m3 * w.u_m_s * quasi.cell_area_m2[i];
+        mdot_min = mdot_min.min(mdot);
+        mdot_max = mdot_max.max(mdot);
+        max_mach = max_mach.max(mach(w)?);
+    }
+    let mdot_mid = 0.5 * (mdot_min + mdot_max);
+    let exit = snap.primitive[cells - 1];
+    let exit_mach = mach(&exit)?;
+    let exit_mach_oracle =
+        nozzle_mach_from_area_ratio(nozzle_area_at(nozzle, 1.0) / a_star, true, gamma);
+    let exit_oracle = nozzle_state_at_mach(
+        exit_mach_oracle,
+        nozzle.inlet_total_pressure_pa,
+        nozzle.inlet_total_temperature_k,
+        &gas,
+    )?;
+    // Choked mass flow: mdot = p0*A*/sqrt(T0) * sqrt(gamma/R) *
+    // (1 + (gamma-1)/2)^(-(gamma+1)/(2(gamma-1))).
+    let mdot_oracle = nozzle.inlet_total_pressure_pa * a_star
+        / nozzle.inlet_total_temperature_k.sqrt()
+        * (gamma / gas.r_gas).sqrt()
+        * (1.0 + 0.5 * (gamma - 1.0)).powf(-(gamma + 1.0) / (2.0 * (gamma - 1.0)));
+    Ok(json!({
+        "case": "nozzle",
+        "gas": {"gamma": compressible.gamma, "r_gas": compressible.r_gas},
+        "config": {
+            "length_m": length,
+            "cells": cells,
+            "cfl": compressible.cfl,
+            "t_end_s": compressible.t_end_s,
+            "max_steps": compressible.max_steps,
+            "limiter": compressible.limiter,
+            "area_profile": nozzle.area_profile.iter().map(|pt| json!({
+                "x_fraction": pt.x_fraction, "area_m2": pt.area_m2
+            })).collect::<Vec<_>>(),
+            "inlet_total_pressure_pa": nozzle.inlet_total_pressure_pa,
+            "inlet_total_temperature_k": nozzle.inlet_total_temperature_k,
+            "back_pressure_pa": nozzle.back_pressure_pa,
+            "dx_m": dx,
+        },
+        "snapshot": {
+            "time_s": snap.time_s,
+            "steps": snap.steps,
+            "min_dt_s": snap.min_dt_s,
+            "mass": snap.mass,
+            "total_energy_j": snap.total_energy_j,
+            "positivity_retries": snap.positivity_retries,
+        },
+        "diagnostics": {
+            "inlet_mach": mach(&snap.primitive[0])?,
+            "throat_mach": mach(&snap.primitive[throat_cell])?,
+            "exit_mach": exit_mach,
+            "max_mach": max_mach,
+            "supersonic_exit": exit_mach > 1.0,
+            "exit_pressure_pa": exit.p_pa,
+            "exit_velocity_m_s": exit.u_m_s,
+            "mass_flow_kg_s": mdot_mid,
+            "mass_flow_spread": (mdot_max - mdot_min) / mdot_mid,
+            "isentropic_oracle": {
+                "inlet_mach": inlet_mach_oracle,
+                "exit_mach_supersonic_branch": exit_mach_oracle,
+                "exit_pressure_pa": exit_oracle.p_pa,
+                "choked_mass_flow_kg_s": mdot_oracle,
+            },
+        },
+    }))
+}
 
 #[derive(Debug, Error)]
 pub enum SceneRunError {
@@ -726,12 +931,21 @@ fn gate_note_for(scene: &CaseScene, results: &Value) -> blackbird_core::GateNote
                 ),
             }
         }
-        SolverChoice::Compressible { .. } => {
-            gates_run.push(
-                "1D compressible Euler shock-tube solve completed with exact-Riemann diagnostics"
-                    .to_string(),
-            );
-            reference = "exact Riemann solution (Toro 2009 ch. 4)".to_string();
+        SolverChoice::Compressible { compressible } => {
+            if compressible.nozzle.is_some() {
+                gates_run.push(
+                    "quasi-1D compressible Euler nozzle solve completed with isentropic \
+                     area-Mach diagnostics"
+                        .to_string(),
+                );
+                reference = "isentropic area-Mach relation (choked oracle)".to_string();
+            } else {
+                gates_run.push(
+                    "1D compressible Euler shock-tube solve completed with exact-Riemann diagnostics"
+                        .to_string(),
+                );
+                reference = "exact Riemann solution (Toro 2009 ch. 4)".to_string();
+            }
             gates_skipped.push(
                 "2D/3D compressible shock-capturing external flow (C14): not built; 1D/quasi-1D only"
                     .to_string(),
@@ -1859,6 +2073,20 @@ where
             // same cases by name again, never clamping.
             let gas = IdealGas::new(compressible.gamma, compressible.r_gas)
                 .map_err(|e| SceneRunError::Compressible(e.to_string()))?;
+            if let Some(nozzle) = &compressible.nozzle {
+                let headline = HeadlineCoefficients {
+                    cl: 0.0,
+                    cd: 0.0,
+                    cm: 0.0,
+                    attached_flow: false,
+                };
+                let mut r = base(&scene.solver);
+                r["compressible"] = run_nozzle(compressible, nozzle, gas)?;
+                r["compressible_headline_note"] = json!(
+                    "Quasi-1D compressible Euler nozzle: headline cl/cd/cm are 0.0 because this solver produces no aero coefficients, not because the flow is force-free. The measured result is compressible.diagnostics (inlet/throat/exit Mach, exit pressure, mass flow and spread) beside the isentropic area-Mach oracle."
+                );
+                (r, headline, 0.0)
+            } else {
             let left = Primitive::new(
                 compressible.rho_left_kg_m3,
                 compressible.u_left_m_s,
@@ -1923,6 +2151,7 @@ where
                 "1D compressible Euler shock tube: headline cl/cd/cm are 0.0 because this solver produces no aero coefficients, not because the flow is force-free. The measured result is compressible.diagnostics (exact Riemann star state, numeric shock position, max Mach, mass/energy drift) with compressible.snapshot steps/time and positivity retries."
             );
             (r, headline, 0.0)
+            }
         }
         SolverChoice::LbmPoiseuilleCpu { lbm } => {
             if lbm.nx == 0 || lbm.ny == 0 || lbm.nz == 0 || lbm.ny < 3 {
@@ -3003,6 +3232,51 @@ mod tests {
             matches!(&err, SceneRunError::Preflight { code, .. } if code == "bad_compressible_input"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn dispatch_compressible_nozzle_is_supersonic_and_matches_oracle() {
+        // Converging-diverging nozzle, A_exit/A_throat = 1.6875 (the
+        // isentropic M = 2 area ratio), transmissive exit.
+        let scene = CaseScene::from_json_str(
+            r#"{"schema_version":"0.1.0","case_name":"nozzle","operating_point":{"angle_of_attack_deg":0.0,"reynolds_number":1000000.0},"solver":{"kind":"compressible","compressible":{"length_m":1.0,"cells":200,"cfl":0.4,"t_end_s":0.02,"nozzle":{"area_profile":[{"x_fraction":0.0,"area_m2":0.002},{"x_fraction":0.1,"area_m2":0.0018535534},{"x_fraction":0.2,"area_m2":0.0015},{"x_fraction":0.3,"area_m2":0.0011464466},{"x_fraction":0.4,"area_m2":0.001},{"x_fraction":0.5,"area_m2":0.0010460538},{"x_fraction":0.6,"area_m2":0.001171875},{"x_fraction":0.7,"area_m2":0.00134375},{"x_fraction":0.8,"area_m2":0.001515625},{"x_fraction":0.9,"area_m2":0.0016414462},{"x_fraction":1.0,"area_m2":0.0016875}],"inlet_total_pressure_pa":101325.0,"inlet_total_temperature_k":300.0}}}}"#,
+        )
+        .unwrap();
+        let out = run_scene(&scene, &root()).unwrap();
+        assert_eq!(out.receipt.solver, "compressible");
+        let block = &out.results["compressible"];
+        assert_eq!(block["case"], "nozzle");
+        let diag = &block["diagnostics"];
+        let exit_mach = diag["exit_mach"].as_f64().unwrap();
+        let oracle_mach = diag["isentropic_oracle"]["exit_mach_supersonic_branch"]
+            .as_f64()
+            .unwrap();
+        assert!((oracle_mach - 2.0).abs() < 0.01, "oracle {oracle_mach}");
+        assert_eq!(diag["supersonic_exit"], true);
+        assert!(
+            (exit_mach - oracle_mach).abs() < 0.1,
+            "exit Mach {exit_mach} vs oracle {oracle_mach}"
+        );
+        let throat_mach = diag["throat_mach"].as_f64().unwrap();
+        assert!(
+            (throat_mach - 1.0).abs() < 0.1,
+            "throat Mach {throat_mach} (choked)"
+        );
+        let mdot = diag["mass_flow_kg_s"].as_f64().unwrap();
+        let mdot_oracle = diag["isentropic_oracle"]["choked_mass_flow_kg_s"]
+            .as_f64()
+            .unwrap();
+        assert!(
+            (mdot - mdot_oracle).abs() / mdot_oracle < 0.05,
+            "mass flow {mdot} vs choked oracle {mdot_oracle}"
+        );
+        assert!(
+            diag["mass_flow_spread"].as_f64().unwrap() < 0.05,
+            "mass-flow spread {}",
+            diag["mass_flow_spread"]
+        );
+        assert_eq!(out.receipt.headline_coefficients.cl, 0.0);
+        assert!(!out.receipt.headline_coefficients.attached_flow);
     }
 
     #[test]

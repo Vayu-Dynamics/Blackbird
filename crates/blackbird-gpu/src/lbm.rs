@@ -22,6 +22,7 @@ const MIN_MEASURED_INTERVAL_S: f64 = 1.0e-6;
 
 
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 
@@ -731,7 +732,7 @@ pub fn run_lbm_gpu_bench_opts(
 
 ) -> Result<LbmGpuBenchResult, GpuError> {
 
-    run_lbm_gpu_bench_impl(nx, ny, nz, steps, force_fp32, collision, &blackbird_core::CancelToken::never())
+    run_lbm_gpu_bench_impl(nx, ny, nz, steps, force_fp32, collision, &blackbird_core::CancelToken::never(), None)
 
 }
 
@@ -750,9 +751,10 @@ pub fn run_lbm_gpu_bench_cancellable(
     steps: u32,
     cancel: &blackbird_core::CancelToken,
 ) -> Result<LbmGpuBenchResult, GpuError> {
-    run_lbm_gpu_bench_impl(nx, ny, nz, steps, false, LbmCollision::Srt, cancel)
+    run_lbm_gpu_bench_impl(nx, ny, nz, steps, false, LbmCollision::Srt, cancel, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_lbm_gpu_bench_impl(
 
     nx: u32,
@@ -768,6 +770,13 @@ fn run_lbm_gpu_bench_impl(
     collision: LbmCollision,
 
     cancel: &blackbird_core::CancelToken,
+    // Stored `true` (Release) once the first step chunk has been
+    // submitted and awaited, so a cancelling caller can wait for
+    // that handshake instead of guessing when setup finished: a
+    // cancel landing during setup returns the setup message (no
+    // "submitted chunks"), however long setup takes (the #68
+    // external-LBM pattern).
+    first_chunk_done: Option<&AtomicBool>,
 
 ) -> Result<LbmGpuBenchResult, GpuError> {
 
@@ -1241,7 +1250,12 @@ fn run_lbm_gpu_bench_impl(
         wg_y,
     };
     let mut planner = GpuChunkPlanner::new();
-    runner.run_chunked(0..steps, steps, "GPU LBM bench", cancel, &mut planner)?;
+    let first_end = steps.min(1);
+    runner.run_chunked(0..first_end, steps, "GPU LBM bench", cancel, &mut planner)?;
+    if let Some(flag) = first_chunk_done {
+        flag.store(true, Ordering::Release);
+    }
+    runner.run_chunked(first_end..steps, steps, "GPU LBM bench", cancel, &mut planner)?;
 
     if cancel.is_cancelled() {
         return Err(GpuError::Cancelled(format!(
@@ -1461,7 +1475,7 @@ const CZ19: [i32; 19] = [0, 0, 0, 0, 0, 1, -1, 0, 0, 0, 0, 1, -1, -1, 1, 1, -1, 
 pub fn run_lbm_case_checkpointed(
     case: &LbmCase,
 ) -> Result<(LbmFieldResult, Vec<f32>, LbmCheckpoint), GpuError> {
-    run_checkpointed_inner(case, &blackbird_core::CancelToken::never())
+    run_checkpointed_inner(case, &blackbird_core::CancelToken::never(), None)
 }
 
 /// [`run_lbm_case_checkpointed`] with cooperative cancellation: the
@@ -1473,7 +1487,7 @@ pub fn run_lbm_case_checkpointed_cancellable(
     case: &LbmCase,
     cancel: &blackbird_core::CancelToken,
 ) -> Result<(LbmFieldResult, Vec<f32>, LbmCheckpoint), GpuError> {
-    run_checkpointed_inner(case, cancel)
+    run_checkpointed_inner(case, cancel, None)
 }
 
 /// Continue a run from a checkpoint (Job 8). `case` supplies physics and
@@ -1605,7 +1619,7 @@ pub fn run_lbm_case_from_checkpoint_cancellable(
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
     });
     let t0 = Instant::now();
-    session_run(&device, &queue, case, omega_minus, &buf_lo, &buf_hi, &flag_buf, ckpt.steps_done, case.steps, use_f16, false, cancel)?;
+    session_run(&device, &queue, case, omega_minus, &buf_lo, &buf_hi, &flag_buf, ckpt.steps_done, case.steps, use_f16, false, cancel, None)?;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let lo_bytes = readback_bytes(&queue, &device, &buf_lo, 10 * nc, elem_bytes);
     let hi_bytes = readback_bytes(&queue, &device, &buf_hi, 9 * nc, elem_bytes);
@@ -1660,6 +1674,7 @@ fn session_run(
     use_f16: bool,
     run_init: bool,
     cancel: &blackbird_core::CancelToken,
+    first_chunk_done: Option<&AtomicBool>,
 ) -> Result<(), GpuError> {
     let shader_src = if use_f16 {
         include_str!("lbm_d3q19_f16.wgsl")
@@ -1769,7 +1784,7 @@ fn session_run(
     // which bind group is "even" for this leg.
     let parity0 = (steps_done % 2) as usize;
     let mut planner = GpuChunkPlanner::new();
-    GpuStepRunner {
+    let runner = GpuStepRunner {
         device,
         queue,
         pipe: &step_pipe,
@@ -1777,8 +1792,13 @@ fn session_run(
         bg_odd: &bg[1 - parity0],
         wg_x,
         wg_y,
+    };
+    let first_end = first.min(1);
+    runner.run_chunked(0..first_end, n_steps, "GPU LBM case", cancel, &mut planner)?;
+    if let Some(flag) = first_chunk_done {
+        flag.store(true, Ordering::Release);
     }
-    .run_chunked(0..first, n_steps, "GPU LBM case", cancel, &mut planner)?;
+    runner.run_chunked(first_end..first, n_steps, "GPU LBM case", cancel, &mut planner)?;
     if case.body_fx_second_half.is_some() {
         let bg2r = bg2.as_ref().expect("second-half params");
         GpuStepRunner {
@@ -1970,6 +1990,9 @@ fn finish_case(
 fn run_checkpointed_inner(
     case: &LbmCase,
     cancel: &blackbird_core::CancelToken,
+    // See `run_lbm_gpu_bench_impl`: first-chunk handshake for a
+    // cancelling caller, forwarded to `session_run`.
+    first_chunk_done: Option<&AtomicBool>,
 ) -> Result<(LbmFieldResult, Vec<f32>, LbmCheckpoint), GpuError> {
     let n_cells = (case.nx as u64) * (case.ny as u64) * (case.nz as u64);
     if case.flags.len() as u64 != n_cells {
@@ -2038,7 +2061,7 @@ fn run_checkpointed_inner(
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
     });
     let t0 = Instant::now();
-    session_run(&device, &queue, case, omega_minus, &buf_lo, &buf_hi, &flag_buf, 0, case.steps, use_f16, true, cancel)?;
+    session_run(&device, &queue, case, omega_minus, &buf_lo, &buf_hi, &flag_buf, 0, case.steps, use_f16, true, cancel, first_chunk_done)?;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let lo_bytes = readback_bytes(&queue, &device, &buf_lo, (10 * n_cells) as usize, elem_bytes);
     let hi_bytes = readback_bytes(&queue, &device, &buf_hi, (9 * n_cells) as usize, elem_bytes);
@@ -2074,7 +2097,7 @@ pub fn run_lbm_case_cancellable(
     case: &LbmCase,
     cancel: &blackbird_core::CancelToken,
 ) -> Result<(LbmFieldResult, Vec<f32>), GpuError> {
-    let (result, f, _ckpt) = run_checkpointed_inner(case, cancel)?;
+    let (result, f, _ckpt) = run_checkpointed_inner(case, cancel, None)?;
     Ok((result, f))
 }
 use blackbird_core::f16::{f16_bits_to_f32 as f16_to_f32_bits, f32_to_f16_bits};
@@ -2294,6 +2317,23 @@ mod tests {
         assert_eq!(planner.take(200_000), 1);
     }
 
+    /// Wait for the first-chunk handshake, not a fixed sleep:
+    /// adapter/shader setup can outlast any guessed delay on a slow
+    /// device, and a cancel landing there returns the setup message
+    /// without "submitted chunks". The deadline is only a hang
+    /// guard; a finished handle (no adapter, or an early error)
+    /// also breaks the wait so the caller's match arms still
+    /// decide the outcome (the #68 external-LBM pattern).
+    fn wait_for_first_chunk(first_chunk_done: &AtomicBool, is_finished: impl Fn() -> bool) {
+        let wait_start = Instant::now();
+        while !first_chunk_done.load(Ordering::Acquire) {
+            if is_finished() || wait_start.elapsed() >= Duration::from_secs(120) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// The cycle-3 sweep FAIL, as a test: cancelling a long bench
     /// after submission must return promptly (bounded by one chunk),
     /// not after the whole 200,000-step submission. Skips only when
@@ -2302,12 +2342,21 @@ mod tests {
     fn cancelling_a_long_bench_after_submission_is_bounded() {
         let token = blackbird_core::CancelToken::new();
         let solver_token = token.clone();
+        let first_chunk_done = std::sync::Arc::new(AtomicBool::new(false));
+        let solver_first_chunk_done = first_chunk_done.clone();
         let handle = std::thread::spawn(move || {
-            run_lbm_gpu_bench_cancellable(64, 64, 64, 200_000, &solver_token)
+            run_lbm_gpu_bench_impl(
+                64,
+                64,
+                64,
+                200_000,
+                false,
+                LbmCollision::Srt,
+                &solver_token,
+                Some(&solver_first_chunk_done),
+            )
         });
-        // Long enough that adapter/shader setup has finished and
-        // steps are actually submitted when the cancel lands.
-        std::thread::sleep(Duration::from_secs(4));
+        wait_for_first_chunk(&first_chunk_done, || handle.is_finished());
         let cancel_at = Instant::now();
         token.cancel();
         let result = handle.join().expect("bench thread panicked");
@@ -2362,11 +2411,14 @@ mod tests {
     fn cancelling_a_long_lbm_case_is_bounded() {
         let token = blackbird_core::CancelToken::new();
         let solver_token = token.clone();
+        let first_chunk_done = std::sync::Arc::new(AtomicBool::new(false));
+        let solver_first_chunk_done = first_chunk_done.clone();
         let handle = std::thread::spawn(move || {
             let case = LbmCase::new(32, 32, 32, 200_000, LbmCase::channel_flags(32, 32, 32));
-            run_lbm_case_cancellable(&case, &solver_token)
+            run_checkpointed_inner(&case, &solver_token, Some(&solver_first_chunk_done))
+                .map(|(result, f, _ckpt)| (result, f))
         });
-        std::thread::sleep(Duration::from_secs(4));
+        wait_for_first_chunk(&first_chunk_done, || handle.is_finished());
         let cancel_at = Instant::now();
         token.cancel();
         let result = handle.join().expect("case thread panicked");

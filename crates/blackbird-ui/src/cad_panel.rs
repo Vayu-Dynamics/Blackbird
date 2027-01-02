@@ -23,7 +23,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use blackbird_cad::document::{CadDocument, FeatureState};
+use blackbird_cad::document::{CadDocument, CadOperation, FeatureState};
 use blackbird_cad::document_kernel::{AnalysisFreshness, ExactRecomputeReport};
 use blackbird_cad::picking::{pick_face, FacePick, PickRay};
 use blackbird_cad::selection::SelectionKind;
@@ -242,6 +242,10 @@ pub struct CadPanelState {
     pub tab: CadPanelTab,
     pub sketch: SketchViewState,
     pub l_bracket: LBracketParams,
+    /// Last params that successfully built `doc`. A failed rebuild
+    /// reverts `l_bracket` to these so panel state never silently
+    /// diverges from the document while `is_dirty` stays clean.
+    built_l_bracket: LBracketParams,
     pub doc: CadDocument,
     pub part_id: String,
     pub selected_feature_id: Option<String>,
@@ -723,6 +727,104 @@ fn save_document_file(doc: &CadDocument, path: &Path) -> Result<(), SaveError> {
     write_validated_document_file(path, &json)
 }
 
+/// Recover the parametric L-bracket slider state from a loaded document.
+///
+/// `LBracketParams` itself is panel state and is not persisted, but every
+/// dimension slider is encoded in the document `build_l_bracket_document_preview`
+/// writes: the L-profile extrude polygon/depth, the mounting holes, and the
+/// engineering material/mesh/load. Without this resync, Open Doc left the
+/// sliders showing the previous in-memory bracket (e.g. 200 mm) over a
+/// CURRENT 80 mm document. Returns `None` for documents that are not that
+/// exact parametric shape, leaving panel state untouched rather than guessing.
+/// A single mounting hole does not encode edge clearance (it sits centred),
+/// so that one value is retained from the panel, clamped to stay valid.
+fn l_bracket_params_from_document(
+    doc: &CadDocument,
+    fallback: &LBracketParams,
+) -> Option<LBracketParams> {
+    if doc.name != "l-bracket-parametric" {
+        return None;
+    }
+    let part = doc.parts.first()?;
+    let mut profile: Option<(&Vec<[f64; 2]>, f64)> = None;
+    let mut holes: Vec<([f64; 2], f64)> = Vec::new();
+    for feature in &part.features {
+        match &feature.op {
+            CadOperation::Extrude {
+                polygon_xy,
+                depth_m,
+                symmetric: false,
+            } if profile.is_none() => profile = Some((polygon_xy, *depth_m)),
+            CadOperation::HoleAt {
+                center_xy_m,
+                diameter_m,
+                ..
+            } => holes.push((*center_xy_m, *diameter_m)),
+            _ => return None,
+        }
+    }
+    let (polygon, base_width_m) = profile?;
+    if polygon.len() != 6 || holes.is_empty() {
+        return None;
+    }
+    let [p0, p1, p2, p3, p4, p5] = polygon.as_slice() else {
+        return None;
+    };
+    // Exact L-profile shape written by `LBracketParams::profile_xy`.
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-12;
+    if !close(p0[0], 0.0)
+        || !close(p0[1], 0.0)
+        || !close(p1[1], 0.0)
+        || !close(p2[0], p1[0])
+        || !close(p3[1], p2[1])
+        || !close(p4[0], p3[0])
+        || !close(p5[0], 0.0)
+        || !close(p5[1], p4[1])
+    {
+        return None;
+    }
+    let hole_diameter_m = holes[0].1;
+    if holes.iter().any(|(_, d)| !close(*d, hole_diameter_m)) {
+        return None;
+    }
+    let edge_clearance_m = if holes.len() > 1 {
+        holes
+            .iter()
+            .map(|(center, _)| center[1])
+            .fold(f64::INFINITY, f64::min)
+    } else {
+        fallback
+            .edge_clearance_m
+            .min((base_width_m - hole_diameter_m) * 0.5)
+    };
+    let mut params = LBracketParams {
+        base_length_m: p1[0],
+        base_width_m,
+        base_thickness_m: p2[1],
+        wall_height_m: p4[1],
+        wall_thickness_m: p3[0],
+        hole_diameter_m,
+        hole_count: holes.len(),
+        edge_clearance_m,
+        material: fallback.material.clone(),
+        mesh_size_m: fallback.mesh_size_m,
+        load_magnitude_n: fallback.load_magnitude_n,
+    };
+    if let Some(engineering) = &doc.engineering {
+        if let Some(material) = &engineering.material {
+            params.material = material.clone();
+        }
+        if let Some(mesh) = &engineering.mesh {
+            params.mesh_size_m = mesh.global_size_m;
+        }
+        if let Some(structural) = &engineering.structural {
+            params.load_magnitude_n = structural.force_magnitude_n;
+        }
+    }
+    params.validate().ok()?;
+    Some(params)
+}
+
 impl Default for CadPanelState {
     fn default() -> Self {
         Self::new()
@@ -743,6 +845,7 @@ impl CadPanelState {
         Self {
             tab: CadPanelTab::FeatureTree,
             sketch: SketchViewState::new(),
+            built_l_bracket: params.clone(),
             l_bracket: params,
             doc: model.document,
             part_id: model.part_id,
@@ -1698,8 +1801,19 @@ impl CadPanelState {
     }
 
     pub fn rebuild_l_bracket(&mut self) -> Result<(), String> {
-        let model = build_l_bracket_document_preview(&self.l_bracket)
-            .map_err(|e| e.to_string())?;
+        let model = match build_l_bracket_document_preview(&self.l_bracket) {
+            Ok(model) => model,
+            Err(e) => {
+                // Params were already mutated by the caller; revert to
+                // the last built set so the panel truthfully matches
+                // the untouched document (and clean stays clean).
+                self.l_bracket = self.built_l_bracket.clone();
+                return Err(format!(
+                    "{e} (parameters reverted to the last built values)"
+                ));
+            }
+        };
+        self.built_l_bracket = self.l_bracket.clone();
         self.doc = model.document;
         self.part_id = model.part_id;
         self.invalidate_exact_report();
@@ -1916,6 +2030,13 @@ impl CadPanelState {
         // saved before sketches persisted simply open with an empty sketch.
         let profile = loaded.sketches.first().cloned().unwrap_or_default();
         self.doc = loaded;
+        // Resync every bracket dimension slider from the opened document;
+        // panel params are not persisted, so without this they keep showing
+        // the previous bracket over the newly opened one.
+        if let Some(params) = l_bracket_params_from_document(&self.doc, &self.l_bracket) {
+            self.l_bracket = params;
+        }
+        self.built_l_bracket = self.l_bracket.clone();
         self.sketch.editor.profile = profile;
         self.sketch.editor.selection.clear();
         self.sketch.selected_constraint = None;
@@ -3801,9 +3922,26 @@ mod tests {
     fn cad_panel_rejects_invalid_bracket_without_corrupting_doc() {
         let mut panel = CadPanelState::new();
         let prev_hash = panel.geometry_hash();
+        let built = panel.l_bracket.clone();
+        panel.l_bracket.wall_thickness_m = panel.l_bracket.base_length_m;
+        let err = panel.rebuild_l_bracket().unwrap_err();
+        assert!(err.contains("reverted"), "{err}");
+        assert_eq!(panel.geometry_hash(), prev_hash);
+        // Failed rebuild must not leave mutated params clean: they
+        // revert to the last built set, dirty state untouched.
+        assert_eq!(panel.l_bracket, built);
+        assert!(!panel.is_dirty);
+
+        // A prior successful (dirty) rebuild is the revert target,
+        // and its dirty flag survives a later failed attempt.
+        panel.l_bracket.base_length_m = 0.100;
+        panel.rebuild_l_bracket().unwrap();
+        assert!(panel.is_dirty);
         panel.l_bracket.wall_thickness_m = panel.l_bracket.base_length_m;
         assert!(panel.rebuild_l_bracket().is_err());
-        assert_eq!(panel.geometry_hash(), prev_hash);
+        assert_eq!(panel.l_bracket.base_length_m, 0.100);
+        assert_eq!(panel.l_bracket.wall_thickness_m, built.wall_thickness_m);
+        assert!(panel.is_dirty);
     }
 
     #[test]
@@ -3824,6 +3962,55 @@ mod tests {
         panel.open_document(&path).unwrap();
         assert!(!panel.is_dirty);
         assert_eq!(panel.doc.parts[0].features.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_document_resyncs_bracket_dimension_sliders() {
+        // Regression: editing Base Length to 200 mm, then Open Doc on the
+        // saved 80 mm CURRENT document, left the slider showing 200 mm.
+        // Every dimension (and hole count/material/mesh/load) must resync
+        // from the opened document, not the previous in-memory bracket.
+        let dir = save_test_dir("slider_resync");
+        let path = dir.join("bracket.bbdoc.json");
+        let mut panel = CadPanelState::new();
+        let saved = LBracketParams {
+            base_length_m: 0.080,
+            base_width_m: 0.060,
+            base_thickness_m: 0.012,
+            wall_height_m: 0.070,
+            wall_thickness_m: 0.014,
+            hole_diameter_m: 0.010,
+            hole_count: 3,
+            edge_clearance_m: 0.010,
+            material: "Steel A36".to_string(),
+            mesh_size_m: 0.003,
+            load_magnitude_n: 250.0,
+        };
+        panel.l_bracket = saved.clone();
+        panel.rebuild_l_bracket().unwrap();
+        panel.save_document(&path).unwrap();
+
+        // Move every slider away from the saved document, as the live
+        // 200 mm edit did, and rebuild so panel and document agree at 200.
+        panel.l_bracket = LBracketParams {
+            base_length_m: 0.200,
+            base_width_m: 0.040,
+            base_thickness_m: 0.010,
+            wall_height_m: 0.050,
+            wall_thickness_m: 0.010,
+            hole_diameter_m: 0.008,
+            hole_count: 2,
+            edge_clearance_m: 0.008,
+            material: "Al 7075-T6".to_string(),
+            mesh_size_m: 0.004,
+            load_magnitude_n: 150.0,
+        };
+        panel.rebuild_l_bracket().unwrap();
+        assert_eq!(panel.l_bracket.base_length_m, 0.200);
+
+        panel.open_document(&path).unwrap();
+        assert_eq!(panel.l_bracket, saved);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

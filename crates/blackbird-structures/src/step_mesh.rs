@@ -1697,8 +1697,15 @@ mod tests {
             assert!(abs.is_absolute(), "{rel} -> {}", abs.display());
             assert!(abs.ends_with(rel), "{rel} -> {}", abs.display());
         }
-        let already = absolutize(Path::new("/tmp/x/mesh.msh"));
-        assert_eq!(already, PathBuf::from("/tmp/x/mesh.msh"));
+        // Already-absolute paths pass through unchanged. The fixture must
+        // be absolute on the host platform: "/tmp/..." has no drive letter
+        // on Windows, so it is not absolute there (CI windows core).
+        #[cfg(windows)]
+        let already_abs = r"C:\tmp\x\mesh.msh";
+        #[cfg(not(windows))]
+        let already_abs = "/tmp/x/mesh.msh";
+        let already = absolutize(Path::new(already_abs));
+        assert_eq!(already, PathBuf::from(already_abs));
     }
 
     #[test]

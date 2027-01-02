@@ -9,17 +9,61 @@
   "solver": {
     "kind": "compressible",
     "compressible": {
-      "length_m": 2.0,
+      "length_m": 1.0,
       "cells": 200,
-      "rho_left_kg_m3": 1.0,
-      "u_left_m_s": 0.0,
-      "p_left_pa": 1.0,
-      "rho_right_kg_m3": 0.125,
-      "u_right_m_s": 0.0,
-      "p_right_pa": 0.1,
       "gamma": 1.4,
       "cfl": 0.4,
-      "t_end_s": 0.2
+      "t_end_s": 0.02,
+      "nozzle": {
+        "area_profile": [
+          {
+            "x_fraction": 0.0,
+            "area_m2": 0.002
+          },
+          {
+            "x_fraction": 0.1,
+            "area_m2": 0.0018535534
+          },
+          {
+            "x_fraction": 0.2,
+            "area_m2": 0.0015
+          },
+          {
+            "x_fraction": 0.3,
+            "area_m2": 0.0011464466
+          },
+          {
+            "x_fraction": 0.4,
+            "area_m2": 0.001
+          },
+          {
+            "x_fraction": 0.5,
+            "area_m2": 0.0010460538
+          },
+          {
+            "x_fraction": 0.6,
+            "area_m2": 0.001171875
+          },
+          {
+            "x_fraction": 0.7,
+            "area_m2": 0.00134375
+          },
+          {
+            "x_fraction": 0.8,
+            "area_m2": 0.001515625
+          },
+          {
+            "x_fraction": 0.9,
+            "area_m2": 0.0016414462
+          },
+          {
+            "x_fraction": 1.0,
+            "area_m2": 0.0016875
+          }
+        ],
+        "inlet_total_pressure_pa": 101325.0,
+        "inlet_total_temperature_k": 300.0
+      }
     }
   }
 }
