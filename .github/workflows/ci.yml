@@ -139,6 +139,10 @@ jobs:
             # `struct run` and assert the linear_static receipt.
             out="$(cargo run --release --locked --bin blackbird -- struct run cases/space_truss/scene.json)"
             echo "$out" | python3 -c 'import json,sys; j=json.load(sys.stdin); assert j["receipt"]["status"]=="completed" and j["receipt"]["solver"]=="linear_static", j["receipt"]; print("case ok", j["receipt"]["solver"])'
+            # Promoted compressible case (#27 tranche ii): quasi-1D
+            # nozzle, measured supersonic exit.
+            out="$(cargo run --release --locked --bin blackbird -- run cases/supersonic_nozzle/scene.json)"
+            echo "$out" | python3 -c 'import json,sys; j=json.load(sys.stdin); d=j["results"]["compressible"]["diagnostics"]; assert j["receipt"]["status"]=="completed" and j["receipt"]["solver"]=="compressible" and d["supersonic_exit"] and abs(d["exit_mach"]-2.0)<0.1, d; print("case ok", j["receipt"]["solver"], d["exit_mach"])'
           else
             cargo run --release --locked --bin blackbird -- verify --group structures,live,demo,reference_library,rigid
           fi

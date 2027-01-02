@@ -597,16 +597,54 @@ fn default_cht_n_solid_cells() -> usize {
     20
 }
 
-/// Compressible 1D Euler shock-tube scene parameters.
+/// One station of a quasi-1D nozzle area profile.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NozzleAreaPoint {
+    /// Station as a fraction of the nozzle length, in [0, 1].
+    pub x_fraction: f64,
+    /// Cross-sectional area at the station [m^2].
+    pub area_m2: f64,
+}
+
+/// Quasi-1D converging-diverging nozzle parameters.
+///
+/// Present (`nozzle: {...}`) selects nozzle mode instead of the shock
+/// tube: the area profile (piecewise-linear between stations, which
+/// must start at x_fraction 0, end at 1, and have a single interior
+/// throat) drives the quasi-1D area source term, the inlet is held at
+/// the isentropic state implied by the total pressure/temperature and
+/// the choked area ratio, and the exit is transmissive unless
+/// `back_pressure_pa` is set, in which case it is a subsonic pressure
+/// outlet. The initial state is the choked isentropic area-Mach
+/// profile (subsonic branch upstream of the throat, supersonic branch
+/// downstream); the solver then evolves it, so the reported exit Mach
+/// is measured, not assumed. Physical validity is refused by name in
+/// preflight.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NozzleParams {
+    pub area_profile: Vec<NozzleAreaPoint>,
+    pub inlet_total_pressure_pa: f64,
+    pub inlet_total_temperature_k: f64,
+    /// Exit back pressure [Pa]; absent means a transmissive
+    /// (supersonic-capable) exit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub back_pressure_pa: Option<f64>,
+}
+
+/// Compressible 1D Euler scene parameters: shock tube by default, or a
+/// quasi-1D nozzle when `nozzle` is present.
 ///
 /// Field-for-field the config of `blackbird_solvers::compressible`'s
 /// `run_shock_tube` helper: a calorically perfect gas (`gamma`, `r_gas`) in
 /// a 1D tube of `length_m` split at `diaphragm_fraction`, with the two
 /// uniform primitive states left and right of the diaphragm. The defaults
 /// are the standard Sod shock tube (left 1 kg/m^3, 0 m/s, 1 Pa; right
-/// 0.125 kg/m^3, 0 m/s, 0.1 Pa; 200 cells; t_end 0.2 s). Physical validity
-/// is refused by name in preflight and by the solver.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+/// 0.125 kg/m^3, 0 m/s, 0.1 Pa; 200 cells; t_end 0.2 s). In nozzle mode
+/// the diaphragm and left/right states are not consumed. Physical
+/// validity is refused by name in preflight and by the solver.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CompressibleParams {
     #[serde(default = "default_compressible_gamma")]
@@ -639,6 +677,9 @@ pub struct CompressibleParams {
     pub u_right_m_s: f64,
     #[serde(default = "default_compressible_p_right")]
     pub p_right_pa: f64,
+    /// Quasi-1D nozzle mode; absent is the shock tube.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nozzle: Option<NozzleParams>,
 }
 
 impl Default for CompressibleParams {
@@ -659,6 +700,7 @@ impl Default for CompressibleParams {
             rho_right_kg_m3: default_compressible_rho_right(),
             u_right_m_s: default_compressible_u_right(),
             p_right_pa: default_compressible_p_right(),
+            nozzle: None,
         }
     }
 }
@@ -2458,6 +2500,26 @@ mod tests {
         assert_eq!(compressible.length_m, CompressibleParams::default().length_m);
         assert_eq!(compressible.rho_left_kg_m3, 1.0);
         assert_eq!(compressible.rho_right_kg_m3, 0.125);
+        assert_eq!(compressible.nozzle, None);
+
+        // Nozzle mode parses additively; shock-tube fields default.
+        let raw = r#"{"kind":"compressible","compressible":{"nozzle":{"area_profile":[{"x_fraction":0.0,"area_m2":0.002},{"x_fraction":0.4,"area_m2":0.001},{"x_fraction":1.0,"area_m2":0.0017}],"inlet_total_pressure_pa":101325.0,"inlet_total_temperature_k":300.0}}}"#;
+        let nozzle: SolverChoice = serde_json::from_str(raw).unwrap();
+        let SolverChoice::Compressible { compressible } = &nozzle else {
+            panic!("expected the compressible solver");
+        };
+        let n = compressible.nozzle.as_ref().unwrap();
+        assert_eq!(n.area_profile.len(), 3);
+        assert_eq!(n.back_pressure_pa, None);
+        let out = serde_json::to_string(&nozzle).unwrap();
+        let back: SolverChoice = serde_json::from_str(&out).unwrap();
+        assert_eq!(nozzle, back);
+        assert!(
+            serde_json::from_str::<SolverChoice>(
+                r#"{"kind":"compressible","compressible":{"nozzle":{"area_profile":[],"inlet_total_pressure_pa":1.0,"inlet_total_temperature_k":300.0,"bogus":1}}}"#
+            )
+            .is_err()
+        );
 
         // Round trip and unknown-field refusal.
         let out = serde_json::to_string(&stated).unwrap();
