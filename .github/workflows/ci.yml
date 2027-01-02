@@ -78,7 +78,7 @@ jobs:
           exit $code
       - name: Upload test log on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-log-${{ matrix.os }}-${{ matrix.group }}
           path: test.log
@@ -223,7 +223,7 @@ jobs:
           if ($j2.receipt.status -ne "completed" -or $j2.receipt.solver -ne "vlm") { throw "wing_vlm receipt mismatch" }
           "vlm ok cl=$($j2.receipt.headline_coefficients.cl)"
       - name: Upload alpha artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: blackbird-alpha-${{ runner.os }}-x64
           path: |
@@ -256,7 +256,7 @@ jobs:
           cat validation-table.md >> "$GITHUB_STEP_SUMMARY"
       - name: Upload validation table
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: validation-table
           path: validation-table.md
