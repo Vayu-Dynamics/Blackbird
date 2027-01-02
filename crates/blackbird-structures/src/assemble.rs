@@ -148,6 +148,18 @@ pub struct AssembledSystem {
     pub dirichlet: Vec<DirichletBc>,
 }
 
+/// Sparse triplet-assembled static system (`O(nnz)` memory, no dense `n x n`
+/// buffer). Shared with [`assemble_multimaterial_solid_sparse`] and
+/// [`crate::solve::solve_linear_system_sparse`].
+#[derive(Debug, Clone)]
+pub struct SparseAssembledSystem {
+    pub n_dof: usize,
+    pub dof_per_node: usize,
+    pub triplets: Vec<(usize, usize, f64)>,
+    pub f_global: Vec<f64>,
+    pub dirichlet: Vec<DirichletBc>,
+}
+
 /// Expand constraint presets into Dirichlet BCs. A symmetry axis above 2
 /// names no translational DOF, so it is refused by name
 /// ([`AssembleError::BadSymmetryAxis`]) rather than clamped onto the z axis,
@@ -465,7 +477,6 @@ pub fn assemble_static_system(
         };
         assemble_element_stiffness(mesh, el, sections, dof_per_node, &mut sink)?;
     }
-    }
 
     // Point loads
     for load in point_loads {
@@ -736,12 +747,12 @@ impl KeSink for CsrSink<'_> {
 /// other supported kind carries the 3 translational DOFs, strided by the
 /// mesh-wide `dof_per_node`. Returns the map and its live length (max
 /// Tet10: 10 nodes x 3 = 30).
-fn element_dof_map(elem: &ElementRecord, dof_per_node: usize) -> ([usize; 30], usize) {
+fn element_dof_map(elem: &ElementRecord, dof_per_node: usize) -> ([usize; 36], usize) {
     let local = match elem.kind {
-        ElementKind::Beam2 | ElementKind::Tri3 => 6,
+        ElementKind::Beam2 | ElementKind::Tri3 | ElementKind::Quad4 | ElementKind::Tri6 => 6,
         _ => 3,
     };
-    let mut map = [0_usize; 30];
+    let mut map = [0_usize; 36];
     for (a, &nid) in elem.nodes.iter().enumerate() {
         for d in 0..local {
             map[a * local + d] = nid * dof_per_node + d;
@@ -1033,7 +1044,20 @@ pub fn assemble_multimaterial_solid_sparse(
     let dof_per_node = 3_usize;
     let n_dof = mesh.nodes.len() * dof_per_node;
     let mut triplets = Vec::with_capacity(mesh.elements.len().saturating_mul(64));
-    let mut sink = StiffnessSink::Sparse(&mut triplets);
+    struct TripletSink<'a>(&'a mut Vec<(usize, usize, f64)>);
+    impl KeSink for TripletSink<'_> {
+        fn scatter<const M: usize>(&mut self, map: &[usize; M], ke: &[[f64; M]; M]) {
+            for (i, &gi) in map.iter().enumerate() {
+                for (j, &gj) in map.iter().enumerate() {
+                    let v = ke[i][j];
+                    if v != 0.0 {
+                        self.0.push((gi, gj, v));
+                    }
+                }
+            }
+        }
+    }
+    let mut sink = TripletSink(&mut triplets);
 
     // Map each element id to its assigned constitutive matrix (first matching set wins).
     let mut elem_d = std::collections::BTreeMap::<usize, [[f64; 6]; 6]>::new();
@@ -1941,7 +1965,15 @@ mod tests {
             node_sets: Default::default(),
             element_sets: Default::default(),
         };
-        assert!(assemble_csr_stiffness(&quad, &material(), &sections).is_ok());
+        assert!(matches!(
+            assemble_csr_stiffness(&quad, &material(), &sections),
+            Err(AssembleError::MissingSection("shell_thickness_m"))
+        ));
+        let shell_sections = SectionConfig {
+            shell_thickness_m: Some(0.01),
+            ..sections
+        };
+        assert!(assemble_csr_stiffness(&quad, &material(), &shell_sections).is_ok());
     }
 
     #[test]
