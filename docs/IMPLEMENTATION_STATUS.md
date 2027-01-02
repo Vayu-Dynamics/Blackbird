@@ -1,6 +1,6 @@
 # Implementation Status — Master Engineering Plan
 
-Date: 2026-12-24
+Date: 2026-12-24 (historical phase record; current status: `README.md` gate table + `docs/MODULE_MAP.md`, reconciled 2027-01-01)
 Branch: `main` (tip at time of writing: `c8e8710`, built on `b1e49cc`)
 
 This file records what the master implementation plan delivered, phase by
@@ -35,7 +35,7 @@ not met).
   live, tier, gpu_lbm_bench, demo, reference_library, rigid are the measured
   harness; see `docs/VALIDATION_GATES.md`.
 - **RED gates**: **S2** Ladson NACA 0012 drag +45.6 counts vs ≤5 target
-  (long ~17 h run not executed); **S3** grid study 14.86% → 10.80% vs <3%;
+  (long ~17 h run not executed); **S3** grid study was 14.86% → 10.80% vs <3% at this date; since **GREEN** (`c2 = 0.834% < 3%`, see README);
   **S4** GPU cylinder drag Cd 1.0954 (−8.7% vs 1.2) with 7.3% window drift
   (resolution limit ~8,333 cells/D). These are not claimed as passed.
 - 9 ignored tests remain deliberately ignored (long studies and one weather

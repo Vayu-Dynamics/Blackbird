@@ -33,4 +33,4 @@ Open **Model → CAD/CAE Bracket Workbench…** (or `Ctrl+K` Command Palette) in
 - **Mesh Study**: configure refinement levels and run background **Run Mesh Study** with displacement & von Mises plots and explicit Richardson/GCI omission warnings.
 - **Results**: load a saved `results.json` (`bb-workflow-results/1`) to inspect displacement, elemental von Mises stress, equilibrium residuals, and safety factor summary.
 
-> **Honest host note (2026-12-25):** On hosts without `cadquery-ocp`, `gmsh`, or `ccx`, the GUI reports a named missing-kernel error instead of fabricating geometry or results. Accuracy gates **S2**, **S3**, and **S4** remain **RED**.
+> **Honest host note (2026-12-25):** On hosts without `cadquery-ocp`, `gmsh`, or `ccx`, the GUI reports a named missing-kernel error instead of fabricating geometry or results. Accuracy gates **S2** and **S4** remain **RED**; **S3** is **GREEN** (see README gate table).

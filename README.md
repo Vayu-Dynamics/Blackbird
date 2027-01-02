@@ -41,10 +41,10 @@ _Measured from the tree this README ships in; regenerate with the Source command
 | Metric | Value | Source |
 |---|---:|---|
 | Workspace crates | **23** | `crates/` |
-| Rust source files | **318** | `git ls-files -- '*.rs'` |
-| Lines of Rust | **350,859** | `crates/**/*.rs` |
+| Rust source files | **319** | `git ls-files -- '*.rs'` |
+| Lines of Rust | **355,029** | `crates/**/*.rs` |
 | WGSL compute & render shaders | **6** | `git ls-files -- '*.wgsl'` |
-| Code files passing Apache-2.0 header check | **347 / 347** | `scripts/apply_license_headers.py --check` |
+| Code files passing Apache-2.0 header check | **349 / 349** | `scripts/apply_license_headers.py --check` |
 | Tracked breadth modules | **78** | [`docs/MODULE_MAP.md`](docs/MODULE_MAP.md) |
 | Modules `DONE` / `PARTIAL` / `MISSING` | **58 / 16 / 4** | [`docs/MODULE_MAP.md`](docs/MODULE_MAP.md) |
 
