@@ -290,11 +290,15 @@ enum Commands {
         airspeed: f64,
     },
     /// Check external CAD/CAE tools (OCCT, Gmsh, CalculiX, SU2, OpenFOAM) and GPU health
-    #[command(after_help = "Examples:\n  blackbird doctor\n  blackbird doctor --json")]
+    #[command(after_help = "Examples:\n  blackbird doctor\n  blackbird doctor --json\n  blackbird doctor --for bracket  (exit 4 when not ready)")]
     Doctor {
         /// Emit structured JSON instead of a human-readable table
         #[arg(long)]
         json: bool,
+        /// Gate on a workflow profile: exit 4 (doctor_not_ready) naming
+        /// what is missing when that profile cannot run yet
+        #[arg(long = "for", value_name = "PROFILE")]
+        for_profile: Option<cmd::doctor::DoctorProfile>,
     },
     /// Internal development, proof, and benchmark harnesses (hidden aliases kept for CI)
     Dev {
@@ -4903,7 +4907,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 materials_dir.as_deref(),
             ),
         },
-        Commands::Doctor { json } => cmd::doctor::cmd_doctor(json),
+        Commands::Doctor { json, for_profile } => cmd::doctor::cmd_doctor(json, for_profile),
         Commands::Dev { action } => match action {
             DevCommands::LbmBench { dim, steps, collision, force_fp32 } => {
                 anyhow::ensure!(

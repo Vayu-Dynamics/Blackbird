@@ -41,7 +41,18 @@ If the bundle was built CLI-only (`-SkipUi` / `BLACKBIRD_SKIP_UI=1`),
 and `licenses/fonts/` are absent; `blackbird-ui` can still be built
 from source.
 
-## 2. Run one simulation (about 2 minutes)
+## 2. Check your machine, then run one simulation (about 2 minutes)
+
+First ask the doctor what this machine can run. Plain `doctor` only
+reports; `--for <profile>` gates, exiting 4 and naming what is missing
+when that workflow cannot run yet:
+
+```bash
+./blackbird doctor                  # READY / NOT READY per workflow
+./blackbird doctor --for aero       # CPU aerodynamics: no external tools
+./blackbird doctor --for bracket    # L-bracket FEA: needs OCCT/FreeCAD + Gmsh
+./blackbird doctor --for gpu-lbm    # GPU LBM: needs a wgpu adapter
+```
 
 PowerShell (Windows):
 
