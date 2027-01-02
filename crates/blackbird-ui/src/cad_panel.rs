@@ -242,6 +242,10 @@ pub struct CadPanelState {
     pub tab: CadPanelTab,
     pub sketch: SketchViewState,
     pub l_bracket: LBracketParams,
+    /// Last params that successfully built `doc`. A failed rebuild
+    /// reverts `l_bracket` to these so panel state never silently
+    /// diverges from the document while `is_dirty` stays clean.
+    built_l_bracket: LBracketParams,
     pub doc: CadDocument,
     pub part_id: String,
     pub selected_feature_id: Option<String>,
@@ -841,6 +845,7 @@ impl CadPanelState {
         Self {
             tab: CadPanelTab::FeatureTree,
             sketch: SketchViewState::new(),
+            built_l_bracket: params.clone(),
             l_bracket: params,
             doc: model.document,
             part_id: model.part_id,
@@ -1796,8 +1801,19 @@ impl CadPanelState {
     }
 
     pub fn rebuild_l_bracket(&mut self) -> Result<(), String> {
-        let model = build_l_bracket_document_preview(&self.l_bracket)
-            .map_err(|e| e.to_string())?;
+        let model = match build_l_bracket_document_preview(&self.l_bracket) {
+            Ok(model) => model,
+            Err(e) => {
+                // Params were already mutated by the caller; revert to
+                // the last built set so the panel truthfully matches
+                // the untouched document (and clean stays clean).
+                self.l_bracket = self.built_l_bracket.clone();
+                return Err(format!(
+                    "{e} (parameters reverted to the last built values)"
+                ));
+            }
+        };
+        self.built_l_bracket = self.l_bracket.clone();
         self.doc = model.document;
         self.part_id = model.part_id;
         self.invalidate_exact_report();
@@ -2020,6 +2036,7 @@ impl CadPanelState {
         if let Some(params) = l_bracket_params_from_document(&self.doc, &self.l_bracket) {
             self.l_bracket = params;
         }
+        self.built_l_bracket = self.l_bracket.clone();
         self.sketch.editor.profile = profile;
         self.sketch.editor.selection.clear();
         self.sketch.selected_constraint = None;
@@ -3905,9 +3922,26 @@ mod tests {
     fn cad_panel_rejects_invalid_bracket_without_corrupting_doc() {
         let mut panel = CadPanelState::new();
         let prev_hash = panel.geometry_hash();
+        let built = panel.l_bracket.clone();
+        panel.l_bracket.wall_thickness_m = panel.l_bracket.base_length_m;
+        let err = panel.rebuild_l_bracket().unwrap_err();
+        assert!(err.contains("reverted"), "{err}");
+        assert_eq!(panel.geometry_hash(), prev_hash);
+        // Failed rebuild must not leave mutated params clean: they
+        // revert to the last built set, dirty state untouched.
+        assert_eq!(panel.l_bracket, built);
+        assert!(!panel.is_dirty);
+
+        // A prior successful (dirty) rebuild is the revert target,
+        // and its dirty flag survives a later failed attempt.
+        panel.l_bracket.base_length_m = 0.100;
+        panel.rebuild_l_bracket().unwrap();
+        assert!(panel.is_dirty);
         panel.l_bracket.wall_thickness_m = panel.l_bracket.base_length_m;
         assert!(panel.rebuild_l_bracket().is_err());
-        assert_eq!(panel.geometry_hash(), prev_hash);
+        assert_eq!(panel.l_bracket.base_length_m, 0.100);
+        assert_eq!(panel.l_bracket.wall_thickness_m, built.wall_thickness_m);
+        assert!(panel.is_dirty);
     }
 
     #[test]
