@@ -6,7 +6,7 @@
   "naca0012_re1e6/case.blackbird.json": "2bf41bb4a87bcb2cc96e7397b2ba350c93bd6eecdd54e8570ad1a03dd7e19df9",
   "naca2412_re1e6/case.blackbird.json": "10ee933f12771bcc06951d7827df623440151460466648c44beaa5c587f2b5e4",
   "rigid_box_drop/scene.json": "db11cc4bb9ae6d5fd49b5c4861a4035e8023d71d8ead4999d072e1de708ee304",
-  "space_truss/scene.json": "f5afb160bdeea7dabfe293f6029c11d22c62d947c820a7d86006f9e08b3df14b",
+  "space_truss/scene.json": "ff6eea248ced51c20e82074c339e56f8b18152cfb050622ceadada0dcfe09f6a",
   "stacked_boxes/scene.json": "a347d7e6043bdd6d6002efedbfd52970050a1800a180312642493758c8666344",
   "structures_cantilever/scene.json": "2e4e1c1ad95b425dc9082f43ad91ce34b11cd2fb2ab4d845b241e1236300cec9",
   "structures_parity/scene.json": "caa12cf7d801fe536fbeef28f33261f20ab4a1275e9bafbcdea0f0b528dafc7c",

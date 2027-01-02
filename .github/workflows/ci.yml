@@ -129,12 +129,16 @@ jobs:
             cargo run --release --locked --bin blackbird -- script check scripts/examples/polar_sweep.rn
             cargo run --release --locked --bin blackbird -- run scripts/examples/polar_sweep.rn
             # Promoted rigid cases (#27 tranche i): rest stability and
-            # drop/landing. space_truss is not smoked: its fixture is
-            # blocked at preflight (cy_m/cz_m = 0), see its README.
+            # drop/landing.
             for case in stacked_boxes quadrotor_drone; do
               out="$(cargo run --release --locked --bin blackbird -- run "cases/$case/scene.json")"
               echo "$out" | python3 -c 'import json,sys; j=json.load(sys.stdin); assert j["receipt"]["status"]=="completed" and j["receipt"]["solver"]=="rigid", j["receipt"]; print("case ok", j["receipt"]["solver"])'
             done
+            # Promoted structural case (#27): beam-frame cube. The
+            # generic `run` verb parses CaseScene only, so smoke via
+            # `struct run` and assert the linear_static receipt.
+            out="$(cargo run --release --locked --bin blackbird -- struct run cases/space_truss/scene.json)"
+            echo "$out" | python3 -c 'import json,sys; j=json.load(sys.stdin); assert j["receipt"]["status"]=="completed" and j["receipt"]["solver"]=="linear_static", j["receipt"]; print("case ok", j["receipt"]["solver"])'
           else
             cargo run --release --locked --bin blackbird -- verify --group structures,live,demo,reference_library,rigid
           fi
