@@ -1466,12 +1466,13 @@ impl SketchProfile {
             .map(|p| p.x.abs().max(p.y.abs()))
             .chain(self.circles.iter().map(|c| c.radius_m.abs()))
             .fold(1.0_f64, f64::max);
+        let eff_tol = tol * x_norm;
 
         'outer: for it in 0..max_iters.max(1) {
             iters = it + 1;
             let r = self.residuals()?;
             let max_res = r.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-            if max_res <= tol {
+            if max_res <= eff_tol {
                 converged = true;
                 break;
             }
