@@ -563,7 +563,7 @@ name = "blackbird-rigid"
 version = "0.1.0"
 dependencies = [
  "blackbird-core",
- "glam 0.34.3",
+ "glam 0.34.4",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -616,7 +616,7 @@ dependencies = [
  "blackbird-core",
  "blackbird-ext-abi",
  "faer",
- "glam 0.34.3",
+ "glam 0.34.4",
  "nalgebra",
  "serde",
  "serde_json",
@@ -648,7 +648,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui_plot",
- "glam 0.34.3",
+ "glam 0.34.4",
  "naga 31.0.1",
  "serde",
  "serde_json",
@@ -2159,9 +2159,9 @@ checksum = "37bfe73dc8ec21f54d181e5a60554327ec3f1c600c455a75ccbfc65d2106a6c4"
 
 [[package]]
 name = "glam"
-version = "0.34.3"
+version = "0.34.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "627003914c6057c9c8f0832ee4f870b5a4f599d0cfa83f4072675114860cd0ff"
+checksum = "b93da4f759d49f7398a60c73c09a2a417115ca8056950037a3a7a8fa236ae73c"
 
 [[package]]
 name = "glifo"
