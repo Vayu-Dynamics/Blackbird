@@ -9,7 +9,7 @@ use faer::prelude::Solve;
 use faer::{Mat, Side};
 use thiserror::Error;
 
-use crate::assemble::{AssembledSystem, DirichletBc};
+use crate::assemble::{AssembledSystem, DirichletBc, SparseAssembledSystem};
 
 pub const DENSE_EIGEN_MAX_DOF: usize = 600;
 
