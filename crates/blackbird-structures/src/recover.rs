@@ -808,6 +808,7 @@ pub fn run_struct_scene_with_material(
                     principal_stresses_pa: prin,
                     tresca_pa: tresca,
                     voigt_stress_pa: voigt,
+                    centre_von_mises_pa: None,
                 });
             }
             ElementKind::Tri6 => {
@@ -843,6 +844,7 @@ pub fn run_struct_scene_with_material(
                     principal_stresses_pa: prin,
                     tresca_pa: tresca,
                     voigt_stress_pa: voigt,
+                    centre_von_mises_pa: None,
                 });
             }
         }
@@ -1651,6 +1653,7 @@ mod tests {
                 principal_stresses_pa: [100e6, 0.0, 0.0],
                 tresca_pa: 100e6,
                 voigt_stress_pa: [100e6, 0.0, 0.0, 0.0, 0.0, 0.0],
+                centre_von_mises_pa: None,
             },
             ElementStressResult {
                 element_id: 2,
@@ -1660,6 +1663,7 @@ mod tests {
                 principal_stresses_pa: [100e6, 0.0, 0.0],
                 tresca_pa: 100e6,
                 voigt_stress_pa: [100e6, 0.0, 0.0, 0.0, 0.0, 0.0],
+                centre_von_mises_pa: None,
             },
         ];
         let rep = compute_zz_spr_report(&mesh, &stresses, 200e9);
